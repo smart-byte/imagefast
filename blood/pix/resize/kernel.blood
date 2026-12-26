@@ -1,0 +1,104 @@
+/// Resampling filters, and how much each source sample counts for an output.
+namespace pix.resize
+
+/// `Bicubic` is Catmull-Rom. `Box` averages the source samples whose centres fall in the output pixel's span.
+@derive(Eq, Show, Copy)
+pub enum Filter { Box, Bilinear, Bicubic, Lanczos3 }
+
+/// The samples of a row or of a column, and what they are to become.
+@derive(Copy)
+pub struct Axis {
+    filter: Filter,
+    src: u64,
+    dst: u64,
+    /// How often `halve` shrinks the source first, and the size that it has then.
+    times: u64,
+    samples: u64,
+    /// From one output to the next, in samples.
+    step: f64,
+    /// The filter gets wider with the step, but not narrower than it is.
+    stretch: f64,
+}
+
+pub fn Axis.of(src: u64, dst: u64, filter: Filter, times: u64) -> Axis {
+    let step = src.to_f64() / (dst << times).to_f64()
+    Axis { filter, src, dst, times, samples: halved(src, times), step, stretch: std.f64.max(1.0, step) }
+}
+
+/// Where output `o` lies among the samples.
+pub fn Axis.centre(a: Axis, o: u64) -> f64 { (o.to_f64() + 0.5) * a.step - 0.5 }
+
+/// The samples that count for output `o`: the first, and the one after the last.
+pub fn Axis.window(a: Axis, o: u64) -> (u64, u64) {
+    // Beyond this the weight of a sample would be rounded to nothing.
+    let units = match a.filter {
+        .Box => return a.span(o),
+        .Bilinear => 1.0,
+        .Bicubic => 1.94,
+        .Lanczos3 => 2.86,
+    }
+    let reach = units * a.stretch + if a.times > 0 { 1.0 } else { 0.0 }
+    let centre = a.centre(o)
+    let first = std.f64.max(0.0, (centre - reach).floor() + 1.0)
+    (first.to_u64(), std.f64.min(a.samples.to_f64(), (centre + reach).ceil()).to_u64())
+}
+
+/// The window of `Box`, in whole numbers, because samples do lie on the edge between two outputs. The first of the two
+/// gets them.
+priv fn Axis.span(a: Axis, o: u64) -> (u64, u64) {
+    if a.src < a.dst {
+        let nearest = (o * 2 + 1) * a.src / (a.dst * 2)
+        return (nearest, nearest + 1)
+    }
+    ((o * 2 * a.src + a.dst) / (a.dst * 2), ((o + 1) * 2 * a.src + a.dst) / (a.dst * 2))
+}
+
+/// How often `halve` may shrink a source with `step` samples per output. What is left for the filter to do has to be
+/// enough to make up for what the halving does to the highest frequencies that the output can show. The corner in
+/// `Bilinear` needs more room, and the edges of `Box` would always show.
+priv fn halvings(f: Filter, step: f64) -> u64 {
+    let rest = match f {
+        .Box => return 0,
+        .Bilinear => 3.0,
+        .Bicubic | .Lanczos3 => 1.9,
+    }
+    let n: u64 = 0
+    while step / (2u64 << n).to_f64() >= rest { n += 1 }
+    n
+}
+
+/// Second and fourth differences that undo the blur of so many halvings for the frequencies that are left. With
+/// `d = 2 - 2 cos x`, `1 + a d + b d^2` is close to the inverse of cos^3 x/4 times cos^3 x/8 and so on. The numbers are
+/// those that came nearest to the filter without halving on photos.
+priv fn sharpening(times: u64) -> (f32, f32) {
+    match times {
+        0 => (0.0, 0.0),
+        1 => (0.085, 0.022),
+        2 => (0.104, 0.03),
+        _ => (0.109, 0.033),
+    }
+}
+
+/// How much samples count that lie at `t`, a distance in units of the stretch. Not scaled to any sum.
+@inline(always)
+pub fn Filter.at(f: Filter, t: simd<f32, 8>) -> simd<f32, 8> {
+    let (none, one) = (std.simd.f32x8.splat(0.0), std.simd.f32x8.splat(1.0))
+    match f {
+        .Box => one,
+        .Bilinear => std.simd.f32x8.max(none, one - std.simd.f32x8.abs(t)),
+        .Bicubic => {
+            let a = std.simd.f32x8.abs(t)
+            let near = (std.simd.f32x8.splat(1.5) * a - std.simd.f32x8.splat(2.5)) * a * a + one
+            let far = ((std.simd.f32x8.splat(2.5) - std.simd.f32x8.splat(0.5) * a) * a - std.simd.f32x8.splat(4.0)) * a + std.simd.f32x8.splat(2.0)
+            std.simd.f32x8.select(a < one, near, std.simd.f32x8.select(a < std.simd.f32x8.splat(2.0), far, none))
+        },
+        .Lanczos3 => {
+            // Two sines over t^2, by their zeros at 1, 2 and twice at 3. A polynomial stands for those farther out.
+            let u = t * t
+            let far = none
+            for c in [-0.00000767346f32, 0.000306172, -0.00550597, 0.0576826, -0.354336, 0.999892] { far = far * u + std.simd.f32x8.splat(c) }
+            let third = one - u * std.simd.f32x8.splat(0.11111111)
+            std.simd.f32x8.select(u < std.simd.f32x8.splat(9.0), (one - u) * (one - u * std.simd.f32x8.splat(0.25)) * third * third * far, none)
+        },
+    }
+}

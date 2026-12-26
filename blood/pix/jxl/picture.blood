@@ -1,0 +1,442 @@
+/// From frames to the picture: decode each, put it onto the canvas, and give out its samples.
+/// Follows libjxl's dec_frame.cc (BSD-3).
+namespace pix.jxl
+
+/// How samples are packed: `n` per pixel, the last one from extra channel `alpha` if there is one. `inks` is set if
+/// the colours are cyan, magenta and yellow. `numbers` is for samples of 16 bits.
+priv struct Packing {
+    w: u64, h: u64, layout: pix.Layout, n: u64, colors: u64, alpha: Option<u64>, inks: bool, flip_x: bool, flip_y: bool, depth: Depth,
+    alpha_depth: Depth, numbers: Numbers = Numbers {},
+}
+
+priv fn raster_of(p: Packing, move data: Vec<u8>) -> pix.Raster { pix.Raster { w: p.w.to_u32(), h: p.h.to_u32(), layout: p.layout, data } }
+
+priv fn packing_of(head: Header) -> Packing {
+    let o = head.orientation
+    let alpha = head.alpha()
+    let colors: u64 = if head.gray() { 1 } else { 3 }
+    let inks = head.inks()
+    let n = colors + (if alpha.is_some() || inks { 1 } else { 0 })
+    let depth_of_alpha = head.depth
+    if alpha is .Some(a) { depth_of_alpha = head.extras[a].depth }
+    Packing {
+        w: head.w.to_u64(),
+        h: head.h.to_u64(),
+        layout: match n { 1 => .Gray, 2 => .GrayAlpha, 3 => .Rgb, _ => .Rgba },
+        n,
+        colors,
+        alpha,
+        inks,
+        // The dithering pattern belongs to the upright picture.
+        flip_x: o == 2 || o == 3 || o == 7 || o == 8,
+        flip_y: o == 3 || o == 4 || o == 6 || o == 7,
+        depth: head.depth,
+        alpha_depth: depth_of_alpha,
+    }
+}
+
+/// A frame that is meant to be seen, opened, and what it builds on.
+priv struct Shown { f: Frame, s: Sections, opened: Opened, saved: Vec<Saved>, low: Option<Layer>, count: Count, budget: Budget }
+
+/// How many samples a picture has, if the options allow that many.
+priv fn admit_samples(options: pix.Options, w: u64, h: u64, channels: u64) -> u64 fails { pix.Error } {
+    // No machine has room for the first, which would also be too large to multiply.
+    if w * h > MOST_PIXELS || div_up(w * h * channels, MOST_CHANNELS) > options.max_pixels { fail .TooLarge { w: w.to_u32(), h: h.to_u32() } }
+    w * h * channels
+}
+
+priv const MOST_PIXELS: u64 = 1 << 40
+
+/// Finds the first frame that is meant to be seen and decodes all that it builds on. At least `spend` samples may be computed for it.
+priv fn find_shown(mut r: Bits, head: Header, options: pix.Options, spend: u64) -> Shown needs { std.tasks.Tasks } fails { pix.Error } {
+    let count = Count {}
+    if head.preview is .Some(size) {
+        let f = read_frame(mut r, head, .Some(size))?
+        let end = read_sections(mut r, f)?.end
+        r.skip(end * 8 - r.at())?
+        count.hidden = 1
+    }
+    let saved: Vec<Saved> = []
+    for _i in 0..4 { saved.push(Saved {}) }
+    let channels = 3 + head.extras.len()
+    let samples = admit_samples(options, head.w.to_u64(), head.h.to_u64(), channels)?
+    let budget = Budget { left: std.num.max(spend, 16 * samples) }
+    // Images at 1/8, 1/64 and so on of the size, which are frames of their own.
+    let lows: Vec<Layer> = []
+    for _i in 0..4 { lows.push(Layer {}) }
+    while true {
+        let f = read_frame(mut r, head, .None)?
+        options.admit(f.full_w.to_u32(), f.full_h.to_u32())?
+        let s = read_sections(mut r, f)?
+        r.skip(s.end * 8 - r.at())?
+        let seen = f.shown() && (f.last || f.duration > 0)
+        count = if seen { Count { shown: count.shown + 1 } } else { Count { hidden: count.hidden + 1, ..count } }
+        if !seen && !f.referable() && f.kind != .Dc { continue }
+        budget.pay(admit_samples(options, f.full_w, f.full_h, channels)?)?
+        if !seen && !f.modular { budget.pay(PASS_PRICE * f.passes.count)? }
+        let low: Option<Layer> = .None
+        if f.has(FLAG_DC_FRAME) && !f.modular {
+            if f.dc_level >= 4 || lows[f.dc_level].w == 0 { fail .Malformed }
+            low = .Some(copy_layer(lows[f.dc_level]))
+        }
+        let sizes: [(u64, u64); 4] = [(0, 0); 4]
+        for i in 0..4 { if saved[i].early { sizes[i] = (saved[i].layer.w, saved[i].layer.h) } }
+        let opened = open_frame(r.data, s, f, head, sizes)?
+        let area: u64 = 0
+        for one in opened.features.patches { area += one.w * one.h }
+        budget.pay((area + PATCH_PRICE * opened.features.patches.len()) * channels)?
+        opened.dabs = dabs_of(opened.features.strokes, opened.tint, f.w, f.h, mut budget)?
+        if seen { return Shown { f, s, opened, saved, low, count, budget } }
+        let layer = decode_layer(r.data, s, f, head, move opened, saved, low, count)?
+        if f.kind == .Dc {
+            lows[f.dc_level - 1] = move layer
+            continue
+        }
+        if f.save_before { saved[f.save_as] = Saved { layer: copy_layer(layer), early: true } }
+        layer = compose(move layer, f, head, mut saved, mut budget)?
+        if !f.save_before { saved[f.save_as] = Saved { layer: move layer, early: false } }
+    }
+    fail .Malformed
+}
+
+/// Turns a frame into the picture's colours and puts it onto its canvas.
+priv fn compose(move layer: Layer, f: Frame, head: Header, mut saved: Vec<Saved>, mut budget: Budget) -> Layer needs { std.tasks.Tasks } fails { pix.Error } {
+    paint_layer(mut layer, paint_of(head, f)?)
+    if f.shown() && needs_canvas(f) { blend(f, layer, mut saved, head, mut budget)? } else { layer }
+}
+
+/// The picture as bytes.
+priv fn decode_picture(mut r: Bits, head: Header, options: pix.Options) -> pix.Raster needs { std.tasks.Tasks } fails { pix.Error } {
+    let p = packing_of(head)
+    let factor = options.reduction(head.w, head.h).to_u64()
+    let level = std.num.min(bit_width(factor) - 1, 3)
+    let Shown { f, s, opened, saved, low, count, budget } = find_shown(mut r, head, options, MAX_SPENT)?
+    let cut = level_of_frame(f, head, level)
+    if f.modular && cut > 0 { cut = opened.spread.settle(f, cut) }
+    if cut > 0 { return small_picture(r.data, s, f, cut, head, move opened, low, p, options)? }
+    let raster = if is_plain(f, head) && takes_no_extras(f, head) {
+        raster_of(p, plain_picture<u8>(r.data, s, f, move opened, p)?)
+    } else if is_direct(f, head) && takes_no_extras(f, head) {
+        direct_bytes(r.data, s, f, f, head, move opened, low, p, saved)?
+    } else {
+        let layer = decode_layer(r.data, s, f, head, move opened, saved, low, count)?
+        finish(compose(move layer, f, head, mut saved, mut budget)?, head, p)?
+    }
+    reduce(move raster, factor)
+}
+
+priv const MAX_SPENT: u64 = 1 << 29
+/// What the codes and scans of a pass can cost, however small the frame is. The frame that is seen may have any number.
+priv const PASS_PRICE: u64 = 1 << 20
+/// What a patch costs besides its samples.
+priv const PATCH_PRICE: u64 = 16
+/// Channels of the largest picture. More are fine if it is smaller.
+priv const MOST_CHANNELS: u64 = 6
+
+/// Whether the canvas shows through or around the frame.
+priv fn needs_canvas(f: Frame) -> bool {
+    if f.cropped || f.blending.mode != .Replace { return true }
+    f.extra_blending.find_index { b => b.mode != .Replace }.is_some()
+}
+
+/// Whether the frame's samples are those of the picture.
+priv fn is_plain(f: Frame, head: Header) -> bool {
+    let drawn_on = f.has(FLAG_PATCHES | FLAG_SPLINES | FLAG_NOISE) || f.filters.gaborish || f.filters.epf_iterations != 0
+    f.modular && !head.xyb && !f.ycbcr && !needs_canvas(f) && f.upsampling == 1 && !drawn_on
+}
+
+/// Whether the extra channels but alpha do not change the picture, and alpha can be used as it is.
+priv fn takes_no_extras(f: Frame, head: Header) -> bool {
+    if head.alpha() is .Some(a) { if f.extra_upsampling[a] != 1 || head.extras[a].premultiplied { return false } }
+    !head.inks() && head.extras.find_index { e => e.kind == .Spot }.is_none()
+}
+
+/// What a frame has on top of its image, and step sizes.
+priv struct Features {
+    patches: Vec<Patch> = [],
+    strokes: Vec<Stroke> = [],
+    grain: Grain = Grain {},
+    /// Step sizes of the lowest frequencies, also of XYB samples that are stored as whole numbers.
+    low_steps: [f32; 3] = [0.000244140625, 0.001953125, 0.00390625],
+}
+
+/// Reads everything of a frame that comes before its image. `sizes` are those of the saved frames that patches may come from.
+priv fn read_features(mut r: Bits, f: Frame, head: Header, sizes: [(u64, u64); 4]) -> Features fails { pix.Error } {
+    let out = Features {}
+    if f.has(FLAG_PATCHES) {
+        let (bw, bh) = f.blocks()
+        let (w, h) = if f.modular { (f.w, f.h) } else { (bw * 8, bh * 8) }
+        out.patches = read_patches(mut r, w, h, head.extras.len(), sizes)?
+        if f.upsampling != 1 && !f.even() { fail .Malformed }
+    }
+    if f.has(FLAG_SPLINES) { out.strokes = read_strokes(mut r, f.full_w, f.full_h)? }
+    if f.has(FLAG_NOISE) { out.grain = read_grain(mut r)? }
+    if !r.flag()? {
+        for c in 0..3 {
+            out.low_steps[c] = r.f16()? / 128.0
+            if out.low_steps[c] < 0.00000001 { fail .Malformed }
+        }
+    }
+    out
+}
+
+/// The tiles of a frame in the order of their sections, with the numbers of the sections.
+priv fn tiles_of(f: Frame) -> Vec<(u64, Tile)> {
+    let out: Vec<(u64, Tile)> = []
+    let (gw, gh) = f.groups()
+    let (dw, dh) = f.dc_groups()
+    let (dim, coarse, groups) = (f.group_dim(), dw * dh, gw * gh)
+    for g in 0..coarse {
+        out.push((1 + g, Tile { x: g % dw * dim * 8, y: g / dw * dim * 8, size: dim * 8, low: 3, high: 1000, stream: 1 + coarse + g }))
+    }
+    for pass in 0..f.passes.count {
+        let (low, high) = f.passes.shift_range(pass)
+        for g in 0..groups {
+            let stream = 1 + 3 * coarse + QUANT_TABLES + groups * pass + g
+            out.push((2 + coarse + groups * pass + g, Tile { x: g % gw * dim, y: g / gw * dim, size: dim, low, high, stream }))
+        }
+    }
+    out
+}
+
+priv const QUANT_TABLES: u64 = 17
+
+/// Decodes all tiles and puts them into the image, then undoes its transforms.
+priv fn fill_spread(mut spread: Spread, data: [u8], s: Sections, f: Frame) needs { std.tasks.Tasks } fails { pix.Error } {
+    if s.spans.len() == 1 {
+        spread.image.restore()?
+        return
+    }
+    let jobs = pair_tiles(tiles_of(f), f, std.tasks.Tasks.width())
+    let parts = std.tasks.par_map_dynamic<Job, Result<Vec<Vec<Piece>>, pix.Error>>(jobs.view_of(), 1) { job => try read_job(spread, data, s, job) }
+    let tiles: Vec<Vec<Piece>> = Vec.with_capacity(parts.len() * 2)
+    for part in move parts {
+        let some = move part?
+        tiles.append_move(move some)
+    }
+    spread.assemble(tiles)?
+}
+
+/// One tile or two, each with the number of its section.
+@derive(Copy)
+priv struct Job { tile: (u64, Tile), mate: Option<(u64, Tile)> }
+
+/// What tiles must have in common to be read in turns: their size, less what lies beyond the image, and their channels.
+priv fn extent_of(t: Tile, f: Frame) -> (u64, i64, u64, u64) {
+    (t.size, t.low, std.num.min(t.size, f.w - std.num.min(t.x, f.w)), std.num.min(t.size, f.h - std.num.min(t.y, f.h)))
+}
+
+/// Joins tiles of the same size in the image, if there are so many that no core goes without. Those at the right or lower
+/// border find their mates further on.
+priv fn pair_tiles(tiles: [(u64, Tile)], f: Frame, cores: u64) -> Vec<Job> {
+    let out: Vec<Job> = []
+    let taken: Vec<bool> = Vec.filled(tiles.len(), false)
+    for i in 0..tiles.len() {
+        if taken[i] { continue }
+        let job = Job { tile: tiles[i], mate: .None }
+        if tiles.len() > cores {
+            for j in i + 1..std.num.min(i + 2 + f.groups().0, tiles.len()) {
+                if taken[j] || extent_of(tiles[i].1, f) != extent_of(tiles[j].1, f) { continue }
+                taken[j] = true
+                job.mate = .Some(tiles[j])
+                break
+            }
+        }
+        out.push(job)
+    }
+    out
+}
+
+priv fn read_job(spread: Spread, data: [u8], s: Sections, job: Job) -> Vec<Vec<Piece>> fails { pix.Error } {
+    let r = section_bits(data, s, job.tile.0)
+    if job.mate is .Some(mate) {
+        let other = section_bits(data, s, mate.0)
+        let (a, b) = spread.read_two_tiles(mut r, job.tile.1, mut other, mate.1)?
+        return [move a, move b]
+    }
+    [spread.read_tile(mut r, job.tile.1)?]
+}
+
+priv fn section_bits(data: [u8], s: Sections, i: u64) -> Bits {
+    let (from, to) = s.spans[i]
+    Bits { data: data[0..to], pos: from }
+}
+
+/// The global section of a frame, decoded. `scales` is set for VarDCT frames, `tint` is how much of Y the planes X and B
+/// take on, `rest` is where the bits after it are, and `dabs` are the strokes as they are drawn.
+priv struct Opened { features: Features, scales: Option<Scales>, tint: [f32; 2], spread: Spread, rest: u64, dabs: Vec<Dab> = [] }
+
+priv fn open_frame(data: [u8], s: Sections, f: Frame, head: Header, sizes: [(u64, u64); 4]) -> Opened fails { pix.Error } {
+    let r = section_bits(data, s, 0)
+    let features = read_features(mut r, f, head, sizes)?
+    let scales: Option<Scales> = if f.modular { .None } else { .Some(read_scales(mut r, features.low_steps)?) }
+    let tint: [f32; 2] = [0.0, 1.0]
+    if scales is .Some(own) { tint = own.tint }
+    let spread = read_spread(mut r, f, head)?
+    if s.spans.len() == 1 && spread.done < spread.image.planes.len() { fail .Malformed }
+    Opened { features: move features, scales: move scales, tint, spread: move spread, rest: r.at() }
+}
+
+/// Tiles that cores have decoded and that wait to be packed.
+priv struct Shelf {
+    tiles: Vec<std.sync.Mutex<Finished>>,
+    /// The next job that nobody has begun.
+    next: std.sync.Atomic<u64>,
+    /// For each row of tiles the ones that are missing, and the bands of the picture that still need it.
+    missing: Vec<std.sync.Latch>,
+    users: Vec<std.sync.Atomic<u64>>,
+}
+
+/// A tile, or why there is none.
+priv struct Finished { image: Option<Modular> = .None, error: Option<pix.Error> = .None }
+
+/// The picture's samples, when the only frame is all of it and they need no more work. Each task packs a band of rows. It
+/// decodes tiles that nobody has begun until its own are there, so few of them are kept at any time.
+priv fn plain_picture<T: Sample + std.Copy + std.Portable>(
+    data: [u8], s: Sections, f: Frame, move opened: Opened, p: Packing,
+) -> Vec<T> needs { std.tasks.Tasks } fails { pix.Error } {
+    let (spread, line) = (move opened.spread, p.w * p.n)
+    let out: Vec<T> = Vec.filled(p.h * line, Sample.zero<T>())
+    if s.spans.len() == 1 || f.passes.count > 1 || !spread.local() {
+        fill_spread(mut spread, data, s, f)?
+        let m = spread.image
+        std.tasks.par_for_chunks_mut<T>(mut out.view_of_mut(), line * BAND) { band, mut rows =>
+            Sample.pack_rows<T>(m, p, 0, 0, band * BAND, rows.len() / line, mut rows)
+        }
+        return out
+    }
+    let ((across, down), dim) = (f.groups(), f.group_dim())
+    // The first tiles are those of channels at 1/8 of the size, of which there are none.
+    let jobs = pair_tiles(tiles_of(f)[f.dc_groups().0 * f.dc_groups().1..], f, std.tasks.Tasks.width())
+    let shelf = Shelf { tiles: [], next: std.sync.Atomic.new<u64>(0), missing: [], users: [] }
+    for _i in 0..across * down { shelf.tiles.push(std.sync.Mutex.new(Finished {})) }
+    for row in 0..down {
+        shelf.missing.push(std.sync.Latch.new(across))
+        shelf.users.push(std.sync.Atomic.new<u64>(div_up(std.num.min(dim, p.h - row * dim), BAND)))
+    }
+    std.tasks.par_for_chunks_mut<T>(mut out.view_of_mut(), line * BAND) { band, mut rows =>
+        let (row, from) = (band * BAND / dim, band * BAND % dim)
+        while !shelf.missing[row].try_wait() {
+            let i = shelf.next.fetch_add(1, .Relaxed)
+            if i >= jobs.len() {
+                // Others are at work on the rest.
+                shelf.missing[row].wait()
+                break
+            }
+            fill_shelf(shelf, spread, data, s, f, jobs[i])
+        }
+        for k in 0..across {
+            // Not all bands of a row begin with the same tile.
+            let i = (band + k) % across
+            let part = Sample.rows_of_tile<T>(shelf, row * across + i, p, i * dim, row * dim, from, rows.len() / line)
+            let (x, stride) = (i * dim * p.n, std.num.min(dim, p.w - i * dim) * p.n)
+            for y in 0..part.len() / stride { std.slice.copy_from(mut rows[y * line + x..y * line + x + stride], part[y * stride..(y + 1) * stride]) }
+        }
+        leave_row(shelf, row, across)
+    }
+    let Shelf { tiles, next, missing: _, users } = move shelf
+    let _ = next.into_inner()
+    for n in move users { let _ = n.into_inner() }
+    let error: Option<pix.Error> = .None
+    for t in move tiles { if std.sync.Mutex.into_inner(move t).error is .Some(e) { error = .Some(e) } }
+    if error is .Some(e) { fail e }
+    out
+}
+
+priv const BAND: u64 = 64
+
+/// Notes that a band no longer needs a row of tiles, which the last one throws away.
+priv fn leave_row(shelf: Shelf, row: u64, across: u64) {
+    let users = shelf.users.view_of()
+    if users[row].fetch_sub(1, .AcqRel) > 1 { return }
+    for i in row * across..(row + 1) * across { shelf.tiles[i].with { mut t => t.image = .None } }
+}
+
+/// Decodes the tiles of a job.
+priv fn fill_shelf(shelf: Shelf, spread: Spread, data: [u8], s: Sections, f: Frame, job: Job) {
+    let places: Vec<Tile> = [job.tile.1]
+    if job.mate is .Some(mate) { places.push(mate.1) }
+    let (tiles, failed): (Vec<Vec<Piece>>, Option<pix.Error>) = ([], .None)
+    match try read_job(spread, data, s, job) {
+        .Ok(read) => tiles = move read,
+        .Err(e) => failed = .Some(e),
+    }
+    for i in 0..places.len() {
+        let finished = Finished { error: failed }
+        if i < tiles.len() {
+            match try spread.finish_tile(std.mem.take(mut tiles[i])) {
+                .Ok(m) => finished.image = .Some(move m),
+                .Err(e) => finished.error = .Some(e),
+            }
+        }
+        let row = places[i].y / f.group_dim()
+        shelf.tiles[row * f.groups().0 + places[i].x / f.group_dim()].with { mut place => place = move finished }
+        shelf.missing[row].count_down()
+    }
+}
+
+/// Decodes a frame up to its own full size.
+priv fn decode_layer(
+    data: [u8], s: Sections, f: Frame, head: Header, move opened: Opened, saved: Vec<Saved>, low: Option<Layer>, count: Count,
+) -> Layer needs { std.tasks.Tasks } fails { pix.Error } {
+    let across = div_up(f.w, 8)
+    let sigma: Vec<f32> = []
+    let drawn: Vec<Vec<f32>> = []
+    if f.modular {
+        fill_spread(mut opened.spread, data, s, f)?
+        sigma = Vec.filled(across * div_up(f.h, 8), SIGMA_SCALE / f.filters.epf_sigma)
+    } else {
+        let (planes, strengths) = decode_planes(data, s, f, head, mut opened, low)?
+        drawn = move planes
+        sigma = move strengths
+        across = f.blocks().0
+    }
+    let m = opened.spread.image
+    let colors = m.planes.len() - head.extras.len()
+    let sources: Vec<u64> = []
+    if f.modular { for c in 0..3 { sources.push(if colors == 1 { 0 } else { c }) } }
+    for i in 0..head.extras.len() { sources.push(colors + i) }
+    let l = Layer { w: f.w, h: f.h }
+    l.planes = std.tasks.par_map_dynamic<u64, Vec<f32>>(sources.view_of(), 1) { c =>
+        let depth = if c < colors { head.depth } else { head.extras[c - colors].depth }
+        let out: Vec<f32> = Vec.filled(m.planes[c].data.len(), 0.0)
+        to_floats(m.planes[c].data.view_of(), depth, m.bits >= 23, mut out[0..])
+        out
+    }
+    if !f.modular {
+        drawn.append_move(move l.planes)
+        l.planes = move drawn
+    } else if head.xyb {
+        from_whole_xyb(m, opened.features.low_steps, mut l.planes)
+    } else if !f.full_planes() {
+        for c in 0..3 { l.planes[c] = stretch(std.mem.take(mut l.planes[c]), f, c) }
+    }
+    if f.filters.gaborish || f.filters.epf_iterations > 0 { smooth(mut l.planes, f.w, f.h, f.filters, sigma, across) }
+    // Extra channels are enlarged with the colours, or before anything is drawn.
+    let late = f.upsampling != 1 && f.even()
+    if !late {
+        for i in 0..head.extras.len() {
+            let (n, w, h) = (f.extra_upsampling[i], m.planes[colors + i].w, m.planes[colors + i].h)
+            if n != 1 { l.planes[3 + i] = enlarge(l.planes[3 + i], w, h, n, f.full_w, f.full_h, head.transform) }
+        }
+    }
+    draw_patches(mut l, opened.features.patches, saved, head.extras)
+    draw_strokes(mut l, opened.dabs)
+    if f.upsampling != 1 {
+        for c in 0..if late { l.planes.len() } else { 3 } { l.planes[c] = enlarge(l.planes[c], f.w, f.h, f.upsampling, f.full_w, f.full_h, head.transform) }
+        l.w = f.full_w
+        l.h = f.full_h
+    }
+    add_grain(mut l, opened.features.grain, count, f.group_dim(), opened.tint)
+    l
+}
+
+/// XYB samples that a frame stores as whole numbers: Y, X and the difference of B and Y.
+priv fn from_whole_xyb(m: Modular, steps: [f32; 3], mut planes: Vec<Vec<f32>>) {
+    let (y, x, b) = (m.planes[0].data.view_of(), m.planes[1].data.view_of(), m.planes[2].data.view_of())
+    for i in 0..y.len() {
+        planes[0][i] = x[i].to_f32() * steps[0]
+        planes[1][i] = y[i].to_f32() * steps[1]
+        planes[2][i] = b[i].wrapping_add(y[i]).to_f32() * steps[2]
+    }
+}

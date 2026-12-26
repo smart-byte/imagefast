@@ -1,0 +1,219 @@
+/// CR3: the bits of a band, highest first, and the codes made of them. A number is a Golomb code whose
+/// parameter follows the numbers before it; runs of equal samples have codes of their own.
+namespace pix.raw.canon
+
+/// This many zeros or more announce a number of `WIDE` plain bits.
+priv const ESCAPE: u64 = 41
+priv const WIDE: u64 = 21
+/// The largest parameter, more than 14-bit samples lead to. A code then has at most 56 bits, which one refill provides.
+priv const LARGEST_K: u64 = 15
+
+/// How many bits follow a run, by the state of the run coder, as in JPEG-LS.
+priv const RUN_BITS: [u8; 32] = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+/// Bits at the top of `window`, `have` of them for certain, and the byte that comes after those.
+@derive(Copy)
+priv struct Bits { window: u64, have: u64, at: u64 }
+
+/// What the coder of a band carries from number to number.
+@derive(Copy)
+priv struct Coder {
+    bits: Bits,
+    k: u64,
+    /// State of the run coder.
+    run: u8,
+    /// Set when the data cannot come from a camera.
+    broken: bool,
+}
+
+priv fn coder_at(src: [u8], at: u64) -> Coder requires src.len >= 8 {
+    let b = Bits { window: 0, have: 0, at }
+    fill(mut b, src)
+    Coder { bits: b, k: 0, run: 0, broken: false }
+}
+
+/// The next eight bytes, zeros behind the end.
+@inline(always)
+@overflow(wrap)
+priv fn eight(src: [u8], at: u64) -> u64 requires src.len >= 8 {
+    if at <= src.len() - 8 { std.bytes.load_u64_be(src, at) } else { last_eight(src, at) }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn last_eight(src: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    for i in at..at + 8 { v = v << 8 | (if i < src.len() { src[i].to_u64() } else { 0 }) }
+    v
+}
+
+/// Makes at least 56 bits certain. The bytes are loaded from an address known since the number before last,
+/// so the wait for them does not hold up the numbers.
+@inline(always)
+@overflow(wrap)
+priv fn fill(mut b: Bits, src: [u8]) requires src.len >= 8 {
+    b.window = b.window | (eight(src, b.at) >> b.have)
+    b.at += (63 - b.have) >> 3
+    b.have = b.have | 56
+}
+
+/// Position of the next bit.
+@overflow(wrap)
+priv fn bit_at(b: Bits) -> u64 { b.at * 8 - b.have }
+
+/// `n` bits, at most 32.
+@inline(always)
+@overflow(wrap)
+priv fn take(mut b: Bits, n: u64) -> u64 {
+    let v = b.window >> 1 >> (63 - n)
+    b.window = b.window << n
+    b.have -= n
+    v
+}
+
+/// One bit if `n` is 1, none if it is 0.
+@inline(always)
+@overflow(wrap)
+priv fn take_bit(mut b: Bits, n: u64) {
+    b.window = b.window << n
+    b.have -= n
+}
+
+/// A Golomb code of parameter `k` right after `fill`.
+@inline(always)
+@overflow(wrap)
+priv fn golomb(mut c: Coder, src: [u8], k: u64) -> u64 requires src.len >= 8 {
+    let zeros = c.bits.window.leading_zeros()
+    if zeros >= ESCAPE || k > LARGEST_K { return wide_golomb(mut c, src, zeros) }
+    let rest = c.bits.window << zeros << 1
+    c.bits.window = rest << k
+    c.bits.have -= zeros + 1 + k
+    zeros << k | (rest >> 1 >> (63 - k))
+}
+
+/// A Golomb code of the coder's parameter when 28 bits are certain, which is enough unless it is a long one.
+@inline(always)
+@overflow(wrap)
+priv fn short_golomb(mut c: Coder, src: [u8]) -> u64 requires src.len >= 8 {
+    let zeros = c.bits.window.leading_zeros()
+    // A parameter that the other codes reject must not pass here either.
+    if zeros + c.k > 27 || c.k > LARGEST_K { return long_golomb(mut c, src) }
+    // The one that ends the zeros is taken along with the bits behind it, and off again.
+    let rest = c.bits.window << zeros
+    c.bits.window = rest << (c.k + 1)
+    c.bits.have -= zeros + c.k + 1
+    ((zeros - 1) << c.k) + (rest >> (63 - c.k))
+}
+
+/// The same with a shorter wait for the number.
+@inline(always)
+@overflow(wrap)
+priv fn quick_golomb(mut c: Coder, src: [u8]) -> u64 requires src.len >= 8 {
+    let zeros = c.bits.window.leading_zeros()
+    if zeros > 12 || c.k > LARGEST_K { return long_golomb(mut c, src) }
+    let rest = c.bits.window << zeros << 1
+    c.bits.window = rest << c.k
+    c.bits.have -= zeros + 1 + c.k
+    zeros << c.k | (rest >> 1 >> (63 - c.k))
+}
+
+/// The rest of the codes. Leaves as many bits as there were before.
+@inline(always)
+priv fn long_golomb(mut c: Coder, src: [u8]) -> u64 requires src.len >= 8 {
+    let copy = c
+    let v = long_golomb_at(mut copy, src)
+    c = copy
+    v
+}
+
+@inline(never)
+priv fn long_golomb_at(mut c: Coder, src: [u8]) -> u64 requires src.len >= 8 {
+    fill(mut c.bits, src)
+    let v = golomb(mut c, src, c.k)
+    fill(mut c.bits, src)
+    v
+}
+
+/// The rare codes. Works on a copy, which lets the callers keep the coder in registers; so does `run_of`.
+@inline(always)
+priv fn wide_golomb(mut c: Coder, src: [u8], zeros: u64) -> u64 requires src.len >= 8 {
+    let copy = c
+    let v = wide_golomb_at(mut copy, src, zeros)
+    c = copy
+    v
+}
+
+@inline(always)
+priv fn run_of(mut c: Coder, src: [u8], most: u64) -> u64 requires src.len >= 8 {
+    let copy = c
+    let n = run_length(mut copy, src, most)
+    c = copy
+    n
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn wide_golomb_at(mut c: Coder, src: [u8], zeros: u64) -> u64 requires src.len >= 8 {
+    if zeros > 55 || c.k > LARGEST_K {
+        c.broken = true
+        c.k = 0
+        return 0
+    }
+    let b = c.bits
+    b.window = b.window << zeros << 1
+    b.have -= zeros + 1
+    fill(mut b, src)
+    let v = take(mut b, WIDE)
+    c.bits = b
+    v
+}
+
+/// The parameter after a number, `sum` being twice the number that counts. Every number waits for the one
+/// before it here, so the comparisons are made side by side.
+@inline(always)
+@overflow(wrap)
+priv fn next_k(k: u64, sum: u64) -> u64 {
+    let one = 1u64 << k
+    let low = if sum < one { k.saturating_sub(1) } else { k }
+    let high = if sum >= 12 * one { k + 2 } else { k + 1 }
+    if sum >= 6 * one { high } else { low }
+}
+
+/// The same with fewer steps but a longer wait, for streams that are decoded side by side.
+@inline(always)
+@overflow(wrap)
+priv fn next_k_in_turn(k: u64, sum: u64) -> u64 {
+    let x = sum >> k
+    let up = (if x >= 6 { 1 } else { 0u64 }) + (if x >= 12 { 1 } else { 0u64 })
+    k + up - (if x == 0 && k > 0 { 1 } else { 0u64 })
+}
+
+/// Numbers alternate between the signs: 0, -1, 1, -2, 2.
+@inline(always)
+@overflow(wrap)
+priv fn alternating(v: u64) -> i32 { ((v >> 1).to_i32()) ^ -((v & 1).to_i32()) }
+
+/// Length of the run that a one has announced, no longer than `most`.
+@inline(never)
+@overflow(wrap)
+priv fn run_length(mut c: Coder, src: [u8], most: u64) -> u64 requires src.len >= 8 {
+    let b = c.bits
+    let n: u64 = 1
+    let s = c.run.to_u64() & 31
+    loop {
+        fill(mut b, src)
+        if take(mut b, 1) == 0 {
+            n += take(mut b, RUN_BITS[s & 31].to_u64())
+            if s > 0 { s -= 1 }
+            if n > most { c.broken = true; n = most }
+            break
+        }
+        n += 1u64 << RUN_BITS[s & 31].to_u64()
+        if n > most { n = most; break }
+        if s < 31 { s += 1 }
+        if n == most { break }
+    }
+    c.run = s.to_u8()
+    c.bits = b
+    n
+}

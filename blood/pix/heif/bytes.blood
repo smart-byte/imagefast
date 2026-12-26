@@ -1,0 +1,25 @@
+/// Bounds-checked big-endian reads. Every field of a HEIF box goes through these, so a short or
+/// lying box ends in `Malformed` instead of an index trap.
+namespace pix.heif
+
+/// `n` bytes at `at` as one big-endian number; 0 bytes read as 0.
+pub fn rd(data: [u8], at: u64, n: u64) -> u64 fails { pix.Error } {
+    if at > data.len() || data.len() - at < n { fail .Malformed }
+    let v: u64 = 0
+    for i in 0..n { v = (v << 8) | data[at + i].to_u64() }
+    v
+}
+
+/// A signed big-endian field of 4 bytes.
+priv fn rd_i32(data: [u8], at: u64) -> i64 fails { pix.Error } {
+    rd(data, at, 4)?.to_u32().to_i32().to_i64()
+}
+
+/// Whether the `lit.len()` bytes at `at` spell `lit`.
+pub fn spells(data: [u8], at: u64, lit: str) -> bool {
+    if at > data.len() || data.len() - at < lit.len() { return false }
+    for i in 0..lit.len() {
+        if data[at + i] != lit.byte(i) { return false }
+    }
+    true
+}

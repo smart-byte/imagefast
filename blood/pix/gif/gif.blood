@@ -1,0 +1,74 @@
+/// GIF entry points: the header, the first frame, and every frame with its delay. Pixels come as RGBA.
+namespace pix.gif
+
+/// Screen size, and whether the first frame leaves any of the screen transparent.
+pub fn probe(bytes: [u8]) -> pix.Info fails { pix.Error } {
+    let m = movie(bytes, true)?
+    pix.Info { w: m.w, h: m.h, has_alpha: !covers(m, m.pieces[0]) }
+}
+
+/// The frame is opaque and as large as the screen.
+priv fn covers(m: Movie, p: Piece) -> bool {
+    p.transparent == NO_INDEX && p.x == 0 && p.y == 0 && p.w >= m.w.to_u64() && p.h >= m.h.to_u64()
+}
+
+/// Bytes of a picture that one task writes, at least.
+priv const BAND_BYTES: u64 = 262_144
+
+/// Decodes the first frame onto the screen, which is transparent where the frame does not cover it. If the codes end
+/// early, the missing pixels stay transparent.
+pub fn decode(bytes: [u8], options: pix.Options) -> pix.Image needs { std.tasks.Tasks } fails { pix.Error } {
+    let m = movie(bytes, true)?
+    let p = m.pieces[0]
+    options.admit(m.w, m.h)?
+    options.admit(p.w.to_u32(), p.h.to_u32())?
+    let codes = gather(bytes, p)
+    let strand = unpack(codes, p.min_code, p.w * p.h)
+    let inks = inks_of(bytes, p)
+    let step = step_of(m, options)
+    let (wide, high) = (m.w.to_u64(), m.h.to_u64())
+    let (w, h) = ((wide + step - 1) / step, (high + step - 1) / step)
+    let data = Vec.filled<u8>(w * h * 4, 0)
+    let rows = std.num.max(1, BAND_BYTES / (w * 4) / step)
+    let colors = spread_inks(inks)
+    std.tasks.par_for_chunks_mut<u8>(mut data.view_of_mut(), rows * w * 4) { task, mut band =>
+        let top = task * rows
+        let count = band.len() / (w * 4)
+        if step == 1 {
+            paint(mut band, w, top, count, p, strand, inks, true)
+        } else {
+            average(mut band, m, p, strand, colors, step, top, count)
+        }
+    }
+    pix.Image {
+        pixels: .Packed(pix.Raster { w: w.to_u32(), h: h.to_u32(), layout: .Rgba, data: move data }),
+        full_w: m.w,
+        full_h: m.h,
+    }
+}
+
+priv fn step_of(m: Movie, options: pix.Options) -> u64 { std.num.min(options.reduction(m.w, m.h).to_u64(), MOST_STEP) }
+
+priv fn spread_inks(inks: Inks) -> [u64; 256] {
+    let colors: [u64; 256] = [0; 256]
+    for i in 0..256u64 { colors[i] = spread(inks.colors[i]) }
+    colors
+}
+
+/// Writes `count` rows of averages from row `top` on, straight from the indices of a frame on a transparent screen.
+priv fn average(mut band: [u8], m: Movie, p: Piece, strand: Strand, colors: [u64; 256], step: u64, top: u64, count: u64) {
+    let (wide, high) = (m.w.to_u64(), m.h.to_u64())
+    let sums = sums_for(wide, step)
+    let row_bytes = band.len() / count
+    for row in 0..count {
+        let first = (top + row) * step
+        let end = std.num.min(first + step, high)
+        for y in std.num.max(first, p.y)..std.num.min(end, p.y + p.h) {
+            if p.x >= wide { break }
+            each_run(strand, stream_row(p, y - p.y) * p.w, std.num.min(p.w, wide - p.x)) { run, x =>
+                add_run(mut sums, p.x + x, run, colors)
+            }
+        }
+        finish(mut sums, end - first, mut band[row * row_bytes..(row + 1) * row_bytes])
+    }
+}

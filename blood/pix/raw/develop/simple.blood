@@ -1,0 +1,110 @@
+/// Pictures that need no demosaic, and a plain method for the mosaics that the fast ones do not take:
+/// unusual tiles and pictures of a few photosites.
+namespace pix.raw.develop
+
+/// A band of a picture with three samples or one per pixel, reduced by `n`; `at` is its first output row.
+priv fn sampled_band<T: Output>(s: pix.raw.sensor.Sensor, j: Job, f: Finish, n: u64, at: u64, mut out: [T]) {
+    let w = j.w / n
+    let line = T.stride(w)
+    let light = Light.new(w)
+    let planes: u64 = if s.mosaic is .Full { 3 } else { 1 }
+    // Sums down the columns of a block, only needed when there is more than one row.
+    let sums = Vec.filled<u32>(if n > 1 { w * n * planes } else { 0 }, 0)
+    let black = j.mean_black()
+    let share = 1.0 / (n * n).to_f32()
+    // As `Job.ceiling`, which knows no pixels of three samples.
+    let most: Vec<u16> = [ceiling_of(black, j.scale[if planes == 3 { i % 3 } else { 1 }]) for i in 0..REPEAT]
+    for i in 0..out.len / line {
+        for v in mut sums { v = 0 }
+        for k in 0..n {
+            let from = (j.y + (at + i) * n + k) * j.stride + j.x * planes
+            let row = s.samples.view_of()[from..from + w * n * planes]
+            if n > 1 {
+                add_row(row, most, mut sums[0..])
+            } else if planes == 3 {
+                gather_row(row, mut light.r[0..w], mut light.g[0..w], mut light.b[0..w])
+            } else {
+                for x in 0..w { light.g[x] = row[x].to_f32() }
+            }
+        }
+        if n > 1 { gather(sums, planes, n, mut light) }
+        level(mut light.g[0..], share, black, j.scale[1])
+        if planes == 3 {
+            level(mut light.r[0..], share, black, j.scale[0])
+            level(mut light.b[0..], share, black, j.scale[2])
+        } else {
+            for x in 0..light.g.len() {
+                light.r[x] = light.g[x]
+                light.b[x] = light.g[x]
+            }
+        }
+        T.put_light(mut light, f, at + i, w, mut out[i * line..(i + 1) * line])
+    }
+}
+
+/// Sums over `n` columns of each plane.
+@inline(never) @overflow(wrap)
+priv fn gather(sums: [u32], planes: u64, n: u64, mut light: Light) {
+    for x in 0..sums.len / (n * planes) {
+        let total: [u64; 3] = [0; 3]
+        let block = sums[x * n * planes..(x + 1) * n * planes]
+        if planes == 3 {
+            for k in 0..n { for c in 0..3u64 { total[c] += block[k * 3 + c].to_u64() } }
+        } else {
+            for v in block { total[1] += v.to_u64() }
+        }
+        light.r[x] = total[0].to_f32()
+        light.g[x] = total[1].to_f32()
+        light.b[x] = total[2].to_f32()
+    }
+}
+
+/// The same for single photosites.
+@inline(never) @overflow(wrap)
+priv fn gather_row(row: [u16], mut r: [f32], mut g: [f32], mut b: [f32]) requires g.len == r.len && b.len == r.len && row.len == r.len * 3 {
+    for x in 0..r.len {
+        r[x] = row[x * 3].to_f32()
+        g[x] = row[x * 3 + 1].to_f32()
+        b[x] = row[x * 3 + 2].to_f32()
+    }
+}
+
+/// How far around a block the plain method looks.
+priv const REACH: u64 = 2
+
+/// A band of any mosaic reduced by `n`: each colour is the mean of its photosites in and near the block,
+/// the nearer the heavier.
+priv fn plain_band<T: Output>(s: pix.raw.sensor.Sensor, j: Job, f: Finish, n: u64, at: u64, mut out: [T]) {
+    let w = j.w / n
+    let line = T.stride(w)
+    let light = Light.new(w)
+    let samples = s.samples.view_of()
+    for i in 0..out.len / line {
+        let top = (at + i) * n
+        for x in 0..w {
+            let left = x * n
+            let sum: [f32; 3] = [0.0; 3]
+            let weight: [f32; 3] = [0.0; 3]
+            for y in top - std.num.min(top, REACH)..std.num.min(top + n + REACH, j.h) {
+                let row = j.row(samples, y)
+                for c in left - std.num.min(left, REACH)..std.num.min(left + n + REACH, j.w) {
+                    let k = j.color(y, c)
+                    let near = (nearness(y, top, n) * nearness(c, left, n)).to_f32()
+                    sum[k] += std.num.max(std.num.min(row[c], j.ceiling(y, c)).to_f32() - j.black_at(y, c).to_f32(), 0.0) * near
+                    weight[k] += near
+                }
+            }
+            let v = j.balanced(sum, weight)
+            light.r[x] = v[0]
+            light.g[x] = v[1]
+            light.b[x] = v[2]
+        }
+        T.put_light(mut light, f, at + i, w, mut out[i * line..(i + 1) * line])
+    }
+}
+
+/// `REACH + 1` within the block, falling by one per photosite outside.
+priv fn nearness(at: u64, from: u64, n: u64) -> u64 {
+    let away = if at < from { from - at } else if at >= from + n { at - (from + n) + 1 } else { 0 }
+    REACH + 1 - away
+}

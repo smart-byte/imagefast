@@ -1,0 +1,108 @@
+namespace pix.webp.encode
+
+test "prefix codes split lengths and distances as VP8L does" {
+    let small = prefix_of(3)
+    assert small.sym == 3 && small.nbits == 0
+    let four = prefix_of(4)
+    assert four.sym == 4 && four.nbits == 1 && four.extra == 0
+    let five = prefix_of(5)
+    assert five.sym == 4 && five.extra == 1
+    let six = prefix_of(6)
+    assert six.sym == 5 && six.nbits == 1 && six.extra == 0
+}
+
+test "code lengths respect the limit and satisfy Kraft's equality" {
+    let freq: Vec<u64> = [i * i * i + 1 for i in 0..40u64]
+    let lens = code_lengths(freq, 7)
+    let kraft: u64 = 0
+    for l in lens {
+        assert l <= 7
+        kraft += 1u64 << (7 - l.to_u64())
+    }
+    assert kraft == 128
+}
+
+test "a lone symbol costs no bits and an empty histogram gets symbol 0" {
+    let lone: Vec<u64> = [0, 0, 5, 0]
+    let lens = code_lengths(lone, 15)
+    assert lens == [0, 0, 1, 0]
+    assert Code.of(lens).lone == 3
+    let empty: Vec<u64> = [0, 0]
+    assert code_lengths(empty, 15) == [1, 0]
+}
+
+priv fn is_tag(bytes: [u8], at: u64, tag: str) -> bool {
+    for k in 0..4 { if bytes[at + k] != tag.byte(k) { return false } }
+    true
+}
+
+test "a one-pixel opaque image has the VP8L header" {
+    provide { std.tasks.PoolTasks } {
+        let bytes = encode(.Packed(pix.Raster { w: 1, h: 1, layout: .Rgba, data: [9, 8, 7, 255] }), Options { lossless: true })?
+        assert is_tag(bytes, 0, "RIFF")
+        assert is_tag(bytes, 8, "WEBP")
+        assert is_tag(bytes, 12, "VP8L")
+        assert bytes[20] == 0x2f
+    }
+}
+
+test "gray and RGB input encode like their RGBA expansion" {
+    provide { std.tasks.PoolTasks } {
+        let gray = pix.Raster { w: 3, h: 2, layout: .Gray, data: [0, 50, 100, 150, 200, 250] }
+        let gray_rgba = pix.Raster {
+            w: 3, h: 2, layout: .Rgba,
+            data: [0, 0, 0, 255, 50, 50, 50, 255, 100, 100, 100, 255, 150, 150, 150, 255, 200, 200, 200, 255, 250, 250, 250, 255],
+        }
+        assert encode(.Packed(gray), Options { lossless: true })? == encode(.Packed(gray_rgba), Options { lossless: true })?
+        let rgb = pix.Raster { w: 3, h: 2, layout: .Rgb, data: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18] }
+        let rgb_rgba = pix.Raster { w: 3, h: 2, layout: .Rgba, data: [1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255, 13, 14, 15, 255, 16, 17, 18, 255] }
+        assert encode(.Packed(rgb), Options { lossless: true })? == encode(.Packed(rgb_rgba), Options { lossless: true })?
+    }
+}
+
+test "lossless pictures of any width come back" {
+    provide { std.tasks.PoolTasks } {
+        for w in 1..40u32 {
+            for effort in [0u32, 4] {
+                let data: Vec<u8> = []
+                let seed: u64 = 7 + w.to_u64()
+                for i in 0..w.to_u64() * 35 * 4 {
+                    seed = (seed * 1103515245 + 12345) & 0x7fff_ffff
+                    // Tiles of noise, gradients and flat areas, so that neighbours pick different predictors.
+                    data.push(if i / 700 % 3 == 0 { (seed >> 16).to_u8() } else if i / 700 % 3 == 1 { (i / 9).to_u8() } else { 200 })
+                }
+                let raster = pix.Raster { w, h: 35, layout: .Rgba, data }
+                let bytes = encode(.Packed(raster.clone()), Options { lossless: true, effort })?
+                let image = pix.webp.decode(bytes, pix.Options {})?
+                assert pix.color.into_rgba(move image.pixels).data == raster.data
+            }
+        }
+    }
+}
+
+priv fn plane(w: u32, h: u32, len: u64) -> pix.Plane {
+    pix.Plane { w, h, stride: w.to_u64(), data: Vec.filled<u8>(len, 9) }
+}
+
+test "pixels that do not fill their size fail" {
+    provide { std.tasks.PoolTasks } {
+        let bad = [
+            pix.Pixels.Packed(pix.Raster { w: 4, h: 4, layout: .Gray, data: Vec.filled<u8>(15, 0) }),
+            .Packed(pix.Raster { w: 0, h: 4, layout: .Rgb, data: [] }),
+            .Packed(pix.Raster { w: 4, h: 4, layout: .Rgba, data: Vec.filled<u8>(63, 0) }),
+            // Chroma at full size and at half size.
+            .Planar(pix.Yuv { w: 4, h: 4, y: plane(4, 4, 15), cb: plane(4, 4, 16), cr: plane(4, 4, 16) }),
+            .Planar(pix.Yuv { w: 4, h: 4, y: plane(4, 4, 16), cb: plane(4, 4, 16), cr: plane(4, 4, 15) }),
+            .Planar(pix.Yuv { w: 4, h: 4, y: plane(4, 4, 16), cb: plane(2, 2, 3), cr: plane(2, 2, 4) }),
+            .Planar(pix.Yuv { w: 4, h: 4, y: plane(4, 4, 16), cb: plane(0, 0, 0), cr: plane(4, 4, 16) }),
+            .Planar(pix.Yuv { w: 4, h: 4, y: plane(3, 4, 16), cb: plane(4, 4, 16), cr: plane(4, 4, 16) }),
+            .Planar(pix.Yuv { w: 4, h: 4, y: plane(4, 4, 16), cb: plane(4, 4, 16), cr: plane(4, 4, 16), alpha: .Some(plane(4, 3, 12)) }),
+            .Planar(pix.Yuv { w: 0, h: 0, y: plane(0, 0, 0), cb: plane(0, 0, 0), cr: plane(0, 0, 0) }),
+        ]
+        for pixels in bad {
+            for lossless in [false, true] {
+                assert (try encode(pixels, Options { lossless })).err() == .Some(pix.Error.Malformed)
+            }
+        }
+    }
+}

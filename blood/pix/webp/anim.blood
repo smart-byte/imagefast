@@ -1,0 +1,166 @@
+/// Animated files: the ANMF chunks, each a frame with its own place, duration and compositing flags, and the canvas
+/// that they are drawn on. Colours, blending and the rules for key frames are those of libwebp's animation decoder.
+/// Tests: anim_tests.blood.
+namespace pix.webp
+
+/// One ANMF chunk: where its frame goes on the canvas, how long it shows, and where its picture is.
+priv struct AnimFrame {
+    x: u64,
+    y: u64,
+    w: u64,
+    h: u64,
+    duration: u32,
+    dispose: bool,
+    blend: bool,
+    /// The canvas before this frame does not matter.
+    key: bool,
+    alpha: bool,
+    image: Chunk,
+    /// The payload of the ALPH chunk; empty without one.
+    plane: [u8],
+}
+
+priv fn covers(f: AnimFrame, w: u64, h: u64) -> bool { f.w == w && f.h == h }
+
+/// Reads the header of a frame and finds its picture. `key` is left false.
+priv fn anmf_frame(c: Chunk, ext: Extended) -> AnimFrame fails { pix.Error } {
+    if c.data.len() < 16 { fail .Malformed }
+    let flags = c.data[15].to_u32()
+    let plane: [u8] = []
+    let image = Chunk { id: 0, data: [] }
+    for s in chunks_in(c.data, 16, c.data.len(), false) {
+        if s.id == CHUNK_ALPH && plane.len() == 0 {
+            // An empty one could not be told from none.
+            if s.data.len() == 0 { fail .Malformed }
+            plane = s.data
+        } else if s.id == CHUNK_VP8 || s.id == CHUNK_VP8L {
+            image = s
+            break
+        }
+    }
+    if image.id == 0 { fail .Malformed }
+    let (w, h, alpha) = payload_size(image)?
+    let f = AnimFrame {
+        x: le24(c.data, 0) * 2,
+        y: le24(c.data, 3) * 2,
+        w,
+        h,
+        duration: le24(c.data, 12).to_u32(),
+        dispose: flags & 1 == 1,
+        blend: flags & 2 == 0,
+        key: false,
+        alpha: alpha || plane.len() > 0,
+        image,
+        plane,
+    }
+    if w != le24(c.data, 6) + 1 || h != le24(c.data, 9) + 1 { fail .Malformed }
+    if f.x + w > ext.width.to_u64() || f.y + h > ext.height.to_u64() { fail .Malformed }
+    f
+}
+
+/// Marks the frames after which the canvas is the same whatever it was before.
+priv fn mark_keys(mut frames: Vec<AnimFrame>, w: u64, h: u64) {
+    for i in 0..frames.len() {
+        let f = frames[i]
+        let cleared = if i == 0 { true } else {
+            let gone = frames[i - 1]
+            gone.dispose && (covers(gone, w, h) || gone.key)
+        }
+        frames[i].key = cleared || (covers(f, w, h) && !(f.alpha && f.blend))
+    }
+}
+
+/// Decodes the picture of a frame to RGBA of the frame's own size, on at most `workers` threads.
+priv fn anim_rgba(f: AnimFrame, workers: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { pix.Error } {
+    if f.image.id == CHUNK_VP8L { return vp8l_rgba(f.image.data, workers)?.data }
+    let yuv = vp8_decode(f.image.data, 1, vp8_workers(f.w, f.h, workers))?
+    if f.plane.len() > 0 {
+        yuv.alpha = .Some(pix.Plane { w: yuv.w, h: yuv.h, stride: f.w, data: alpha_plane(f.plane, f.w, f.h, workers)? })
+    }
+    vp8_rgba(yuv, workers)
+}
+
+/// Turns the canvas after frame `i - 1` into the one after frame `i`, whose picture is `rgba`. A key frame needs a
+/// transparent canvas.
+priv fn anim_draw(frames: [AnimFrame], i: u64, rgba: [u8], w: u64, mut canvas: [u8]) {
+    let f = frames[i]
+    // Where the canvas was just cleared, pixels are taken over with their colour even if they are transparent.
+    let (left, right, top, bottom) = (0u64, 0u64, 0u64, 0u64)
+    if !f.key && frames[i - 1].dispose {
+        let gone = frames[i - 1]
+        for y in gone.y..gone.y + gone.h { std.slice.fill(mut canvas[(y * w + gone.x) * 4..(y * w + gone.x + gone.w) * 4], 0) }
+        left = std.num.clamp(gone.x, f.x, f.x + f.w) - f.x
+        right = std.num.clamp(gone.x + gone.w, f.x, f.x + f.w) - f.x
+        top = gone.y
+        bottom = gone.y + gone.h
+    }
+    for y in 0..f.h {
+        let row = rgba[y * f.w * 4..(y + 1) * f.w * 4]
+        let at = ((f.y + y) * w + f.x) * 4
+        if f.key || !f.blend || !f.alpha {
+            let _ = std.slice.copy_from(mut canvas[at..at + f.w * 4], row)
+        } else if f.y + y >= top && f.y + y < bottom && left < right {
+            blend_row(row[0..left * 4], mut canvas[at..at + left * 4])
+            let _ = std.slice.copy_from(mut canvas[at + left * 4..at + right * 4], row[left * 4..right * 4])
+            blend_row(row[right * 4..], mut canvas[at + right * 4..at + f.w * 4])
+        } else {
+            blend_row(row, mut canvas[at..at + f.w * 4])
+        }
+    }
+}
+
+/// Draws a row over another one, neither premultiplied.
+@inline(never) @overflow(wrap)
+priv fn blend_row(src: [u8], mut dst: [u8]) requires dst.len == src.len {
+    let i: u64 = 0
+    let solid: u64 = 0xff00_0000_ff00_0000
+    while i + 8 <= src.len() {
+        let two = std.bytes.load_u64_le(src, i)
+        if two & solid == solid {
+            std.bytes.store_u64_le_slice(mut dst, i, two)
+        } else if two & solid != 0 {
+            blend_pixel(src, i, mut dst)
+            blend_pixel(src, i + 4, mut dst)
+        }
+        i += 8
+    }
+    if i < src.len() { blend_pixel(src, i, mut dst) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn blend_pixel(src: [u8], i: u64, mut dst: [u8]) {
+    let s = std.bytes.load_u32_le(src, i)
+    let a = s >> 24
+    if a == 255 { std.bytes.store_u32_le_slice(mut dst, i, s) }
+    if a == 0 || a == 255 { return }
+    let d = std.bytes.load_u32_le(dst, i)
+    let under = ((d >> 24) * (256 - a)) >> 8
+    let sum = a + under
+    let scale = (1u32 << 24) / sum
+    let out = sum << 24
+    for shift in [0u32, 8, 16] {
+        let v = ((s >> shift) & 255) * a + ((d >> shift) & 255) * under
+        out |= ((v * scale) >> 24) << shift
+    }
+    std.bytes.store_u32_le_slice(mut dst, i, out)
+}
+
+/// The first frame of an animation, drawn on a transparent canvas of the animation's size.
+priv fn anim_first(c: Chunk, ext: Extended, move icc: Vec<u8>, options: pix.Options) -> pix.Image needs { std.tasks.Tasks } fails { pix.Error } {
+    let count = options.admit(ext.width, ext.height)?
+    let w = ext.width.to_u64()
+    let f = anmf_frame(c, ext)?
+    f.key = true
+    let data = anim_rgba(f, std.tasks.Tasks.width())?
+    if !covers(f, w, ext.height.to_u64()) {
+        let canvas = Vec.zeroed_u8(count * 4)
+        anim_draw([f], 0, data, w, mut canvas[..])
+        data = canvas
+    }
+    pix.Image {
+        pixels: pix.Pixels.Packed(pix.Raster { w: ext.width, h: ext.height, layout: pix.Layout.Rgba, data: move data }),
+        full_w: ext.width,
+        full_h: ext.height,
+        icc,
+    }
+}

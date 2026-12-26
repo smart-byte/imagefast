@@ -1,0 +1,180 @@
+/// Transform splits of blocks predicted by motion, and the order of a block's transforms (AV1 sections 5.11.17 and 5.11.34 to 5.11.36).
+namespace pix.av1
+
+/// read_block_tx_size() of a block predicted by motion.
+pub fn Tile.split_transforms(mut t: Tile, f: Frame, data: [u8], mut b: Block, e: Extent, lossless: bool) {
+    let sizes = b.size.to_u64() * 4
+    b.tx = MAX_TX[sizes]
+    b.uv_tx = MAX_TX[sizes + f.layout]
+    let select = f.header.tx_mode_select
+    if !b.skip && (lossless || b.tx == TX_4X4) {
+        b.tx = TX_4X4
+        b.uv_tx = TX_4X4
+        if select { t.mark_both(CTX_TX, e.log2_w, e.log2_h, 0) }
+        return
+    }
+    if !select { return }
+    if b.skip {
+        t.mark(CTX_TX + t.above(), e.log2_w, e.log2_w.to_u8())
+        t.mark(CTX_TX + t.left(), e.log2_h, e.log2_h.to_u8())
+        return
+    }
+    let d = b.tx.to_u64() * 8
+    let (step_x, step_y) = (TX_DIM[d].to_u64(), TX_DIM[d + 1].to_u64())
+    let (x, y) = (t.x, t.y)
+    for row in 0..e.h / step_y {
+        for col in 0..e.w / step_x {
+            t.x = x + col * step_x
+            t.y = y + row * step_y
+            t.split_transform(f, data, mut b, b.tx.to_u64(), 0, col, row)
+        }
+    }
+    t.x = x
+    t.y = y
+}
+
+/// read_var_tx_size(): `col` and `row` number the transforms of this depth inside the block.
+priv fn Tile.split_transform(mut t: Tile, f: Frame, data: [u8], mut b: Block, tx: u64, depth: u64, col: u64, row: u64) {
+    let d = tx * 8
+    let (w, h) = (TX_DIM[d + 2].to_u64(), TX_DIM[d + 3].to_u64())
+    let large = TX_DIM[d + 5].to_u64()
+    let split = false
+    if depth < 2 && tx > 0 {
+        let ctx: u64 = 0
+        if t.ctx[CTX_TX + t.above()] < w { ctx += 1 }
+        if t.ctx[CTX_TX + t.left()] < h { ctx += 1 }
+        split = t.m.flag(data, mut t.cdf, AT_TXPART + ((2 * (4 - large) - depth) * 3 + ctx) * 2)
+        if split {
+            let bit = row * 4 + col
+            if depth == 0 { b.split0 = b.split0 | (1u64 << bit).to_u8() } else { b.split1 = b.split1 | (1u64 << bit).to_u16() }
+        }
+    }
+    if !split || large <= 1 {
+        t.mark(CTX_TX + t.above(), w, if split { 0 } else { w.to_u8() })
+        t.mark(CTX_TX + t.left(), h, if split { 0 } else { h.to_u8() })
+        return
+    }
+    let sub = TX_DIM[d + 6].to_u64()
+    let (step_x, step_y) = (TX_DIM[sub * 8].to_u64(), TX_DIM[sub * 8 + 1].to_u64())
+    let (x, y) = (t.x, t.y)
+    for j in 0..(if h >= w { 2u64 } else { 1 }) {
+        for i in 0..(if w >= h { 2u64 } else { 1 }) {
+            t.x = x + i * step_x
+            t.y = y + j * step_y
+            if t.x < f.cols && t.y < f.rows { t.split_transform(f, data, mut b, sub, depth + 1, col * 2 + i, row * 2 + j) }
+        }
+    }
+    t.x = x
+    t.y = y
+}
+
+/// The neighbour traces of a block without coefficients.
+pub fn Tile.no_residual(mut t: Tile, f: Frame, b: Block, e: Extent) {
+    t.mark_both(CTX_COEF, e.log2_w, e.log2_h, 0x40)
+    if !b.has_chroma { return }
+    let log2_w = std.u64.saturating_sub(e.log2_w, f.ss_x)
+    let log2_h = std.u64.saturating_sub(e.log2_h, f.ss_y)
+    for plane in 1..3u64 {
+        let kind = CTX_COEF + plane * 2048
+        t.mark(kind + (t.above() >> f.ss_x), log2_w, 0x40)
+        t.mark(kind + CTX_LEFT + ((t.y & 31) >> f.ss_y), log2_h, 0x40)
+    }
+}
+
+/// residual(): all transforms of a block that is not skipped.
+pub fn Tile.residuals(mut t: Tile, f: Frame, data: [u8], b: Block, e: Extent) {
+    let (x0, y0) = (t.x, t.y)
+    let d = b.tx.to_u64() * 8
+    let (w, h) = (TX_DIM[d].to_u64(), TX_DIM[d + 1].to_u64())
+    let c = b.uv_tx.to_u64() * 8
+    let (cw, ch) = (TX_DIM[c].to_u64(), TX_DIM[c + 1].to_u64())
+    let in_cw = (e.in_w + f.ss_x) >> f.ss_x
+    let in_ch = (e.in_h + f.ss_y) >> f.ss_y
+    for part_y in 0..(e.in_h + 15) / 16 {
+        for part_x in 0..(e.in_w + 15) / 16 {
+            let (from_x, from_y) = (part_x * 16, part_y * 16)
+            let y = from_y
+            while y < std.num.min(e.in_h, from_y + 16) {
+                let x = from_x
+                while x < std.num.min(e.in_w, from_x + 16) {
+                    t.x = x0 + x
+                    t.y = y0 + y
+                    if b.inter {
+                        t.residual_tree(f, data, b, b.tx.to_u64(), 0, x / w, y / h)
+                    } else {
+                        t.luma(f, data, b, b.tx.to_u64())
+                    }
+                    x += w
+                }
+                y += h
+            }
+            t.x = x0
+            t.y = y0
+            if !b.has_chroma { continue }
+            for plane in 1..3u64 {
+                let y = from_y >> f.ss_y
+                while y < std.num.min(in_ch, (from_y + 16) >> f.ss_y) {
+                    let x = from_x >> f.ss_x
+                    while x < std.num.min(in_cw, (from_x + 16) >> f.ss_x) {
+                        t.chroma(f, data, b, plane, x, y, std.num.min(cw, in_cw - x), std.num.min(ch, in_ch - y))
+                        x += cw
+                    }
+                    y += ch
+                }
+            }
+        }
+    }
+}
+
+/// transform_tree(): follows the splits that `split_transforms` found.
+priv fn Tile.residual_tree(mut t: Tile, f: Frame, data: [u8], b: Block, tx: u64, depth: u64, col: u64, row: u64) {
+    let split = if depth == 0 { b.split0.to_u64() } else if depth == 1 { b.split1.to_u64() } else { 0 }
+    // Lossless blocks have more transforms than the masks have bits, but no splits.
+    if split == 0 || (split >> (row * 4 + col)) & 1 == 0 { return t.luma(f, data, b, tx) }
+    let d = tx * 8
+    let (w, h) = (TX_DIM[d].to_u64(), TX_DIM[d + 1].to_u64())
+    let sub = TX_DIM[d + 6].to_u64()
+    let (step_x, step_y) = (TX_DIM[sub * 8].to_u64(), TX_DIM[sub * 8 + 1].to_u64())
+    let (x, y) = (t.x, t.y)
+    for j in 0..(if h >= w { 2u64 } else { 1 }) {
+        for i in 0..(if w >= h { 2u64 } else { 1 }) {
+            t.x = x + i * step_x
+            t.y = y + j * step_y
+            if t.x < f.cols && t.y < f.rows { t.residual_tree(f, data, b, sub, depth + 1, col * 2 + i, row * 2 + j) }
+        }
+    }
+    t.x = x
+    t.y = y
+}
+
+/// The luma transform at the current position.
+priv fn Tile.luma(mut t: Tile, f: Frame, data: [u8], b: Block, tx: u64) {
+    let (above, left) = (CTX_COEF + t.above(), CTX_COEF + t.left())
+    let r = t.residual(f, data, b, 0, tx, above, left, DCT_DCT)
+    let (w, h) = (TX_DIM[tx * 8].to_u64(), TX_DIM[tx * 8 + 1].to_u64())
+    t.mark_inside(above, TX_DIM[tx * 8 + 2].to_u64(), std.num.min(w, f.cols - t.x), r.level)
+    t.mark_inside(left, TX_DIM[tx * 8 + 3].to_u64(), std.num.min(h, f.rows - t.y), r.level)
+    if b.inter {
+        for y in 0..h {
+            let at = ((t.y + y) & 31) * 32 + (t.x & 31)
+            std.slice.fill(mut t.kinds[at..at + w], r.kind)
+        }
+    }
+}
+
+/// The transform of a chroma plane at `x`, `y` of the block, of which `in_w * in_h` lie in the picture.
+priv fn Tile.chroma(mut t: Tile, f: Frame, data: [u8], b: Block, plane: u64, x: u64, y: u64, in_w: u64, in_h: u64) {
+    let above = CTX_COEF + plane * 2048 + (t.above() >> f.ss_x) + x
+    let left = CTX_COEF + plane * 2048 + CTX_LEFT + ((t.y & 31) >> f.ss_y) + y
+    let tx = b.uv_tx.to_u64()
+    let luma = t.kinds[(((t.y & 31) + (y << f.ss_y)) * 32 + (t.x & 31) + (x << f.ss_x)) & 1023]
+    let r = t.residual(f, data, b, plane, tx, above, left, luma)
+    t.mark_inside(above, TX_DIM[tx * 8 + 2].to_u64(), in_w, r.level)
+    t.mark_inside(left, TX_DIM[tx * 8 + 3].to_u64(), in_h, r.level)
+}
+
+/// Sets `inside` entries, which are fewer than `1 << log2` at the picture's edge.
+@inline(always)
+pub fn Tile.mark_inside(mut t: Tile, at: u64, log2: u64, inside: u64, v: u8) {
+    if inside == 1u64 << log2 { t.mark(at, log2, v) } else { std.slice.fill(mut t.ctx[at..at + inside], v) }
+}

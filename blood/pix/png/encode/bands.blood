@@ -1,0 +1,96 @@
+/// Compressing the rows in bands on all cores. A band starts where the one before it ends and may refer to its text, so
+/// each worker filters some of the rows before its band again. The bands do not depend on the number of cores.
+namespace pix.png.encode
+
+priv const BAND_BYTES: u64 = 524288
+
+/// Bytes in the middle of a band that decide whether it gets matches.
+priv const SAMPLE_BYTES: u64 = 49152
+
+/// A part of the zlib stream, with the Adler-32 of its text and the length of that.
+priv struct Part { packed: Vec<u8>, sum: u32, len: u64 }
+
+/// The rows of the file.
+@derive(Copy)
+priv struct Shape { rows: u64, row_bytes: u64, step: u64 }
+
+priv fn shape_of(r: pix.Raster, t: Target) -> Shape {
+    let bits = channels_of(t) * t.depth
+    Shape { rows: r.h.to_u64(), row_bytes: (r.w.to_u64() * bits + 7) / 8, step: std.num.max(bits / 8, 1) }
+}
+
+priv fn compress(r: pix.Raster, t: Target, s: Shape, plan: Plan, method: Method) -> Vec<Part> needs { std.tasks.Tasks } {
+    let line = s.row_bytes + 1
+    let each = std.num.max(BAND_BYTES / line, 1)
+    // The last band takes the rest.
+    let count = std.num.max(s.rows / each, 1)
+    let bands: Vec<u64> = [i for i in 0..count]
+    std.tasks.par_map_dynamic(bands, 1) { i =>
+        let (first, end) = (i * each, if i + 1 == count { s.rows } else { (i + 1) * each })
+        let before = match method {
+            .Stored | .Runs => 0,
+            _ => std.num.min((pix.flate.HISTORY + line - 1) / line, first),
+        }
+        let text = Vec.zeroed_u8((end - first + before) * line + MARGIN)
+        filter_rows(r, t, s, plan, first - before, end, mut text)
+        let from = before * line
+        let to = from + (end - first) * line
+        let last = i + 1 == count
+        let packed = pack(text[0..to], from, s.step, method, if choice_at(plan, (first + end) / 2) == .Same(0) { 3 } else { 5 }, last)
+        Part { packed: move packed, sum: pix.flate.adler32(text[from..to]), len: to - from }
+    }
+}
+
+/// Compresses `text[from..]` with matches of at least `shortest` bytes.
+priv fn pack(text: [u8], from: u64, step: u64, method: Method, shortest: u64, last: bool) -> Vec<u8> {
+    match method {
+        .Stored => pix.flate.deflate_rest(text, from, 0, 3, last),
+        .Runs => pix.flate.deflate_runs(text, from, step, last),
+        .Matches(level) => pix.flate.deflate_rest(text, from, level, if level == 1 && shortest > 3 { 6 } else { shortest }, last),
+        .Sampled(level) => {
+            let matches: Method = .Matches(level)
+            if text.len() - from < 3 * SAMPLE_BYTES { return smaller(pack(text, from, step, .Runs, 0, last), pack(text, from, step, matches, shortest, last)) }
+            let middle = (from + text.len() - SAMPLE_BYTES) / 2
+            let sample = text[0..middle + SAMPLE_BYTES]
+            let (runs, others) = (pack(sample, middle, step, .Runs, 0, false).len(), pack(sample, middle, step, matches, shortest, false).len())
+            // Runs take a fraction of the time.
+            let with_runs = if level < 5 { runs * 99 / 100 } else { runs } < others
+            pack(text, from, step, if with_runs { Method.Runs } else { matches }, shortest, last)
+        },
+        .All(level) => {
+            let short = pack(text, from, step, .Matches(level), 3, last)
+            smaller(pack(text, from, step, .Runs, 0, last), smaller(move short, pack(text, from, step, .Matches(level), 5, last)))
+        },
+    }
+}
+
+priv fn smaller(move a: Vec<u8>, move b: Vec<u8>) -> Vec<u8> { if a.len() <= b.len() { a } else { b } }
+
+/// Fills `text` with the filtered rows `first..end`.
+priv fn filter_rows(r: pix.Raster, t: Target, s: Shape, plan: Plan, first: u64, end: u64, mut text: [u8]) {
+    let row = Vec.zeroed_u8(s.row_bytes + 2 * MARGIN)
+    let above = Vec.zeroed_u8(s.row_bytes + 2 * MARGIN)
+    let trial = Vec.zeroed_u8(s.row_bytes + MARGIN)
+    if first > 0 { convert_row(r, t, first - 1, mut above[MARGIN..MARGIN + s.row_bytes]) }
+    for y in first..end {
+        convert_row(r, t, y, mut row[MARGIN..MARGIN + s.row_bytes])
+        let kind = match choice_at(plan, y) {
+            .Same(k) => k,
+            .Least(every) => least_of(sums_of(row, above, s.step, every)),
+            .Pairs => least_of(pairs_of(row, above, s.step, mut trial)),
+        }
+        let at = (y - first) * (s.row_bytes + 1)
+        text[at] = kind.to_u8()
+        apply_filter(kind, row, above, s.step, mut text[at + 1..at + 1 + s.row_bytes + MARGIN])
+        let next = move above
+        above = move row
+        row = move next
+    }
+}
+
+/// The first of the filters with the smallest number.
+priv fn least_of(cost: [u32; 5]) -> u64 {
+    let best: u64 = 0
+    for k in 1..5u64 { if cost[k] < cost[best] { best = k } }
+    best
+}

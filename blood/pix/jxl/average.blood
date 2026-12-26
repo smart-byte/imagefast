@@ -1,0 +1,21 @@
+/// Reduction by whole factors: squares of pixels become one pixel.
+namespace pix.jxl
+
+/// Makes a picture smaller by `k` in both directions.
+priv fn reduce(move r: pix.Raster, factor: u64) -> pix.Raster needs { std.tasks.Tasks } {
+    let k = std.num.min(factor, pix.resize.MOST_REDUCTION)
+    if k <= 1 { return r }
+    let (w, h, stride) = (r.w.to_u64(), r.h.to_u64(), r.stride())
+    for _i in 0..16 { r.data.push(0) }
+    let (to_w, to_h) = (div_up(w, k), div_up(h, k))
+    let line = to_w * r.layout.channels()
+    let out: Vec<u8> = Vec.filled(line * to_h, 0)
+    let each = div_up(pix.rows_per_task(w), k)
+    std.tasks.par_for_chunks_mut<u8>(mut out.view_of_mut(), line * each) { band, mut rows =>
+        for y in 0..rows.len() / line {
+            let from = (band * each + y) * k
+            pix.resize.average_rows(r.layout, r.data[from * stride..], stride, w, std.num.min(k, h - from), k, mut rows[y * line..(y + 1) * line])
+        }
+    }
+    pix.Raster { w: to_w.to_u32(), h: to_h.to_u32(), layout: r.layout, data: out }
+}

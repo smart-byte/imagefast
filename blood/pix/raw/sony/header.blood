@@ -1,0 +1,121 @@
+/// The directories of an ARW or SR2 file: where the sensor data lies, how it is stored and what of it is the picture.
+namespace pix.raw.sony
+
+priv const TAG_WIDTH: u16 = 256
+priv const TAG_HEIGHT: u16 = 257
+priv const TAG_BITS: u16 = 258
+priv const TAG_COMPRESSION: u16 = 259
+priv const TAG_PHOTOMETRIC: u16 = 262
+priv const TAG_MAKE: u16 = 271
+priv const TAG_MODEL: u16 = 272
+priv const TAG_STRIP: u16 = 273
+priv const TAG_STRIP_BYTES: u16 = 279
+priv const TAG_CHILDREN: u16 = 330
+priv const TAG_MOSAIC: u16 = 33422
+priv const TAG_WHITE: u16 = 50717
+
+priv const COLOUR_FILTERED: u64 = 32803
+priv const YCBCR: u64 = 6
+
+/// What a file says about its samples.
+priv struct Arw {
+    /// The first directory, and the one of the sensor data. In the files of the first model they are the same.
+    first: pix.ifd.Directory,
+    raw: pix.ifd.Directory,
+    model: str,
+    coding: Coding,
+    /// From the first strip to the end of the file, empty for tiles.
+    data: [u8],
+    /// Three values per pixel, as in reduced-size files, instead of one per photosite.
+    full: bool,
+    /// Colours of the first 2x2 samples.
+    tile: [u8; 4],
+    frame: pix.raw.sensor.Frame,
+}
+
+@derive(Copy)
+priv enum Coding { Tiles, Blocks, Columns, Plain(pix.raw.packed.Packing) }
+
+/// Reads all headers. Fails with `Unsupported` where nothing here can read the samples.
+priv fn open(bytes: [u8]) -> Arw fails { pix.Error } {
+    let first = pix.ifd.Directory.first(bytes) ?? { fail .Malformed }
+    let model = first.text(TAG_MODEL)
+    if model == "DSLR-A100" {
+        // The tag that lists the directories points to the data itself.
+        let (.Some(at), .Some(3872)) = (first.number(TAG_CHILDREN), first.number(TAG_WIDTH)) else { fail .Unsupported }
+        if at >= bytes.len() { fail .Malformed }
+        let frame = frame_of(first, first, model, 3881, 2608)
+        return Arw { first, raw: first, model, coding: .Columns, data: bytes[at..], full: false, tile: [1, 0, 2, 1], frame }
+    }
+    let raw = find_raw(first.tiff) ?? { fail .Unsupported }
+    let full = raw.number(TAG_PHOTOMETRIC) == .Some(YCBCR)
+    let tile: [u8; 4] = [0, 1, 1, 2]
+    if !full && raw.find(TAG_MOSAIC) is .Some(e) {
+        let colours = raw.tiff.bytes(e)
+        if colours.len() >= 4 { tile = [colours[0], colours[1], colours[2], colours[3]] }
+    }
+    for c in tile { if c > 2 { fail .Unsupported } }
+    let (w, h) = (raw.number(TAG_WIDTH) ?? 0, raw.number(TAG_HEIGHT) ?? 0)
+    let compression = raw.number(TAG_COMPRESSION) ?? 1
+    if compression == 7 {
+        return Arw { first, raw, model, coding: .Tiles, data: [], full, tile, frame: frame_of(first, raw, model, w, h) }
+    }
+    if full || (compression != 1 && compression != 32767) { fail .Unsupported }
+    let (.Some(at), .Some(claimed)) = (raw.number(TAG_STRIP), raw.number(TAG_STRIP_BYTES)) else { fail .Malformed }
+    if at == 0 || at >= bytes.len() { fail .Malformed }
+    let coding: Coding = if compression == 1 {
+        if claimed != w * h * 2 { fail .Unsupported }
+        .Plain(pix.raw.packed.plain(model == "DSC-R1"))
+    } else if claimed == w * h {
+        .Blocks
+    } else if claimed == w * h / 2 * 3 {
+        .Plain(.Low(12))
+    } else {
+        .Columns
+    }
+    // For this one the directory leaves out the last rows.
+    if coding is .Columns { h += 8 }
+    Arw { first, raw, model, coding, data: bytes[at..], full, tile, frame: frame_of(first, raw, model, w, h) }
+}
+
+/// The largest directory of sensor data.
+priv fn find_raw(t: pix.ifd.Tiff) -> Option<pix.ifd.Directory> {
+    let best: Option<pix.ifd.Directory> = .None
+    let most: u64 = 0
+    for d in t.directories() {
+        let kind = d.number(TAG_PHOTOMETRIC) ?? 0
+        // Previews are YCbCr too, but only the tiles of reduced-size files hold more than 8 bits.
+        if kind != COLOUR_FILTERED && !(kind == YCBCR && (d.number(TAG_BITS) ?? 0) > 8) { continue }
+        let (w, h) = (d.number(TAG_WIDTH) ?? 0, d.number(TAG_HEIGHT) ?? 0)
+        if w > 65535 || h > 65535 || w * h <= most { continue }
+        most = w * h
+        best = .Some(d)
+    }
+    best
+}
+
+/// The picture is what the crop tags say, which also hold the aspect ratio chosen on the camera, or everything but the
+/// borders of the model.
+priv fn frame_of(first: pix.ifd.Directory, raw: pix.ifd.Directory, model: str, w: u64, h: u64) -> pix.raw.sensor.Frame {
+    let (right, bottom) = borders(model, w, h)
+    let rest = pix.raw.sensor.Area.inside(w, h, 0, 0, w.saturating_sub(right), h.saturating_sub(bottom)) ?? pix.raw.sensor.Area.whole(w, h)
+    let crop = tag_area(raw, 0x74c7, 0x74c8, w, h) ?? tag_area(raw, 50719, 50720, w, h) ?? rest
+    pix.raw.sensor.Frame { w, h, crop, orientation: first.orientation() }
+}
+
+priv fn tag_area(d: pix.ifd.Directory, corner: u16, size: u16, w: u64, h: u64) -> Option<pix.raw.sensor.Area> {
+    pix.raw.sensor.Area.inside(w, h, d.number(corner)?, d.number_at(corner, 1)?, d.number(size)?, d.number_at(size, 1)?)
+}
+
+/// The four values of a field, of a signed type too. `.None` if there are more or fewer, or one does not fit.
+priv fn four_of(d: pix.ifd.Directory, tag: u16) -> Option<[u16; 4]> {
+    let e = d.find(tag)?
+    if e.count != 4 { return .None }
+    let out: [u16; 4] = [0; 4]
+    for i in 0..4u64 {
+        let v = d.tiff.real(e, i)?
+        if !(v >= 0.0 && v <= 65535.0) { return .None }
+        out[i] = v.to_u16()
+    }
+    .Some(out)
+}

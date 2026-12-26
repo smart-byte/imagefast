@@ -1,0 +1,268 @@
+/// Any pixels as VP8 samples: BT.601 in limited range, chroma at half size, padded to whole macroblocks by repeating the
+/// last samples. They are converted one row of macroblocks at a time, by whoever codes it.
+namespace pix.webp.encode
+
+/// A picture to encode, in RGB or in planes that VP8 can take over.
+pub struct Source {
+    pub w: u32,
+    pub h: u32,
+    /// Size in macroblocks.
+    pub across: u64,
+    pub down: u64,
+    pixels: view pix.Pixels,
+    luma: [u8; 256],
+    chroma: [u8; 256],
+}
+
+/// Whether planes can stay as they are but for their range.
+priv fn keeps_planes(yuv: pix.Yuv) -> bool {
+    let (cw, ch) = ((yuv.w + 1) / 2, (yuv.h + 1) / 2)
+    yuv.matrix == pix.Matrix.Bt601 && yuv.cb.w == cw && yuv.cb.h == ch && yuv.cr.w == cw && yuv.cr.h == ch
+}
+
+/// The pixels must have a `size`, and planes pass `keeps_planes` too.
+pub fn Source.of(pixels: pix.Pixels) -> Source {
+    let (w, h) = match pixels {
+        .Planar(yuv) => (yuv.w, yuv.h),
+        .Packed(r) => (r.w, r.h),
+    }
+    Source { w, h, across: ((w + 15) / 16).to_u64(), down: ((h + 15) / 16).to_u64(), pixels, luma: squeeze(true), chroma: squeeze(false) }
+}
+
+/// Bytes of a band: 16 rows of luma, 8 of Cb, 8 of Cr.
+pub fn Source.band_size(s: Source) -> u64 { s.across * 384 }
+
+/// Fills `band` with row `y` of macroblocks. Tells whether all pixels it saw are opaque; with an alpha plane it says no and
+/// leaves it to `alpha` to look.
+pub fn Source.load(s: Source, y: u64, mut band: [u8], mut spare: Vec<u8>) -> bool {
+    let (luma, chroma) = (s.across * 16, s.across * 8)
+    match s.pixels {
+        .Planar(yuv) => {
+            for r in 0..16 { copy_row(mut band[r * luma..(r + 1) * luma], yuv.y, y * 16 + r, yuv.full_range, s.luma) }
+            for r in 0..8 {
+                let at = 16 * luma + r * chroma
+                copy_row(mut band[at..at + chroma], yuv.cb, y * 8 + r, yuv.full_range, s.chroma)
+                copy_row(mut band[at + 8 * chroma..at + 9 * chroma], yuv.cr, y * 8 + r, yuv.full_range, s.chroma)
+            }
+            yuv.alpha is .None
+        },
+        .Packed(raster) => {
+            let (stride, last) = (raster.stride(), s.h.to_u64() - 1)
+            let row = s.w.to_u64() * 4
+            let packed = raster.layout != .Rgba
+            if packed && spare.len() < 2 * row { spare = Vec.filled<u8>(2 * row, 0) }
+            let all: u32 = 0xffff_ffff
+            for r in 0..8 {
+                let (a, b) = (std.num.min(y * 16 + 2 * r, last) * stride, std.num.min(y * 16 + 2 * r + 1, last) * stride)
+                if packed {
+                    expand_row(raster.data[a..a + stride], raster.layout, mut spare[..row])
+                    expand_row(raster.data[b..b + stride], raster.layout, mut spare[row..2 * row])
+                    all &= convert_pair(spare[..row], spare[row..2 * row], r, s.across, mut band)
+                } else {
+                    all &= convert_pair(raster.data[a..a + row], raster.data[b..b + row], r, s.across, mut band)
+                }
+            }
+            all >> 24 == 255
+        },
+    }
+}
+
+/// The lowest lines of the band above row `y` in `edge`: luma, Cb, Cr. Leaves `edge` as it is for the first row.
+pub fn Source.load_edge(s: Source, y: u64, mut edge: [u8], mut spare: Vec<u8>) {
+    if y == 0 { return }
+    let (luma, chroma) = (s.across * 16, s.across * 8)
+    match s.pixels {
+        .Planar(yuv) => {
+            copy_row(mut edge[..luma], yuv.y, y * 16 - 1, yuv.full_range, s.luma)
+            copy_row(mut edge[luma..luma + chroma], yuv.cb, y * 8 - 1, yuv.full_range, s.chroma)
+            copy_row(mut edge[luma + chroma..luma + 2 * chroma], yuv.cr, y * 8 - 1, yuv.full_range, s.chroma)
+        },
+        .Packed(raster) => {
+            let (stride, row) = (raster.stride(), s.w.to_u64() * 4)
+            let at = (y * 16 - 2) * stride
+            if raster.layout == .Rgba { convert_edge(raster.data[at..at + row], raster.data[at + row..at + 2 * row], s.across, mut edge) } else {
+                if spare.len() < 2 * row { spare = Vec.filled<u8>(2 * row, 0) }
+                expand_row(raster.data[at..at + stride], raster.layout, mut spare[..row])
+                expand_row(raster.data[at + stride..at + 2 * stride], raster.layout, mut spare[row..2 * row])
+                convert_edge(spare[..row], spare[row..2 * row], s.across, mut edge)
+            }
+        },
+    }
+}
+
+priv fn convert_edge(upper: [u8], lower: [u8], across: u64, mut edge: [u8]) {
+    let (luma, chroma) = (across * 16, across * 8)
+    luma_row(lower, mut edge[..luma])
+    chroma_row(upper, lower, [-4860, -9540, 14400], mut edge[luma..luma + chroma])
+    chroma_row(upper, lower, [14400, -12058, -2342], mut edge[luma + chroma..luma + 2 * chroma])
+}
+
+/// Rows `2 * r` and `2 * r + 1` of a band from RGBA; returns all pixels combined with a bitwise and.
+@inline(always)
+priv fn convert_pair(upper: [u8], lower: [u8], r: u64, across: u64, mut band: [u8]) -> u32 {
+    let (luma, chroma) = (across * 16, across * 8)
+    luma_row(upper, mut band[2 * r * luma..(2 * r + 1) * luma])
+    luma_row(lower, mut band[(2 * r + 1) * luma..(2 * r + 2) * luma])
+    let at = 16 * luma + r * chroma
+    chroma_row(upper, lower, [-4860, -9540, 14400], mut band[at..at + chroma])
+    chroma_row(upper, lower, [14400, -12058, -2342], mut band[at + 8 * chroma..at + 9 * chroma])
+    every_alpha(upper) & every_alpha(lower)
+}
+
+@inline(never)
+priv fn expand_row(from: [u8], layout: pix.Layout, mut to: [u8]) {
+    let n = to.len() / 4
+    let step = from.len() / n
+    let deep = step >= 3
+    for x in 0..n {
+        let p = from[x * step..x * step + step]
+        to[4 * x] = p[0]
+        to[4 * x + 1] = if deep { p[1] } else { p[0] }
+        to[4 * x + 2] = if deep { p[2] } else { p[0] }
+        to[4 * x + 3] = if layout == .GrayAlpha { p[1] } else { 255 }
+    }
+}
+
+/// The alpha channel without padding.
+pub fn Source.alpha(s: Source) -> Option<Vec<u8>> needs { std.tasks.Tasks } {
+    let (w, h) = (s.w.to_u64(), s.h.to_u64())
+    let plane = Vec.filled<u8>(w * h, 0)
+    match s.pixels {
+        .Planar(yuv) => {
+            let .Some(a) = yuv.alpha else { return .None }
+            for y in 0..h { let _ = std.slice.copy_bytes(mut plane[y * w..(y + 1) * w], a.data[y * a.stride..y * a.stride + w]) }
+            if opaque(plane) { return .None }
+        },
+        .Packed(raster) => {
+            let step = raster.layout.channels()
+            if step % 2 == 1 { return .None }
+            let data = raster.data.view_of()
+            std.tasks.par_for_chunks_mut<u8>(mut plane, w) { y, mut row =>
+                let from = data[y * w * step..(y + 1) * w * step]
+                for x in 0..row.len() { row[x] = from[step * x + step - 1] }
+            }
+        },
+    }
+    .Some(plane)
+}
+
+/// Limited-range values for full-range ones.
+priv fn squeeze(luma: bool) -> [u8; 256] {
+    let out: [u8; 256] = [0; 256]
+    for v in 0..256 {
+        let x = v.to_i32()
+        out[v] = (if luma { 16 + (x * 219 + 127) / 255 } else { (128 * 255 + (x - 128) * 224 + 127) / 255 }).to_u8()
+    }
+    out
+}
+
+/// Row `y` of a plane, or the last one below it, in limited range and with the last sample repeated.
+@inline(never)
+priv fn copy_row(mut to: [u8], p: pix.Plane, y: u64, full_range: bool, table: [u8; 256]) {
+    let width = p.w.to_u64()
+    let at = std.num.min(y, p.h.to_u64() - 1) * p.stride
+    let from = p.data[at..at + width]
+    if full_range { for x in 0..width { to[x] = table[from[x].to_u64()] } } else { for x in 0..width { to[x] = from[x] } }
+    fill_end(mut to, width)
+}
+
+priv fn fill_end(mut to: [u8], from: u64) {
+    let last = to[from - 1]
+    for x in from..to.len() { to[x] = last }
+}
+
+priv fn opaque(alpha: [u8]) -> bool {
+    let all: u8 = 255
+    for a in alpha { all &= a }
+    all == 255
+}
+
+/// All pixels of a row, combined with a bitwise and.
+@inline(never)
+priv fn every_alpha(row: [u8]) -> u32 {
+    let all = std.simd.u32x4.splat(0xffff_ffff)
+    let n = row.len() / 16
+    for i in 0..n { all = all & std.simd.u32x4.load(row, 16 * i) }
+    let a = all.to_array()
+    let out = a[0] & a[1] & a[2] & a[3]
+    for i in 4 * n..row.len() / 4 { out &= std.bytes.load_u32_le(row, 4 * i) }
+    out
+}
+
+/// Weights of red, green and blue in luma, times 2^15.
+priv const LUMA: [i32; 3] = [8420, 16530, 3210]
+
+@inline(always) @overflow(wrap)
+priv fn luma_of(r: u8, g: u8, b: u8) -> u8 {
+    ((LUMA[0] * r.to_i32() + LUMA[1] * g.to_i32() + LUMA[2] * b.to_i32() + (16 << 15) + (1 << 14)) >> 15).to_u8()
+}
+
+/// Luma of one row of RGBA pixels. The weights are split into a high and a low part of 7 bits for byte products.
+@inline(never) @overflow(wrap)
+priv fn luma_row(from: [u8], mut to: [u8]) {
+    let w = from.len() / 4
+    let (h0, h1, h2) = ((LUMA[0] >> 7).to_u8(), (LUMA[1] >> 7).to_u8(), (LUMA[2] >> 7).to_u8())
+    let (l0, l1, l2) = ((LUMA[0] & 127).to_u8(), (LUMA[1] & 127).to_u8(), (LUMA[2] & 127).to_u8())
+    let high = std.simd.u8x16.from_array([h0, h1, h2, 0, h0, h1, h2, 0, h0, h1, h2, 0, h0, h1, h2, 0])
+    let low = std.simd.u8x16.from_array([l0, l1, l2, 0, l0, l1, l2, 0, l0, l1, l2, 0, l0, l1, l2, 0])
+    let round = std.simd.u32x4.splat((16 << 15) + (1 << 14))
+    let zero = std.simd.u32x4.splat(0)
+    let n = w / 16
+    for i in 0..n {
+        let block = from[64 * i..64 * i + 64]
+        let out: [u8; 16] = [0; 16]
+        for k in 0..4 {
+            let v = std.simd.u8x16.load(block, 16 * k)
+            let top = std.simd.u8x16.udot(zero, v, high) << std.simd.u32x4.splat(7)
+            let sum = ((std.simd.u8x16.udot(round, v, low) + top) >> std.simd.u32x4.splat(15)).to_array()
+            for j in 0..4 { out[4 * k + j] = sum[j].to_u8() }
+        }
+        std.simd.u8x16.store(std.simd.u8x16.from_array(out), mut to, 16 * i)
+    }
+    for x in 16 * n..w { to[x] = luma_of(from[4 * x], from[4 * x + 1], from[4 * x + 2]) }
+    fill_end(mut to, w)
+}
+
+/// One chroma plane from two rows of RGBA pixels: the mean colour of four pixels, converted once. The weights, times
+/// 2^15, add up to 0, so subtracting 128 from the samples to make them signed changes nothing.
+@inline(never) @overflow(wrap)
+priv fn chroma_row(upper: [u8], lower: [u8], weights: [i32; 3], mut to: [u8]) {
+    let w = upper.len() / 4
+    let (h, l): ([i8; 16], [i8; 16]) = ([0; 16], [0; 16])
+    for i in 0..12 {
+        let c = weights[i % 3]
+        h[i / 3 * 4 + i % 3] = ((c + 64) >> 7).to_i8()
+        l[i / 3 * 4 + i % 3] = (c - (((c + 64) >> 7) << 7)).to_i8()
+    }
+    let (high, low) = (std.simd.i8x16.from_array(h), std.simd.i8x16.from_array(l))
+    let flip = std.simd.i8x16.splat(-128)
+    let zero = std.simd.i32x4.splat(0)
+    let round = std.simd.i32x4.splat((128 << 17) + (1 << 16))
+    let n = w / 16
+    for i in 0..n {
+        let (a, b) = (upper[64 * i..64 * i + 64], lower[64 * i..64 * i + 64])
+        let out: [i32; 8] = [0; 8]
+        for k in 0..2 {
+            let (a0, a1) = (std.simd.i8x16.load(a, 32 * k) ^ flip, std.simd.i8x16.load(a, 32 * k + 16) ^ flip)
+            let (b0, b1) = (std.simd.i8x16.load(b, 32 * k) ^ flip, std.simd.i8x16.load(b, 32 * k + 16) ^ flip)
+            let top0 = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, a0, high), b0, high)
+            let top1 = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, a1, high), b1, high)
+            let low0 = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, a0, low), b0, low)
+            let low1 = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, a1, low), b1, low)
+            let s0 = ((top0 << std.simd.i32x4.splat(7)) + low0).to_array()
+            let s1 = ((top1 << std.simd.i32x4.splat(7)) + low1).to_array()
+            let pairs = std.simd.i32x4.from_array([s0[0], s0[2], s1[0], s1[2]]) + std.simd.i32x4.from_array([s0[1], s0[3], s1[1], s1[3]])
+            std.simd.i32x4.store_slice((pairs + round) >> std.simd.i32x4.splat(17), mut out, 4 * k)
+        }
+        for j in 0..8 { to[8 * i + j] = out[j].to_u8() }
+    }
+    for x in 8 * n..(w + 1) / 2 {
+        let (x0, x1) = (8 * x, 4 * std.num.min(2 * x + 1, w - 1))
+        let sum: i32 = (128 << 17) + (1 << 16)
+        for c in 0..3 {
+            sum += weights[c] * (upper[x0 + c].to_i32() + upper[x1 + c].to_i32() + lower[x0 + c].to_i32() + lower[x1 + c].to_i32())
+        }
+        to[x] = (sum >> 17).to_u8()
+    }
+    fill_end(mut to, (w + 1) / 2)
+}

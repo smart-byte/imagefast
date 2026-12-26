@@ -1,0 +1,126 @@
+/// Runs pix.icc on files of raw samples:
+///
+///     icc convert gray|graya|rgb|rgba|cmyk|inverted PROFILE IN OUT
+///     icc time    KIND PROFILE IN [MS]
+///     icc apply   KIND PROFILE IN [MS]     the same with a conversion prepared once
+///     icc srgb    PROFILE...
+///     icc fuzz    CASES SEED PROFILE...    converts with truncated and damaged copies of the profiles
+///
+/// PROFILE `-` is the default for CMYK. `time` leaves out the copying of the input.
+namespace pix.icc.bench
+
+priv fn layout_of(kind: str) -> pix.Layout {
+    match kind { "gray" => .Gray, "graya" => .GrayAlpha, "rgb" => .Rgb, _ => .Rgba }
+}
+
+priv fn convert(kind: str, profile: [u8], mut raster: pix.Raster) needs { std.tasks.Tasks } fails { pix.Error } {
+    let inverted = kind == "inverted"
+    if kind != "cmyk" && !inverted {
+        pix.icc.to_srgb(mut raster, profile)?
+    } else if profile.len() == 0 {
+        pix.icc.cmyk_to_srgb_default(mut raster, inverted)?
+    } else {
+        pix.icc.cmyk_to_srgb(mut raster, profile, inverted)?
+    }
+}
+
+priv fn random(mut state: u64, n: u64) -> u64 {
+    state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (state >> 33) % n
+}
+
+/// Cuts the profile somewhere, or changes some bytes: anywhere, in the header and tag table, or at the start of an element.
+priv fn damage(mut b: Vec<u8>, mut state: u64) {
+    let mode = random(mut state, 8)
+    if mode == 0 {
+        b.truncate(random(mut state, b.len() + 1))
+        return
+    }
+    for _ in 0..1 + random(mut state, 8) {
+        let at = random(mut state, b.len())
+        if mode < 4 { at = random(mut state, std.num.min(b.len(), 400)) }
+        if mode >= 6 {
+            let entry = 132 + random(mut state, 16) * 12
+            if entry + 12 > b.len() { continue }
+            at = std.bytes.load_u32_be(b, entry + 4).to_u64() + random(mut state, 64)
+        }
+        if at >= b.len() { continue }
+        b[at] = match random(mut state, 4) { 0 => 0, 1 => 255, 2 => 128, _ => random(mut state, 256).to_u8() }
+    }
+}
+
+/// Every case must come to an end with pixels or with an error.
+priv fn fuzz(cases: u64, seed: u64, files: [Vec<u8>]) needs { std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    let state = seed
+    let (converted, refused, slowest): (u64, u64, u64) = (0, 0, 0)
+    for i in 0..cases {
+        let bytes = files[i % files.len()].clone()
+        let cmyk = bytes.len() > 20 && bytes[16] == 67
+        damage(mut bytes, mut state)
+        let raster = pix.Raster { w: 64, h: 1, layout: if i % 3 == 0 { .Rgb } else { .Rgba }, data: [] }
+        for _ in 0..64 * raster.layout.channels() { raster.data.push(random(mut state, 256).to_u8()) }
+        let start = std.perf.now_ns()
+        let _ = pix.icc.is_srgb(bytes)
+        let done = if cmyk { try pix.icc.cmyk_to_srgb(mut raster, bytes, false) } else { try pix.icc.to_srgb(mut raster, bytes) }
+        slowest = std.num.max(slowest, std.perf.now_ns() - start)
+        if done.is_ok() { converted += 1 } else { refused += 1 }
+    }
+    std.sys.Stdio.write_out("cases $cases seed $seed converted $converted refused $refused slowest_ms ${slowest.to_f64() / 1e6}\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, pix.Error } {
+    provide { std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args[0] == "srgb" {
+            for i in 1..args.len() {
+                let yes = pix.icc.is_srgb(std.sys.Fs.read(args[i])?)
+                std.sys.Stdio.write_out("$yes ${args[i]}\n")?
+            }
+            return 0
+        }
+        if args[0] == "fuzz" {
+            let files: Vec<Vec<u8>> = []
+            for i in 3..args.len() { files.push(std.sys.Fs.read(args[i])?) }
+            fuzz(std.num.parse_u64(args[1]) ?? 10000, std.num.parse_u64(args[2]) ?? 1, files)?
+            return 0
+        }
+        let kind = args[1]
+        let profile: Vec<u8> = if args[2] == "-" { [] } else { std.sys.Fs.read(args[2])? }
+        let layout = layout_of(kind)
+        let input = std.sys.Fs.read(args[3])?
+        let h: u32 = 1
+        let raster = pix.Raster { w: (input.len() / layout.channels()).to_u32(), h, layout, data: input.clone() }
+        if args[0] == "convert" {
+            convert(kind, profile, mut raster)?
+            std.sys.Fs.write_atomic(args[4], raster.data)?
+            return 0
+        }
+        let budget = (if args.len() > 4 { std.num.parse_u64(args[4]) ?? 700 } else { 700 }) * 1_000_000
+        let prepared = if profile.len() == 0 { pix.icc.Transform.offset_print()? } else { pix.icc.Transform.new(profile)? }
+        let hw = std.perf.HwCounters.open()
+        defer std.perf.HwCounters.close(move hw)
+        let best = std.u64.MAX
+        let cycles = std.u64.MAX
+        let instructions = std.u64.MAX
+        let begin = std.perf.now_ns()
+        let rounds: u64 = 0
+        while std.perf.now_ns() - begin < budget || rounds < 5 {
+            let _ = std.slice.copy_bytes(mut raster.data.view_of_mut(), input)
+            let counters = hw.read()
+            let start = std.perf.now_ns()
+            if args[0] == "apply" {
+                if kind == "cmyk" { prepared.apply_cmyk(mut raster, false)? } else { prepared.apply(mut raster)? }
+            } else {
+                convert(kind, profile, mut raster)?
+            }
+            best = std.num.min(best, std.perf.now_ns() - start)
+            let used = std.perf.HwSample.diff(hw.read(), counters)
+            cycles = std.num.min(cycles, used.cycles ?? 0)
+            instructions = std.num.min(instructions, used.instructions ?? 0)
+            rounds += 1
+        }
+        let cost = "Mcycles ${cycles.to_f64() / 1e6} Minstructions ${instructions.to_f64() / 1e6}"
+        std.sys.Stdio.write_out("pix.icc $kind threads ${std.tasks.Tasks.width()} best_ms ${best.to_f64() / 1e6} $cost\n")?
+        0
+    }
+}

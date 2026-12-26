@@ -1,0 +1,117 @@
+/// Huffman tables of ITU-T T.81 Annex K: the standard ones, and optimal ones built from symbol counts.
+namespace pix.jpeg.encode
+
+/// One table as a file stores it: how many codes have each length, then the symbols in code order.
+pub struct Huffman {
+    /// Index is the code length 1..=16; index 0 is unused.
+    pub counts: [u8; 17],
+    pub symbols: Vec<u8>,
+}
+
+/// Code and length of every symbol, for writing.
+priv struct Codes {
+    pub code: [u32; 256],
+    pub len: [u8; 256],
+}
+
+/// The tables of Annex K, DC and AC for luma, then for chroma.
+priv fn standard_tables() -> Vec<Huffman> {
+    let out: Vec<Huffman> = []
+    for t in move pix.jpeg.tables.standard() { out.push(Huffman { counts: t.counts, symbols: move t.symbols }) }
+    out
+}
+
+/// Canonical codes for a table: shorter codes first, then symbols in the order the table lists them.
+pub fn Huffman.codes(h: Huffman) -> Codes {
+    let out = Codes { code: [0u32; 256], len: [0u8; 256] }
+    let code: u32 = 0
+    let next: u64 = 0
+    for length in 1..17 {
+        for _ in 0..h.counts[length] {
+            let symbol = h.symbols[next].to_u64()
+            out.code[symbol] = code
+            out.len[symbol] = length.to_u8()
+            code += 1
+            next += 1
+        }
+        code = code << 1
+    }
+    out
+}
+
+/// Optimal code lengths for the symbol counts (ITU-T T.81 K.2), limited to 16 bits and with one
+/// all-ones code left unused. Symbol 256 is the reserved one and carries a count of 1.
+pub fn Huffman.optimal(counts: [u64; 257]) -> Huffman {
+    let freq = counts
+    freq[256] = 1
+    let codesize = [0u64; 257]
+    let others = [NONE; 257]
+    while true {
+        let v1 = smallest_index(freq, NONE)
+        if v1 == NONE { break }
+        let v2 = smallest_index(freq, v1)
+        if v2 == NONE { break }
+        freq[v1] += freq[v2]
+        freq[v2] = 0
+        codesize[v1] += 1
+        let a = v1
+        while others[a] != NONE {
+            a = others[a]
+            codesize[a] += 1
+        }
+        others[a] = v2
+        codesize[v2] += 1
+        let b = v2
+        while others[b] != NONE {
+            b = others[b]
+            codesize[b] += 1
+        }
+    }
+    let bits = [0i64; 257]
+    for i in 0..257 {
+        if codesize[i] > 0 { bits[codesize[i]] += 1 }
+    }
+    let longest: u64 = 256
+    while longest > 16 {
+        if bits[longest] == 0 {
+            longest -= 1
+            continue
+        }
+        let j = longest - 2
+        while bits[j] == 0 { j -= 1 }
+        bits[longest] -= 2
+        bits[longest - 1] += 1
+        bits[j + 1] += 2
+        bits[j] -= 1
+    }
+    let top: u64 = 16
+    while bits[top] == 0 { top -= 1 }
+    bits[top] -= 1
+    let out = Huffman { counts: [0u8; 17], symbols: [] }
+    for length in 1..17 {
+        out.counts[length] = bits[length].to_u8()
+    }
+    for length in 1..257 {
+        for s in 0..256 {
+            if codesize[s] == length { out.symbols.push(s.to_u8()) }
+        }
+    }
+    out
+}
+
+/// "No symbol" in `smallest_index` and in the merge chains of `Huffman.optimal`.
+priv const NONE: u64 = 257
+
+/// The symbol with the smallest positive count other than `skip`, the larger symbol on ties; `NONE` if none.
+priv fn smallest_index(freq: [u64; 257], skip: u64) -> u64 {
+    let best = NONE
+    let best_count: u64 = 0
+    for i in 0..257 {
+        if i == skip || freq[i] == 0 { continue }
+        if best == NONE || freq[i] <= best_count {
+            best = i
+            best_count = freq[i]
+        }
+    }
+    best
+}

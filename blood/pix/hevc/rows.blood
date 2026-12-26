@@ -1,0 +1,150 @@
+/// Takes pictures through their stages on all cores. A worker claims a row of tree blocks, parses it, predicts it and
+/// filters it; what lies between two rows is done by the worker that comes last.
+namespace pix.hevc
+
+/// Buffers that are used again for later rows, whatever picture they belong to.
+pub struct Pool {
+    bands: std.sync.Mutex<Vec<Band>>,
+    strips: std.sync.Mutex<Vec<Strip>>,
+    /// Never raised; waiting threads nap on it.
+    never: std.sync.WaitFlag,
+}
+
+pub fn Pool.new() -> Pool {
+    Pool { bands: std.sync.Mutex.new<Vec<Band>>([]), strips: std.sync.Mutex.new<Vec<Strip>>([]), never: std.sync.WaitFlag.new() }
+}
+
+pub fn Pool.close(move p: Pool) {
+    let Pool { bands, strips, never } = move p
+    std.sync.Mutex.into_inner(move bands)
+    std.sync.Mutex.into_inner(move strips)
+    never.close()
+}
+
+pub fn Pool.take_strip(p: Pool) -> Strip {
+    let old = p.strips.with { mut v => v.try_pop() }
+    match move old { .Some(o) => move o, .None => Strip.empty() }
+}
+
+priv fn Pool.take_band(p: Pool, s: Shape) -> Band {
+    let old = p.bands.with { mut v => v.try_pop() }
+    if move old is .Some(old) {
+        let cells = s.cells * ((1u64 << s.block) >> 3)
+        let chroma = ((1u64 << s.block >> s.down) + 2) * s.cw
+        if old.marks.len() == cells && old.planes[0].len() == ((1u64 << s.block) + 2) * s.w && old.planes[1].len() == chroma { return move old }
+    }
+    Band.of(s)
+}
+
+/// Decodes every picture. With one worker the rows follow each other; with more, those who find no new picture help with
+/// the rows of the others.
+priv fn decode_boards(boards: [Board]) needs { std.tasks.Tasks } {
+    let rows: u64 = 0
+    for i in 0..boards.len() { rows += boards[i].setup.tiles.rows }
+    let workers = std.num.min(std.tasks.Tasks.width(), rows)
+    let pool = Pool.new()
+    if workers < 2 {
+        let d = Desk.new()
+        for i in 0..boards.len() { while claim(boards[i]) is .Some(y) { d.row(boards[i], y, pool) } }
+    } else {
+        let next = std.sync.Atomic.new<u64>(0)
+        std.tasks.for_n_unordered(workers, workers) { _ => work(boards, next, pool) }
+    }
+    pool.close()
+}
+
+priv fn work(boards: [Board], next: std.sync.Atomic<u64>, pool: Pool) {
+    let d = Desk.new()
+    loop {
+        let i = next.fetch_add(1, .Relaxed)
+        if i >= boards.len() { break }
+        while claim(boards[i]) is .Some(y) { d.row(boards[i], y, pool) }
+    }
+    loop {
+        let best: u64 = 0
+        let most: u64 = 0
+        for i in 0..boards.len() {
+            let left = if boards[i].has_failed() { 0 } else { boards[i].setup.tiles.rows.saturating_sub(boards[i].next_row.load(.Relaxed)) }
+            if left > most {
+                most = left
+                best = i
+            }
+        }
+        if most == 0 { return }
+        if claim(boards[best]) is .Some(y) { d.row(boards[best], y, pool) }
+    }
+}
+
+/// The next row of a picture that nobody works on.
+priv fn claim(b: Board) -> Option<u64> {
+    if b.has_failed() || b.next_row.load(.Relaxed) >= b.setup.tiles.rows { return .None }
+    let y = b.next_row.fetch_add(1, .Relaxed)
+    if y < b.setup.tiles.rows { .Some(y) } else { .None }
+}
+
+priv fn Desk.row(mut d: Desk, b: Board, y: u64, pool: Pool) {
+    let strips: Vec<Strip> = []
+    for i in y * b.across..(y + 1) * b.across {
+        b.parse_up_to(i, pool)
+        let .Some(o) = b.parsed[i].with { mut slot => std.mem.take(mut slot) } else {
+            b.give_up()
+            return
+        }
+        strips.push(move o)
+    }
+    let band = pool.take_band(b.shape)
+    if !d.build(b, y, strips, mut band, pool.never) {
+        b.give_up()
+        return
+    }
+    if b.aim.unfiltered {
+        let coarse: u64 = 0
+        for o in strips { for q in o.qp { if q.to_i32() > ROUGH_QP { coarse += 1 } } }
+        let _ = b.coarse.fetch_add(coarse, .Relaxed)
+    }
+    pool.strips.with { mut v => for o in move strips { v.push(move o) } }
+    if b.aim.shrink > 0 && b.aim.unfiltered {
+        let piece = b.reduce(y, band)
+        b.pieces[y].with { mut slot => slot = move piece }
+        pool.bands.with { mut v => v.push(move band) }
+        return
+    }
+    deblock_band(b, y, mut band)
+    b.bands[y].with { mut slot => slot.push(move band) }
+    b.meet(y, pool)
+    b.meet(y + 1, pool)
+}
+
+/// Tells that a band beside seam `y` is ready. The seam lies above row `y`, and those at the picture's edge have one band.
+priv fn Board.meet(b: Board, y: u64, pool: Pool) {
+    let rows = b.setup.tiles.rows
+    if y > 0 && y < rows {
+        let ready = b.ready.view_of()
+        if ready[y].fetch_add(1, .AcqRel) == 0 { return }
+        b.bands[y - 1].with { mut above => b.bands[y].with { mut below => join_bands(b, y, mut above, mut below) } }
+    }
+    if y > 0 { b.settle(y - 1, pool) }
+    if y < rows { b.settle(y, pool) }
+}
+
+priv fn join_bands(b: Board, y: u64, mut above: Vec<Band>, mut below: Vec<Band>) {
+    if above.len() == 0 || below.len() == 0 { return }
+    deblock_seam(b, y, mut above[0], mut below[0])
+    // Each band gets a copy of the row beyond the seam.
+    for c in 0..if b.shape.cw == 0 { 1u64 } else { 3 } {
+        let w = b.shape.stride(c)
+        let n = b.shape.rows_of(y - 1, c)
+        std.slice.copy_from(mut below[0].planes[c][0..w], above[0].planes[c][n * w..(n + 1) * w])
+        std.slice.copy_from(mut above[0].planes[c][(n + 1) * w..(n + 2) * w], below[0].planes[c][w..2 * w])
+    }
+}
+
+/// Tells that a seam beside row `y` is done. After both, the row can leave.
+priv fn Board.settle(b: Board, y: u64, pool: Pool) {
+    let settled = b.settled.view_of()
+    if settled[y].fetch_add(1, .AcqRel) == 0 { return }
+    let .Some(band) = b.bands[y].with { mut slot => slot.try_pop() } else { return }
+    let piece = b.emit(y, band)
+    b.pieces[y].with { mut slot => slot = move piece }
+    pool.bands.with { mut v => v.push(move band) }
+}

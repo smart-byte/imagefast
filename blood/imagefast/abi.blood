@@ -1,0 +1,144 @@
+/// What the C interface does, without the exports, so that a module can offer some formats only.
+///
+/// The caller owns every buffer, and nothing is kept between calls, which may come from any thread. A function returns a
+/// positive number when it succeeds and a negative status when it fails. 0 comes from the runtime, for a call that it
+/// stopped: a null pointer with a length, buffers that overlap, or a defect; `blood_last_trap_code` tells which.
+///
+/// `info` has room for these words: width, height, stored or source width, stored or source height, orientation (EXIF 1 to
+/// 8, always 1 for finished pictures), format (order of `imagefast.Format`). They are also there after
+/// `BUFFER_TOO_SMALL`, unless `info` itself is too short.
+namespace imagefast.abi
+
+pub const DONE: i32 = 1
+pub const MALFORMED: i32 = -1
+pub const UNSUPPORTED: i32 = -2
+pub const TOO_LARGE: i32 = -3
+pub const BUFFER_TOO_SMALL: i32 = -4
+pub const INFO_WORDS: u64 = 6
+
+priv fn status(e: pix.Error) -> i32 {
+    match e {
+        .Malformed => MALFORMED,
+        .Unsupported => UNSUPPORTED,
+        .TooLarge => TOO_LARGE,
+    }
+}
+
+priv fn format_index(f: imagefast.Format) -> u32 {
+    match f {
+        .Jpeg => 0,
+        .Png => 1,
+        .Gif => 2,
+        .Webp => 3,
+        .Bmp => 4,
+        .Ico => 5,
+        .Qoi => 6,
+        .Pnm => 7,
+        .Tga => 8,
+        .Tiff => 9,
+        .Psd => 10,
+        .Heic => 11,
+        .Avif => 12,
+        .Jxl => 13,
+        .Raw => 14,
+    }
+}
+
+/// The box that a caller asks for, for a picture without planes.
+pub fn box_of(width: u32, height: u32, cover: bool) -> imagefast.Box {
+    imagefast.Box { width, height, fit: if cover { .Cover } else { .Contain }, packed: true }
+}
+
+/// Turns a probed header into `info`; the stored size appears twice.
+pub fn probe(probed: Result<pix.Info, pix.Error>, format: imagefast.Format, mut info: [u32]) -> i32 {
+    if info.len() < INFO_WORDS { return BUFFER_TOO_SMALL }
+    match probed {
+        .Ok(i) => {
+            fill(mut info, [i.w, i.h, i.w, i.h, i.orientation.to_exif().to_u32(), format_index(format)])
+            DONE
+        },
+        .Err(e) => status(e),
+    }
+}
+
+priv fn fill(mut info: [u32], words: [u32; 6]) { for i in 0..INFO_WORDS { info[i] = words[i] } }
+
+/// Writes a finished picture as RGBA.
+pub fn thumbnail(move made: Result<imagefast.Picture, pix.Error>, format: imagefast.Format, mut rgba: [u8], mut info: [u32]) -> i32
+    needs { std.tasks.Tasks }
+{
+    if info.len() < INFO_WORDS { return BUFFER_TOO_SMALL }
+    match move made {
+        .Ok(p) => {
+            fill(mut info, [p.w, p.h, p.source_w, p.source_h, 1, format_index(format)])
+            let r = pix.color.into_rgba(move p.pixels)
+            if r.data.len() > rgba.len() { return BUFFER_TOO_SMALL }
+            std.slice.copy_bytes(mut rgba[0..r.data.len()], r.data)
+            DONE
+        },
+        .Err(e) => status(e),
+    }
+}
+
+/// The file format that a caller names by its number.
+pub fn encoding(number: u32, quality: u32) -> Option<imagefast.Encoding> {
+    match number {
+        0 => .Some(.Jpeg { quality }),
+        1 => .Some(.Webp { quality }),
+        2 => .Some(.WebpLossless),
+        3 => .Some(.Png { level: 6 }),
+        4 => .Some(.Png { level: 1 }),
+        5 => .Some(.Gif),
+        6 => .Some(.Bmp),
+        7 => .Some(.Qoi),
+        8 => .Some(.Pnm),
+        9 => .Some(.Tga),
+        10 => .Some(.Avif { quality }),
+        11 => .Some(.Jxl { quality }),
+        12 => .Some(.JxlLossless),
+        _ => .None,
+    }
+}
+
+/// Writes a finished picture as a file and returns its size. Files take less than four bytes per pixel and 64 KB, except
+/// for noise: after `BUFFER_TOO_SMALL` with that much, try twice as much.
+pub fn transcode(
+    move made: Result<imagefast.Picture, pix.Error>, format: imagefast.Format, target: imagefast.Encoding, mut out: [u8], mut info: [u32],
+) -> i64 needs { std.tasks.Tasks } {
+    if info.len() < INFO_WORDS { return BUFFER_TOO_SMALL.to_i64() }
+    let file: Result<Vec<u8>, pix.Error> = match move made {
+        .Ok(p) => {
+            fill(mut info, [p.w, p.h, p.source_w, p.source_h, 1, format_index(format)])
+            try imagefast.encode(p.pixels, target)
+        },
+        .Err(e) => .Err(e),
+    }
+    match file {
+        .Ok(bytes) => hand_over(bytes, mut out),
+        .Err(e) => status(e).to_i64(),
+    }
+}
+
+/// The size of what it copies into the caller's buffer.
+priv fn hand_over(bytes: [u8], mut out: [u8]) -> i64 {
+    if bytes.len() > out.len() { return BUFFER_TOO_SMALL.to_i64() }
+    std.slice.copy_bytes(mut out[0..bytes.len()], bytes)
+    bytes.len().to_i64()
+}
+
+/// Copies the JPEG that the camera left in a RAW file and returns its size: `pix.raw.camera_jpeg` tells which one. It is at
+/// most 64 bytes longer than the RAW file. `info` has the sizes of the upright pictures; the JPEG itself says how to turn it.
+pub fn camera_jpeg(bytes: [u8], long_edge: u32, mut out: [u8], mut info: [u32]) -> i64 {
+    if info.len() < INFO_WORDS { return BUFFER_TOO_SMALL.to_i64() }
+    let .Some(file) = pix.raw.camera_jpeg(bytes, long_edge) else { return UNSUPPORTED.to_i64() }
+    let (.Ok(jpeg), .Ok(source)) = (try pix.jpeg.probe(file), try pix.raw.probe(bytes)) else { return MALFORMED.to_i64() }
+    let ((w, h), (source_w, source_h)) = (jpeg.upright(), source.upright())
+    fill(mut info, [w, h, source_w, source_h, 1, format_index(.Raw)])
+    hand_over(file, mut out)
+}
+
+/// Writes maker and model of the camera in UTF-8 and returns their size. 512 bytes are enough.
+pub fn camera_name(bytes: [u8], mut out: [u8]) -> i64 {
+    let name = pix.raw.camera(bytes)
+    if name.is_empty() { UNSUPPORTED.to_i64() } else { hand_over(std.bytes.of_str(name), mut out) }
+}

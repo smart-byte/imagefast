@@ -1,0 +1,144 @@
+/// Transforms and intra predictors against results of dav1d's C code at 10 bit.
+namespace pix.av1
+
+/// What ten coefficients add to a 4x4 block of 512, by transform type.
+priv const TRANSFORMED: [[i16; 16]; 17] = [
+    [515, 523, 535, 543, 519, 513, 504, 497, 497, 504, 513, 519, 543, 535, 523, 515],
+    [512, 522, 536, 545, 520, 516, 510, 505, 495, 502, 513, 521, 542, 535, 525, 518],
+    [507, 514, 532, 547, 520, 519, 508, 497, 500, 499, 508, 517, 532, 539, 532, 522],
+    [505, 512, 531, 549, 519, 519, 513, 507, 499, 497, 507, 518, 531, 538, 532, 524],
+    [542, 535, 525, 518, 495, 502, 513, 521, 520, 516, 510, 505, 512, 522, 536, 545],
+    [547, 532, 514, 507, 497, 508, 519, 520, 517, 508, 499, 500, 522, 532, 539, 532],
+    [524, 532, 538, 531, 518, 507, 497, 499, 507, 513, 519, 519, 549, 531, 512, 505],
+    [549, 531, 512, 505, 507, 513, 519, 519, 518, 507, 497, 499, 524, 532, 538, 531],
+    [531, 538, 532, 524, 499, 497, 507, 518, 519, 519, 513, 507, 505, 512, 531, 549],
+    [539, 512, 512, 512, 512, 493, 512, 512, 554, 512, 512, 512, 512, 478, 512, 512],
+    [546, 490, 512, 512, 504, 529, 512, 512, 504, 495, 512, 512, 546, 534, 512, 512],
+    [525, 525, 525, 525, 500, 507, 517, 524, 533, 533, 533, 533, 490, 503, 521, 534],
+    [545, 486, 512, 512, 514, 524, 512, 512, 503, 492, 512, 512, 547, 531, 512, 512],
+    [518, 523, 527, 529, 501, 501, 512, 523, 522, 530, 536, 539, 492, 492, 512, 532],
+    [547, 531, 512, 512, 503, 492, 512, 512, 514, 524, 512, 512, 545, 486, 512, 512],
+    [529, 527, 523, 518, 523, 512, 501, 501, 539, 536, 530, 522, 532, 512, 492, 492],
+    [520, 519, 572, 572, 512, 512, 497, 497, 497, 496, 512, 512, 573, 572, 519, 519],
+]
+
+/// By transform size: its types, and the sum of what they make of the same coefficients.
+priv const TRANSFORM_SUMS: [(u32, u32); 19] = [
+    (0x1ffff, 2564908149), (0xffff, 2510445444), (0xfff, 3394890835), (0x201, 1491245008), (0x1, 1450560046),
+    (0xffff, 738653326), (0xffff, 1604103490), (0xffff, 4041207148), (0xffff, 1445774227), (0x201, 1954503829),
+    (0x201, 1646361053), (0x1, 190903407), (0x1, 1896664375), (0xffff, 66694891), (0xffff, 2833026357),
+    (0x201, 1057361364), (0x201, 1139265341), (0x1, 3624575602), (0x1, 942131217),
+]
+
+/// The 4x4 samples of every predictor from the same edges.
+priv const PREDICTED: [(Predictor, i64, [i16; 16]); 14] = [
+    (.Dc, 0, [521, 521, 521, 521, 521, 521, 521, 521, 521, 521, 521, 521, 521, 521, 521, 521]),
+    (.DcTop, 0, [519, 519, 519, 519, 519, 519, 519, 519, 519, 519, 519, 519, 519, 519, 519, 519]),
+    (.DcLeft, 0, [522, 522, 522, 522, 522, 522, 522, 522, 522, 522, 522, 522, 522, 522, 522, 522]),
+    (.DcNone, 0, [512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512]),
+    (.Vertical, 0, [464, 528, 648, 436, 464, 528, 648, 436, 464, 528, 648, 436, 464, 528, 648, 436]),
+    (.Horizontal, 0, [504, 504, 504, 504, 608, 608, 608, 608, 380, 380, 380, 380, 596, 596, 596, 596]),
+    (.Smooth, 0, [484, 502, 553, 445, 563, 546, 560, 491, 466, 488, 515, 482, 579, 554, 549, 516]),
+    (.SmoothV, 0, [465, 528, 648, 437, 519, 556, 626, 503, 552, 573, 613, 543, 563, 579, 609, 556]),
+    (.SmoothH, 0, [504, 476, 459, 453, 607, 536, 493, 479, 380, 403, 417, 422, 595, 529, 489, 476]),
+    (.Paeth, 0, [504, 528, 648, 504, 608, 608, 648, 608, 380, 456, 648, 380, 596, 596, 648, 596]),
+    (.Filter, 2, [508, 540, 600, 494, 610, 626, 656, 603, 381, 389, 404, 378, 597, 601, 608, 595]),
+    (.FromTop, 48, [520, 633, 463, 639, 622, 482, 617, 590, 509, 588, 602, 539, 567, 612, 543, 531]),
+    (.FromBoth, 129, [456, 474, 559, 608, 492, 456, 484, 591, 582, 480, 458, 498, 437, 556, 468, 461]),
+    (.FromLeft, 203, [562, 597, 544, 447, 506, 413, 434, 524, 465, 560, 574, 527, 561, 503, 460, 434]),
+]
+
+/// Sums over all block sizes and, for directions, over all angles and kinds of edge filter.
+priv const PREDICTION_SUMS: [u32; 14] = [
+    2829485312, 677780224, 3074924032, 1424097280, 1483398720,
+    743553024, 2338424075, 91450614, 1749843359, 1682196628,
+    708959608, 1421465862, 441557820, 55854043,
+]
+
+@overflow(wrap)
+priv fn add_block(mut sum: u32, p: [i16], w: u64, h: u64) {
+    for y in 0..h { for x in 0..w { sum = sum * 31 + p[y * 64 + x].to_u32() } }
+}
+
+/// Coefficients of falling size and changing sign, applied to a grey block.
+priv fn transformed(mut r: Residue, size: u64, kind: u64) -> Vec<i16> {
+    let (w, h) = transform_pixels(size.to_u8())
+    let (cols, rows) = (std.num.min(w, 32), std.num.min(h, 32))
+    let values: [i32; 1024] = [0; 1024]
+    let list: Vec<i32> = []
+    for i in 0..10u64 {
+        let v = 700 - 61 * i.to_i32()
+        values[i * i % std.num.min(cols, 11) * rows + i * 5 % std.num.min(rows, 8)] = if i & 1 == 1 { -v } else { v }
+    }
+    for at in 0..1024u64 { if values[at] != 0 { list.push(values[at] << 10 | at.to_i32()) } }
+    let out: Vec<i16> = Vec.filled(64 * 64 + 64, 512)
+    r.add(Transform.pack(size, kind, cols * rows - 1, list.len()), list, mut out, 64, 10)
+    out
+}
+
+test "4x4 transforms" {
+    let made = Residue.new()
+    let r = made.view_of_mut()
+    for kind in 0..17u64 {
+        let out = transformed(mut r[0], 0, kind)
+        for i in 0..16u64 { assert out[i / 4 * 64 + i % 4] == TRANSFORMED[kind][i] }
+    }
+}
+
+test "transforms of all sizes" {
+    let made = Residue.new()
+    let r = made.view_of_mut()
+    for size in 0..19u64 {
+        let (kinds, expected) = TRANSFORM_SUMS[size]
+        let (w, h) = transform_pixels(size.to_u8())
+        let sum: u32 = 0
+        for kind in 0..17u64 { if (kinds >> kind.to_u32()) & 1 == 1 { add_block(mut sum, transformed(mut r[0], size, kind), w, h) } }
+        assert (size, sum) == (size, expected)
+    }
+}
+
+priv fn some_edges() -> Edges {
+    let e = Edges {}
+    for i in 0..320u64 {
+        let k = i + 256 - CORNER
+        e.p[i] = (300 + k * k * 7 % 97 * 4).to_i16()
+    }
+    e
+}
+
+test "4x4 intra predictors" {
+    let e = some_edges()
+    for (p, angle, expected) in PREDICTED {
+        let out: Vec<i16> = Vec.filled(4 * 64 + 64, 0)
+        let d = Directions { filter: true, smooth: false, max_w: 64, max_h: 64 }
+        e.predict(mut out, Area { w: 4, h: 4, first: 0, stride: 64, depth: 10 }, p, angle, d)
+        for i in 0..16u64 { assert out[i / 4 * 64 + i % 4] == expected[i] }
+    }
+}
+
+test "intra predictors of all sizes, angles and edge filters" {
+    let e = some_edges()
+    let out: Vec<i16> = Vec.filled(64 * 64 + 64, 0)
+    for n in 0..14u64 {
+        let (p, only, _) = PREDICTED[n]
+        let sum: u32 = 0
+        for size in 0..19u64 {
+            let (w, h) = transform_pixels(size.to_u8())
+            if p == .Filter && (w > 32 || h > 32) { continue }
+            let a = Area { w, h, first: 0, stride: 64, depth: 10 }
+            if n < 11 {
+                e.predict(mut out, a, p, only, Directions { filter: false, smooth: false, max_w: 64, max_h: 64 })
+                add_block(mut sum, out, w, h)
+                continue
+            }
+            for edge in 0..4u64 {
+                for step in 1..30i64 {
+                    let d = Directions { filter: edge >= 2, smooth: edge % 2 == 1, max_w: 64, max_h: 64 }
+                    e.predict(mut out, a, p, (n.to_i64() - 11) * 90 + step * 3, d)
+                    add_block(mut sum, out, w, h)
+                }
+            }
+        }
+        assert (n, sum) == (n, PREDICTION_SUMS[n])
+    }
+}

@@ -1,0 +1,41 @@
+namespace pix.raw.misc
+
+/// What sample `x` of row `y` continues: `mode` 7 the last sample of the block before that is an even number of columns
+/// away, the others the rounded mean of two places above, for green in the row above, for red and blue two rows above.
+@overflow(wrap)
+priv fn srw3_expected(frame: [u16], w: u64, y: u64, x: u64, mode: u64, start: u16) -> i64 {
+    let at = y * w + x
+    if mode == 7 { return if x < 16 { start } else { frame[at - x % 16 - 2 + x % 2] }.to_i64() }
+    let (left, right) = SRW3_SIDES[mode]
+    let above = if x % 2 != y % 2 { at - w * 2 } else if y % 2 == 0 { at - w + 1 } else { at - w - 1 }
+    (frame[(above.to_i64() + left).to_u64()].to_i64() + frame[(above.to_i64() + right).to_u64()].to_i64() + 1) >> 1
+}
+
+test "blocks of the third Samsung compression continue the right neighbours" {
+    let (w, h, top) = (64u64, 30u64, 4095u16)
+    let d = Dice { state: 31 }
+    let differences = [(roll(mut d, 600).to_i64() - 300).to_i16().to_u16() for _ in 0..w * h]
+    let (fast, slow) = (differences.clone(), differences.clone())
+    for y in 0..h {
+        let modes: Vec<u8> = []
+        for b in 0..w / 16 {
+            // Modes that look to one side do not go beyond the edge.
+            let mode = if y < 2 { 7 } else if b == 0 { 3 + roll(mut d, 5) } else if b + 1 == w / 16 { roll(mut d, 4) } else { roll(mut d, 8) }
+            modes.push(mode.to_u8())
+        }
+        srw3_predict(mut fast.view_of_mut(), w, y, modes, 700, top)
+        for x in 0..w {
+            let v = srw3_expected(slow, w, y, x, modes[x / 16].to_u64(), 700) + differences[y * w + x].to_i16().to_i64()
+            slow[y * w + x] = std.num.clamp(v, 0, top.to_i64()).to_u16()
+        }
+    }
+    assert fast == slow
+}
+
+test "numbers with a sign fill every second place" {
+    let out = Vec.filled<u16>(8, 9)
+    four_signed(0xf100_0000_0000_0000, 0x7800_0000_0000_0000, 4, mut out.view_of_mut(), 1)
+    assert out == [9, 0xffff, 9, 1, 9, 7, 9, 0xfff8]
+    four_signed(1, 1, 0, mut out.view_of_mut(), 0)
+    assert out == [0, 0xffff, 0, 1, 0, 7, 0, 0xfff8]
+}

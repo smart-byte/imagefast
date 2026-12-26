@@ -1,0 +1,151 @@
+/// Primary items, with two ways to store alpha that `pix.heif` does not follow: an alpha picture without a size of its
+/// own, and one for each tile of a grid.
+namespace pix.avif
+
+/// What the property tables say about an item, as far as alpha needs it.
+@derive(Copy)
+priv struct Item {
+    is_alpha: bool = false,
+    /// Number of its size property, 0 for none.
+    size: u64 = 0,
+    /// Where in the file its link to a property lies that nothing here reads, 0 for none.
+    spare: u64 = 0,
+}
+
+priv struct Links {
+    /// The file picks the numbers, and could pick some that collide in a hash map.
+    items: std.BTreeMap<u32, Item> = std.BTreeMap.new(),
+    /// Bytes of a link.
+    width: u64 = 1,
+    /// Auxiliary item, and the item that it belongs to.
+    pairs: Vec<(u32, u32)> = [],
+    primary: u32 = 0,
+    /// Inputs of derived items: the item, where in the file the input's number lies, its bytes, and the number.
+    inputs: Vec<(u32, u64, u64, u32)> = [],
+}
+
+/// The plan of a file whose `meta` box names a primary item.
+priv fn still(bytes: [u8], meta: pix.bmff.Section) -> pix.heif.Plan fails { pix.Error } {
+    let t = Links.read(bytes, meta)?
+    if t.with_sizes(bytes) is .Some(copy) { return t.planned(copy)? }
+    t.planned(bytes)?
+}
+
+priv fn Links.read(file: [u8], meta: pix.bmff.Section) -> Links fails { pix.Error } {
+    let t = Links {}
+    let props: Vec<pix.heif.Prop> = []
+    for b in pix.bmff.list(file, meta.from + 4, meta.to) {
+        if b.kind == pix.bmff.code(b"pitm") {
+            let w: u64 = if pix.heif.rd(file, b.from, 1)? == 0 { 2 } else { 4 }
+            t.primary = pix.heif.rd(file, b.from + 4, w)?.to_u32()
+        }
+        if b.kind == pix.bmff.code(b"iref") { t.read_iref(file, b)? }
+        if b.kind != pix.bmff.code(b"iprp") { continue }
+        for c in pix.bmff.list(file, b.from, b.to) {
+            if c.kind == pix.bmff.code(b"ipco") {
+                for p in pix.bmff.list(file, c.from, c.to) { props.push(pix.heif.read_prop(file, p)?) }
+            }
+            if c.kind == pix.bmff.code(b"ipma") { t.read_ipma(file[0..c.to], c.from, props)? }
+        }
+    }
+    t
+}
+
+priv fn Links.read_iref(mut t: Links, file: [u8], s: pix.bmff.Section) fails { pix.Error } {
+    let w: u64 = if pix.heif.rd(file, s.from, 1)? == 0 { 2 } else { 4 }
+    for b in pix.bmff.list(file, s.from + 4, s.to) {
+        if b.kind != pix.bmff.code(b"auxl") && b.kind != pix.bmff.code(b"dimg") { continue }
+        let own = file[0..b.to]
+        let from = pix.heif.rd(own, b.from, w)?.to_u32()
+        for k in 0..pix.heif.rd(own, b.from + w, 2)? {
+            let at = b.from + w + 2 + k * w
+            let to = pix.heif.rd(own, at, w)?.to_u32()
+            if b.kind == pix.bmff.code(b"auxl") { t.pairs.push((from, to)) } else { t.inputs.push((from, at, w, to)) }
+        }
+    }
+}
+
+/// `own` is the file up to the end of the box.
+priv fn Links.read_ipma(mut t: Links, own: [u8], from: u64, props: [pix.heif.Prop]) fails { pix.Error } {
+    let id_w: u64 = if pix.heif.rd(own, from, 1)? < 1 { 2 } else { 4 }
+    t.width = if pix.heif.rd(own, from + 3, 1)? & 1 == 1 { 2 } else { 1 }
+    let at = from + 8
+    for _ in 0..pix.heif.rd(own, from + 4, 4)? {
+        let id = pix.heif.rd(own, at, id_w)?.to_u32()
+        let count = pix.heif.rd(own, at + id_w, 1)?
+        at += id_w + 1
+        let item = t.items.get_cloned(id) ?? Item {}
+        for _ in 0..count {
+            // The top bit marks properties that a reader must understand.
+            let k = pix.heif.rd(own, at, t.width)? & ((1u64 << (t.width * 8 - 1)) - 1)
+            if k > 0 && k <= props.len() {
+                match props[k - 1] {
+                    .Alpha => item.is_alpha = true,
+                    .Ispe => item.size = k,
+                    .Pixi | .Other => item.spare = at,
+                    _ => {},
+                }
+            }
+            at += t.width
+        }
+        t.items.insert(id, item)
+    }
+}
+
+/// A copy of the file in which alpha pictures without a size have that of their picture. The number takes the place of
+/// one that does not matter. `None` when nothing is missing.
+priv fn Links.with_sizes(t: Links, file: [u8]) -> Option<Vec<u8>> {
+    let copy: Option<Vec<u8>> = .None
+    for (alpha, whole) in t.pairs {
+        let a = t.items.get_cloned(alpha) ?? Item {}
+        let size = (t.items.get_cloned(whole) ?? Item {}).size
+        if !a.is_alpha || a.size != 0 || a.spare == 0 || size == 0 { continue }
+        let out = (move copy) ?? file.to_vec()
+        write(mut out, a.spare, t.width, size)
+        copy = .Some(move out)
+    }
+    copy
+}
+
+/// Writes a number of `n` bytes, the high one first.
+priv fn write(mut out: [u8], at: u64, n: u64, v: u64) { for i in 0..n { out[at + i] = (v >> ((n - 1 - i) * 8)).to_u8() } }
+
+priv fn Links.planned(t: Links, file: [u8]) -> pix.heif.Plan fails { pix.Error } {
+    let plan = pix.heif.open(file)?
+    if plan.picture.alpha.len() > 0 { return plan }
+    if t.alpha_of_tiles(plan.picture, file)? is .Some(alpha) {
+        plan.picture.alpha.push(alpha)
+        // Smaller copies were chosen for a picture without alpha.
+        plan.smaller = []
+    }
+    plan
+}
+
+/// The alpha pictures of a grid's tiles as a grid, if every tile has one. It is read from a copy of the file in which the
+/// grid takes them as its inputs: opening each on its own would read all tables once per tile.
+priv fn Links.alpha_of_tiles(t: Links, p: pix.heif.Picture, file: [u8]) -> Option<pix.heif.Picture> fails { pix.Error } {
+    let .Grid { cols, tiles } = p.shape else { return .None }
+    let alpha_of: std.BTreeMap<u32, u32> = std.BTreeMap.new()
+    for (alpha, whole) in t.pairs {
+        if (t.items.get_cloned(alpha) ?? Item {}).is_alpha && !alpha_of.contains(whole) { alpha_of.insert(whole, alpha) }
+    }
+    for tile in tiles {
+        let .Coded(item) = tile.shape else { return .None }
+        if !alpha_of.contains(item.id) { return .None }
+    }
+    let copy = file.to_vec()
+    for (whole, at, width, tile) in t.inputs {
+        if whole != t.primary { continue }
+        let alpha = alpha_of.get_cloned(tile) ?? fail .Malformed
+        write(mut copy, at, width, alpha.to_u64())
+    }
+    let grid = pix.heif.open(copy)?.picture
+    let .Grid { tiles: parts, .. } = move grid.shape else { fail .Malformed }
+    if parts.len() != tiles.len() { fail .Malformed }
+    for i in 0..parts.len() {
+        if parts[i].w != tiles[0].w || parts[i].h != tiles[0].h { fail .Malformed }
+        // Alpha turns with its picture.
+        parts[i].transform = tiles[i].transform
+    }
+    .Some(pix.heif.Picture { shape: .Grid { cols, tiles: move parts }, w: p.w, h: p.h, transform: pix.heif.Transform {} })
+}

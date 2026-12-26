@@ -1,0 +1,226 @@
+/// A plain decoder from file to quantised coefficients (ITU-T T.81 F.2 and G.2), so that tests can compare files.
+namespace pix.jpeg.encode
+
+pub struct TestPlane {
+    pub hs: u64,
+    pub vs: u64,
+    /// Blocks in a row and in a column, including those that only complete an MCU.
+    pub bw: u64,
+    pub bh: u64,
+    /// 64 for each block in natural order.
+    pub coefs: Vec<i32>,
+}
+
+pub struct TestFile {
+    pub w: u64,
+    pub h: u64,
+    pub scans: u64,
+    pub planes: Vec<TestPlane>,
+}
+
+priv struct Reader { bytes: Vec<u8>, at: u64, run: u32 }
+
+priv fn Reader.bits(mut r: Reader, count: u32) -> i32 {
+    let v: i32 = 0
+    for _ in 0..count {
+        v = v * 2 + ((r.bytes[r.at / 8] >> (7 - (r.at % 8).to_u8())) & 1).to_i32()
+        r.at += 1
+    }
+    v
+}
+
+priv fn Reader.symbol(mut r: Reader, table: Huffman) -> u32 {
+    let code: i32 = 0
+    let first: i32 = 0
+    let index: i32 = 0
+    for length in 1..17 {
+        code = code * 2 + r.bits(1)
+        let count = table.counts[length].to_i32()
+        if code - first < count { return table.symbols[(index + code - first).to_u64()].to_u32() }
+        index += count
+        first = (first + count) * 2
+    }
+    assert false
+    0
+}
+
+/// `size` value bits with the sign that their first one stands for.
+priv fn Reader.value(mut r: Reader, size: u32) -> i32 {
+    if size == 0 { return 0 }
+    let v = r.bits(size)
+    if v < 1 << (size.to_i32() - 1) { v - (1 << size.to_i32()) + 1 } else { v }
+}
+
+@derive(Copy)
+priv struct TestScan { from: u64, to: u64, high: u32, low: u32 }
+
+priv fn Reader.block(mut r: Reader, s: TestScan, dc: Huffman, ac: Huffman, mut last: i32, mut c: [i32]) {
+    let unit = 1i32 << s.low.to_i32()
+    let k = s.from
+    if k == 0 {
+        if s.high > 0 {
+            c[0] = c[0] | r.bits(1) * unit
+        } else {
+            let size = r.symbol(dc)
+            last += r.value(size)
+            c[0] = last * unit
+        }
+        k = 1
+    }
+    if s.high > 0 { return r.refine(s, ac, k, unit, mut c) }
+    if r.run > 0 {
+        r.run -= 1
+        return
+    }
+    while k <= s.to {
+        let symbol = r.symbol(ac)
+        let (zeros, size) = (symbol >> 4, symbol & 15)
+        if size == 0 && zeros < 15 {
+            r.run = (1u32 << zeros) + r.bits(zeros).to_u32() - 1
+            return
+        }
+        k += zeros.to_u64()
+        c[ZIGZAG[k]] = r.value(size) * unit
+        k += 1
+    }
+}
+
+priv fn Reader.refine(mut r: Reader, s: TestScan, ac: Huffman, from: u64, unit: i32, mut c: [i32]) {
+    let k = from
+    while k <= s.to && r.run == 0 {
+        let symbol = r.symbol(ac)
+        let zeros = symbol >> 4
+        let fresh: i32 = 0
+        if symbol & 15 == 0 && zeros < 15 {
+            r.run = (1u32 << zeros) + r.bits(zeros).to_u32()
+            break
+        }
+        if symbol & 15 == 1 { fresh = if r.bits(1) == 1 { unit } else { 0 - unit } }
+        while k <= s.to {
+            let at = ZIGZAG[k].to_u64()
+            k += 1
+            if c[at] != 0 { r.correct(unit, mut c[at]) }
+            else if zeros > 0 { zeros -= 1 }
+            else {
+                c[at] = fresh
+                break
+            }
+        }
+    }
+    if r.run > 0 {
+        for i in k..s.to + 1 {
+            let at = ZIGZAG[i].to_u64()
+            if c[at] != 0 { r.correct(unit, mut c[at]) }
+        }
+        r.run -= 1
+    }
+}
+
+priv fn Reader.correct(mut r: Reader, unit: i32, mut c: i32) {
+    if r.bits(1) == 1 { c = if c < 0 { c - unit } else { c + unit } }
+}
+
+priv fn be16(b: [u8], at: u64) -> u64 { b[at].to_u64() * 256 + b[at + 1].to_u64() }
+
+/// Decodes a file. Fails an assertion where it breaks the format.
+pub fn test_decode(b: [u8]) -> TestFile {
+    assert be16(b, 0) == 0xFFD8
+    let file = TestFile { w: 0, h: 0, scans: 0, planes: [] }
+    let tables = Vec.from_fn(4) { _ => Huffman { counts: [0; 17], symbols: [] } }
+    let restart: u64 = 0
+    let at: u64 = 2
+    while true {
+        assert b[at] == 255
+        let marker = b[at + 1]
+        if marker == 0xD9 {
+            assert at + 2 == b.len()
+            return file
+        }
+        let body = b[at + 4..at + 2 + be16(b, at + 2)]
+        at += 2 + be16(b, at + 2)
+        match marker {
+            0xC4 => {
+                let counts = [0u8; 17]
+                for i in 1..17 { counts[i] = body[i] }
+                tables[body[0].to_u64() / 16 + body[0].to_u64() % 16 * 2] = Huffman { counts, symbols: body[17..].to_vec() }
+            }
+            0xDD => restart = be16(body, 0),
+            0xC0 | 0xC2 => {
+                file.h = be16(body, 1)
+                file.w = be16(body, 3)
+                let (hs, vs) = (body[7].to_u64() / 16, body[7].to_u64() % 16)
+                for c in 0..body[5].to_u64() {
+                    let (h, v) = (body[7 + 3 * c].to_u64() / 16, body[7 + 3 * c].to_u64() % 16)
+                    let bw = (file.w + 8 * hs - 1) / (8 * hs) * h
+                    let bh = (file.h + 8 * vs - 1) / (8 * vs) * v
+                    file.planes.push(TestPlane { hs: h, vs: v, bw, bh, coefs: Vec.filled(bw * bh * 64, 0) })
+                }
+            }
+            0xDA => {
+                at = read_scan(mut file, b, at, body, tables, restart)
+                file.scans += 1
+            }
+            _ => {}
+        }
+    }
+    file
+}
+
+/// Reads the scan whose data starts at `at` and returns where it ends.
+priv fn read_scan(mut file: TestFile, b: [u8], at: u64, head: [u8], tables: Vec<Huffman>, restart: u64) -> u64 {
+    let n = head[0].to_u64()
+    let scan = TestScan {
+        from: head[1 + 2 * n].to_u64(),
+        to: head[2 + 2 * n].to_u64(),
+        high: (head[3 + 2 * n] >> 4).to_u32(),
+        low: (head[3 + 2 * n] & 15).to_u32(),
+    }
+    let all = file.planes.len() > 1 && n > 1
+    let first = file.planes[head[1].to_u64() - 1].clone()
+    let (hs, vs) = (file.planes[0].hs, file.planes[0].vs)
+    // A scan of one component goes over its own blocks, without those that only complete an MCU.
+    let (wide, high) = if all { (first.bw / hs, first.bh / vs) } else {
+        ((file.w * first.hs + 8 * hs - 1) / (8 * hs), (file.h * first.vs + 8 * vs - 1) / (8 * vs))
+    }
+    let last = [0i32; 3]
+    let (reader, end) = interval(b, at)
+    let expected: u8 = 0xD0
+    for m in 0..wide * high {
+        if restart > 0 && m > 0 && m % restart == 0 {
+            assert (reader.bytes.len() * 8 - reader.at) < 8
+            assert b[end] == 255 && b[end + 1] == expected
+            expected = 0xD0 + (expected + 1) % 8
+            let (next, after) = interval(b, end + 2)
+            reader = move next
+            end = after
+            last = [0, 0, 0]
+        }
+        for i in 0..n {
+            let c = head[1 + 2 * i].to_u64() - 1
+            let slots = head[2 + 2 * i].to_u64()
+            let (h, v) = if all { (file.planes[c].hs, file.planes[c].vs) } else { (1u64, 1u64) }
+            for y in 0..v {
+                for x in 0..h {
+                    let block = ((m / wide * v + y) * file.planes[c].bw + m % wide * h + x) * 64
+                    reader.block(scan, tables[slots / 16 * 2], tables[slots % 16 * 2 + 1], mut last[c], mut file.planes[c].coefs[block..block + 64])
+                }
+            }
+        }
+    }
+    assert reader.run == 0
+    // Only one bits that fill the last byte may be left.
+    while reader.at < reader.bytes.len() * 8 { assert reader.bits(1) == 1 }
+    assert b[end + 1] < 0xD0 || b[end + 1] > 0xD7
+    end
+}
+
+/// The bytes up to the next marker without their stuffing, and where that marker is.
+priv fn interval(b: [u8], from: u64) -> (Reader, u64) {
+    let bytes = Vec.with_capacity<u8>(1024)
+    let at = from
+    while b[at] != 255 || b[at + 1] == 0 {
+        bytes.push(b[at])
+        at += if b[at] == 255 { 2 } else { 1 }
+    }
+    (Reader { bytes, at: 0, run: 0 }, at)
+}

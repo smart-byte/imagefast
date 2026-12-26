@@ -1,0 +1,80 @@
+/// Photoshop documents, PSD and PSB: the merged image, or the embedded thumbnail where that is large enough.
+namespace pix.psd
+
+pub fn sniff(bytes: [u8]) -> bool { bytes.len() >= 4 && std.bytes.load_u32_be(bytes, 0) == 0x3842_5053 }
+
+/// The beginning of the file is enough. If it ends before the layers do, every channel beyond the colours counts as alpha.
+pub fn probe(bytes: [u8]) -> pix.Info fails { pix.Error } {
+    let h = Header.start(bytes)?
+    let has_alpha = match try Header.read(bytes) { .Ok(all) => all.has_alpha(), .Err(_) => h.channels > h.colours() }
+    pix.Info { w: h.w.to_u32(), h: h.h.to_u32(), has_alpha }
+}
+
+/// A document without a merged image gives its thumbnail, however small, because its layers are not put together here.
+pub fn decode(bytes: [u8], options: pix.Options) -> pix.Image needs { std.tasks.Tasks } fails { pix.Error } {
+    let h = Header.read(bytes)?
+    let (w, high) = (h.w.to_u32(), h.h.to_u32())
+    options.admit(w, high)?
+    let k = options.reduction(w, high).to_u64()
+    if (k > 1 || !h.is_merged) && h.thumbnail_pixels(bytes, options) is .Some(pixels) { return pix.Image { pixels, full_w: w, full_h: high } }
+    if !h.is_merged { fail .Unsupported }
+    let r = render(h, bytes, std.num.min(k, 64))?
+    // The profile of inks or L*a*b* has done its work, and that of a duotone is about its inks.
+    let kind: [u8] = if r.layout.channels() < 3 { ['G', 'R', 'A', 'Y'] } else { ['R', 'G', 'B', ' '] }
+    let fits = h.icc.len() > 128 && h.icc[16..20] == kind
+    pix.Image { pixels: .Packed(move r), full_w: w, full_h: high, icc: if fits { h.icc } else { [] } }
+}
+
+/// The thumbnail if it has the shape of the picture and, where there is a merged image, can stand for that: large enough and
+/// with nothing transparent.
+priv fn Header.thumbnail_pixels(h: Header, bytes: [u8], options: pix.Options) -> Option<pix.Pixels> needs { std.tasks.Tasks } {
+    let Span { at, len } = h.thumbnail
+    // A thumbnail of 32-bit pixels has been made darker or lighter for the screen.
+    if len <= 28 || number(bytes, at, 4) != 1 || h.is_merged && (h.has_alpha() || h.depth == 32) { return .None }
+    let (w, high) = (number(bytes, at + 4, 4), number(bytes, at + 8, 4))
+    let (p, q) = (w * h.h, high * h.w)
+    let edge = std.num.max(h.w, h.h)
+    if h.is_merged && std.num.max(w, high) < options.long_edge.to_u64() || (if p > q { p - q } else { q - p }) > edge { return .None }
+    let .Ok(image) = try pix.jpeg.decode(bytes[at + 28..at + len], options) else { return .None }
+    if image.full_w.to_u64() != w || image.full_h.to_u64() != high { return .None }
+    .Some(move image.pixels)
+}
+
+/// All pixels, reduced by `k`. Every task makes some rows of the result.
+priv fn render(h: Header, bytes: [u8], k: u64) -> pix.Raster needs { std.tasks.Tasks } fails { pix.Error } {
+    let paint = Paint.new(h)?
+    let last: u64 = 0
+    for c in paint.channels { last = std.num.max(last, c) }
+    let rows = Rows.find(bytes, h, last + 1)?
+    let data = if rows.inflated.is_empty() { bytes } else { rows.inflated.view_of() }
+    let ch = paint.layout.channels()
+    let r = pix.tiff.Reducer { w: h.w, h: h.h, ch, k }
+    let stride = r.out_w() * ch
+    let out = Vec.filled<u8>(stride * r.out_h(), 0)
+    let broken = std.sync.Atomic.new<u64>(0)
+    // Rows of the full picture in one task.
+    let height = std.num.max(65536 / (h.w * ch) + 1, k) / k
+    std.tasks.par_for_chunks_mut(mut out, stride * height) { i, mut part =>
+        let lines = Lines.new(h, paint, rows.line)
+        if k == 1 {
+            for y in 0..part.len() / stride {
+                if !paint.row(h, rows, data, i * height + y, mut lines, mut part[y * stride..(y + 1) * stride]) { broken.store(1, .Relaxed) }
+            }
+            return
+        }
+        let row = Vec.filled<u8>(h.w * ch, 0)
+        let sums = r.sums(0)
+        let small: Vec<u8> = []
+        for y in 0..part.len() / stride {
+            sums.restart(i * height + y)
+            for full in sums.row * k..std.num.min((sums.row + 1) * k, h.h) {
+                if !paint.row(h, rows, data, full, mut lines, mut row) { broken.store(1, .Relaxed) }
+                r.add(row, mut sums)
+            }
+            r.finish(sums, mut small)
+        }
+        let _ = std.slice.copy_bytes(mut part, small)
+    }
+    if broken.load(.Relaxed) == 1 { fail .Malformed }
+    pix.Raster { w: r.out_w().to_u32(), h: r.out_h().to_u32(), layout: paint.layout, data: out }
+}

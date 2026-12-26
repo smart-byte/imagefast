@@ -1,0 +1,268 @@
+namespace pix.raw.sony
+
+test "a file whose Make names the maker is sniffed" {
+    let file = arw(Shot { w: 32, h: 4, data: [0u8; 128].to_vec() })
+    assert sniff(file)
+    file[18] = 'X'
+    assert !sniff(file)
+    assert !sniff(b"II*")
+}
+
+/// A block as the format describes it, with values that need not make sense.
+priv fn random_block(mut d: Dice) -> Vec<u8> {
+    let (a, b) = (roll(mut d, 2048), roll(mut d, 2048))
+    let high = if roll(mut d, 8) == 0 { a } else { std.num.max(a, b) }
+    // Half of the blocks span little, as in real files.
+    let low = if roll(mut d, 2) == 0 { high - std.num.min(high, roll(mut d, 300)) } else { b }
+    let head = high | low << 11 | roll(mut d, 16) << 22 | roll(mut d, 16) << 26
+    let out: Vec<u8> = []
+    put(mut out, head | roll(mut d, 4) << 30, 4)
+    for _ in 0..12 { out.push(roll(mut d, 256).to_u8()) }
+    out
+}
+
+test "the kernel equals the plain decoder on random blocks" {
+    let d = Dice { state: 77 }
+    let spread = spread_table()
+    for bends in [[2000u16, 2600, 3225, 3525], [0, 0, 0, 0], [100, 200, 300, 4000], [4095, 4095, 4095, 4095]] {
+        let c = curve_new(bends)
+        assert c.lines
+        for _ in 0..30 {
+            let row: Vec<u8> = []
+            for _ in 0..8 { row.push_bytes(random_block(mut d)) }
+            let fast = Vec.filled<u16>(128, 0)
+            let plain = Vec.filled<u16>(128, 0)
+            block_row(row, c, spread, mut fast.view_of_mut())
+            plain_row(row, c, mut plain.view_of_mut())
+            assert fast == plain
+        }
+    }
+}
+
+test "a block holds two values in full and differences to the smaller one" {
+    let c = curve_new([2000, 2600, 3225, 3525])
+    let row: Vec<u8> = []
+    // Largest 1000 at place 2, smallest 600 at place 0, steps of 4, and differences of 0, 1, 2 ..
+    let (low, high): (u64, u64) = (1000 | 600 << 11 | 2 << 22, 0)
+    for i in 0..14u64 {
+        let bit = 30 + i * 7
+        if bit < 64 { low |= i << bit }
+        if bit >= 64 { high |= i << (bit - 64) } else if bit > 57 { high |= i >> (64 - bit) }
+    }
+    put(mut row, low, 8)
+    put(mut row, high, 8)
+    for _ in 0..16 { row.push(0) }
+    let out = Vec.filled<u16>(32, 0)
+    block_row(row, c, spread_table(), mut out.view_of_mut())
+    assert out[0] == 1200 && out[2] == 1200 && out[4] == 2000 && out[6] == 1208 && out[8] == 1216 && out[30] == 1304
+    assert out[1] == 0
+}
+
+test "bends that fall leave the sum of lines" {
+    let c = curve_new([3000, 1000, 2000, 500])
+    assert !c.lines && c.at[100] == 200
+}
+
+test "the first files keep their columns in one stream" {
+    provide { std.tasks.PoolTasks } {
+        for (w, h) in [(21u64, 40u64), (16, 32), (9, 70), (100, 230)] {
+            let samples = drift(w * h, w, 4095)
+            let data = column_stream(samples, w, h)
+            assert read_columns(data, w, h, h)? == samples
+            let less = read_columns(data, w, h, h - 3)?
+            assert less.view_of()[..w * (h - 3)] == samples.view_of()[..w * (h - 3)]
+            for i in w * (h - 3)..w * h { assert less[i] == 0 }
+        }
+    }
+}
+
+test "columns too high for a JPEG are refused" {
+    provide { std.tasks.PoolTasks } {
+        let data = column_stream(Vec.filled<u16>(65538, 7), 1, 65538)
+        data.append_copy(Vec.filled<u8>(1000, 0))
+        assert (try read_columns(data, 1, 65538, 65538)).is_err()
+    }
+}
+
+test "inverted bytes get a zero behind each 0xFF" {
+    provide { std.tasks.PoolTasks } {
+        let d = Dice { state: 31 }
+        for n in [0u64, 1, 31, 33, 700, 40000, 600000] {
+            // Long runs of zeros move the output far away from the data.
+            let data: Vec<u8> = []
+            while data.len() < n {
+                let zero = roll(mut d, 3) == 0
+                for _ in 0..=roll(mut d, 900) { if data.len() < n { data.push(if zero { 0 } else { roll(mut d, 256).to_u8() }) } }
+            }
+            let plain: Vec<u8> = b"head".to_vec()
+            for b in data {
+                plain.push(255 - b)
+                if b == 0 { plain.push(0) }
+            }
+            assert inverted(data, b"head") == plain
+        }
+    }
+}
+
+test "columns become rows" {
+    let (w, h): (u64, u64) = (27, 100)
+    let columns = drift(w * h, 6, 65535)
+    let starts = drift(w, 7, 65535)
+    let out = Vec.filled<u16>(w * 90, 0)
+    turn_rows(columns, starts, h, 10, 90, mut out.view_of_mut())
+    for y in 0..90u64 {
+        for x in 0..w { assert out[y * w + x] == turn_one(columns, starts, h, w - 1 - x, 10 + y) }
+    }
+}
+
+test "a complete lossy file" {
+    provide { std.tasks.PoolTasks } {
+        let d = Dice { state: 5 }
+        let data: Vec<u8> = []
+        for _ in 0..160 { data.push_bytes(random_block(mut d)) }
+        let file = arw(Shot { w: 64, h: 40, data: data.clone() })
+        let s = read(file)?
+        let c = curve_new([2000, 2600, 3225, 3525])
+        let row = Vec.filled<u16>(64, 0)
+        for y in 0..40u64 {
+            plain_row(data.view_of()[y * 64..(y + 1) * 64], c, mut row.view_of_mut())
+            assert s.samples.view_of()[y * 64..(y + 1) * 64] == row.view_of()
+        }
+        assert s.w == 64 && s.h == 40 && s.white == 16300 && s.black == [512, 513, 514, 515]
+        assert s.crop == pix.raw.sensor.Area { x: 2, y: 1, w: 60, h: 37 }
+        assert probe(file)? == pix.raw.sensor.Frame { w: 64, h: 40, crop: s.crop, orientation: s.orientation }
+        assert s.gains == [2.0, 1.0, 1.5] && s.mosaic == .Bayer([0, 1, 1, 2]) && s.orientation == .Rotate90
+    }
+}
+
+test "files without compression" {
+    provide { std.tasks.PoolTasks } {
+        let samples = drift(34 * 6, 3, 4095)
+        let (low, high, pairs): (Vec<u8>, Vec<u8>, Vec<u8>) = ([], [], [])
+        for i in 0..samples.len() {
+            put(mut low, samples[i].to_u64(), 2)
+            put(mut high, samples[i].swap_bytes().to_u64(), 2)
+            if i % 2 == 1 { put(mut pairs, samples[i - 1].to_u64() | samples[i].to_u64() << 12, 3) }
+        }
+        assert read(arw(Shot { w: 34, h: 6, compression: 1, data: low }))?.samples == samples
+        assert read(arw(Shot { w: 34, h: 6, compression: 1, model: "DSC-R1", data: high }))?.samples == samples
+        let s = read(arw(Shot { w: 34, h: 6, data: pairs }))?
+        assert s.samples == samples && s.black == [128, 128, 128, 128]
+    }
+}
+
+test "tiles of squares" {
+    provide { std.tasks.PoolTasks } {
+        let (side, w, h): (u64, u64, u64) = (32, 96, 64)
+        let samples = drift(w * h, 8, 16383)
+        let data: Vec<u8> = []
+        let sizes: Vec<u64> = []
+        for t in 0..6u64 {
+            let part: Vec<u16> = []
+            for y in 0..side {
+                let from = (t / 3 * side + y) * w + t % 3 * side
+                for x in 0..side { part.push(samples[from + x]) }
+            }
+            let one = square_tile(part, side)
+            sizes.push(one.len())
+            data.push_bytes(one)
+        }
+        assert read(arw(Shot { w, h, compression: 7, tile: side, data, sizes }))?.samples == samples
+    }
+}
+
+test "tiles that claim more bytes than the file has" {
+    provide { std.tasks.PoolTasks } {
+        let one = square_tile(drift(1024, 8, 16383), 32)
+        let sizes = [one.len(); 6].to_vec()
+        let file = arw(Shot { w: 96, h: 64, compression: 7, tile: 32, data: one.clone(), sizes })
+        // All six start where the only stream lies, at the end of the file. Their offsets and lengths stand before it.
+        let at = file.len() - one.len()
+        for t in 0..6u64 {
+            for i in 0..4u64 { file[at - 48 + t * 4 + i] = (at >> (i * 8)).to_u8() }
+        }
+        assert (try read(file)).is_err()
+    }
+}
+
+test "a tile with a second, smaller frame header" {
+    provide { std.tasks.PoolTasks } {
+        let one = square_tile(drift(1024, 8, 16383), 32)
+        let scan: u64 = 0
+        while !(one[scan] == 0xff && one[scan + 1] == 0xda) { scan += 1 }
+        let data = one.view_of()[..scan].to_vec()
+        // 14 bits, 1 row of 16, four components.
+        data.push_bytes(b"\xff\xc3\x00\x14\x0e\x00\x01\x00\x10\x04\x00\x11\x00\x01\x11\x00\x02\x11\x00\x03\x11\x00")
+        data.push_bytes(one.view_of()[scan..])
+        let sizes = [data.len()].to_vec()
+        assert (try read(arw(Shot { w: 32, h: 32, compression: 7, tile: 32, data, sizes }))).is_err()
+    }
+}
+
+test "tiles of brightness and colours" {
+    provide { std.tasks.PoolTasks } {
+        // Eight squares of four pixels: brightnesses line by line, then the two colours, which only the last square has.
+        let steps: Vec<i32> = [-6384, 1, 100, 2, -1, -1, 5, 5, 5, 5, 0, 0]
+        for _ in 0..12 { steps.push(0) }
+        for v in [7i32, 0, 3, 0, 0, 0] { steps.push(v) }
+        for _ in 0..17 { steps.push(0) }
+        steps.push(100)
+        let one = jpeg(8, 4, 4, 15, steps)
+        let sizes = [one.len()].to_vec()
+        let s = read(arw(Shot { w: 8, h: 4, compression: 7, kind: 6, tile: 8, tall: 4, data: one, sizes }))?
+        assert s.mosaic == .Full && s.gains == [1.0, 1.0, 1.0] && s.black == [1024, 1024, 1024, 1024] && s.white == 17536
+        let rows = [
+            [10000u16, 10001, 10006, 10011, 10011, 10011, 10011, 10011],
+            [10100u16, 10102, 10107, 10112, 10112, 10112, 10112, 10112],
+            [10007u16; 8],
+            [10010u16; 8],
+        ]
+        for y in 0..4u64 {
+            for x in 0..8u64 {
+                let v = rows[y][x]
+                let at = (y * 8 + x) * 3
+                let red = y > 1 && x > 5
+                assert s.samples[at] == (if red { v + 140 } else { v })
+                assert s.samples[at + 1] == (if red { v - 72 } else { v })
+                assert s.samples[at + 2] == v
+            }
+        }
+    }
+}
+
+test "the white balance of the first model" {
+    let block: Vec<u8> = b"\x00MRI\x24\x00\x00\x00\x00PRD\x04\x00\x00\x00abcd\x00WBG\x0c\x00\x00\x00\x02\x02\x02\x02\x00\x02\x00\x01\x00\x01\x80\x01".to_vec()
+    assert block_gains(block, 0) == .Some([2.0, 1.0, 1.5])
+    assert block_gains(block, 1) == .None
+    assert block_gains(block.view_of()[..30], 0) == .None
+}
+
+test "damaged files end in a value or an error" {
+    provide { std.tasks.PoolTasks } {
+        let d = Dice { state: 99 }
+        let tile = square_tile(drift(1024, 4, 16383), 32)
+        let sizes = [tile.len()].to_vec()
+        let files = [
+            arw(Shot { w: 32, h: 6, data: noise(192, 1) }),
+            arw(Shot { w: 18, h: 4, model: "DSLR-A330", data: column_stream(drift(18 * 12, 2, 4095), 18, 12) }),
+            arw(Shot { w: 32, h: 32, compression: 7, tile: 32, data: tile, sizes }),
+            arw(Shot { w: 8, h: 4, compression: 1, data: noise(64, 3) }),
+        ]
+        for f in files { let _ = read(f)? }
+        let errors: u64 = 0
+        for f in files {
+            for n in 0..f.len() / 7 {
+                if (try read(f.view_of()[..n * 7])).is_err() { errors += 1 }
+            }
+            for _ in 0..150 {
+                let bad = f.clone()
+                for _ in 0..=roll(mut d, 4) {
+                    let at = roll(mut d, bad.len())
+                    bad[at] = if roll(mut d, 2) == 0 { bad[at] ^ (1u8 << roll(mut d, 8).to_u8()) } else { roll(mut d, 256).to_u8() }
+                }
+                if (try read(bad)).is_err() { errors += 1 }
+            }
+        }
+        assert errors > 100
+    }
+}

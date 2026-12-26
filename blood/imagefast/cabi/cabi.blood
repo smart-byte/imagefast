@@ -1,0 +1,64 @@
+/// The C interface of the library and the exports of its full WebAssembly module. `imagefast.abi` has
+/// the meaning of the buffers and return values.
+namespace imagefast.cabi
+
+/// Reads the header only.
+@export("imagefast_probe")
+pub fn c_probe(bytes: [u8], mut info: [u32]) -> i32 {
+    let .Some(format) = imagefast.detect(bytes) else { return imagefast.abi.UNSUPPORTED }
+    imagefast.abi.probe(try imagefast.probe(bytes), format, mut info)
+}
+
+/// Decodes into an upright RGBA picture that fits the box, or with `cover` fills it. `height` 0 leaves the height open.
+/// Pictures are never enlarged, so four bytes for each pixel of the box, or of the source if that is smaller, are enough.
+@export("imagefast_thumbnail")
+pub fn c_thumbnail(bytes: [u8], width: u32, height: u32, cover: bool, mut rgba: [u8], mut info: [u32]) -> i32 {
+    let b = imagefast.abi.box_of(width, height, cover)
+    // WebAssembly has no threads. Without the pool and the parallel branches its module is a tenth smaller.
+    if std.os.target() is .Wasm {
+        provide { std.tasks.Tasks.Deterministic } { thumbnail(bytes, b, mut rgba, mut info) }
+    } else {
+        provide { std.tasks.PoolTasks } { thumbnail(bytes, b, mut rgba, mut info) }
+    }
+}
+
+priv fn thumbnail(bytes: [u8], b: imagefast.Box, mut rgba: [u8], mut info: [u32]) -> i32 needs { std.tasks.Tasks } {
+    let .Some(format) = imagefast.detect(bytes) else { return imagefast.abi.UNSUPPORTED }
+    imagefast.abi.thumbnail(try imagefast.thumbnail(bytes, b), format, mut rgba, mut info)
+}
+
+/// Decodes, scales and encodes into `out`. `encoding` is 0 JPEG, 1 WebP, 2 lossless WebP, 3 PNG, 4 PNG
+/// written several times faster and a little larger, 5 GIF, 6 BMP, 7 QOI, 8 PNM, 9 TGA, 10 AVIF, 11 JPEG XL,
+/// 12 lossless JPEG XL. `quality` matters to 0, 1, 10 and 11.
+@export("imagefast_transcode")
+pub fn c_transcode(
+    bytes: [u8], width: u32, height: u32, cover: bool, encoding: u32, quality: u32, mut out: [u8], mut info: [u32],
+) -> i64 {
+    let .Some(target) = imagefast.abi.encoding(encoding, quality) else { return imagefast.abi.UNSUPPORTED.to_i64() }
+    let b = imagefast.Box { packed: !target.takes_planes(), ..imagefast.abi.box_of(width, height, cover) }
+    if std.os.target() is .Wasm {
+        provide { std.tasks.Tasks.Deterministic } { transcode(bytes, b, target, mut out, mut info) }
+    } else {
+        provide { std.tasks.PoolTasks } { transcode(bytes, b, target, mut out, mut info) }
+    }
+}
+
+priv fn transcode(bytes: [u8], b: imagefast.Box, target: imagefast.Encoding, mut out: [u8], mut info: [u32]) -> i64
+    needs { std.tasks.Tasks }
+{
+    let .Some(format) = imagefast.detect(bytes) else { return imagefast.abi.UNSUPPORTED.to_i64() }
+    imagefast.abi.transcode(try imagefast.thumbnail(bytes, b), format, target, mut out, mut info)
+}
+
+/// Copies the JPEG that the camera left in a RAW file and returns its size: the smallest whose longest edge is at least
+/// `long_edge`, or else the largest, which is also what 0 asks for. Viewers show it upright, and `info` has the sizes of the
+/// upright pictures. It is at most 64 bytes longer than the RAW file. "Unsupported" says that there is none.
+@export("imagefast_camera_jpeg")
+pub fn c_camera_jpeg(bytes: [u8], long_edge: u32, mut out: [u8], mut info: [u32]) -> i64 {
+    imagefast.abi.camera_jpeg(bytes, long_edge, mut out, mut info)
+}
+
+/// Writes maker and model of the camera that took a RAW file, in UTF-8 and at most 512 bytes, and returns their size.
+/// "Unsupported" says that the file does not name it.
+@export("imagefast_camera_name")
+pub fn c_camera_name(bytes: [u8], mut out: [u8]) -> i64 { imagefast.abi.camera_name(bytes, mut out) }

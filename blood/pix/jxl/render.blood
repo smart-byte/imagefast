@@ -1,0 +1,292 @@
+/// From the groups of a VarDCT frame straight to samples, for frames that are the picture as they are. The picture is
+/// drawn in bands, each as soon as the groups it needs are there, and in small cells, so that filters, colours and
+/// packing find everything in the cache.
+namespace pix.jxl
+
+/// Whether nothing is drawn into, over or under the frame but patches.
+priv fn is_direct(f: Frame, head: Header) -> bool {
+    if f.modular || needs_canvas(f) || f.upsampling != 1 || f.has(FLAG_SPLINES | FLAG_NOISE) { return false }
+    !f.has(FLAG_PATCHES) || head.extras.is_empty()
+}
+
+/// The groups of a frame while cores decode some and draw others.
+priv struct Yard {
+    rooms: Vec<std.sync.Mutex<Room>>,
+    /// The next group that nobody has begun.
+    next: std.sync.Atomic<u64>,
+    /// For each row of groups the ones that are missing, and the bands still to be drawn from it.
+    missing: Vec<std.sync.Latch>,
+    users: Vec<std.sync.Atomic<u64>>,
+    /// Memory of groups that nobody needs any more.
+    spare: std.sync.Mutex<Vec<Patchwork>>,
+}
+
+/// The rows of groups that the rows of the picture from `y0` to `y1` are made of, with what filters look at.
+priv fn rows_needed(f: Frame, y0: u64, y1: u64) -> (u64, u64) {
+    let dim = f.group_dim()
+    ((std.num.max(y0, PAD) - PAD) / dim, (std.num.min(y1 + PAD, f.h) - 1) / dim)
+}
+
+/// Rows that are drawn at a time: fewer of a smaller picture, for as many bands.
+priv fn band_height(f: Frame) -> u64 { CELL_H >> f.level }
+
+priv fn new_yard(f: Frame) -> Yard {
+    let (gw, gh) = f.groups()
+    let users: Vec<u64> = Vec.filled(gh, 0)
+    let tall = band_height(f)
+    for band in 0..div_up(f.h, tall) {
+        let (first, last) = rows_needed(f, band * tall, std.num.min((band + 1) * tall, f.h))
+        for row in first..last + 1 { users[row] += 1 }
+    }
+    let y = Yard { rooms: [], next: std.sync.Atomic.new<u64>(0), missing: [], users: [], spare: std.sync.Mutex.new<Vec<Patchwork>>([]) }
+    for _i in 0..gw * gh { y.rooms.push(std.sync.Mutex.new<Room>(Room {})) }
+    for n in users {
+        y.missing.push(std.sync.Latch.new(gw))
+        y.users.push(std.sync.Atomic.new<u64>(n))
+    }
+    y
+}
+
+/// Decodes frame `f` and draws it as `v`, which is `f` itself or a smaller one with the same groups. Leaves the channels
+/// other than the colours in `opened`, if `v` has the full size.
+priv fn direct_picture<T: Sample + std.Copy + std.Portable>(
+    data: [u8], s: Sections, f: Frame, v: Frame, head: Header, mut opened: Opened, low: Option<Layer>, p: Packing, saved: Vec<Saved>,
+) -> Vec<T> needs { std.tasks.Tasks } fails { pix.Error } {
+    let setup = set_up(data, s, f, head, mut opened, low, v.level)?
+    let paint = paint_of(head, f)?
+    let (line, tall) = (p.w * p.n, band_height(v))
+    let yard = new_yard(v)
+    let out: Vec<T> = Vec.filled(p.h * line, Sample.zero<T>())
+    let each = groups_in_turn(setup, yard.rooms.len())
+    let spread = opened.spread
+    let patches = opened.features.patches
+    let chosen = patches_by_cell(patches, v.w, v.h, tall)
+    std.tasks.par_for_chunks_mut<T>(mut out.view_of_mut(), line * tall) { band, mut rows =>
+        let y0 = band * tall
+        let (first, last) = rows_needed(v, y0, y0 + rows.len() / line)
+        while !yard.complete(first, last) {
+            let g = yard.next.fetch_add(each, .Relaxed)
+            if g >= yard.rooms.len() {
+                // Others are at work on the rest.
+                for i in first..last + 1 { yard.missing[i].wait() }
+                break
+            }
+            fill_rooms(yard, setup, data, s, f, spread, g, std.num.min(each, yard.rooms.len() - g))
+        }
+        let own: [Vec<u64>] = if chosen.is_empty() { [] } else { chosen[band * div_up(v.w, CELL_W)..(band + 1) * div_up(v.w, CELL_W)] }
+        draw_band(yard, setup.sigma, v, paint, p, y0, patches, own, saved, mut rows)
+        for row in first..last + 1 { if yard.leave(row) { empty_rooms(yard, f, row) } }
+    }
+    let pieces: Vec<Vec<Piece>> = []
+    for room in move close_yard(move yard) {
+        if room.error is .Some(e) { fail e }
+        pieces.append_move(std.mem.replace(mut room.pieces, []))
+    }
+    if v.level == 0 { finish_extras(mut opened.spread, mut setup, move pieces)? }
+    out
+}
+
+/// The same as a picture of bytes, with its alpha.
+priv fn direct_bytes(
+    data: [u8], s: Sections, f: Frame, v: Frame, head: Header, move opened: Opened, low: Option<Layer>, p: Packing, saved: Vec<Saved>,
+) -> pix.Raster needs { std.tasks.Tasks } fails { pix.Error } {
+    let out = direct_picture<u8>(data, s, f, v, head, mut opened, low, p, saved)?
+    let (line, tall) = (p.w * p.n, band_height(v))
+    if p.alpha is .Some(alpha) {
+        let extras = opened.spread.image
+        std.tasks.par_for_chunks_mut<u8>(mut out.view_of_mut(), line * tall) { band, mut rows =>
+            let floats: Vec<f32> = Vec.filled(p.w, 0.0)
+            for y in 0..rows.len() / line {
+                let at = band * tall + y
+                let row = extras.planes[alpha].data[at * p.w..(at + 1) * p.w]
+                pack_channel(row, p.alpha_depth, extras.bits >= 23, place_of(p, 0, at, p.colors), p.n, mut floats, mut rows[y * line + p.colors..(y + 1) * line])
+            }
+        }
+    }
+    raster_of(p, move out)
+}
+
+priv fn close_yard(move y: Yard) -> Vec<Room> {
+    let Yard { rooms, next, missing: _, users, spare } = move y
+    let out: Vec<Room> = []
+    Vec.drain_with<std.sync.Mutex<Room>>(move rooms) { move room => out.push(std.sync.Mutex.into_inner<Room>(move room)) }
+    Vec.drain_with<std.sync.Atomic<u64>>(move users) { move n => let _ = n.into_inner() }
+    let _ = next.into_inner()
+    let _ = std.sync.Mutex.into_inner<Vec<Patchwork>>(move spare)
+    out
+}
+
+priv fn Yard.complete(y: Yard, first: u64, last: u64) -> bool {
+    for i in first..last + 1 { if !y.missing[i].try_wait() { return false } }
+    true
+}
+
+/// Notes that a band no longer needs a row of groups and returns whether it was the last one.
+priv fn Yard.leave(y: Yard, row: u64) -> bool {
+    let users = y.users.view_of()
+    users[row].fetch_sub(1, .AcqRel) == 1
+}
+
+/// Decodes `n` groups from `g` on.
+priv fn fill_rooms(yard: Yard, setup: Setup, data: [u8], s: Sections, f: Frame, spread: Spread, g: u64, n: u64) {
+    let some: Vec<Room> = []
+    for _i in 0..n {
+        let tile = yard.spare.with { mut spare => (try spare.pop()).ok() ?? Patchwork {} }
+        some.push(Room { tile })
+    }
+    if (try decode_sections(setup, data, s, f, spread, g, mut some[0..])).err() is .Some(e) { some[0].error = .Some(e) }
+    for i in 0..n {
+        let room = std.mem.replace(mut some[i], Room {})
+        yard.rooms[g + i].with { mut r => r = move room }
+        yard.missing[(g + i) / f.groups().0].count_down()
+    }
+}
+
+/// Keeps the memory of a row of groups for the next ones.
+priv fn empty_rooms(yard: Yard, f: Frame, row: u64) {
+    let across = f.groups().0
+    for i in row * across..(row + 1) * across {
+        let tile = yard.rooms[i].with { mut r => std.mem.replace(mut r.tile, Patchwork {}) }
+        if tile.planes[0].len() > 0 { yard.spare.with { mut spare => spare.push(move tile) } }
+    }
+}
+
+/// Draws the rows from `y0` on, as many as `out` holds. `chosen` has the patches for each cell, if there are any.
+priv fn draw_band<T: Sample>(
+    yard: Yard, sigma: Vec<f32>, f: Frame, paint: Paint, p: Packing, y0: u64, patches: Vec<Patch>, chosen: [Vec<u64>], saved: Vec<Saved>,
+    mut out: [T],
+) {
+    let stride = p.w * p.n
+    let passes = passes_of(f.filters)
+    let reach = reach_from(passes, 0)
+    let cell = Cell.new(passes)
+    let size = Extent { w: f.w, h: f.h, across: f.blocks().0 }
+    let lines = if passes.len() > 0 { PASS_LINES } else { FIRST_LINES }
+    for i in 0..div_up(f.w, CELL_W) {
+        let v = Window { x: i * CELL_W, y: y0, w: std.num.min(CELL_W, f.w - i * CELL_W), h: out.len() / stride }
+        let pad = if reach > 0 { PAD } else { 0 }
+        let (left, top) = (std.num.min(pad, v.x), std.num.min(reach, y0))
+        let around = Window { x: v.x - left, y: y0 - top, w: left + v.w + std.num.min(pad, f.w - v.x - v.w), h: top + v.h + std.num.min(reach, f.h - y0 - v.h) }
+        if !fetch(yard, f, around, LEAD - left, mut cell.lines[0][0..]) { return }
+        cell.begin(v, size, passes)
+        for y in 0..v.h {
+            cell.advance(v, size, passes, f.filters, sigma, y0 + y)
+            if !chosen.is_empty() { patch_line(mut cell.lines[passes.len()][(y0 + y) % lines], v.w, v.x, y0 + y, patches, chosen[i], saved) }
+            Sample.draw_line<T>(
+                paint, p, mut cell.lines[passes.len()][(y0 + y) % lines], v.w, v.x, y0 + y,
+                mut out[y * stride + v.x * p.n..y * stride + (v.x + v.w) * p.n],
+            )
+        }
+    }
+}
+
+priv fn draw_bytes(paint: Paint, p: Packing, mut l: Line, w: u64, x: u64, y: u64, mut out: [u8]) {
+    if p.colors == 3 && p.n == 3 {
+        if paint is .Xyb(o) {
+            if o.curve == .Srgb {
+                let rows = [dither_row(place_of(p, x, y, 0)), dither_row(place_of(p, x, y, 1)), dither_row(place_of(p, x, y, 2))]
+                return xyb_to_bytes(o, l.c[LEAD..], w, rows, mut out)
+            }
+        }
+    }
+    paint.apply(mut l.c[LEAD..], LINE_STRIDE, w)
+    let done: u64 = 0
+    if p.colors == 3 { done = put_colors(l.c[LEAD..], LINE_STRIDE, w, [place_of(p, x, y, 0), place_of(p, x, y, 1), place_of(p, x, y, 2)], p.n, mut out) }
+    if done == w { return }
+    for c in 0..p.colors { put_floats(l.c[c * LINE_STRIDE + LEAD + done..c * LINE_STRIDE + LEAD + w], place_of(p, x + done, y, c), p.n, mut out[done * p.n + c..]) }
+}
+
+/// The samples of a plane that is smaller by `sx` and `sy` which the samples of `v` are made of: one more on each side.
+priv fn shrink(v: Window, f: Frame, sx: u64, sy: u64) -> Window {
+    let (x, y) = (if sx > 0 { std.num.max(v.x / 2, 1) - 1 } else { v.x }, if sy > 0 { std.num.max(v.y / 2, 1) - 1 } else { v.y })
+    let right = if sx > 0 { std.num.min(div_up(v.x + v.w, 2) + 1, div_up(f.w, 2)) } else { v.x + v.w }
+    let below = if sy > 0 { std.num.min(div_up(v.y + v.h, 2) + 1, div_up(f.h, 2)) } else { v.y + v.h }
+    Window { x, y, w: right - x, h: below - y }
+}
+
+/// Copies the part `whole` of the picture into lines, from column `column` on, enlarging planes that are smaller.
+/// Returns whether all groups are fine.
+priv fn fetch(yard: Yard, f: Frame, whole: Window, column: u64, mut to: [Line]) -> bool {
+    let parts = [whole, whole, whole]
+    let small: [Vec<f32>; 3] = [[], [], []]
+    let (x1, y1, x2, y2) = (whole.x, whole.y, whole.x + whole.w, whole.y + whole.h)
+    for c in 0..3 {
+        let (sx, sy) = f.subsampling[c]
+        if sx + sy == 0 { continue }
+        let v = shrink(whole, f, sx, sy)
+        parts[c] = v
+        small[c] = Vec.filled(v.w * v.h, 0.0)
+        x1 = std.num.min(x1, v.x << sx)
+        y1 = std.num.min(y1, v.y << sy)
+        x2 = std.num.max(x2, std.num.min(v.x + v.w << sx, f.w))
+        y2 = std.num.max(y2, std.num.min(v.y + v.h << sy, f.h))
+    }
+    let dim = f.group_dim()
+    for gy in y1 / dim..(y2 - 1) / dim + 1 {
+        for gx in x1 / dim..(x2 - 1) / dim + 1 {
+            let fine = yard.rooms[gy * f.groups().0 + gx].with { mut room =>
+                for c in 0..3 {
+                    let (sx, sy) = f.subsampling[c]
+                    if room.tile.planes[c].len() == 0 { return false }
+                    let (x, y) = (gx * dim >> sx, gy * dim >> sy)
+                    let v = parts[c]
+                    let at_column = c * LINE_STRIDE + column
+                    let (left, right) = (std.num.max(x, v.x), std.num.min(x + room.tile.w[c], v.x + v.w))
+                    if left >= right { continue }
+                    for row in std.num.max(y, v.y)..std.num.max(std.num.min(y + room.tile.h[c], v.y + v.h), std.num.max(y, v.y)) {
+                        let at = (row - y) * room.tile.w[c] + left - x
+                        let from = room.tile.planes[c][at..at + right - left]
+                        if sx + sy == 0 { std.slice.copy_from(mut to[row % FIRST_LINES].c[at_column + left - v.x..at_column + right - v.x], from) }
+                        else { std.slice.copy_from(mut small[c][(row - v.y) * v.w + left - v.x..(row - v.y) * v.w + right - v.x], from) }
+                    }
+                }
+                true
+            }
+            if !fine { return false }
+        }
+    }
+    for c in 0..3 {
+        let (sx, sy) = f.subsampling[c]
+        if sx + sy > 0 { enlarge_part(small[c], parts[c], f, sx, sy, c, whole, column, mut to) }
+    }
+    true
+}
+
+/// Fills the line from `at` on with a row, or if there are fewer rows with a mix of the two nearest ones.
+priv fn Line.take_part(mut l: Line, at: u64, near: Vec<f32>, far: Vec<f32>, sy: u64) {
+    if sy > 0 { return blend_rows(near.view_of(), far.view_of(), mut l.c[at..at + near.len()]) }
+    let _ = std.slice.copy_from(mut l.c[at..at + near.len()], near.view_of())
+}
+
+/// Fills plane `c` of the part `whole` of the picture from the window `v` of a plane with fewer samples.
+priv fn enlarge_part(src: Vec<f32>, v: Window, f: Frame, sx: u64, sy: u64, c: u64, whole: Window, column: u64, mut to: [Line]) {
+    // Rows at the full width, each in the slot for its parity.
+    let wide: [Vec<f32>; 2] = [Vec.filled(whole.w, 0.0), Vec.filled(whole.w, 0.0)]
+    let held: [u64; 2] = [ANY_SIZE; 2]
+    for row in whole.y..whole.y + whole.h {
+        let near = row >> sy
+        let far = if sy == 0 { near } else { mirror(if row % 2 == 0 { near.to_i64() - 1 } else { near.to_i64() + 1 }, div_up(f.h, 2)) }
+        for i in [near, far] {
+            if held[i % 2] == i { continue }
+            held[i % 2] = i
+            let line = src[(i - v.y) * v.w..(i - v.y + 1) * v.w]
+            if sx == 0 {
+                std.slice.copy_from(mut wide[i % 2][0..], line)
+            } else {
+                widen_part(line, whole.x / 2 > 0, whole.x / 2 + div_up(whole.w, 2) < div_up(f.w, 2), mut wide[i % 2][0..])
+            }
+        }
+        to[row % FIRST_LINES].take_part(c * LINE_STRIDE + column, wide[near % 2], wide[far % 2], sy)
+    }
+}
+
+/// Doubles a row. `before` and `after` tell whether it has a sample more on that side; else the border is repeated.
+priv fn widen_part(line: [f32], before: bool, after: bool, mut out: [f32]) {
+    let few: [f32; 144] = [0.0; 144]
+    let at: u64 = if before { 0 } else { 1 }
+    std.slice.copy_from(mut few[at..at + line.len()], line)
+    let n = at + line.len()
+    if !before { few[0] = few[1] }
+    if !after { few[n] = few[n - 1] }
+    widen_row(few[0..if after { n } else { n + 1 }], mut out)
+}

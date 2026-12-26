@@ -1,0 +1,72 @@
+/// What the files do not say about each model: the border of the picture where the crop tag is missing, and black levels.
+namespace pix.raw.nikon
+
+priv struct Model {
+    name: str = "",
+    /// Columns before the picture, and columns and rows that are not part of it.
+    left: u32 = 0,
+    cut_w: u32 = 0,
+    cut_h: u32 = 0,
+    /// Black level in 12 bits.
+    black: u16 = 0,
+}
+
+/// All zeros for a model without an entry.
+priv fn model_of(name: str) -> Model {
+    for m in MODELS { if m.name == name { return m.clone() } }
+    Model {}
+}
+
+/// Borders as in dcraw.
+priv const MODELS: [Model; 50] = [
+    Model { name: "D1X", cut_w: 4 },
+    Model { name: "D100", cut_w: 3 },
+    Model { name: "D2H", left: 6, cut_w: 14 },
+    Model { name: "D2Hs", left: 6, cut_w: 14 },
+    Model { name: "D2X", cut_w: 8 },
+    Model { name: "D2Xs", cut_w: 8 },
+    Model { name: "D200", left: 2, cut_w: 5 },
+    Model { name: "D3S", left: 2, cut_w: 4 },
+    Model { name: "D300S", cut_w: 32 },
+    Model { name: "D3000", cut_w: 4, cut_h: 3 },
+    Model { name: "D300", cut_w: 32 },
+    Model { name: "D3100", left: 6, cut_w: 28 },
+    Model { name: "D3200", cut_w: 46 },
+    Model { name: "D3", left: 2, cut_w: 4 },
+    Model { name: "D40X", cut_w: 4, cut_h: 3 },
+    Model { name: "D40", cut_w: 1 },
+    Model { name: "D4", left: 2, cut_w: 52 },
+    Model { name: "D5000", cut_w: 42 },
+    Model { name: "D50", cut_w: 1 },
+    Model { name: "D5100", cut_w: 44 },
+    Model { name: "D600", cut_w: 46 },
+    Model { name: "D60", cut_w: 4, cut_h: 3 },
+    Model { name: "D610", cut_w: 46 },
+    Model { name: "D70s", cut_w: 1 },
+    Model { name: "D7000", cut_w: 44 },
+    Model { name: "D700", left: 2, cut_w: 4 },
+    Model { name: "D70", cut_w: 1 },
+    Model { name: "D800E", cut_w: 46 },
+    Model { name: "D800", cut_w: 46 },
+    Model { name: "D80", cut_w: 4, cut_h: 3 },
+    Model { name: "D90", cut_w: 42 },
+    Model { name: "Df", left: 2, cut_w: 52 },
+    Model { name: "1 AW1", cut_h: 2 },
+    Model { name: "1 J1", cut_h: 2 },
+    Model { name: "1 J2", cut_h: 2 },
+    Model { name: "1 J3", cut_h: 2 },
+    Model { name: "1 J4", cut_h: 2 },
+    Model { name: "1 J5", cut_h: 2 },
+    Model { name: "1 S1", cut_h: 2 },
+    Model { name: "1 S2", cut_h: 2 },
+    Model { name: "1 V1", cut_h: 2 },
+    Model { name: "1 V2", cut_h: 2 },
+    Model { name: "1 V3", cut_h: 2 },
+    Model { name: "COOLPIX A", cut_w: 44 },
+    Model { name: "COOLPIX B700", black: 200 },
+    Model { name: "COOLPIX P330", black: 200 },
+    Model { name: "COOLPIX P340", black: 200 },
+    Model { name: "COOLPIX P7700", black: 200 },
+    Model { name: "COOLPIX P7800", black: 200 },
+    Model { name: "COOLPIX P950", black: 200 },
+]

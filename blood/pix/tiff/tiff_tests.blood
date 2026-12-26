@@ -1,0 +1,520 @@
+namespace pix.tiff
+
+/// Puts files together: tags in any order, then the blocks.
+struct Maker { big_endian: bool = false, tags: Vec<(u16, Vec<u64>)> = [], blocks: Vec<Vec<u8>> = [] }
+
+fn Maker.number(m: view Maker, mut out: Vec<u8>, v: u64, width: u64) {
+    for i in 0..width { out.push((v >> ((if m.big_endian { width - 1 - i } else { i }) * 8)).to_u8()) }
+}
+
+fn Maker.set(mut m: Maker, tag: u16, move values: Vec<u64>) {
+    m.tags.retain { t => t.0 != tag }
+    m.tags.push((tag, move values))
+}
+
+/// Header, blocks, long values, directory. Every tag is of type LONG.
+fn Maker.file(move m: Maker) -> Vec<u8> {
+    let out: Vec<u8> = if m.big_endian { ['M', 'M'] } else { ['I', 'I'] }
+    m.number(mut out, 42, 2)
+    m.number(mut out, 0, 4)
+    let (offsets, counts): (Vec<u64>, Vec<u64>) = ([], [])
+    for b in m.blocks {
+        offsets.push(out.len())
+        counts.push(b.len())
+        out.append_copy(b)
+    }
+    let tiled = false
+    for t in m.tags { if t.0 == TAG_TILE_WIDTH { tiled = true } }
+    m.set(if tiled { TAG_TILE_OFFSETS } else { TAG_STRIP_OFFSETS }, move offsets)
+    m.set(if tiled { TAG_TILE_COUNTS } else { TAG_STRIP_COUNTS }, move counts)
+    let places: Vec<u64> = []
+    for t in m.tags {
+        places.push(out.len())
+        if t.1.len() > 1 { for v in t.1 { m.number(mut out, v, 4) } }
+    }
+    let at = out.len()
+    let head: Vec<u8> = []
+    m.number(mut head, at, 4)
+    for i in 0..4u64 { out[4 + i] = head[i] }
+    m.number(mut out, m.tags.len(), 2)
+    for i in 0..m.tags.len() {
+        let count = m.tags[i].1.len()
+        m.number(mut out, m.tags[i].0.to_u64(), 2)
+        m.number(mut out, 4, 2)
+        m.number(mut out, count, 4)
+        m.number(mut out, if count == 1 { m.tags[i].1[0] } else { places[i] }, 4)
+    }
+    m.number(mut out, 0, 4)
+    out
+}
+
+/// A page with chunky strips of `rows` rows.
+fn page_of(w: u64, h: u64, bits: u64, samples: u64, photometric: u64, compression: u64, rows: u64) -> Maker {
+    let m = Maker {}
+    m.set(TAG_WIDTH, [w])
+    m.set(TAG_HEIGHT, [h])
+    m.set(TAG_BITS, [bits for _ in 0..samples])
+    m.set(TAG_COMPRESSION, [compression])
+    m.set(TAG_PHOTOMETRIC, [photometric])
+    m.set(TAG_SAMPLES, [samples])
+    m.set(TAG_ROWS_PER_STRIP, [rows])
+    m
+}
+
+/// The bytes of a decoded picture, and its layout.
+fn pixels_of(file: [u8], options: pix.Options) -> pix.Raster needs { std.tasks.Tasks } fails { pix.Error } {
+    let image = decode(file, options)?
+    match move image.pixels { .Packed(r) => r, .Planar(_) => fail .Unsupported }
+}
+
+fn one_row(bits: u64, samples: u64, photometric: u64, w: u64, move bytes: Vec<u8>) -> Maker {
+    let m = page_of(w, 1, bits, samples, photometric, NONE, 1)
+    m.blocks = [move bytes]
+    m
+}
+
+test "samples of any depth become 8 bits" {
+    provide { std.tasks.PoolTasks } {
+        assert pixels_of(one_row(1, 1, 1, 10, [0b1010_0001, 0b0100_0000]).file(), pix.Options {})?.data == [255, 0, 255, 0, 0, 0, 0, 255, 0, 255]
+        assert pixels_of(one_row(1, 1, 0, 3, [0b1010_0000]).file(), pix.Options {})?.data == [0, 255, 0]
+        assert pixels_of(one_row(2, 1, 1, 4, [0b00_01_10_11]).file(), pix.Options {})?.data == [0, 85, 170, 255]
+        assert pixels_of(one_row(4, 1, 1, 2, [0x1f]).file(), pix.Options {})?.data == [17, 255]
+        assert pixels_of(one_row(12, 1, 1, 2, [0x80, 0x0f, 0xff]).file(), pix.Options {})?.data == [128, 255]
+        let m = one_row(16, 1, 1, 3, [0x80, 0x7f, 0x00, 0x80, 0xff, 0xff])
+        assert pixels_of(m.file(), pix.Options {})?.data == [127, 128, 255]
+    }
+}
+
+test "signed and real samples" {
+    provide { std.tasks.PoolTasks } {
+        let m = one_row(8, 1, 1, 3, [0x80, 0, 0x7f])
+        m.set(TAG_FORMAT, [2])
+        assert pixels_of(m.file(), pix.Options {})?.data == [0, 128, 255]
+        // 0.5, 2, not a number and minus infinity in half precision.
+        let m = one_row(16, 1, 1, 4, [0x00, 0x38, 0x00, 0x40, 0x01, 0x7c, 0x00, 0xfc])
+        m.set(TAG_FORMAT, [3])
+        assert pixels_of(m.file(), pix.Options {})?.data == [128, 255, 0, 0]
+        assert small_real(0x3c00, 5, 10) == 1.0 && small_real(1, 5, 10) == 5.960464477539063e-8 && small_real(0x3f0000, 7, 16) == 1.0
+    }
+}
+
+test "colour spaces" {
+    provide { std.tasks.PoolTasks } {
+        assert pixels_of(one_row(8, 4, 5, 2, [0, 0, 0, 0, 255, 0, 128, 127]).file(), pix.Options {})?.data == [255, 255, 255, 0, 128, 64]
+        let m = one_row(8, 1, 3, 2, [1, 0])
+        m.set(TAG_COLOR_MAP, [if i % 256 == 1 { (i / 256 + 1) * 0x1100 } else { 0 } for i in 0..768u64])
+        assert pixels_of(m.file(), pix.Options {})?.data == [0x11, 0x22, 0x33, 0, 0, 0]
+        // White, and red under D50.
+        assert pixels_of(one_row(8, 3, 8, 1, [255, 0, 0]).file(), pix.Options {})?.data == [255, 255, 255]
+        assert pixels_of(one_row(8, 3, 9, 1, [138, 209, 198]).file(), pix.Options {})?.data.slice(1, 3) == [0, 0]
+        let m = one_row(8, 3, 6, 4, [100, 110, 128, 128, 255, 0, 128, 128])
+        m.set(TAG_YCC_SUBSAMPLING, [2, 1])
+        assert pixels_of(m.file(), pix.Options {})?.data == [100, 100, 100, 110, 110, 110, 255, 255, 255, 0, 0, 0]
+    }
+}
+
+test "alpha is divided out if the colours were multiplied by it" {
+    provide { std.tasks.PoolTasks } {
+        for kind in [0u64, 1, 2] {
+            let m = one_row(8, 4, 2, 2, [50, 100, 0, 100, 9, 9, 9, 0])
+            m.set(TAG_EXTRA_SAMPLES, [kind])
+            let r = pixels_of(m.file(), pix.Options {})?
+            if kind == 0 { assert r.layout == .Rgb && r.data == [50, 100, 0, 9, 9, 9] }
+            if kind == 1 { assert r.layout == .Rgba && r.data == [128, 255, 0, 100, 0, 0, 0, 0] }
+            if kind == 2 { assert r.data == [50, 100, 0, 100, 9, 9, 9, 0] }
+        }
+    }
+}
+
+test "PackBits decodes the example of the TIFF specification" {
+    let out = Vec.filled<u8>(24, 0)
+    assert unpack_bits([0xfe, 0xaa, 0x02, 0x80, 0x00, 0x2a, 0xfd, 0xaa, 0x03, 0x80, 0x00, 0x2a, 0x22, 0xf7, 0xaa], mut out) == 24
+    assert out == [
+        0xaa, 0xaa, 0xaa, 0x80, 0x00, 0x2a, 0xaa, 0xaa, 0xaa, 0xaa, 0x80, 0x00, 0x2a, 0x22, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa,
+        0xaa, 0xaa, 0xaa,
+    ]
+}
+
+test "PackBits: runs of every length, close to both ends" {
+    let packed: Vec<u8> = []
+    let plain: Vec<u8> = []
+    for n in 2..129u64 {
+        packed.push((257 - n).to_u8())
+        packed.push(n.to_u8())
+        packed.push((n - 1).to_u8())
+        for _ in 0..n { plain.push(n.to_u8()) }
+        for i in 0..n {
+            packed.push((i * 3 + n).to_u8())
+            plain.push((i * 3 + n).to_u8())
+        }
+        if n % 9 == 0 { packed.push(128) }
+    }
+    let out = Vec.filled<u8>(plain.len(), 0)
+    assert unpack_bits(packed, mut out) == plain.len() && out == plain
+    let short = Vec.filled<u8>(plain.len() - 1000, 0)
+    assert unpack_bits(packed, mut short) == short.len() && short == plain[0..short.len()].to_vec()
+    assert unpack_bits(packed[0..3000], mut out) < plain.len()
+}
+
+/// Compresses as other writers do: greedy, and with a clear code whenever the table is full.
+fn lzw(data: [u8]) -> Vec<u8> {
+    let (out, held, bits): (Vec<u8>, u64, u64) = ([], 0, 0)
+    let table: std.Map<(u64, u8), u64> = std.Map.new()
+    let (next, width) = (LZW_FIRST, 9u64)
+    let codes: Vec<(u64, u64)> = [(LZW_CLEAR, 9)]
+    let string: Option<u64> = .None
+    for b in data {
+        let .Some(s) = string else {
+            string = .Some(b.to_u64())
+            continue
+        }
+        if (try table.get((s, b))) is .Ok(code) {
+            string = .Some(code)
+            continue
+        }
+        codes.push((s, width))
+        table.insert((s, b), next)
+        next += 1
+        if next + 1 > 1u64 << width { width += 1 }
+        if next == 4094 {
+            codes.push((LZW_CLEAR, 12))
+            table = std.Map.new()
+            next = LZW_FIRST
+            width = 9
+        }
+        string = .Some(b.to_u64())
+    }
+    if string is .Some(s) { codes.push((s, width)) }
+    codes.push((LZW_END, if next + 1 >= 1u64 << width && width < 12 { width + 1 } else { width }))
+    for c in codes {
+        held = held << c.1 | c.0
+        bits += c.1
+        while bits >= 8 {
+            bits -= 8
+            out.push((held >> bits).to_u8())
+            held = held & ((1u64 << bits) - 1)
+        }
+    }
+    if bits > 0 { out.push((held << (8 - bits)).to_u8()) }
+    out
+}
+
+/// Repeatable bytes that compress to some degree: neighbours are alike.
+fn noise(n: u64, seed: u64) -> Vec<u8> {
+    let (state, out): (u64, Vec<u8>) = (seed, [])
+    for i in 0..n {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        out.push(((i / 7 + (state >> 60)) & 255).to_u8())
+    }
+    out
+}
+
+fn joined(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { out.append_copy(p) }
+    out
+}
+
+test "LZW: several cores stop at the same wrong code as one" {
+    provide { std.tasks.PoolTasks } {
+        let data = noise(500_000, 4)
+        let (table, whole) = (LzwTable.new(), lzw(data))
+        for i in 1..7u64 {
+            let packed = whole.clone()
+            packed[packed.len() / 7 * i] ^= 0xff
+            let out = Vec.filled<u8>(data.len(), 0)
+            let n = unlzw(packed, mut table, mut out)
+            let .Some(parts) = unlzw_parts(packed, data.len()) else {
+                assert std.tasks.Tasks.width() == 1
+                continue
+            }
+            let all = joined(parts)
+            all.truncate(data.len())
+            assert all == out[0..n].to_vec()
+        }
+    }
+}
+
+test "LZW: strings of all lengths, full tables, and parts on several cores" {
+    provide { std.tasks.PoolTasks } {
+        let runs = Vec.filled<u8>(5000, 7)
+        for data in [noise(1, 1), noise(3000, 2), runs, noise(60000, 3), noise(900_000, 4)] {
+            let packed = lzw(data)
+            let table = LzwTable.new()
+            let out = Vec.filled<u8>(data.len(), 0)
+            assert unlzw(packed, mut table, mut out) == data.len()
+            assert out == data
+            if unlzw_parts(packed, data.len()) is .Some(parts) { assert joined(parts) == data }
+        }
+        // The first bit in the lowest place, as before TIFF 6.0: clear, 1, 258 which is 1 twice, end.
+        let out = Vec.filled<u8>(3, 0)
+        let table = LzwTable.new()
+        assert unlzw([0x00, 0x03, 0x08, 0x0c, 0x08], mut table, mut out) == 3
+        assert out == [1, 1, 1]
+    }
+}
+
+// A long string just before the end leaves less room than the short ones behind it take in the fast loop.
+test "LZW: short strings behind long ones at the end of the output" {
+    let table = LzwTable.new()
+    for w in 0..60u64 {
+        for tail in 14..40u64 {
+            let data = Vec.filled<u8>(3000 + w * 97, 0)
+            for i in 0..tail { data[data.len() - 1 - i] = (i * 37 % 251).to_u8() }
+            let out = Vec.filled<u8>(data.len(), 0)
+            assert unlzw(lzw(data), mut table, mut out) == data.len()
+            assert out == data
+        }
+    }
+}
+
+test "predictors" {
+    provide { std.tasks.PoolTasks } {
+        for samples in 1..6u64 {
+            let plain = noise(97 * samples, samples)
+            let coded = plain.clone()
+            for i in 0..coded.len() { if i >= samples { coded[i] = plain[i].wrapping_sub(plain[i - samples]) } }
+            let m = page_of(97, 1, 8, samples, if samples >= 3 { 2 } else { 1 }, LZW, 1)
+            m.set(TAG_PREDICTOR, [2])
+            m.set(TAG_EXTRA_SAMPLES, [0 for _ in 0..samples])
+            m.blocks = [lzw(coded)]
+            let want: Vec<u8> = []
+            let kept: u64 = if samples >= 3 { 3 } else { 1 }
+            for x in 0..97u64 { for c in 0..kept { want.push(plain[x * samples + c]) } }
+            assert pixels_of(m.file(), pix.Options {})?.data == want
+        }
+        // 0.5 and 1.0 with their bytes sorted by weight, as differences.
+        let m = page_of(2, 1, 32, 1, 1, LZW, 1)
+        m.set(TAG_FORMAT, [3])
+        m.set(TAG_PREDICTOR, [3])
+        m.blocks = [lzw([0x3f, 0, 0xc1, 0x80, 0x80, 0, 0, 0])]
+        assert pixels_of(m.file(), pix.Options {})?.data == [128, 255]
+    }
+}
+
+test "fax: one row in each kind of coding" {
+    // Ten pixels: 3 white, 4 black, 3 white. Codes 1000, 011, 1000.
+    let fax = Fax.new()
+    let out: Vec<u8> = [0, 0]
+    assert fax.decode([0b1000_0111, 0b0000_0000], FAX_RLE, 0, 10, mut out) == 2
+    assert out == [0b0001_1110, 0]
+    // With an end-of-line code in front.
+    assert fax.decode([0b0000_0000, 0b0001_1000, 0b0111_0000], FAX_G3, 0, 10, mut out) == 2
+    assert out == [0b0001_1110, 0]
+    // Two rows in two dimensions: horizontal mode, then the change above twice; the second row only repeats it.
+    let two: Vec<u8> = [0, 0, 0, 0]
+    assert fax.decode([0b0011_0000, 0b1111_1110], FAX_G4, 0, 10, mut two) == 4
+    assert two == [0b0001_1110, 0, 0b0001_1110, 0]
+}
+
+/// 40 by 30 RGB pixels, LZW in strips of `rows` rows.
+fn picture(rows: u64, compression: u64) -> Maker {
+    let m = page_of(40, 30, 8, 3, 2, compression, rows)
+    let data = noise(3600, 9)
+    let y: u64 = 0
+    while y < 30 {
+        let part = data[y * 120..std.num.min(y + rows, 30) * 120]
+        m.blocks.push(if compression == LZW { lzw(part) } else if compression == DEFLATE { pix.flate.zlib(part, 6) } else { part.to_vec() })
+        y += rows
+    }
+    m
+}
+
+test "strips of any height, planes and tiles give the same picture, also reduced" {
+    provide { std.tasks.PoolTasks } {
+        let full = noise(3600, 9)
+        for want in [0u32, 13, 5] {
+            let options = pix.Options { long_edge: want }
+            let first = pixels_of(picture(30, NONE).file(), options)?
+            let k: u64 = if want == 0 { 1 } else if want == 13 { 3 } else { 8 }
+            assert first.w.to_u64() == (40 + k - 1) / k && first.h.to_u64() == (30 + k - 1) / k
+            let sum: u64 = 0
+            for y in 0..k { for x in 0..k { sum += full[(y * 40 + x) * 3 + 1].to_u64() } }
+            assert first.data[1].to_u64() == (sum + k * k / 2) / (k * k)
+            for rows in [1u64, 4, 7, 30] {
+                for compression in [NONE, LZW, DEFLATE] { assert pixels_of(picture(rows, compression).file(), options)?.data == first.data }
+            }
+            let m = page_of(40, 30, 8, 3, 2, NONE, 30)
+            m.set(TAG_PLANAR, [2])
+            m.blocks = [[full[i * 3 + c] for i in 0..1200u64] for c in 0..3u64]
+            assert pixels_of(m.file(), options)?.data == first.data
+            let m = page_of(40, 30, 8, 3, 2, NONE, 30)
+            m.set(TAG_TILE_WIDTH, [32])
+            m.set(TAG_TILE_HEIGHT, [16])
+            for t in 0..4u64 {
+                let tile = Vec.filled<u8>(32 * 16 * 3, 1)
+                for y in 0..16u64 {
+                    for x in 0..96u64 {
+                        let from = ((t / 2 * 16 + y) * 40 + t % 2 * 32) * 3 + x
+                        if t / 2 * 16 + y < 30 && t % 2 * 96 + x < 120 { tile[y * 96 + x] = full[from] }
+                    }
+                }
+                m.blocks.push(move tile)
+            }
+            assert pixels_of(m.file(), options)?.data == first.data
+        }
+    }
+}
+
+test "subsampled rows behind the end of the data are black at every size" {
+    provide { std.tasks.PoolTasks } {
+        let m = page_of(8, 8, 8, 3, 6, NONE, 8)
+        m.blocks = [Vec.filled<u8>(24, 200)]
+        for want in [0u32, 4] {
+            let r = pixels_of(m.clone().file(), pix.Options { long_edge: want })?
+            let half = r.data.len() / 2
+            assert r.data[0] > 0
+            for v in r.data.view_of()[half..half * 2] { assert v == 0 }
+        }
+    }
+}
+
+test "a JPEG strip of one row keeps the subsampling of those above" {
+    let m = page_of(4, 3, 8, 3, 6, JPEG, 2)
+    let file = m.file()
+    let p = Page.read(first(file)?)?
+    let canvas = Canvas.new(1)
+    for (i, h) in [(0u64, 2u32), (1, 1)] {
+        let luma = pix.Plane { w: 4, h, stride: 4, data: Vec.filled<u8>(h.to_u64() * 4, 9) }
+        let chroma = pix.Plane { w: 2, h: 1, stride: 2, data: [7, 7] }
+        let yuv = pix.Yuv { w: 4, h, y: luma, cb: chroma.clone(), cr: chroma, matrix: .Bt601 }
+        assert canvas.place(p, pix.Image { pixels: .Planar(yuv), full_w: 4, full_h: h }, i, i + 1)
+    }
+    assert canvas.planes[0].data == Vec.filled<u8>(12, 9) && canvas.planes[1].data == [7, 7, 7, 7]
+}
+
+test "headers" {
+    let m = picture(7, LZW)
+    m.set(TAG_ORIENTATION, [6])
+    let file = m.file()
+    assert sniff(file)
+    assert probe(file)? == pix.Info { w: 40, h: 30, has_alpha: false, orientation: pix.Orientation.from_exif(6) }
+    provide { std.tasks.PoolTasks } { assert (try decode(file, pix.Options { max_pixels: 1199 })) is .Err(.TooLarge) }
+}
+
+test "sizes beyond any file are refused, not multiplied or allocated" {
+    let many = page_of(0xffff_ffff, 0xffff_ffff, 8, 2, 1, NONE, 1)
+    many.set(TAG_PLANAR, [2])
+    many.set(TAG_TILE_WIDTH, [1])
+    many.set(TAG_TILE_HEIGHT, [1])
+    assert probe(many.file())?.w == 0xffff_ffff
+    let tile = page_of(1, 1, 32, 1, 1, NONE, 1)
+    tile.set(TAG_TILE_WIDTH, [0x8000_0000])
+    tile.set(TAG_TILE_HEIGHT, [0xffff_ffff])
+    tile.blocks = [[0]]
+    // A picture of 8 by 8 whose JPEG data claims 65500 by 65500.
+    let jpeg = page_of(8, 8, 8, 1, 1, JPEG, 8)
+    jpeg.blocks = [[255, 0xd8, 255, 0xc0, 0, 11, 8, 255, 0xdc, 255, 0xdc, 1, 1, 0x11, 0, 255, 0xda, 0, 8, 1, 1, 0, 0, 63, 0, 0]]
+    // Four inks take another decoder, which must not make room for 65500 rows either.
+    let inks = page_of(8, 8, 8, 4, 5, JPEG, 8)
+    inks.blocks = [[
+        255, 0xd8, 255, 0xc0, 0, 20, 8, 255, 0xdc, 0, 8, 4, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, 4, 0x11, 0, 255, 0xda, 0, 14, 4, 1, 0, 2, 0, 3, 0, 4,
+        0, 0, 63, 0, 0,
+    ]]
+    provide { std.tasks.PoolTasks } {
+        assert (try decode(tile.file(), pix.Options {})) is .Err(.Malformed)
+        assert (try decode(jpeg.file(), pix.Options {})) is .Err(.Malformed)
+        assert (try decode(inks.file(), pix.Options {})) is .Err(.Malformed)
+    }
+}
+
+test "blocks that share bytes do not add up to more than the file explains" {
+    provide { std.tasks.PoolTasks } {
+        // Rows of 1024 samples with 64 bits, all from the same five bytes.
+        let deep = page_of(4096, 4096, 64, 1024, 1, PACK_BITS, 1)
+        deep.blocks = [[3, 1, 2, 3, 4] for _ in 0..4096u64]
+        assert (try decode(deep.file(), pix.Options {})) is .Err(.Malformed)
+        // A million rows of tiles, each 60000 wide, of which one is there.
+        let wide = page_of(1, 1_000_000, 8, 1, 1, PACK_BITS, 1)
+        wide.set(TAG_TILE_WIDTH, [60_000])
+        wide.set(TAG_TILE_HEIGHT, [1])
+        wide.blocks = [[0, 9]]
+        assert pixels_of(wide.file(), pix.Options {})?.data.slice(0, 3) == [9, 0, 0]
+    }
+}
+
+test "a block takes no more of the file than its size explains" {
+    let m = page_of(10, 2, 8, 1, 1, LZW, 1)
+    m.blocks = [Vec.filled<u8>(100_000, 128), [1]]
+    let file = m.file()
+    let p = Page.read(first(file)?)?
+    assert p.stored(file, 0).len() == 10 * 32 + 1024 && p.stored(file, 1) == [1]
+}
+
+/// Headers for 16 by 8 pixels in three colours; the scan has `n` of them.
+fn colour_stream(n: u8) -> Vec<u8> {
+    let out: Vec<u8> = [255, 0xd8, 255, 0xc0, 0, 17, 8, 0, 8, 0, 16, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, 255, 0xda, 0, 6 + n * 2, n]
+    for i in 0..n { out.append_copy([i + 1, 0]) }
+    out.append_copy([0, 63, 0])
+    out
+}
+
+/// Whether `count` strips that all lie in the same place, with such headers and `size` bytes of data, can be put together.
+fn can_glue(n: u8, size: u64, count: u64) -> bool fails { pix.Error } {
+    let m = page_of(16, count * 8, 8, 3, 6, JPEG, 8)
+    m.blocks = [colour_stream(n)]
+    m.blocks[0].append_copy(Vec.filled<u8>(size, 1))
+    let file = m.file()
+    let p = Page.read(first(file)?)?
+    for _ in 1..count {
+        p.offsets.push(p.offsets[0])
+        p.counts.push(p.counts[0])
+    }
+    p.glued(file, 0, count, count * 8).is_some()
+}
+
+test "JPEG strips are put together if each has a single scan and they do not share too much" {
+    assert can_glue(3, 100, 4)?
+    assert !can_glue(1, 100, 4)?
+    assert !can_glue(3, 40_000, 100)?
+}
+
+/// Files of several kinds for the damage tests.
+fn samples_of_files() -> Vec<Vec<u8>> {
+    let fax = page_of(40, 30, 1, 1, 0, FAX_G4, 30)
+    // The first row has runs of 3, 4 and 33 pixels, the others repeat it.
+    fax.blocks = [[if i == 0 { 0x30 } else { 0xff } for i in 0..13u64]]
+    let tiles = page_of(40, 30, 16, 4, 2, DEFLATE, 30)
+    tiles.big_endian = true
+    tiles.set(TAG_TILE_WIDTH, [16])
+    tiles.set(TAG_TILE_HEIGHT, [32])
+    tiles.set(TAG_PREDICTOR, [2])
+    tiles.set(TAG_EXTRA_SAMPLES, [1])
+    tiles.blocks = [pix.flate.zlib(noise(4096, t), 6) for t in 0..3u64]
+    let ycc = page_of(40, 30, 8, 3, 6, NONE, 6)
+    ycc.blocks = [noise(360, t) for t in 0..5u64]
+    let jpeg = page_of(16, 16, 8, 4, 5, JPEG, 16)
+    jpeg.set(TAG_JPEG_TABLES, [0])
+    // Quantiser, Huffman codes with the symbols 0 and 1, frame and scan for four components, then data.
+    let stream: Vec<u8> = [255, 0xd8, 255, 0xdb, 0, 67, 0]
+    for i in 0..64u8 { stream.push(i + 1) }
+    for slot in [0u8, 0x10] { stream.append_copy([255, 0xc4, 0, 22, slot, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 5]) }
+    stream.append_copy([255, 0xc0, 0, 20, 8, 0, 16, 0, 16, 4, 1, 0x22, 0, 2, 0x11, 0, 3, 0x11, 0, 4, 0x22, 0])
+    stream.append_copy([255, 0xda, 0, 14, 4, 1, 0, 2, 0, 3, 0, 4, 0, 0, 63, 0])
+    stream.append_copy(noise(120, 77))
+    jpeg.blocks = [stream]
+    [picture(7, LZW).file(), picture(30, DEFLATE).file(), picture(10, NONE).file(), fax.file(), tiles.file(), ycc.file(), jpeg.file()]
+}
+
+test "damaged files fail or give a picture, and never trap" {
+    provide { std.tasks.PoolTasks } {
+        let state: u64 = 11
+        let every: u64 = 1
+        for file in samples_of_files() {
+            assert decode(file, pix.Options {})?.full_w > 0
+            for len in 0..file.len() { if len % every == 0 || len + 200 > file.len() { let _ = try decode(file[0..len], pix.Options {}) } }
+            // All lengths of the first file, some of the others.
+            every = 7
+            for round in 0..150u64 {
+                let bytes = file.clone()
+                for _ in 0..round % 4 + 1 {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+                    // Every other time in the directory, which is at the end.
+                    let reach = if round % 2 == 0 { std.num.min(bytes.len(), 200) } else { bytes.len() }
+                    bytes[bytes.len() - 1 - (state >> 33) % reach] = (state >> 24).to_u8()
+                }
+                let _ = try decode(bytes, pix.Options { long_edge: if round % 3 == 0 { 9 } else { 0 }, max_pixels: 1_000_000 })
+            }
+        }
+    }
+}

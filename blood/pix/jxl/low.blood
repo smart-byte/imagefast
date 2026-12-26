@@ -1,0 +1,83 @@
+/// Smooths the image of the lowest frequencies where that changes no sample by more than its step size allows.
+/// Follows libjxl's compressed_dc.cc (BSD-3).
+namespace pix.jxl
+
+priv const SIDE_WEIGHT: f32 = 0.20345139757231578
+priv const CORNER_WEIGHT: f32 = 0.0334829185968739
+priv const CENTER_WEIGHT: f32 = 0.05226273532324128
+
+/// The weighted mean of a sample and its eight neighbours, given the rows above, of and below it.
+@inline(always)
+priv fn mean_of(rows: [[f32]; 3], x: u64) -> simd<f32, 8> {
+    let at = [std.simd.f32x8.load_slice(rows[0], x), std.simd.f32x8.load_slice(rows[2], x)]
+    let sides = (at[0] + at[1]) + (std.simd.f32x8.load_slice(rows[1], x - 1) + std.simd.f32x8.load_slice(rows[1], x + 1))
+    let above = std.simd.f32x8.load_slice(rows[0], x - 1) + std.simd.f32x8.load_slice(rows[0], x + 1)
+    let below = std.simd.f32x8.load_slice(rows[2], x - 1) + std.simd.f32x8.load_slice(rows[2], x + 1)
+    let center = std.simd.f32x8.load_slice(rows[1], x) * std.simd.f32x8.splat(CENTER_WEIGHT)
+    let near = pix.simd.mla(sides, std.simd.f32x8.splat(SIDE_WEIGHT), center)
+    pix.simd.mla(above + below, std.simd.f32x8.splat(CORNER_WEIGHT), near)
+}
+
+/// Smooths planes of the same size together: the one with the largest change decides how much all change. The rows and
+/// columns at the borders stay as they are.
+priv fn smooth_low(mut planes: [Vec<f32>], w: u64, h: u64, steps: [f32]) needs { std.tasks.Tasks } {
+    if w <= 2 || h <= 2 { return }
+    let count = planes.len()
+    let old: Vec<Vec<f32>> = []
+    for p in mut planes { old.push(std.mem.take(mut p)) }
+    // Each band has the rows of all planes after one another.
+    let tall = std.num.max(SMOOTH_AREA / w, 1)
+    let done: Vec<f32> = Vec.filled(w * h * count, 0.0)
+    std.tasks.par_for_chunks_mut<f32>(mut done.view_of_mut(), tall * w * count) { band, mut out =>
+        for i in 0..out.len() / (w * count) { smooth_low_row(old, w, h, steps, band * tall + i, mut out[i * w * count..(i + 1) * w * count]) }
+    }
+    std.tasks.par_for_chunks_mut<Vec<f32>>(mut planes, 1) { c, mut some =>
+        let plane = old[c].clone()
+        for y in 0..h { let _ = std.slice.copy_from(mut plane[y * w..(y + 1) * w], done[(y * count + c) * w..(y * count + c + 1) * w]) }
+        some[0] = move plane
+    }
+}
+
+/// How many samples of a plane are worth a task.
+priv const SMOOTH_AREA: u64 = 16384
+
+priv fn smooth_low_row(old: Vec<Vec<f32>>, w: u64, h: u64, steps: [f32], y: u64, mut out: [f32]) {
+    let count = old.len()
+    for c in 0..count { std.slice.copy_from(mut out[c * w..(c + 1) * w], old[c][y * w..(y + 1) * w]) }
+    if y == 0 || y == h - 1 { return }
+    let near = [three_rows(old[0].view_of(), w, y), three_rows(old[1 % count].view_of(), w, y), three_rows(old[2 % count].view_of(), w, y)]
+    let x: u64 = 1
+    while x + 9 <= w {
+        let v = smoothed(near, count, steps, x)
+        for c in 0..count { std.simd.f32x8.store_slice(v[c], mut out, c * w + x) }
+        x += 8
+    }
+    if x >= w - 1 { return }
+    // The rest, with room for the kernel.
+    let few: [[f32; 48]; 3] = [[0.0; 48]; 3]
+    for c in 0..count { for i in 0..3 { std.slice.copy_from(mut few[c][16 * i..16 * i + w - x + 1], near[c][i][x - 1..w]) } }
+    let v = smoothed([three_rows(few[0][0..], 16, 1), three_rows(few[1][0..], 16, 1), three_rows(few[2][0..], 16, 1)], count, steps, 1)
+    for c in 0..count { std.slice.copy_from(mut out[c * w + x..(c + 1) * w - 1], v[c].to_array()[0..w - 1 - x]) }
+}
+
+/// Row `y` of a plane between its neighbours.
+@inline(always)
+priv fn three_rows(plane: [f32], w: u64, y: u64) -> [[f32]; 3] { [plane[(y - 1) * w..y * w], plane[y * w..(y + 1) * w], plane[(y + 1) * w..(y + 2) * w]] }
+
+/// Eight samples from `x` on of each plane, given three rows of it.
+@inline(always)
+priv fn smoothed(near: [[[f32]; 3]; 3], count: u64, steps: [f32], x: u64) -> [simd<f32, 8>; 3] {
+    let gap = std.simd.f32x8.splat(0.5)
+    let means: [simd<f32, 8>; 3] = [gap; 3]
+    for c in 0..count {
+        means[c] = mean_of(near[c], x)
+        let change = pix.simd.abs(std.simd.f32x8.load_slice(near[c][1], x) - means[c])
+        gap = std.simd.f32x8.max(change / std.simd.f32x8.splat(steps[c]), gap)
+    }
+    let share = std.simd.f32x8.max(pix.simd.mla(std.simd.f32x8.splat(-4.0), gap, std.simd.f32x8.splat(3.0)), std.simd.f32x8.splat(0.0))
+    for c in 0..count {
+        let old = std.simd.f32x8.load_slice(near[c][1], x)
+        means[c] = pix.simd.mla(means[c] - old, share, old)
+    }
+    means
+}

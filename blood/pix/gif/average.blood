@@ -1,0 +1,81 @@
+/// Averages blocks of pixels. Colours count only where a pixel is opaque; GIF pixels are opaque or fully transparent.
+namespace pix.gif
+
+/// Sums of one output row: for each pixel red and blue in the first number, green and alpha in the second, 32 bits each.
+priv struct Sums { wide: u64, step: u64, cells: Vec<u64> }
+
+/// Largest step whose sums in a row of pixels fit 16 bits per channel.
+priv const MOST_STEP: u64 = 256
+
+priv fn sums_for(wide: u64, step: u64) -> Sums { Sums { wide, step, cells: Vec.filled<u64>((wide + step - 1) / step * 2, 0) } }
+
+/// A colour with 16 bits per channel.
+@inline(always) @overflow(wrap)
+priv fn spread(color: u32) -> u64 {
+    let c = color.to_u64()
+    (c & 0xff) | ((c & 0xff00) << 8) | ((c & 0xff_0000) << 16) | ((c & 0xff00_0000) << 24)
+}
+
+@inline(always) @overflow(wrap)
+priv fn add_cell(mut cells: [u64], cell: u64, sum: u64) {
+    cells[cell * 2] += sum & 0xffff_0000_ffff
+    cells[cell * 2 + 1] += (sum >> 16) & 0xffff_0000_ffff
+}
+
+/// Adds a run of indices that starts at column `x`.
+@inline(never) @overflow(wrap)
+priv fn add_run(mut sums: Sums, x: u64, run: [u8], colors: [u64; 256]) {
+    let i: u64 = 0
+    let cell = x / sums.step
+    let room = sums.step - x % sums.step
+    while i < run.len() {
+        let n = std.num.min(room, run.len() - i)
+        let sum: u64 = 0
+        for k in run[i..i + n] { sum += colors[k.to_u64()] }
+        add_cell(mut sums.cells.view_of_mut(), cell, sum)
+        i += n
+        cell += 1
+        room = sums.step
+    }
+}
+
+/// Adds a whole row of RGBA pixels.
+@inline(never) @overflow(wrap)
+priv fn add_row(mut sums: Sums, row: [u8]) {
+    let i: u64 = 0
+    let cell: u64 = 0
+    while i < row.len() {
+        let end = std.num.min(i + sums.step * 4, row.len())
+        let sum: u64 = 0
+        while i < end {
+            sum += spread(std.bytes.load_u32_le(row, i))
+            i += 4
+        }
+        add_cell(mut sums.cells.view_of_mut(), cell, sum)
+        cell += 1
+    }
+}
+
+/// Writes the averages of `rows` added rows and starts again.
+@overflow(wrap)
+priv fn finish(mut sums: Sums, rows: u64, mut out: [u8]) {
+    for cell in 0..sums.cells.len() / 2 {
+        let count = rows * std.num.min(sums.step, sums.wide - cell * sums.step)
+        let (rb, ga) = (sums.cells[cell * 2], sums.cells[cell * 2 + 1])
+        sums.cells[cell * 2] = 0
+        sums.cells[cell * 2 + 1] = 0
+        let seen = (ga >> 32) / 255
+        if seen == 0 {
+            std.bytes.store_u32_le_slice(mut out, cell * 4, 0)
+            continue
+        }
+        // A quotient of at most 255 from numbers below 2^24, which 40 bits after the point get right.
+        let inverse = (1u64 << 40) / seen + 1
+        let half = seen / 2
+        let r = (((rb & 0xffff_ffff) + half) * inverse) >> 40
+        let g = (((ga & 0xffff_ffff) + half) * inverse) >> 40
+        let b = (((rb >> 32) + half) * inverse) >> 40
+        let a = ((ga >> 32) + count / 2) / count
+        std.bytes.store_u32_le_slice(mut out, cell * 4, (r | (g << 8) | (b << 16) | (a << 24)).to_u32())
+    }
+}

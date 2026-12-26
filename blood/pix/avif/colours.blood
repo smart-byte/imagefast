@@ -1,0 +1,62 @@
+/// Which colours the samples of a picture stand for.
+namespace pix.avif
+
+/// The planes with what their samples stand for. `stated` is what the file says about the colours of the whole picture; the
+/// range is that of the stream, because it can also be an alpha picture.
+priv fn yuv_of(move s: pix.av1.Shown, stated: Option<pix.heif.Nclx>) -> pix.Yuv fails { pix.Error } {
+    let pix.av1.Shown { y, cb, cr, color } = move s
+    let matrix = if cb.w == 0 { pix.Matrix.Bt601 } else { pix.heif.matrix_of((stated ?? colours_of(color)?).matrix) }
+    pix.Yuv { w: y.w, h: y.h, y, cb, cr, matrix, full_range: color.full_range }
+}
+
+/// How the file or, failing that, the sequence header describes the colours of a picture. A derived picture without a
+/// description has that of its first input. `None` leaves it to a profile or to the defaults.
+priv fn described(p: pix.heif.Picture, file: [u8]) -> Option<pix.heif.Nclx> fails { pix.Error } {
+    if p.nclx is .Some(n) { return .Some(readable(n)?) }
+    if p.icc is .Some(_) { return .None }
+    match p.shape {
+        .Coded(item) => {
+            if item.ranges.len() == 0 { return .None }
+            let .Some(c) = stream_colours(item.ranges[0].view(file)?) else { return .None }
+            .Some(colours_of(c)?)
+        },
+        .Identity(inner) => described(inner[0], file)?,
+        .Grid { tiles, .. } => described(tiles[0], file)?,
+        .Overlay { parts, .. } => if parts.len() > 0 { described(parts[0].picture, file)? } else { .None },
+    }
+}
+
+/// The colour description in the sequence header, which is among the first units of an item.
+priv fn stream_colours(data: [u8]) -> Option<pix.av1.Color> {
+    let rest = data
+    for _ in 0..4 {
+        let .Ok((obu, after)) = try pix.av1.Obu.next(rest) else { return .None }
+        if obu.kind == .SequenceHeader {
+            let .Ok(seq) = try pix.av1.Sequence.parse(obu.payload) else { return .None }
+            return .Some(seq.color)
+        }
+        rest = after
+    }
+    .None
+}
+
+priv fn colours_of(c: pix.av1.Color) -> pix.heif.Nclx fails { pix.Error } {
+    readable(pix.heif.Nclx {
+        primaries: c.primaries.to_u32(),
+        transfer: c.transfer.to_u32(),
+        matrix: c.matrix.to_u32(),
+        full_range: c.full_range,
+    })?
+}
+
+/// The description with a matrix that `pix.Matrix` has. SMPTE 240M and the weights derived from most primaries lie within
+/// two percent of BT.709. Codes that are no plain matrix over RGB fail.
+priv fn readable(n: pix.heif.Nclx) -> pix.heif.Nclx fails { pix.Error } {
+    let matrix: u32 = match n.matrix {
+        7 => 1,
+        10 | 11 | 13 | 14 | 15 | 16 | 17 => fail .Unsupported,
+        12 => match n.primaries { 4 => 6, 9 => 9, _ => 1 },
+        m => m,
+    }
+    pix.heif.Nclx { matrix, ..n }
+}

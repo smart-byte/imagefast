@@ -1,0 +1,96 @@
+/// Who writes which row of levels into its partition. Rows come in batches that belong to different partitions, so one
+/// worker can write several at once: a coder is a chain of dependent steps, and four chains fit side by side.
+namespace pix.webp.encode
+
+/// Neighbouring partitions with their next rows.
+priv struct Lane {
+    coders: Coders,
+    /// The first row of the batch that comes next.
+    next: u64,
+    busy: bool,
+}
+
+/// Where workers leave their rows, and pick up batches that are ready to be written.
+pub struct Desk {
+    /// By row, until it is written.
+    rows: Vec<Tape>,
+    ready: Vec<bool>,
+    lanes: Vec<Lane>,
+    partitions: u64,
+    /// Buffers of rows that are written.
+    spare: Vec<Tape>,
+}
+
+/// Four rows and the coders they go to. With fewer partitions some coders are not used.
+priv struct Batch { lane: u64, partitions: u64, coders: Coders, tapes: [Tape; 4] }
+
+/// Partitions of a picture with so many rows, as a power of two.
+priv fn log_partitions(down: u64) -> u32 { if down >= 32 { 3 } else if down >= 16 { 2 } else if down >= 8 { 1 } else { 0 } }
+
+/// For `down` rows in `partitions` partitions of about `bytes` bytes.
+pub fn Desk.new(down: u64, partitions: u64, bytes: u64) -> Desk {
+    let d = Desk { rows: [], ready: Vec.filled<bool>(down, false), lanes: [], partitions, spare: [] }
+    for _ in 0..down { d.rows.push(Tape.new()) }
+    for i in 0..(partitions + 3) / 4 { d.lanes.push(Lane { coders: Coders.new(bytes), next: 4 * i, busy: false }) }
+    d
+}
+
+/// Takes the row in `tape` and gives an empty tape for it. Returns a batch to write if one is ready.
+pub fn Desk.hand_in(mut d: Desk, y: u64, mut tape: Tape) -> Option<Batch> {
+    std.mem.swap(mut d.rows[y], mut tape)
+    if (try d.spare.pop()).ok() is .Some(t) { tape = t }
+    d.ready[y] = true
+    d.pick((y / 4) % d.lanes.len())
+}
+
+/// Takes back what `write_rows` has worked on. Returns the next batch for the same partitions if it is ready.
+pub fn Desk.hand_back(mut d: Desk, mut b: Batch) -> Option<Batch> {
+    let lane = b.lane
+    std.mem.swap(mut d.lanes[lane].coders, mut b.coders)
+    d.lanes[lane].next += 4 * d.lanes.len()
+    d.lanes[lane].busy = false
+    for i in 0..4 {
+        b.tapes[i].len = 0
+        d.spare.push(std.mem.replace(mut b.tapes[i], Tape.new()))
+    }
+    d.pick(lane)
+}
+
+priv fn Desk.pick(mut d: Desk, lane: u64) -> Option<Batch> {
+    let (y, down) = (d.lanes[lane].next, d.rows.len())
+    if d.lanes[lane].busy || y >= down { return .None }
+    let end = std.num.min(y + 4, down)
+    for i in y..end { if !d.ready[i] { return .None } }
+    d.lanes[lane].busy = true
+    let b = Batch { lane, partitions: d.partitions, coders: Coders.new(0), tapes: [Tape.new(), Tape.new(), Tape.new(), Tape.new()] }
+    std.mem.swap(mut d.lanes[lane].coders, mut b.coders)
+    for i in y..end { std.mem.swap(mut d.rows[i], mut b.tapes[i - y]) }
+    .Some(b)
+}
+
+priv const ALL: u64 = 1 << 40
+
+priv fn write_rows(mut b: Batch, steps: Steps) {
+    match b.partitions {
+        1 => { for t in b.tapes { write_tokens(mut b.coders.a, t.buffer[..t.len], steps) } },
+        2 => {
+            for i in 0..2 {
+                let (p, q) = (2 * i, 2 * i + 1)
+                write_both(mut b.coders.a, mut b.coders.b, b.tapes[p].buffer[..b.tapes[p].len], b.tapes[q].buffer[..b.tapes[q].len], steps)
+            }
+        },
+        _ => { write_four(mut b.coders, b.tapes, 0, ALL, steps) },
+    }
+}
+
+/// The finished partitions in order.
+pub fn Desk.finish(move d: Desk) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let partitions = d.partitions
+    for lane in move d.lanes {
+        let Coders { a, b, c, d: last } = move lane.coders
+        let four: Vec<Coder> = [a, b, c, last]
+        for coder in move four { if out.len() < partitions { out.push(coder.finish()) } }
+    }
+    out
+}

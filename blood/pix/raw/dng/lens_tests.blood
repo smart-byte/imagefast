@@ -1,0 +1,164 @@
+namespace pix.raw.dng
+
+const WIDE: u64 = 401
+const HIGH: u64 = 301
+
+/// An opcode for a list: a warp for so many colours, or a gain map with so many planes across the whole picture.
+priv struct Step { id: u32, colors: u32 = 1, numbers: Vec<f64> = [], centre: [f64; 2] = [0.5; 2], optional: bool = false, reciprocal: u32 = 0 }
+
+priv fn list_of(steps: [Step]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_be(steps.len().to_u32())
+    for s in steps {
+        let data: Vec<u8> = []
+        if s.id == 9 {
+            data = area_of(0, 0, HIGH.to_u32(), WIDE.to_u32(), 1)
+            // For all three colours.
+            data[23] = 3
+            gain_row(mut data, s.colors, [v.to_f32() for v in s.numbers])
+        } else {
+            data.push_u32_be(s.colors)
+            for v in s.numbers { data.push_u64_be(v.to_bits()) }
+            for v in s.centre { data.push_u64_be(v.to_bits()) }
+            if s.id == 14 { data.push_u32_be(s.reciprocal) }
+        }
+        push_opcode(mut out, s.id, data)
+        // The flags come before the size.
+        if s.optional { out[out.len() - data.len() - 5] = 1 }
+    }
+    out
+}
+
+/// A grey picture of `WIDE` by `HIGH` with these steps in its third list.
+priv fn read_with(steps: [Step]) -> pix.raw.sensor.Sensor needs { std.tasks.Tasks } fails { pix.Error } {
+    let tags = mosaic_tags(16, 1)
+    tags.push(short_tag(50717, [4500]))
+    tags.push(byte_tag(51022, list_of(steps)))
+    read(dng_file(WIDE, HIGH, .None, move tags, [le16(Vec.filled<u16>(WIDE * HIGH, 1500))]))?
+}
+
+/// The furthest, in photosites, that the bend is from `formula`, which works in units of the bend.
+priv fn error_of(b: pix.raw.sensor.Bend, color: u64, formula: (f64, f64) -> (f64, f64)) -> f64 {
+    let most: f64 = 0.0
+    for k in 0..100u64 {
+        let (x, y) = (((k % 10).to_f64() * 44.0 - b.x) / b.unit, ((k / 10).to_f64() * 33.0 - b.y) / b.unit)
+        let (got, want) = (b.ray(color).source(x, y), formula(x, y))
+        most = std.num.max(most, std.num.max((got.0 - want.0).abs(), (got.1 - want.1).abs()) * b.unit)
+    }
+    most
+}
+
+/// WarpRectilinear as the specification has it.
+priv fn rectilinear(k: [f64], x: f64, y: f64) -> (f64, f64) {
+    let r = x * x + y * y
+    let f = k[0] + k[1] * r + k[2] * r * r + k[3] * r * r * r
+    (f * x + k[4] * 2.0 * x * y + k[5] * (r + 2.0 * x * x), f * y + k[5] * 2.0 * x * y + k[4] * (r + 2.0 * y * y))
+}
+
+test "a warp has its centre, its unit and a bend for each colour" {
+    provide { std.tasks.PoolTasks } {
+        let k: [f64; 18] = [1.02, -0.08, 0.03, -0.01, 0.002, -0.001, 1.01, -0.08, 0.03, -0.01, 0.002, -0.001, 1.0, -0.07, 0.02, 0.0, 0.0, 0.0]
+        let b = read_with([Step { id: 1, colors: 3, numbers: k.to_vec(), centre: [0.25, 0.5] }])?.bend ?? { fail pix.Error.Malformed }
+        assert (b.x, b.y) == (100.0, 150.0) && (b.unit - (300.0f64 * 300.0 + 150.0 * 150.0).sqrt()).abs() < 1e-9
+        assert (b.lit.w, b.lit.h, b.colors.len()) == (401, 301, 3)
+        for c in 0..3u64 { assert error_of(b, c) { x, y => rectilinear(k[c * 6..c * 6 + 6], x, y) } < 0.01 }
+    }
+}
+
+test "a warp for a fisheye goes by the angle" {
+    provide { std.tasks.PoolTasks } {
+        let b = read_with([Step { id: 2, numbers: [1.0, -0.05, 0.02, 0.0] }])?.bend ?? { fail pix.Error.Malformed }
+        let off = error_of(b, 0) { x, y =>
+            let r = std.num.max((x * x + y * y).sqrt(), 1e-9)
+            let a = r.atan()
+            let f = (a - 0.05 * a * a * a + 0.02 * a * a * a * a * a) / r
+            (x * f, y * f)
+        }
+        assert off < 0.01
+    }
+}
+
+/// The numbers of a WarpRectilinear2: the first powers, no tilt, and the radii between which they count.
+priv fn long_warp(powers: [f64], least: f64, most: f64) -> Vec<f64> {
+    let out = Vec.filled<f64>(17, 0.0)
+    for i in 0..powers.len { out[i] = powers[i] }
+    out.push(least)
+    out.push(most)
+    out
+}
+
+test "a long warp has odd powers, limits and may divide, and replaces the one after it if it is optional" {
+    provide { std.tasks.PoolTasks } {
+        let long = long_warp([1.0, 0.03, -0.1], 0.2, 0.8)
+        for reciprocal in 0..2u32 {
+            let b = read_with([Step { id: 14, numbers: long.clone(), reciprocal }])?.bend ?? { fail pix.Error.Malformed }
+            // The limits are corners in the curve, which straight lines between the steps round off a little.
+            assert error_of(b, 0) { x, y => long_formula(x, y, reciprocal == 1) } < 0.05
+        }
+        let short: [f64; 6] = [0.97, 0.02, 0.0, 0.0, 0.0, 0.0]
+        for optional in [true, false] {
+            let steps = [Step { id: 14, numbers: long.clone(), optional }, Step { id: 1, numbers: short.to_vec() }]
+            let b = read_with(steps)?.bend ?? { fail pix.Error.Malformed }
+            let off = error_of(b, 0) { x, y =>
+                // The last opcode asks where to look in what the one before it made.
+                let (u, v) = if optional { (x, y) } else { rectilinear(short[..], x, y) }
+                long_formula(u, v, false)
+            }
+            assert off < 0.05
+        }
+    }
+}
+
+priv fn long_formula(x: f64, y: f64, reciprocal: bool) -> (f64, f64) {
+    let r = std.num.clamp((x * x + y * y).sqrt(), 0.2, 0.8)
+    let f = 1.0 + 0.03 * r - 0.1 * r * r
+    if reciprocal { (x / f, y / f) } else { (x * f, y * f) }
+}
+
+test "warps that move nothing or make no sense are left away" {
+    provide { std.tasks.PoolTasks } {
+        let (nan, endless) = (0.0f64 / 0.0, 1.0f64 / 0.0)
+        let nothing: [f64; 6] = [1.0, 0.0001, 0.0, 0.0, 0.0, 0.0]
+        assert read_with([Step { id: 1, numbers: nothing.to_vec() }])?.bend is .None
+        for v in [nan, endless, -endless, 1e300, -1e30, 100.0] {
+            for at in 0..6u64 {
+                let numbers = nothing.to_vec()
+                numbers[at] = v
+                assert read_with([Step { id: 1, numbers }])?.bend is .None
+            }
+            assert read_with([Step { id: 1, numbers: [1.0, 0.1, 0.0, 0.0, 0.0, 0.0], centre: [v, 0.5] }])?.bend is .None || v == 100.0
+        }
+        // So far away that `pix.raw.develop` would refuse the picture.
+        assert read_with([Step { id: 1, numbers: [1.1, 0.0, 0.0, 0.0, 0.0, 0.0], centre: [1e12, 0.5] }])?.bend is .None
+        for colors in [0u32, 2, 4, 0xffff_ffff] { assert read_with([Step { id: 1, colors, numbers: [1.1, 0.0, 0.0, 0.0, 0.0, 0.0] }])?.bend is .None }
+        assert read_with([Step { id: 14, numbers: [] }, Step { id: 2, colors: 3 }])?.bend is .None
+    }
+}
+
+test "gains after a warp are meant for the straight picture" {
+    provide { std.tasks.PoolTasks } {
+        // From 1 at the left edge to 3 at the right one.
+        let gain = Step { id: 9, numbers: [1.0, 3.0] }
+        let warp = Step { id: 1, numbers: [0.9, -0.05, 0.0, 0.0, 0.0, 0.0] }
+        let (before, after) = (read_with([gain.clone(), warp.clone()])?, read_with([warp, gain])?)
+        let b = after.bend ?? { fail pix.Error.Malformed }
+        for x in [20u64, 80, 200, 300, 380] {
+            for y in [30u64, 150, 270] {
+                let (u, v) = b.ray(1).source((x.to_f64() - b.x) / b.unit, (y.to_f64() - b.y) / b.unit)
+                let (column, row) = ((u * b.unit + b.x).round().to_u64(), (v * b.unit + b.y).round().to_u64())
+                let level = (after.samples[row * WIDE + column] - after.black[0]).to_f64() / (before.samples[row * WIDE] - before.black[0]).to_f64()
+                assert (level - (1.0 + x.to_f64() / 200.0)).abs() < 0.02
+                let bent = (before.samples[row * WIDE + column] - before.black[0]).to_f64() / (before.samples[row * WIDE] - before.black[0]).to_f64()
+                assert (bent - (1.0 + column.to_f64() / 200.0)).abs() < 0.01
+            }
+        }
+    }
+}
+
+test "a gain map that claims many planes takes no more room after a warp" {
+    provide { std.tasks.PoolTasks } {
+        // A grid for each of these planes would be thousands of times the size of the file and take minutes.
+        let many = Step { id: 9, colors: 100000, numbers: Vec.filled<f64>(100000, 1.5) }
+        assert read_with([Step { id: 1, numbers: [0.9, -0.05, 0.0, 0.0, 0.0, 0.0] }, many])?.bend is .Some(_)
+    }
+}

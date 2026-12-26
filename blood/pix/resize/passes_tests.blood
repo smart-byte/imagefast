@@ -1,0 +1,157 @@
+/// The fast resampler against the scalar one in `reference_tests.blood`.
+namespace pix.resize
+
+priv const FILTERS: [Filter; 4] = [Filter.Box, Filter.Bilinear, Filter.Bicubic, Filter.Lanczos3]
+
+/// Samples from 96 to 159, so that no filter reaches 0 or 255, where the order of the passes makes a difference.
+@overflow(wrap)
+priv fn noise(n: u64, seed: u64) -> Vec<u8> {
+    let s = seed * 2 + 1
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n {
+        s = s * 6364136223846793005 + 1442695040888963407
+        v.push((96 + (s >> 58)).to_u8())
+    }
+    v
+}
+
+@overflow(wrap)
+priv fn largest_gap(a: [u8], b: [u8]) -> i32 {
+    if a.len() != b.len() { return 999 }
+    let most: i32 = 0
+    for i in 0..a.len() { most = std.num.max(most, (a[i].to_i32() - b[i].to_i32()).abs()) }
+    most
+}
+
+test "every filter, channel count and direction agrees with the scalar resampler" {
+    provide { std.tasks.PoolTasks } {
+        let sizes: [(u64, u64, u64, u64)] = [
+            (37, 23, 11, 9), (37, 23, 80, 61), (64, 48, 64, 17), (64, 48, 21, 48), (70, 40, 33, 39), (5, 3, 1, 1), (3, 5, 4, 5),
+            (1, 1, 7, 5), (1, 300, 3, 2), (3000, 2, 7, 3), (2, 2000, 3, 1), (9, 1, 2, 1), (16, 16, 48, 48), (31, 33, 17, 100),
+        ]
+        let wrong = ""
+        for (sw, sh, dw, dh) in sizes {
+            for ch in 1..5 {
+                let stride = sw * ch + ch % 3
+                let src = noise(stride * sh, sw + ch)
+                for filter in FILTERS {
+                    let ours = resample(src, stride, sw, sh, ch, dw, dh, filter)
+                    let theirs = reference(src, stride, sw, sh, ch, dw, dh, filter)
+                    let gap = largest_gap(ours, theirs)
+                    if gap > 2 { wrong = "$wrong$sw x $sh to $dw x $dh, $ch channels, $filter: $gap\n" }
+                }
+            }
+        }
+        assert wrong == ""
+    }
+}
+
+/// Waves that are still wide after a reduction to a sixteenth.
+priv fn waves(w: u64, h: u64, ch: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(w * h * ch)
+    for y in 0..h {
+        for x in 0..w {
+            let at = std.f64.sin(x.to_f64() * 0.045) * 30.0 + std.f64.cos(y.to_f64() * 0.038 + 1.0) * 30.0
+            for c in 0..ch { v.push((120.0 + at + c.to_f64() * 5.0).round().to_u8()) }
+        }
+    }
+    v
+}
+
+test "halving first leaves smooth pictures as they were" {
+    provide { std.tasks.PoolTasks } {
+        let wrong = ""
+        let tried: u64 = 0
+        for (sw, sh, dw, dh) in [(203u64, 151u64, 51u64, 38u64), (321, 250, 39, 30), (504, 259, 32, 17), (256, 192, 8, 6), (75, 450, 16, 31)] {
+            for ch in 1..5 {
+                let src = waves(sw, sh, ch)
+                for filter in [Filter.Bilinear, .Bicubic, .Lanczos3] {
+                    if halvings(filter, std.f64.min(sw.to_f64() / dw.to_f64(), sh.to_f64() / dh.to_f64())) == 0 { continue }
+                    tried += 1
+                    let gap = largest_gap(resample(src, sw * ch, sw, sh, ch, dw, dh, filter), reference(src, sw * ch, sw, sh, ch, dw, dh, filter))
+                    if gap > 2 { wrong = "$wrong$sw x $sh to $dw x $dh, $ch channels, $filter: $gap\n" }
+                }
+            }
+        }
+        assert wrong == "" && tried == 52
+    }
+}
+
+test "a picture of one colour keeps it" {
+    provide { std.tasks.PoolTasks } {
+        for v in [0u8, 1, 100, 127, 128, 200, 254, 255] {
+            for filter in FILTERS {
+                for (w, h) in [(3u64, 5u64), (17, 9), (33, 47), (90, 100)] {
+                    for ch in 1..5 {
+                        for x in resample(Vec.filled<u8>(41 * 37 * ch, v), 41 * ch, 41, 37, ch, w, h, filter) { assert x == v }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `resize_samples` in plain steps: weighs, resamples and divides one after the other.
+priv fn by_steps(src: [u8], sw: u64, sh: u64, ch: u64, dw: u64, dh: u64, filter: Filter) -> Vec<u8> {
+    let v = reference(premultiplied(src, ch), sw * ch, sw, sh, ch, dw, dh, filter)
+    unpremultiply(mut v.view_of_mut(), ch)
+    v
+}
+
+test "every colour with every alpha is divided like one at a time" {
+    let all: Vec<u8> = Vec.with_capacity(65536 * 4)
+    for a in 0..256u64 { for v in 0..256u64 { all.append_copy([v.to_u8(), (255 - v).to_u8(), (v / 3).to_u8(), a.to_u8()]) } }
+    let (ours, theirs) = (all.clone(), all.clone())
+    unpremultiply_interleaved(mut ours.view_of_mut(), 4)
+    unpremultiply(mut theirs.view_of_mut(), 4)
+    assert ours == theirs
+    for n in [0u64, 1, 3, 1023, 1025, 5000] {
+        let two = noise(n * 2, n)
+        let (ours, theirs) = (two.clone(), two.clone())
+        unpremultiply_interleaved(mut ours.view_of_mut(), 2)
+        unpremultiply(mut theirs.view_of_mut(), 2)
+        assert ours == theirs
+    }
+}
+
+test "colour counts as much as its alpha" {
+    provide { std.tasks.PoolTasks } {
+        let wrong = ""
+        for (sw, sh, dw, dh) in [(37u64, 23u64, 11u64, 9u64), (37, 23, 80, 61), (66, 90, 33, 45), (5, 3, 1, 1), (40, 40, 40, 21), (40, 41, 22, 41)] {
+            for (ch, layout) in [(2u64, pix.Layout.GrayAlpha), (4, .Rgba)] {
+                let src = noise(sw * sh * ch, sw)
+                // The upper rows are opaque, then come some with alpha from 160 to 223, and the last ones are clear.
+                for i in 0..sw * sh {
+                    let y = i / sw
+                    src[i * ch + ch - 1] = if y < sh / 3 { 255 } else if y < sh - sh / 4 { src[i * ch + ch - 1] + 64 } else { 0 }
+                }
+                for filter in FILTERS {
+                    let ours = resize_samples(layout, src, sw.to_u32(), sh.to_u32(), dw.to_u32(), dh.to_u32(), filter)
+                    let theirs = by_steps(src, sw, sh, ch, dw, dh, filter)
+                    let gap: i32 = 0
+                    for i in 0..dw * dh {
+                        let a = theirs[i * ch + ch - 1].to_i32()
+                        gap = std.num.max(gap, (ours.data[i * ch + ch - 1].to_i32() - a).abs())
+                        // A colour of little weight comes out of a division by a small number.
+                        for c in 0..ch - 1 { gap = std.num.max(gap, (ours.data[i * ch + c].to_i32() - theirs[i * ch + c].to_i32()).abs() * a / 255) }
+                    }
+                    if gap > 3 { wrong = "$wrong$sw x $sh to $dw x $dh, $ch channels, $filter: $gap\n" }
+                }
+            }
+        }
+        assert wrong == ""
+    }
+}
+
+test "the number of threads changes nothing" {
+    let src = noise(300 * 500 * 4, 5)
+    // Colour is divided by alpha only once a transparent pixel was seen.
+    for i in 0..300u64 * 200 { src[i * 4 + 3] = 255 }
+    for filter in [Filter.Box, .Lanczos3] {
+        for (w, h) in [(130u32, 311u32), (300, 700), (40, 61), (41, 500), (300, 77)] {
+            let one = provide { std.tasks.Tasks.Deterministic } { resize_samples(.Rgba, src, 300, 500, w, h, filter) }
+            let many = provide { std.tasks.PoolTasks } { resize_samples(.Rgba, src, 300, 500, w, h, filter) }
+            assert largest_gap(one.data, many.data) == 0
+        }
+    }
+}

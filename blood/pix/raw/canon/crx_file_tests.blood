@@ -1,0 +1,285 @@
+/// Whole CR3 files for the tests, with the samples that must come out of them.
+namespace pix.raw.canon
+
+/// What to write: photosites, tiles, wavelet levels, whether the planes are mixed, and the later version of
+/// the format with steps that change from place to place. `colors` as in `CrxFormat`.
+@derive(Copy)
+priv struct Plan { w: u64, h: u64, tile_w: u64, tile_h: u64, levels: u64, mixed: bool, later: bool, colors: u64 = 0 }
+
+priv struct PlainFile { bytes: Vec<u8>, samples: Vec<u16> }
+
+/// Coefficients or samples in rows of `w`.
+priv struct Grid { w: u64, h: u64, v: Vec<i64> }
+
+priv fn high_at(high: [i64], lead: u16, i: i64) -> i64 {
+    high[std.num.clamp(i + lead.to_i64(), 0, high.len().to_i64() - 1).to_u64()]
+}
+
+/// Undoes one level of a line. The first `lead` high values stand before the first low one.
+priv fn plain_join(low: [i64], high: [i64], lead: u16) -> Vec<i64> {
+    let evens: Vec<i64> = Vec.from_fn(low.len()) { i => low[i] - ((high_at(high, lead, i.to_i64() - 1) + high_at(high, lead, i.to_i64()) + 2) >> 2) }
+    let out: Vec<i64> = []
+    for i in 0..low.len() {
+        out.push(evens[i])
+        out.push(high_at(high, lead, i.to_i64()) + ((evens[i] + evens[std.num.min(i + 1, low.len() - 1)]) >> 1))
+    }
+    out
+}
+
+/// Joins two grids side by side line by line, or one above the other when `down` is set.
+priv fn join_grids(low: Grid, high: Grid, lead: u16, down: bool) -> Grid {
+    if !down {
+        let v: Vec<i64> = []
+        for y in 0..low.h { for x in plain_join(low.v.view_of()[y * low.w..(y + 1) * low.w], high.v.view_of()[y * high.w..(y + 1) * high.w], lead) { v.push(x) } }
+        return Grid { w: 2 * low.w, h: low.h, v }
+    }
+    let v: Vec<i64> = Vec.filled<i64>(low.w * low.h * 2, 0)
+    for x in 0..low.w {
+        let a: Vec<i64> = Vec.from_fn(low.h) { y => low.v[y * low.w + x] }
+        let b: Vec<i64> = Vec.from_fn(high.h) { y => high.v[y * low.w + x] }
+        let y: u64 = 0
+        for value in plain_join(a, b, lead) { v[y * low.w + x] = value; y += 1 }
+    }
+    Grid { w: low.w, h: 2 * low.h, v }
+}
+
+priv fn cut_grid(g: Grid, w: u64, h: u64) -> Grid { Grid { w, h, v: Vec.from_fn(w * h) { i => g.v[i / w * g.w + i % w] } } }
+
+/// Mostly small coefficients, rows without any, and a few that need the longest codes.
+priv fn rough_grid(w: u64, h: u64, mut seed: u64) -> Grid {
+    let v: Vec<i64> = []
+    for i in 0..w * h {
+        seed = step(seed)
+        let r = seed >> 40
+        let size: i64 = if i / w % 5 == 2 || r % 16 < 9 { 0 } else if r % 400 == 399 { 900 } else { (r >> 10 & 7).to_i64() }
+        v.push(if r >> 20 & 1 == 0 { size } else { -size })
+    }
+    Grid { w, h, v }
+}
+
+/// Values that change slowly, with flat places.
+priv fn calm_grid(w: u64, h: u64, mut seed: u64) -> Grid {
+    let v: Vec<i64> = []
+    for i in 0..w * h {
+        seed = step(seed)
+        let y = i / w
+        let flat = y < 2 || y % 7 == 3 || i % w > w / 2 && y % 3 == 1
+        v.push(if flat { (y / 4 * 30).to_i64() } else { ((i % w) * 9 + y * 21).to_i64() - 300 + (seed >> 59).to_i64() })
+    }
+    Grid { w, h, v }
+}
+
+/// Adds the bytes and as many zeros as make the whole a multiple of 8, and returns the number of zeros.
+priv fn push_padded(mut data: Vec<u8>, coded: Vec<u8>) -> u64 {
+    data.push_bytes(coded)
+    let unused = (8 - data.len() % 8) % 8
+    for _ in 0..unused { data.push(0) }
+    unused
+}
+
+/// The step that number `q` stands for: six numbers double it, and 4 is 1.
+priv fn plain_step(q: i64) -> i64 {
+    let sixths: [i64; 6] = [40, 45, 51, 57, 64, 72]
+    (sixths[(q % 6).to_u64()] << (q / 6)) >> 6
+}
+
+/// The step at row `y` and column `x`, the leading one left out, of band `i`.
+priv fn step_for(steps: Grid, i: u64, level: u64, x: u64, y: u64) -> i64 {
+    let rows = 1u64 << (level - 1)
+    let column = std.num.min(x >> (3 - level), steps.w - 1)
+    // A coarser row takes the mean of those it covers, the last one standing for all behind it.
+    let first = std.num.min(y, (steps.h - 1) / rows) * rows
+    let sum: i64 = 0
+    for r in first..first + rows { sum += steps.v[std.num.min(r, steps.h - 1) * steps.w + column] }
+    i.to_i64() + 1 + plain_step(sum / rows.to_i64()) * (2 * i).to_i64() / 8
+}
+
+/// One tile under way.
+priv struct Work { plan: Plan, steps: Grid, seed: u64, heads: Vec<u8>, data: Vec<u8> }
+
+/// Writes band `i` and gives its coefficients back, multiplied by their steps.
+priv fn plain_band(mut k: Work, i: u64, level: u64, w: u64, h: u64, lead: u16) -> Grid {
+    let g = if i == 0 { calm_grid(w, h, mut k.seed) } else { rough_grid(w, h, mut k.seed) }
+    let coded = if i == 0 { plain_predicted(g.v, w) } else { plain_scarce(g.v, w) }
+    let unused = push_padded(mut k.data, coded)
+    let size = coded.len() + unused
+    let q = 4 + 3 * i
+    k.heads.push_u16_be(if k.plan.later { 0xFF13 } else { 0xFF03 })
+    k.heads.push_u16_be(if k.plan.later { 16 } else { 8 })
+    k.heads.push_u32_be(size.to_u32())
+    if k.plan.later {
+        k.heads.push_u16_be((i << 12).to_u16())
+        k.heads.push_u16_be((2 * i).to_u16())
+        k.heads.push_u32_be((i + 1).to_u32())
+        k.heads.push_u32_be((unused << 16).to_u32())
+    } else {
+        k.heads.push_u32_be((i << 28 | q << 19 | unused).to_u32())
+    }
+    if k.plan.levels == 0 { return g }
+    for n in 0..w * h {
+        g.v[n] *= if k.plan.later && i > 0 {
+            step_for(k.steps, i, level, (n % w).saturating_sub(lead.to_u64()), n / w)
+        } else if k.plan.later { 1 } else { plain_step(q.to_i64()) }
+    }
+    g
+}
+
+/// Writes a plane of a tile and gives its samples back.
+priv fn plain_plane(mut k: Work, t: CrxTile) -> Grid {
+    let p = k.plan
+    let (w, h) = (t.w / 2, t.h / 2)
+    if p.levels == 0 { return plain_band(mut k, 0, 0, w, h, 0) }
+    let across = splits(w, p.levels, t.x > 0, t.x + t.w < p.w)
+    let down = splits(h, p.levels, false, false)
+    let low = plain_band(mut k, 0, p.levels, across[p.levels - 1].low, down[p.levels - 1].low, 0)
+    for n in 0..p.levels {
+        let level = p.levels - n
+        let (x, y) = (across[level - 1], down[level - 1])
+        let hl = plain_band(mut k, 3 * n + 1, level, x.high, y.low, x.lead)
+        let lh = plain_band(mut k, 3 * n + 2, level, x.low, y.high, 0)
+        let hh = plain_band(mut k, 3 * n + 3, level, x.high, y.high, x.lead)
+        let joined = join_grids(join_grids(low, hl, x.lead, false), join_grids(lh, hh, x.lead, false), 0, true)
+        low = if level == 1 { cut_grid(joined, w, h) } else { cut_grid(joined, across[level - 2].low, down[level - 2].low) }
+    }
+    low
+}
+
+/// Red, the greens beside red and beside blue, and blue of a cell from the values of its planes, 14 bits each.
+priv fn plain_cell(p: Plan, v: [i64; 4]) -> [i64; 4] {
+    if !p.mixed { return [v[0] + 8192, v[1] + 8192, v[2] + 8192, v[3] + 8192] }
+    let luma = (8192 + v[0]) * 1024
+    let g = luma - 168 * v[1] - 585 * v[3]
+    // Twice the mean green, to the nearest even number.
+    let twice = (std.num.max(g, -g) + 512) / 1024 * 2
+    let sum = if g < 0 { -twice } else { twice }
+    [(luma + 1510 * v[3] + 512) >> 10, (sum + v[2] + 1) >> 1, (sum - v[2] + 1) >> 1, (luma + 1927 * v[1] + 512) >> 10]
+}
+
+/// Codes a picture and tells its samples.
+priv fn plain_file(p: Plan, seed: u64) -> PlainFile {
+    let samples: Vec<u16> = Vec.filled<u16>(p.w * p.h, 0)
+    let heads: Vec<u8> = []
+    let data: Vec<u8> = []
+    let index: u64 = 0
+    let y: u64 = 0
+    while y < p.h {
+        let x: u64 = 0
+        while x < p.w {
+            let t = CrxTile { x, y, w: std.num.min(p.tile_w, p.w - x), h: std.num.min(p.tile_h, p.h - y), steps_from: 0, steps_to: 0, bands: [] }
+            let steps = Grid { w: (t.w / 2 + 7) / 8, h: (t.h / 2 + 1) / 2, v: [] }
+            for i in 0..steps.w * steps.h { steps.v.push((10 + (i % steps.w) * 5 % 17 + i / steps.w * 3 % 11).to_i64()) }
+            let k = Work { plan: p, steps, seed: step(seed + index), heads: [], data: [] }
+            let coded: Vec<u8> = if p.later { plain_steps(k.steps.v, k.steps.w) } else { [] }
+            let unused = push_padded(mut k.data, coded)
+            let planes: Vec<Grid> = []
+            for i in 0..4u64 {
+                let (head_at, data_at) = (k.heads.len(), k.data.len())
+                planes.push(plain_plane(mut k, t))
+                let bands = k.heads.slice(head_at, k.heads.len())
+                k.heads.truncate(head_at)
+                k.heads.push_bytes([0xFF, if p.later { 0x12 } else { 2 }, 0, 8])
+                k.heads.push_u32_be((k.data.len() - data_at).to_u32())
+                k.heads.push_bytes([(i << 4 | 8).to_u8(), 0, 0, 0])
+                k.heads.push_bytes(bands)
+            }
+            heads.push_bytes([0xFF, if p.later { 0x11 } else { 1 }, 0, if p.later { 16 } else { 8 }])
+            heads.push_u32_be(k.data.len().to_u32())
+            // The second bit of the third byte announces the steps.
+            heads.push_u32_be((index << 16 | (if p.later { 0x400 } else { 0 })).to_u32())
+            if p.later { heads.push_u32_be(coded.len().to_u32()); heads.push_u32_be((unused << 16).to_u32()) }
+            heads.push_bytes(k.heads)
+            data.push_bytes(k.data)
+            for i in 0..t.w * t.h / 4 {
+                let (cx, cy) = (t.x + i % (t.w / 2) * 2, t.y + i / (t.w / 2) * 2)
+                let cell = plain_cell(p, [planes[0].v[i], planes[1].v[i], planes[2].v[i], planes[3].v[i]])
+                for c in 0..4u64 { samples[(cy + c / 2) * p.w + cx + c % 2] = std.num.clamp(cell[c ^ p.colors], 0, 16383).to_u16() }
+            }
+            index += 1
+            x += p.tile_w
+        }
+        y += p.tile_h
+    }
+    push_padded(mut heads, [])
+    let size = heads.len()
+    heads.push_bytes(data)
+    PlainFile { bytes: cr3_file(p, size, heads), samples }
+}
+
+priv fn push_box(mut out: Vec<u8>, name: [u8; 4], content: [u8]) {
+    out.push_u32_be((content.len() + 8).to_u32())
+    out.push_bytes(name)
+    out.push_bytes(content)
+}
+
+/// A track with one sample at `at`, described by `entry`.
+priv fn track_box(name: [u8; 4], entry: [u8], at: u64, size: u64) -> Vec<u8> {
+    let table: Vec<u8> = []
+    let part: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 1]
+    push_box(mut part, name, entry)
+    push_box(mut table, b"stsd", part)
+    part = [0, 0, 0, 0]
+    for v in [size, 1] { part.push_u32_be(v.to_u32()) }
+    push_box(mut table, b"stsz", part)
+    part = [0, 0, 0, 0, 0, 0, 0, 1]
+    part.push_u64_be(at)
+    push_box(mut table, b"co64", part)
+    for outer in [b"stbl", b"minf", b"mdia", b"trak"] {
+        part = []
+        push_box(mut part, outer, table)
+        table = part.clone()
+    }
+    table
+}
+
+/// Puts a coded picture into boxes, with a model, an orientation, a picture area that leaves out 4 columns
+/// and 2 rows on every side, and the balance and black level.
+priv fn cr3_file(p: Plan, heads: u64, coded: Vec<u8>) -> Vec<u8> {
+    let format: Vec<u8> = [0xFF, 0xFF, 0, 48, if p.later { 2 } else { 1 }, 0, 0, 0]
+    for v in [p.w, p.h, p.tile_w, p.tile_h] { format.push_u32_be(v.to_u32()) }
+    let mix: u64 = if p.mixed { 0x30 } else { 0 }
+    format.push_bytes([14, (0x40 | p.colors).to_u8(), (mix + p.levels).to_u8(), if p.tile_w < p.w { 0x80 } else { 0 }])
+    format.push_u32_be(heads.to_u32())
+    pad_to(mut format, 52)
+    let raw: Vec<u8> = Vec.filled<u8>(24, 0)
+    for v in [p.w, p.h] { raw.push_u16_be(v.to_u16()) }
+    pad_to(mut raw, ENTRY_HEAD)
+    push_box(mut raw, b"CMP1", format)
+    let main: Vec<u8> = [0x49, 0x49, 42, 0, 8, 0, 0, 0]
+    push_directory(mut main, [Field { id: TAG_MODEL, kind: 2, count: 14, value: 38 }, Field { id: 274, kind: 3, count: 1, value: 8 }], 0)
+    main.push_bytes(b"Canon EOS M50\0")
+    let notes: Vec<u8> = [0x49, 0x49, 42, 0, 8, 0, 0, 0]
+    push_directory(mut notes, [Field { id: NOTE_SENSOR, kind: 3, count: 17, value: 26 }], 0)
+    for v in [34u64, p.w, p.h, 0, 0, 4, 2, p.w - 5, p.h - 3, 0, 0, 0, 0, 0, 0, 0, 0] { notes.push_u16_le(v.to_u16()) }
+    let colors: Vec<u8> = [0x49, 0x49, 42, 0, 8, 0, 0, 0]
+    push_directory(mut colors, [Field { id: NOTE_COLOR, kind: 3, count: 400, value: 26 }], 0)
+    // Version 33 has the balance at 85 and the black levels at 343.
+    for i in 0..400u64 { colors.push_u16_le(match i { 0 => 33, 85 => 2048, 86 | 87 => 1024, 88 => 1536, 343 => 511, 344 => 512, 345 => 513, 346 => 514, _ => 0 }) }
+    // A short record, then one of type 8 that holds the maker notes.
+    let timed: Vec<u8> = [12, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]
+    timed.push_u32_le((20 + colors.len()).to_u32())
+    timed.push_bytes([8, 0, 0, 0, 0, 0, 0, 0])
+    timed.push_u32_le((8 + colors.len()).to_u32())
+    timed.push_u32_le(0x927C)
+    timed.push_bytes(colors)
+    let camera = CAMERA_BOX.to_vec()
+    push_box(mut camera, b"CMT1", main)
+    push_box(mut camera, b"CMT3", notes)
+    push_box(mut camera, b"THMB", [0, 0, 0, 0, 0, 160, 0, 120, 0, 0, 0, 4, 0, 1, 0, 0, 0xFF, 0xD8, 0xFF, 0xD9])
+    // The boxes in front of the data do not change their size with the places they name.
+    let out: Vec<u8> = []
+    for start in [0u64, 1] {
+        let at = if start == 0 { 0 } else { out.len() }
+        let movie: Vec<u8> = []
+        push_box(mut movie, b"uuid", camera)
+        movie.push_bytes(track_box(b"CRAW", raw, at, coded.len()))
+        movie.push_bytes(track_box(b"CTMD", [0, 0, 0, 0, 0, 0, 0, 1], at + coded.len(), timed.len()))
+        out = []
+        push_box(mut out, b"ftyp", b"crx \0\0\0\x01crx isom")
+        push_box(mut out, b"moov", movie)
+        out.push_bytes([0, 0, 0, 0])
+        out.push_bytes(b"mdat")
+    }
+    out.push_bytes(coded)
+    out.push_bytes(timed)
+    out
+}

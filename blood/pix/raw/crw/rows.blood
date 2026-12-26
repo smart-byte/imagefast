@@ -1,0 +1,159 @@
+/// Numbers to samples. In each row a sample continues the one two before it, and the first two continue 512. The first
+/// number of a block counts on from that of the block before, across all rows.
+namespace pix.raw.crw
+
+/// The value that rows start from.
+priv const MIDDLE: u16 = 512
+
+/// The last samples of even and odd columns, and the sum of the first numbers of all blocks so far.
+@derive(Copy)
+priv struct Chain { even: u16, odd: u16, sum: u16 }
+
+/// The next block to use.
+@derive(Copy)
+priv struct Place { piece: u64, block: u64 }
+
+/// Adds up the first numbers of the blocks and takes them out of `found`.
+@inline(never) @overflow(wrap)
+priv fn add_up(mut p: Piece) {
+    let sum: u16 = 0
+    let n = blocks_of(p)
+    p.sums = Vec.with_capacity(n)
+    for i in 0..n {
+        sum += p.found[i * BLOCK]
+        p.found[i * BLOCK] = 0
+        p.sums.push(sum)
+    }
+}
+
+/// Lets the sums of all pieces count on from `sum`, and moves it behind them.
+@overflow(wrap)
+priv fn link(mut pieces: Vec<Piece>, mut sum: u16) {
+    for p in mut pieces {
+        if p.skip == blocks_of(p) { continue }
+        p.before = sum - (if p.skip == 0 { 0 } else { p.sums[p.skip - 1] })
+        sum = p.before + p.sums[blocks_of(p) - 1]
+    }
+}
+
+/// How the two lowest bits come in. `Lifted` also adds 2 to all samples below 512.
+@derive(Eq, Copy)
+priv enum Low { None, Pairs, Lifted }
+
+/// The sensor that needs `Lifted`: dcraw found its darker samples two too low.
+priv const LIFTED_WIDTH: u64 = 2672
+
+/// Writes the next samples from block `at` on; `from` is the place of the first in the picture, where a block starts.
+priv fn fill(s: Stream, pieces: [Piece], mut at: Place, mut c: Chain, from: u64, mut out: [u16]) {
+    let i: u64 = 0
+    let column = from % s.w
+    while i < out.len() {
+        while at.block == blocks_of(pieces[at.piece]) { at = Place { piece: at.piece + 1, block: pieces[at.piece + 1].skip } }
+        let p = pieces[at.piece]
+        let inside = (from + i) % BLOCK
+        if column == 0 {
+            c.even = MIDDLE
+            c.odd = MIDDLE
+        }
+        if inside == 0 {
+            let sum = p.sums[at.block].wrapping_add(p.before)
+            c.even = c.even.wrapping_add(sum)
+        }
+        let n = std.num.min(std.num.min(BLOCK - inside, s.w - column), out.len() - i)
+        let first = at.block * BLOCK + inside
+        let found = p.found.view_of()[first..first + n]
+        if s.low.len() == 0 {
+            run(.None, found, [], mut c, mut out[i..i + n])
+        } else {
+            let low = s.low[(from + i) / 4..(from + i + n) / 4]
+            if s.w == LIFTED_WIDTH { run(.Lifted, found, low, mut c, mut out[i..i + n]) } else { run(.Pairs, found, low, mut c, mut out[i..i + n]) }
+        }
+        i += n
+        column = if column + n == s.w { 0 } else { column + n }
+        if inside + n == BLOCK { at.block += 1 }
+    }
+}
+
+@inline(never)
+priv fn run(low: Low, found: [u16], bits: [u8], mut c: Chain, mut out: [u16]) requires found.len == out.len {
+    match low {
+        .None => sums(.None, found, bits, mut c, mut out),
+        .Pairs => sums(.Pairs, found, bits, mut c, mut out),
+        .Lifted => sums(.Lifted, found, bits, mut c, mut out),
+    }
+}
+
+/// Copies the last two of eight values to all places.
+priv const LAST_PAIR: [u8; 16] = [12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15]
+
+/// Kernel: running sums of the numbers two apart, and the lowest bits, from a multiple of four samples on.
+/// Reference: the loop at its end.
+/// Test: "blocks give back their numbers wherever the pieces begin".
+@inline(always) @overflow(wrap)
+priv fn sums(low: Low, found: [u16], bits: [u8], mut c: Chain, mut out: [u16]) requires found.len == out.len {
+    let nothing = std.simd.u8x16.splat(0)
+    let copy = std.simd.u8x16.from_array(LAST_PAIR)
+    let places = std.simd.i16x8.from_array([0, 2, 4, 6, 8, 10, 12, 14])
+    let (two, three, middle) = (std.simd.i16x8.splat(2), std.simd.i16x8.splat(3), std.simd.i16x8.splat(512))
+    let (a, b) = (c.even.to_i16(), c.odd.to_i16())
+    let carry = std.simd.i16x8.from_array([a, b, a, b, a, b, a, b])
+    let i: u64 = 0
+    while i + 16 <= out.len() {
+        let t: [u8; 32] = [0; 32]
+        std.simd.u16x16.store(std.simd.u16x16.load_slice(found, i), mut t, 0)
+        for half in 0..2u64 {
+            let d = std.simd.i16x8.load(t, half * 16)
+            let pairs = d + pix.simd.words(std.simd.u8x16.alignr(nothing, pix.simd.bytes(d), 12))
+            let sums = pairs + pix.simd.words(std.simd.u8x16.alignr(nothing, pix.simd.bytes(pairs), 8))
+            let v = sums + carry
+            carry += pix.simd.words(std.simd.u8x16.swizzle(pix.simd.bytes(sums), copy))
+            if low != .None {
+                let all = std.simd.i16x8.splat(std.bytes.load_u16_le(bits, i / 4 + half * 2).to_i16())
+                v = (v << two) | ((all >> places) & three)
+                if low == .Lifted { v = std.simd.i16x8.select(v < middle, v + two, v) }
+            }
+            std.simd.i16x8.store(v, mut t, half * 16)
+        }
+        std.simd.u16x16.store_slice(std.simd.u16x16.load(t, 0), mut out, i)
+        i += 16
+    }
+    c.even = std.simd.i16x8.lane(carry, 0).to_u16()
+    c.odd = std.simd.i16x8.lane(carry, 1).to_u16()
+    while i < out.len() {
+        let v = (if i & 1 == 0 { c.even } else { c.odd }) + found[i]
+        if i & 1 == 0 { c.even = v } else { c.odd = v }
+        if low != .None {
+            v = v << 2 | (bits[i / 4] >> (i % 4 * 2).to_u8()).to_u16() & 3
+            if low == .Lifted && v < 512 { v += 2 }
+        }
+        out[i] = v
+        i += 1
+    }
+}
+
+/// Rows after which rows and blocks end at the same place: `s.w` is a multiple of eight.
+priv const BAND: u64 = 8
+
+/// Writes all samples of `out`, from the first of the picture on, and leaves the state behind them in `c`.
+priv fn write_bands(s: Stream, pieces: [Piece], mut c: Chain, mut out: [u16]) needs { std.tasks.Tasks } {
+    let blocks = s.w * BAND / BLOCK
+    let bands = out.len() / (s.w * BAND)
+    let starts: Vec<Place> = Vec.with_capacity(bands)
+    let at = Place { piece: 0, block: pieces[0].skip }
+    for _ in 0..bands {
+        starts.push(at)
+        at.block += blocks
+        while at.piece + 1 < pieces.len() && at.block >= blocks_of(pieces[at.piece]) {
+            at = Place { piece: at.piece + 1, block: at.block - blocks_of(pieces[at.piece]) + pieces[at.piece + 1].skip }
+        }
+    }
+    let whole = bands * s.w * BAND
+    std.tasks.par_for_chunks_mut<u16>(mut out[..whole], s.w * BAND * 4) { i, mut chunk =>
+        for k in 0..(chunk.len() - 1) / (s.w * BAND) + 1 {
+            let band = i * 4 + k
+            let (place, chain) = (starts[band], Chain { even: 0, odd: 0, sum: 0 })
+            fill(s, pieces, mut place, mut chain, band * s.w * BAND, mut chunk[k * s.w * BAND..(k + 1) * s.w * BAND])
+        }
+    }
+    fill(s, pieces, mut at, mut c, whole, mut out[whole..])
+}

@@ -1,0 +1,93 @@
+/// Tone curves: the five parametric forms of ICC profiles and sampled tables.
+namespace pix.icc
+
+priv const TYPE_CURV: u32 = 0x6375_7276
+priv const TYPE_PARA: u32 = 0x7061_7261
+
+pub enum Curve {
+    Linear,
+    Parametric(Formula),
+    /// Evenly spaced samples over 0..1; at least two.
+    Sampled(Vec<f32>),
+}
+
+/// Parametric curve of type `kind` (0 to 4), with the parameter names of the ICC specification.
+@derive(Eq, Show, Copy)
+pub struct Formula {
+    pub kind: u32,
+    pub g: f64,
+    pub a: f64 = 1.0,
+    pub b: f64 = 0.0,
+    pub c: f64 = 0.0,
+    pub d: f64 = 0.0,
+    pub e: f64 = 0.0,
+    pub f: f64 = 0.0,
+}
+
+pub fn Curve.gamma(g: f64) -> Curve { if g == 1.0 { .Linear } else { .Parametric(Formula { kind: 0, g }) } }
+
+/// Reads the `curv` or `para` element at the start of `b`, and tells how many bytes it takes.
+priv fn read_curve(b: [u8]) -> (Curve, u64) fails { pix.Error } {
+    let sig = be_u32(b, 0)?
+    if sig == TYPE_CURV {
+        let n = be_u32(b, 8)?.to_u64()
+        if n == 0 { return (.Linear, 12) }
+        if n == 1 { return (Curve.gamma(be_u16(b, 12)?.to_f64() / 256.0), 14) }
+        return (read_samples(b, 12, n, 2)?, 12 + n * 2)
+    }
+    if sig != TYPE_PARA { fail .Unsupported }
+    let kind = be_u16(b, 8)?
+    let count: u64 = match kind { 0 => 1, 1 => 3, 2 => 4, 3 => 5, 4 => 7, _ => fail .Unsupported }
+    let p: [f64; 7] = [0.0; 7]
+    for i in 0..count { p[i] = be_s15(b, 12 + i * 4)? }
+    if kind == 0 { return (Curve.gamma(p[0]), 16) }
+    let formula = Formula { kind, g: p[0], a: p[1], b: p[2], c: p[3], d: p[4], e: p[5], f: p[6] }
+    (.Parametric(formula), 12 + count * 4)
+}
+
+/// A sampled curve of `n` big-endian values with `width` bytes each.
+priv fn read_samples(b: [u8], at: u64, n: u64, width: u64) -> Curve fails { pix.Error } {
+    if n < 2 || at > b.len() || (b.len() - at) / width < n { fail .Malformed }
+    .Sampled(read_values(b, at, n, width))
+}
+
+/// `n` big-endian values with `width` (1 or 2) bytes each, scaled to 0..1. The bytes must be there.
+priv fn read_values(b: [u8], at: u64, n: u64, width: u64) -> Vec<f32> {
+    if width == 1 { return [b[at + i].to_f32() / 255.0 for i in 0..n] }
+    [std.bytes.load_u16_be(b, at + i * 2).to_f32() / 65535.0 for i in 0..n]
+}
+
+/// The curve at `x`. Sampled curves clamp `x` to 0..1, formulas go on outside.
+pub fn Curve.eval(c: Curve, x: f64) -> f64 {
+    match c {
+        .Linear => x,
+        .Parametric(f) => f.eval(x),
+        .Sampled(samples) => {
+            let last = samples.len() - 1
+            let pos = std.f64.clamp(x, 0.0, 1.0) * last.to_f64()
+            let i = std.num.min(pos.to_u64(), last - 1)
+            let lo = samples[i].to_f64()
+            lo + (samples[i + 1].to_f64() - lo) * (pos - i.to_f64())
+        },
+    }
+}
+
+pub fn Formula.eval(p: Formula, x: f64) -> f64 {
+    let base = p.a * x + p.b
+    match p.kind {
+        0 => power(x, p.g),
+        1 => if p.a == 0.0 { 0.0 } else { power(base, p.g) },
+        2 => if p.a == 0.0 { 0.0 } else { power(base, p.g) + p.c },
+        3 => if x >= p.d { power(base, p.g) } else { p.c * x },
+        _ => if x >= p.d { power(base, p.g) + p.e } else { p.c * x + p.f },
+    }
+}
+
+priv fn power(x: f64, g: f64) -> f64 { if x > 0.0 { std.f64.pow(x, g) } else { 0.0 } }
+
+/// The curve at all 256 byte values.
+pub fn Curve.table(c: Curve) -> [f64; 256] {
+    let out: [f64; 256] = [0.0; 256]
+    for i in 0..256u64 { out[i] = c.eval(i.to_f64() / 255.0) }
+    out
+}

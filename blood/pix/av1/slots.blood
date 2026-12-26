@@ -1,0 +1,28 @@
+/// The eight reference slots, in which a stream keeps frames for later ones.
+namespace pix.av1
+
+/// What is in the slots. Those that one frame refreshes share an entry, because an entry can be as large as a picture.
+pub struct Slots<T> {
+    pub held: Vec<T> = [],
+    /// Which entry each slot has, or -1.
+    pub at: [i64; 8] = [-1; 8],
+}
+
+/// The index of a slot's entry in `held`.
+pub fn Slots.find<T>(s: Slots<T>, slot: u64) -> u64 fails { pix.Error } {
+    if s.at[slot] < 0 { fail .Malformed }
+    s.at[slot].to_u64()
+}
+
+/// Puts `v` into the slots whose bits are set, in the place of an entry that no slot has any more.
+pub fn Slots.put<T>(mut s: Slots<T>, flags: u64, move v: T) {
+    if flags == 0 { return }
+    for i in 0..8 { if (flags >> i) & 1 == 1 { s.at[i] = -1 } }
+    let free = s.held.len()
+    for k in 0..s.held.len() { if !s.at.any(|e| e == k.to_i64()) { free = k } }
+    for i in 0..8 { if (flags >> i) & 1 == 1 { s.at[i] = free.to_i64() } }
+    if free < s.held.len() { s.held[free] = move v } else { s.held.push(move v) }
+}
+
+/// Showing a key frame again makes it the content of all slots.
+pub fn Slots.spread<T>(mut s: Slots<T>, slot: u64) fails { pix.Error } { s.at = [s.find(slot)?.to_i64(); 8] }

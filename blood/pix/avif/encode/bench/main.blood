@@ -1,0 +1,32 @@
+/// Times the encoder with `--quality`, and keeps the file with `--dump OUT`; a failure gives no bytes. With `once` instead of
+/// `encode` it runs a single time and reports nothing:
+///
+/// - `encode avif IN.rgba W H [EXIF_ORIENTATION [ICC_FILE]]` takes RGBA pixels.
+/// - `encode jpeg IN.jpg` takes the planes of a JPEG file as they are, with its orientation and profile. Decoding is not timed.
+namespace pix.avif.encode.bench
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, pix.harness.Error, pix.Error } {
+    provide { std.tasks.PoolTasks } {
+        let job = pix.harness.Job.parse(std.os.args())?
+        if job.args.len() < 3 || job.args[0] != "encode" && job.args[0] != "once" { fail .Usage }
+        let options = pix.avif.encode.Options { quality: job.quality }
+        let pixels: pix.Pixels = if job.args[1] == "jpeg" {
+            let image = pix.jpeg.decode(std.sys.Fs.read(job.args[2])?, pix.Options {})?
+            let pix.Image { pixels, orientation, icc, full_w: _, full_h: _ } = move image
+            options.orientation = orientation
+            options.icc = icc
+            pixels
+        } else {
+            if job.args.len() > 5 { options.orientation = pix.Orientation.from_exif(job.number(5)?.to_u64()) }
+            if job.args.len() > 6 { options.icc = std.sys.Fs.read(job.args[6])? }
+            .Packed(pix.harness.read_rgba(job, 2)?)
+        }
+        if job.args[0] == "once" {
+            std.sys.Fs.write_atomic(job.dump, pix.avif.encode.encode(pixels, options)?)?
+            return 0
+        }
+        let (w, h) = pixels.size()?
+        pix.harness.run(job, "pix.avif.encode") { pix.harness.Output { w, h, bytes: pix.avif.encode.encode(pixels, options) ?? [] } }?
+        0
+    }
+}

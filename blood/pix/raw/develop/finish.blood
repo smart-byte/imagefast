@@ -1,0 +1,183 @@
+/// The last stage of every path: linear camera RGB to display bytes, eight pixels at a time.
+namespace pix.raw.develop
+
+/// Share of a full photosite from which a sample may be clipped.
+priv const NEARLY_FULL: f32 = 0.92
+
+/// How linear sRGB becomes bytes: by one of the formulas for `Curve`, or by the table that belongs to a tone map.
+@derive(Copy, Eq)
+priv enum Encoding { Camera, Srgb, Table }
+
+/// What the last stage needs to know, the same for the whole picture.
+pub struct Finish {
+    /// White balanced camera RGB to linear sRGB, times the exposure unless `Encoding.Camera` sees to that.
+    m: [f32; 9],
+    /// Value of a full photosite of each colour.
+    full: [f32; 3],
+    /// Value of a full green photosite.
+    one: f32,
+    /// Where colours stop. After a tone map, which has seen to clipped ones itself, there is no such value, nor a full one.
+    limit: f32,
+    tones: Option<view Tones>,
+    encoding: Encoding,
+    table: [u8],
+    /// Coefficients of `Encoding.Camera` over and under the line, from the square down. Those over it give
+    /// 0 to 255 with the half for rounding added.
+    over: [f32; 2],
+    under: [f32; 2],
+    /// For values in the order of the pixels, and for Bayer rows, whose vectors hold the places of the first
+    /// kind of photosite and then those of the second, the first being on even or on odd places.
+    straight: Weave,
+    paired: [Weave; 2],
+}
+
+pub fn Finish.of(m: [f32; 9], full: [f32; 3], curve: Curve, exposure: f32, tones: Option<Tones>) -> Finish {
+    let gain = stops(exposure)
+    let (a, b, c, d) = tone(gain.to_f64())
+    let f = Finish {
+        m, full, encoding: if curve is .Srgb { .Srgb } else { .Camera }, table: [],
+        one: 1.0, limit: 1.0, tones: .None,
+        over: [(a * 255.0 + c * 0.5).to_f32(), (b * 255.0 + d * 0.5).to_f32()],
+        under: [c.to_f32(), d.to_f32()],
+        straight: Weave.of([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]),
+        paired: [
+            Weave.of([0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15]),
+            Weave.of([8, 0, 9, 1, 10, 2, 11, 3, 12, 4, 13, 5, 14, 6, 15, 7]),
+        ],
+    }
+    if tones is .Some(t) {
+        f.tones = .Some(t)
+        f.table = t.display.view_of()
+        if curve is .Camera && !t.display.is_empty() { f.encoding = .Table }
+        f.limit = std.f32.INFINITY
+        f.full = [std.f32.INFINITY; 3]
+    }
+    if f.encoding != .Camera { for i in 0..9u64 { f.m[i] = m[i] * gain } }
+    f
+}
+
+/// The same for input in which `one` stands for 1.
+pub fn Finish.counting(f: Finish, one: f32) -> Finish {
+    let out = Finish {
+        m: f.m, full: f.full, one, limit: f.limit * one, tones: f.tones, encoding: f.encoding, table: f.table, over: f.over, under: f.under,
+        straight: f.straight.clone(), paired: f.paired.clone(),
+    }
+    for i in 0..9u64 { out.m[i] = f.m[i] / one }
+    for i in 0..3u64 { out.full[i] = f.full[i] * one }
+    out
+}
+
+@inline(always)
+priv fn all8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+/// Gives clipped colours the value they would have had. A photosite that is full stands for any
+/// amount of light above, so a clipped channel is raised to the mean of the others, and where all
+/// three are full, to the largest: overexposed skies stay white instead of turning pink.
+@inline(always) @overflow(wrap)
+priv fn unclip(rgb: [simd<f32, 8>; 3], full: [f32; 3]) -> [simd<f32, 8>; 3] {
+    let (r, g, b) = (rgb[0], rgb[1], rgb[2])
+    let slope: f32 = 1.0 / (1.0 - NEARLY_FULL)
+    let bias = all8(-NEARLY_FULL * slope)
+    let tr = std.simd.f32x8.clamp(pix.simd.mla(r, all8(slope / full[0]), bias), 0.0, 1.0)
+    let tg = std.simd.f32x8.clamp(pix.simd.mla(g, all8(slope / full[1]), bias), 0.0, 1.0)
+    let tb = std.simd.f32x8.clamp(pix.simd.mla(b, all8(slope / full[2]), bias), 0.0, 1.0)
+    let half = all8(0.5)
+    let zero = all8(0.0)
+    let r1 = pix.simd.mla(tr, std.simd.f32x8.max((g + b) * half - r, zero), r)
+    let g1 = pix.simd.mla(tg, std.simd.f32x8.max((r + b) * half - g, zero), g)
+    let b1 = pix.simd.mla(tb, std.simd.f32x8.max((r + g) * half - b, zero), b)
+    let blown = std.simd.f32x8.min(tr, std.simd.f32x8.min(tg, tb))
+    let top = std.simd.f32x8.max(r1, std.simd.f32x8.max(g1, b1))
+    [pix.simd.mla(blown, top - r1, r1), pix.simd.mla(blown, top - g1, g1), pix.simd.mla(blown, top - b1, b1)]
+}
+
+/// A linear value to 0..=255.
+@inline(always) @overflow(wrap)
+priv fn Finish.levels(f: Finish, encoding: Encoding, linear: simd<f32, 8>) -> simd<i32, 8> {
+    let y = match encoding {
+        .Camera => {
+            // Light above 1 gives more than 255.
+            let x = std.simd.f32x8.max(linear, all8(0.0))
+            let over = pix.simd.mla(pix.simd.mla(x, all8(f.over[0]), all8(f.over[1])), x, all8(0.5))
+            let under = pix.simd.mla(pix.simd.mla(x, all8(f.under[0]), all8(f.under[1])), x, all8(1.0))
+            over / under
+        },
+        .Srgb => {
+            let x = std.simd.f32x8.clamp(linear, 0.0, 1.0)
+            let s = std.simd.f32x8.sqrt(x)
+            let p = all8(SRGB[7] * 255.0)
+            for i in 0..7u64 { p = pix.simd.mla(p, s, all8(SRGB[6 - i] * 255.0)) }
+            let line = x * all8(12.92 * 255.0)
+            std.simd.f32x8.select(x < all8(0.0031308), line, p) + all8(0.5)
+        },
+        .Table => {
+            let place = pix.simd.mla(std.simd.f32x8.clamp(linear, 0.0, 1.0), all8(DISPLAY_LAST.to_f32()), all8(0.5))
+            let at = pix.simd.whole(place).to_array()
+            let out: [i32; 8] = [0; 8]
+            for k in 0..8u64 { out[k] = f.table[at[k].to_u64() & DISPLAY_LAST].to_i32() }
+            return std.simd.i32x8.from_array(out)
+        },
+    }
+    pix.simd.whole(std.simd.f32x8.min(y, all8(255.0)))
+}
+
+/// Display red, green and blue of eight pixels, each 0..=255. `hot` says whether
+/// a colour may be nearly full; callers with a loop for each case keep the constants of the common one
+/// in registers.
+@inline(always) @overflow(wrap)
+pub fn Finish.pixels(f: Finish, encoding: Encoding, hot: bool, r0: simd<f32, 8>, g0: simd<f32, 8>, b0: simd<f32, 8>) -> [simd<i32, 8>; 3] {
+    let c = if hot { unclip([r0, g0, b0], f.full) } else { [r0, g0, b0] }
+    // Green fills first. Red and blue beyond it have no green to match, and the matrix would turn bright
+    // edges and clipped areas pink, above all where the sensor saturates below its stated white level.
+    let one = all8(f.limit)
+    let (r, g, b) = (std.simd.f32x8.min(c[0], one), std.simd.f32x8.min(c[1], one), std.simd.f32x8.min(c[2], one))
+    let red = pix.simd.mla(b, all8(f.m[2]), pix.simd.mla(g, all8(f.m[1]), r * all8(f.m[0])))
+    let green = pix.simd.mla(b, all8(f.m[5]), pix.simd.mla(g, all8(f.m[4]), r * all8(f.m[3])))
+    let blue = pix.simd.mla(b, all8(f.m[8]), pix.simd.mla(g, all8(f.m[7]), r * all8(f.m[6])))
+    [f.levels(encoding, red), f.levels(encoding, green), f.levels(encoding, blue)]
+}
+
+/// Sixteen values of 0..=255 as bytes. `Weave` undoes their order: shifting them into the gaps is cheaper
+/// than narrowing twice.
+@inline(always) @overflow(wrap)
+priv fn pack(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<u8, 16> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.i32x8.store(a | (b << std.simd.i32x8.splat(8)), mut t, 0)
+    let low = std.simd.i32x4.load(t, 0)
+    let high = std.simd.i32x4.load(t, 16)
+    let u: [u8; 16] = [0; 16]
+    std.simd.i32x4.store(low | (high << std.simd.i32x4.splat(16)), mut u, 0)
+    std.simd.u8x16.load(u, 0)
+}
+
+/// Where `pack` puts value `i`: `a` holds the first eight.
+priv fn packed_at(i: u64) -> u64 { i % 4 * 4 + i / 8 + i / 4 % 2 * 2 }
+
+/// Shuffles that build 48 bytes of RGB from the bytes of sixteen reds, greens and blues.
+pub struct Weave { by: [simd<u8, 16>; 9] }
+
+/// `order[i]` tells which of the sixteen values given to `pack` belongs to pixel `i`.
+pub fn Weave.of(order: [u8; 16]) -> Weave {
+    let w = Weave { by: [std.simd.u8x16.splat(255); 9] }
+    for part in 0..3u64 {
+        for c in 0..3u64 {
+            let t: [u8; 16] = [255; 16]
+            for i in 0..16u64 {
+                let at = part * 16 + i
+                if at % 3 == c { t[i] = packed_at(order[at / 3].to_u64()).to_u8() }
+            }
+            w.by[part * 3 + c] = std.simd.u8x16.from_array(t)
+        }
+    }
+    w
+}
+
+@inline(always)
+pub fn Weave.store(w: Weave, r: simd<u8, 16>, g: simd<u8, 16>, b: simd<u8, 16>, mut out: [u8]) requires out.len == 48 {
+    let v = std.simd.u8x16.swizzle(r, w.by[0]) | std.simd.u8x16.swizzle(g, w.by[1]) | std.simd.u8x16.swizzle(b, w.by[2])
+    std.simd.u8x16.store(v, mut out, 0)
+    v = std.simd.u8x16.swizzle(r, w.by[3]) | std.simd.u8x16.swizzle(g, w.by[4]) | std.simd.u8x16.swizzle(b, w.by[5])
+    std.simd.u8x16.store(v, mut out, 16)
+    v = std.simd.u8x16.swizzle(r, w.by[6]) | std.simd.u8x16.swizzle(g, w.by[7]) | std.simd.u8x16.swizzle(b, w.by[8])
+    std.simd.u8x16.store(v, mut out, 32)
+}

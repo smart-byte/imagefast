@@ -1,0 +1,117 @@
+/// Collects the frames of a stream: which header, and which bytes belong to which tile (AV1 sections 5.9 to 5.11.1).
+namespace pix.av1
+
+/// A frame ready for `Tile.parse`.
+pub struct CodedFrame {
+    pub frame: Frame,
+    /// `start..end` of each tile in the data handed to `Reader.read`, in raster order.
+    pub tiles: Vec<(u64, u64)> = [],
+}
+
+/// What a stream asks for, in order.
+pub enum Step {
+    Decode { frame: CodedFrame },
+    /// Shows the frame in a reference slot. A key frame then also goes to all other slots: call `History.show`.
+    Show { slot: u64, is_key: bool },
+}
+
+/// Reads one chunk of OBUs after another. The sequence header and the reference slots stay in force between them.
+pub struct Reader {
+    pub seq: Option<Sequence> = .None,
+    /// Headers of the frames that later ones may refer to.
+    pub slots: Slots<FrameHeader> = Slots {},
+}
+
+/// What a frame header announced, while its tile groups are read.
+priv enum Current { Nothing, Open { frame: CodedFrame } }
+
+/// The bytes of tile number `i` out of the data that `read` got.
+pub fn CodedFrame.tile(c: CodedFrame, data: [u8], i: u64) -> [u8] {
+    let (start, end) = c.tiles[i]
+    data[start..end]
+}
+
+/// The frames in `data`. One with missing tiles is left out, like repeated headers, which have a kind of their own.
+pub fn Reader.read(mut r: Reader, data: [u8]) -> Vec<Step> fails { pix.Error } {
+    let out: Vec<Step> = []
+    let at: u64 = 0
+    while r.next(data, mut at)? is .Some(step) { out.push(step) }
+    out
+}
+
+/// The next frame of `data` from offset `at` on, which moves behind it. Every step holds the tables of its frame, so a
+/// long stream should be read like this.
+pub fn Reader.next(mut r: Reader, data: [u8], mut at: u64) -> Option<Step> fails { pix.Error } {
+    let current = Current.Nothing
+    while at < data.len() {
+        let rest = data[at..]
+        let (obu, after) = Obu.next(rest)?
+        at = data.len() - after.len()
+        let start = at - obu.payload.len()
+        if obu.kind == .SequenceHeader {
+            r.seq = .Some(Sequence.parse(obu.payload)?)
+            continue
+        }
+        if obu.kind != .Frame && obu.kind != .FrameHeader && obu.kind != .TileGroup { continue }
+        let .Some(seq) = r.seq else { fail .Malformed }
+        if !in_operating_point(obu, seq.operating_point_idc) { continue }
+        let b = Bits { data: obu.payload, pos: 0 }
+        if obu.kind != .TileGroup {
+            // While a frame waits for its tiles, a header can only repeat that frame's (section 5.9.1); another whole
+            // frame means that tiles are missing. Reading each repetition anew would build a frame's tables each time.
+            if current is .Open {
+                if obu.kind == .Frame { fail .Malformed }
+                continue
+            }
+            if FrameHeader.shown_slot(b, seq)? is .Some(slot) {
+                if obu.kind == .Frame { fail .Malformed }
+                let is_key = r.slots.held[r.slots.find(slot)?].frame_type == .Key
+                if is_key { r.slots.spread(slot)? }
+                return .Some(.Show { slot, is_key })
+            }
+            let h = FrameHeader.parse(mut b, seq, obu, r.slots)?
+            current = .Open { frame: CodedFrame { frame: Frame.new(seq.clone(), h) } }
+            if obu.kind == .FrameHeader { continue }
+            b.byte_align()
+        }
+        match move current {
+            .Nothing => fail .Malformed,
+            .Open { frame } => {
+                let open = frame
+                open.tile_group(mut b, start)?
+                if open.tiles.len() == open.frame.header.tiles.cols * open.frame.header.tiles.rows {
+                    r.slots.put(open.frame.header.refresh_frame_flags, open.frame.header.clone())
+                    return .Some(.Decode { frame: open })
+                }
+                current = .Open { frame: open }
+            }
+        }
+    }
+    .None
+}
+
+/// Whether the layer of `obu` belongs to the first operating point, which has the best quality.
+priv fn in_operating_point(obu: Obu, idc: u64) -> bool {
+    if idc == 0 || !obu.has_extension { return true }
+    (idc >> obu.temporal_id) & 1 == 1 && (idc >> (obu.spatial_id + 8)) & 1 == 1
+}
+
+/// tile_group_obu(): notes where the group's tiles are. `start` is the offset of the group's payload.
+priv fn CodedFrame.tile_group(mut c: CodedFrame, mut b: Bits, start: u64) fails { pix.Error } {
+    let t = c.frame.header.tiles
+    let count = t.cols * t.rows
+    let (first, last) = (0u64, count - 1)
+    if count > 1 && b.flag()? {
+        first = b.f(t.cols_log2 + t.rows_log2)?
+        last = b.f(t.cols_log2 + t.rows_log2)?
+    }
+    b.byte_align()
+    if first != c.tiles.len() || last < first || last >= count { fail .Malformed }
+    for i in first..last + 1 {
+        let size = if i == last { b.left() / 8 } else { b.le(t.size_bytes)? + 1 }
+        if size == 0 || size > b.left() / 8 { fail .Malformed }
+        let from = start + b.pos / 8
+        c.tiles.push((from, from + size))
+        b.pos += size * 8
+    }
+}

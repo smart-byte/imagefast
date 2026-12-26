@@ -1,0 +1,25 @@
+/// Many damaged files from one, for safety runs. The input is a row of records: a length in four bytes, lowest first, and
+/// that many bytes.
+namespace pix.png.bench
+
+/// A line for each record: its number, the size of the picture (0 0 for an error) and microseconds. The line is begun
+/// before the work, so that the last one names the record that ended the program.
+pub fn run_batch(input: [u8], options: pix.Options) needs { std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    let (at, i) = (0u64, 0u64)
+    while at < input.len() {
+        let len = std.bytes.load_u32_le(input, at).to_u64()
+        std.sys.Stdio.write_out("${i} ")?
+        let start = std.perf.now_ns()
+        let (w, h) = size_of(input[at + 4..at + 4 + len], options)
+        std.sys.Stdio.write_out("${w} ${h} ${(std.perf.now_ns() - start) / 1000}\n")?
+        at += 4 + len
+        i += 1
+    }
+}
+
+priv fn size_of(file: [u8], options: pix.Options) -> (u32, u32) needs { std.tasks.Tasks } {
+    match try pix.png.decode(file, options) {
+        .Ok(image) => (image.full_w, image.full_h),
+        .Err(_) => (0, 0),
+    }
+}

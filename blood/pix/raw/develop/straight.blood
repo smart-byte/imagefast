@@ -1,0 +1,227 @@
+/// Straightens what the lens bent. Samples can only move when their colours are complete, so the result is made tile by
+/// tile: the usual methods write the camera colours of the area on which the light for the tile fell, as roots, and each
+/// pixel then takes each of its colours from the place where that lies. At full size red and blue of a Bayer mosaic are laid
+/// onto green before (`Source.join`). No tile needs much memory, and the areas overlap by little.
+namespace pix.raw.develop
+
+/// Pixels per side of a tile. Its rows are as many as `ROWS` photosites have.
+priv const TILE: u64 = 512
+priv const ROWS: u64 = 256
+priv const ROWS_LEAST: u64 = 32
+/// The most pixels per side that a tile may need. `PLANE` has room for a few more.
+priv const AREA_MOST: u64 = 1000
+/// How many times as many pixels as a tile has it may need: no lens spreads light that far, but a damaged bend may, and to
+/// develop most of the picture for every tile would take for ever.
+priv const SPREAD_MOST: u64 = 16
+/// Pixels that every method can work with.
+priv const AREA_LEAST: u64 = 2 * SMALL
+/// Rows from one for which places are computed to the next. In between, as within `STEP`, they lie on straight lines.
+priv const LINES: u64 = 8
+
+/// All that has seen light, as a picture of the size that is wanted, with the bend in pixels of it.
+pub struct Source {
+    job: Job,
+    /// Photosites per side of a pixel, and the size in pixels.
+    n: u64,
+    w: u64,
+    h: u64,
+    bend: view pix.raw.sensor.Bend,
+    /// The optical centre, and the distance from it that counts as 1.
+    x: f64,
+    y: f64,
+    unit: f64,
+    /// Red and blue were laid onto green, so all colours go the way of green.
+    joined: bool,
+}
+
+/// Pixels of a `Source`.
+@derive(Copy)
+pub struct Part { x: u64, y: u64, w: u64, h: u64 }
+
+/// Where the light for a pixel lies, in pixels from the first one of the source.
+priv fn Source.find(s: Source, color: u64, x: f64, y: f64) -> (f64, f64) { s.light(if s.joined { 1 } else { color }, x, y) }
+
+/// Different ways that colours go.
+priv fn Source.ways(s: Source) -> u64 { if s.joined { 1 } else { s.bend.colors.len() } }
+
+/// Where the lens put the light for a pixel.
+pub fn Source.light(s: Source, color: u64, x: f64, y: f64) -> (f64, f64) {
+    let (u, v) = s.bend.ray(color).source((x - s.x) / s.unit, (y - s.y) / s.unit)
+    (u * s.unit + s.x, v * s.unit + s.y)
+}
+
+/// What it takes to fill a tile.
+priv fn Source.area_of(s: Source, tile: Part) -> Part {
+    let (low, high) = ((std.f64.MAX, std.f64.MAX), (-std.f64.MAX, -std.f64.MAX))
+    for color in 0..s.ways() {
+        for k in 0..81u64 {
+            let part = ((k % 9).to_f64() * 0.125, (k / 9).to_f64() * 0.125)
+            let (u, v) = s.find(color, tile.x.to_f64() + (tile.w - 1).to_f64() * part.0, tile.y.to_f64() + (tile.h - 1).to_f64() * part.1)
+            low = (std.num.min(low.0, u), std.num.min(low.1, v))
+            high = (std.num.max(high.0, u), std.num.max(high.1, v))
+        }
+    }
+    // Neighbours for the kernel and, at full size, for the photosites at the edge of the area.
+    let margin = if s.n == 1 { (BAYER_MARGIN + 4).to_f64() } else { 4.0 }
+    let (x, w) = span(low.0 - margin, high.0 + margin, s.w)
+    let (y, h) = span(low.1 - margin, high.1 + margin, s.h)
+    Part { x, y, w, h }
+}
+
+/// The widest tile that starts like this one and does not need too much, and what it needs. Of what even the narrowest needs
+/// too much, the rest is left out.
+pub fn Source.fitted(s: Source, tile: Part) -> (Part, Part) {
+    let out = tile
+    let area = s.area_of(out)
+    while (area.w > AREA_MOST || area.h > AREA_MOST || area.w * area.h > most_for(out)) && out.w > STEP {
+        out.w = (out.w + 1) / 2
+        area = s.area_of(out)
+    }
+    area.w = std.num.min(area.w, std.num.min(AREA_MOST, most_for(out) / AREA_LEAST))
+    area.h = std.num.min(area.h, std.num.min(AREA_MOST, most_for(out) / area.w))
+    (out, area)
+}
+
+/// Pixels that a tile may need. Those at the ends of the picture may be as small as one pixel but need `AREA_LEAST`.
+priv fn most_for(tile: Part) -> u64 { SPREAD_MOST * std.num.max(tile.w, STEP) * std.num.max(tile.h, ROWS_LEAST) }
+
+/// First place and number of those from `low` to `high` that `size` has. There are always some.
+priv fn span(low: f64, high: f64, size: u64) -> (u64, u64) {
+    let least = std.num.min(AREA_LEAST, size)
+    let from = std.num.min(low.to_u64(), size - least)
+    let to = std.num.clamp(std.num.min(high, size.to_f64()).to_u64() + 1, from + least, size)
+    (from, to - from)
+}
+
+/// The job for the samples that have seen light, or for the picture where nothing is to be straightened.
+pub fn lit_by(s: pix.raw.sensor.Sensor, j: Job) -> Job fails { pix.Error } {
+    let b = s.bend ?? { return j }
+    if !b.is_sound() { fail .Malformed }
+    let lit = Job.of(s, b.lit)?
+    if j.x < lit.x || j.y < lit.y || j.x + j.w > lit.x + lit.w || j.y + j.h > lit.y + lit.h { fail .Malformed }
+    lit
+}
+
+/// Fills `data` with the straight picture, `w` pixels wide, whose first pixel begins at the photosite `corner` of the
+/// samples.
+priv fn straighten(s: pix.raw.sensor.Sensor, bend: pix.raw.sensor.Bend, lit: Job, method: Method, f: Finish, n: u64, corner: (u64, u64), w: u64, mut data: Vec<u8>)
+    needs { std.tasks.Tasks }
+{
+    // The pixels of both pictures cover the same photosites.
+    let (left, top) = ((corner.0 - lit.x) / n, (corner.1 - lit.y) / n)
+    let (skip_x, skip_y) = ((corner.0 - lit.x) % n, (corner.1 - lit.y) % n)
+    let job = lit.within(skip_x, skip_y, lit.w - skip_x, lit.h - skip_y)
+    let size = n.to_f64()
+    let source = Source {
+        job, n, w: job.w / n, h: job.h / n, bend,
+        x: (bend.x + 0.5 - job.x.to_f64()) / size - 0.5, y: (bend.y + 0.5 - job.y.to_f64()) / size - 0.5, unit: bend.unit / size, joined: false,
+    }
+    source.joined = n == 1 && method is .Bayer && source.is_apart()
+    let roots = f.counting(ROOT_ONE * ROOT_ONE)
+    let cubic = cubic_weights()
+    let rows = std.num.max(ROWS / n, ROWS_LEAST)
+    std.tasks.par_for_chunks_mut<u8>(mut data.view_of_mut(), w * 3 * rows) { band, mut chunk =>
+        let samples: Vec<u16> = []
+        let planes: Vec<i16> = []
+        let x = left
+        while x < left + w {
+            let (tile, area) = source.fitted(Part { x, y: top + band * rows, w: std.num.min(left + w - x, TILE), h: chunk.len() / (w * 3) })
+            fill_area(s, source, method, f, area, cubic, mut samples, mut planes)
+            draw_tile(source, tile, area, planes, cubic, roots, w, x - left, band * rows, mut chunk)
+            x += tile.w
+        }
+    }
+}
+
+/// Develops an area into roots, with a row above it and two below and as many columns beside it that repeat its edges. `samples`
+/// is scratch.
+priv fn fill_area(
+    s: pix.raw.sensor.Sensor, source: Source, method: Method, f: Finish, area: Part, cubic: [[i16; 4]; 128], mut samples: Vec<u16>, mut planes: Vec<i16>,
+) {
+    let n = source.n
+    let line = 3 * PLANE
+    if planes.len() < (area.h + 3) * line { planes = Vec.filled((area.h + 3) * line, 0) }
+    if source.joined {
+        let job = source.join(s.samples, area, cubic, mut samples)
+        bayer_band<i16>(samples, job, f, 0, mut planes[line..(area.h + 1) * line])
+    } else {
+        let job = source.job.within(area.x * n, area.y * n, area.w * n, area.h * n)
+        let own = if method is .XTrans(_) { Method.of(job, s.mosaic) } else { method }
+        write_band<i16>(s, job, own, f, n, 0, mut planes[line..(area.h + 1) * line])
+    }
+    for k in 0..area.h * 3 {
+        let from = line + k * PLANE + LEAD
+        planes[from - 1] = planes[from]
+        for i in 0..2u64 { planes[from + area.w + i] = planes[from + area.w - 1] }
+    }
+    planes.copy_within(0, line, line)
+    for i in 1..3u64 { planes.copy_within((area.h + i) * line, area.h * line, line) }
+}
+
+/// How the rows of a tile run through an area, for every `LINES`th of them.
+priv struct Paths {
+    /// Column of every `STEP`th pixel, in 2^-16.
+    across: Vec<i32>,
+    /// Row at every `STEP`th column of the planes, in 2^-16.
+    levels: Vec<i32>,
+    /// Numbers for one row.
+    pixels: u64,
+    columns: u64,
+}
+
+priv fn Paths.of(s: Source, color: u64, tile: Part, area: Part) -> Paths {
+    let out = Paths { across: [], levels: [], pixels: tile.w / STEP + 2, columns: (area.w + 2 * LEAD) / STEP + 2 }
+    for i in 0..tile.h / LINES + 2 {
+        // One more point on both sides, for the neighbours of the first and the last pixel.
+        let points: Vec<(f64, f64)> = Vec.from_fn(out.pixels + 2) { k =>
+            let (u, v) = s.find(color, tile.x.to_f64() + (k.to_f64() - 1.0) * STEP.to_f64(), (tile.y + i * LINES).to_f64())
+            (u - area.x.to_f64(), v - area.y.to_f64())
+        }
+        for k in 0..out.pixels { out.across.push(fixed(points[k + 1].0)) }
+        let k: u64 = 0
+        for column in 0..out.columns {
+            let x = (column * STEP).to_f64() - LEAD.to_f64()
+            while k + 2 < points.len() && points[k + 1].0 < x { k += 1 }
+            let ((u, v), (u1, v1)) = (points[k], points[k + 1])
+            out.levels.push(fixed(v + (x - u) * (v1 - v) / (u1 - u)))
+        }
+    }
+    out
+}
+
+/// A place in steps of 2^-16.
+priv fn fixed(v: f64) -> i32 { (v * 65536.0).to_i32() }
+
+/// Row `i` of those between which `LINES - 1` more lie.
+@overflow(wrap)
+priv fn between(rows: [i32], i: u64, mut out: [i32]) {
+    let at = i / LINES * out.len
+    let (above, below) = (rows[at..at + out.len], rows[at + out.len..at + 2 * out.len])
+    for k in 0..out.len { out[k] = above[k] + (((below[k] - above[k]) * (i % LINES).to_i32()) >> 3) }
+}
+
+/// Fetches the colours of a tile and finishes them. `chunk` has the rows of the result from `top` on, in which the tile begins
+/// at column `at`.
+priv fn draw_tile(source: Source, tile: Part, area: Part, planes: [i16], cubic: [[i16; 4]; 128], roots: Finish, w: u64, at: u64, top: u64, mut chunk: [u8]) {
+    let light = Light.new(tile.w)
+    let columns: [i16; 1024] = [0; 1024]
+    let limit = (((area.w - 1) << 16).to_i32(), ((area.h - 1) << 16).to_i32())
+    let paths: Vec<Paths> = Vec.from_fn(source.ways()) { color => Paths.of(source, color, tile, area) }
+    let across = Vec.filled<i32>(paths[0].pixels, 0)
+    let levels = Vec.filled<i32>(paths[0].columns, 0)
+    for i in 0..tile.h {
+        for color in 0..3u64 {
+            if color < paths.len() {
+                between(paths[color].across, i, mut across)
+                between(paths[color].levels, i, mut levels)
+            }
+            fetch_columns(planes[color * PLANE..], levels, limit.1, mut columns)
+            match color {
+                0 => fetch_light(columns, across, limit.0, cubic, mut light.r[..tile.w]),
+                1 => fetch_light(columns, across, limit.0, cubic, mut light.g[..tile.w]),
+                _ => fetch_light(columns, across, limit.0, cubic, mut light.b[..tile.w]),
+            }
+        }
+        light.finish(roots, at, top + i, mut chunk[(i * w + at) * 3..(i * w + at + tile.w) * 3])
+    }
+}

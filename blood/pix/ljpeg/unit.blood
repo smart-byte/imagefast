@@ -1,0 +1,264 @@
+/// Lossless JPEG: units, what one core decodes at a time. A unit holds a share of one long stream, or
+/// several short ones, and always decodes at eight places.
+///
+/// A stream has no entry points, but its codes synchronise: a decoder that starts at a wrong bit
+/// soon meets the true sequence of codes and stays on it. So a lane that starts in the middle does so
+/// blindly, and `join` then follows the true sequence from the lane before until both meet, which replaces
+/// the wrong samples at the start of the lane. Nothing in the result depends on where the cuts are.
+namespace pix.ljpeg
+
+/// The rest of a lane is worth cutting in two when it has this many bits.
+priv const SPLIT_BITS: u64 = 4096
+/// Lanes that a unit may start anew behind bits that are no code.
+priv const RETRIES: u64 = 64
+/// Steps after which `join` stops looking for the lane's own samples and decodes them all.
+priv const PATIENCE: u64 = 4000
+
+/// A run of true samples: `len` samples from `from` in the unit's `out`, or in `fix`.
+@derive(Copy)
+priv struct Piece { fixed: bool, from: u64, len: u64 }
+
+/// Where the true sequence stands: a bit of the unit's data, the place in the MCU, and whether it goes on.
+@derive(Copy)
+priv struct Place { bit: u64, phase: u64, ends: bool }
+
+priv struct Unit {
+    /// Its bytes without byte stuffing, each stream with a tail.
+    data: Vec<u8>,
+    /// Bytes of `data`, and places of `out`, that lanes have.
+    filled: u64,
+    taken: u64,
+    /// Bits of a unit that has one stream.
+    bits: u64,
+    out: Vec<u16>,
+    /// True samples decoded while joining.
+    fix: Vec<u16>,
+    /// The first ones are where the streams start, the others have been cut off from those.
+    lanes: Vec<Lane>,
+    retries: u64,
+    /// The true samples of the first lane, and of the lanes behind it.
+    head: Vec<Piece>,
+    rest: Vec<Piece>,
+    end: Place,
+}
+
+priv fn unit_empty() -> Unit {
+    Unit { data: [], filled: 0, taken: 0, bits: 0, out: [], fix: [], lanes: [], retries: 0, head: [], rest: [], end: Place { bit: 0, phase: 0, ends: false } }
+}
+
+priv fn unit_clear(mut u: Unit) {
+    u.filled = 0
+    u.taken = 0
+    u.lanes.clear()
+    u.retries = 0
+    u.fix.clear()
+    u.head.clear()
+    u.rest.clear()
+}
+
+/// Makes room for streams of `bytes` bytes in all, `count` of them.
+priv fn unit_reserve(mut u: Unit, bytes: u64, count: u64) {
+    // Each stream has a tail, and what `unstuff` writes behind the last one needs another.
+    let size = bytes + (count + 1) * TAIL
+    if u.data.len() < size { u.data = Vec.filled<u8>(size, 0) }
+    // A sample takes a bit at least. Pages that stay unused cost nothing.
+    if u.out.len() < bytes * 8 { u.out = Vec.filled<u16>(bytes * 8, 0) }
+}
+
+/// The place near `at` where the stream may be cut: never between 0xFF and its stuffed zero.
+priv fn cut_at(src: [u8], at: u64) -> u64 {
+    if at > 0 && at < src.len() && src[at - 1] == 0xFF { at + 1 } else { std.num.min(at, src.len()) }
+}
+
+/// Copies `src[from..to]` to `data[at..]` without the stuffed zeros. Returns the length written and
+/// whether a marker or the end of `src` came first. May write up to 32 bytes behind those.
+@overflow(wrap)
+priv fn unstuff(src: [u8], from: u64, to: u64, mut data: [u8], at: u64) -> (u64, bool)
+    requires from <= to && to <= src.len && at + (to - from) + 32 <= data.len
+{
+    let ff = std.simd.u8x32.splat(255)
+    let p = from
+    let q = at
+    while p < to {
+        if p + 32 <= to {
+            let v = std.simd.u8x32.load(src, p)
+            std.simd.u8x32.store(v, mut data, q)
+            let hits = v == ff
+            if !hits.any() {
+                p += 32
+                q += 32
+                continue
+            }
+            let n = hits.bitmask().trailing_zeros().to_u64()
+            p += n
+            q += n
+        }
+        let b = src[p]
+        data[q] = b
+        p += 1
+        if b == 0xFF {
+            if p >= src.len() || src[p] != 0 { return (q - at, true) }
+            p += 1
+        }
+        q += 1
+    }
+    (q - at, false)
+}
+
+/// Adds a lane for `src[from..to]`, both positions of `cut_at`, as if a whole MCU started at `from`.
+priv fn unit_add(mut u: Unit, src: [u8], from: u64, to: u64, place: u64) {
+    let at = u.filled
+    let (len, ended) = unstuff(src, from, to, mut u.data.view_of_mut(), at)
+    let tail: u64 = 0
+    if !ended {
+        // Stuffing may take the last byte of the range just past it.
+        let next = cut_at(src, to)
+        let (n, _) = unstuff(src, next, std.num.min(next + TAIL - 1, src.len()), mut u.data.view_of_mut(), at + len)
+        tail = n
+    }
+    for i in at + len + tail..at + len + TAIL { u.data[i] = 0 }
+    u.filled = at + len + TAIL
+    u.bits = len * 8
+    u.lanes.push(lane_at(at * 8, (at + len) * 8, place, u.taken, ended || to >= src.len()))
+    u.taken += len * 8
+}
+
+priv fn lane_at(start: u64, stop: u64, place: u64, out: u64, last: bool) -> Lane {
+    Lane { start, stop, count: 0, pos: start, place, out, next: NONE, last, ends: false }
+}
+
+/// Decodes the unit's only stream.
+priv fn unit_run(mut u: Unit, t: Tables, c: Pattern) {
+    let slots: [u64; 8] = [NONE; 8]
+    slots[0] = 0
+    while run_round(mut u, t, c, mut slots, true) {}
+    finish(mut u, t, c, slots)
+}
+
+/// Decodes at all slots until one of the lanes there has ended, which empties its slot. Lanes in need of a slot
+/// must have got one before; into slots that are still empty comes half of the longest rest of a lane, if `split`
+/// allows. Returns false when some stay empty.
+priv fn run_round(mut u: Unit, t: Tables, c: Pattern, mut slots: [u64; 8], split: bool) -> bool {
+    for k in 0..LANES {
+        if slots[k] == NONE && split { slots[k] = split_longest(mut u, slots) }
+        if slots[k] == NONE { return false }
+    }
+    let lanes = [u.lanes[slots[0]], u.lanes[slots[1]], u.lanes[slots[2]], u.lanes[slots[3]], u.lanes[slots[4]], u.lanes[slots[5]], u.lanes[slots[6]], u.lanes[slots[7]]]
+    let whole = run_lanes(u.data, t, c, mut lanes, mut u.out.view_of_mut())
+    for k in 0..LANES { u.lanes[slots[k]] = lanes[k] }
+    for k in 0..LANES {
+        // A lane near its end goes on by itself. Without a code within the next group in one of them, all do.
+        let near = lanes[k].stop < lanes[k].pos + c.step * CODE_BITS
+        if whole && !near { continue }
+        run_one(u.data, t, c, if near { lanes[k].stop } else { lanes[k].pos + 5 * CODE_BITS }, mut lanes[k], mut u.out.view_of_mut())
+        u.lanes[slots[k]] = lanes[k]
+        if lanes[k].ends { slots[k] = skip_ahead(mut u, slots[k]) } else if lanes[k].pos >= lanes[k].stop { slots[k] = NONE }
+    }
+    true
+}
+
+/// Decodes what is left of the lanes, each by itself.
+priv fn finish(mut u: Unit, t: Tables, c: Pattern, slots: [u64; 8]) {
+    for at in slots {
+        if at != NONE { run_one(u.data, t, c, std.u64.MAX, mut u.lanes[at], mut u.out.view_of_mut()) }
+    }
+}
+
+/// Cuts the end of lane `at` off from bit `from` on, as a lane of its own.
+priv fn cut_lane(mut u: Unit, at: u64, from: u64) -> u64 {
+    let old = u.lanes[at]
+    let new = lane_at(from, old.stop, old.place, old.out + (from - old.start), old.last)
+    new.next = old.next
+    let place = u.lanes.len()
+    u.lanes[at].stop = from
+    u.lanes[at].last = false
+    u.lanes[at].next = place
+    u.lanes.push(new)
+    place
+}
+
+/// Halves the longest rest among the lanes at work. Returns the new lane, if one was worth it.
+priv fn split_longest(mut u: Unit, slots: [u64; 8]) -> u64 {
+    let best = NONE
+    let most = SPLIT_BITS
+    for at in slots {
+        if at == NONE { continue }
+        let left = u.lanes[at].stop.saturating_sub(u.lanes[at].pos)
+        if left >= most { most = left; best = at }
+    }
+    if best == NONE { return NONE }
+    cut_lane(mut u, best, (u.lanes[best].stop - most / 2) & ~7)
+}
+
+/// Goes on behind the end of a lane that found bits without a code: it may have started wrong and not have
+/// met the true sequence yet.
+priv fn skip_ahead(mut u: Unit, at: u64) -> u64 {
+    let from = (u.lanes[at].pos & ~7) + 8
+    if u.retries >= RETRIES || from + SPLIT_BITS > u.lanes[at].stop { return NONE }
+    u.retries += 1
+    cut_lane(mut u, at, from)
+}
+
+/// Finds the true samples of a unit with one stream, whose first true code starts as `begin` says.
+priv fn settle(mut u: Unit, t: Tables, c: Pattern, begin: Place) {
+    u.head.clear()
+    let (first, synced) = join(mut u, t, c, 0, begin, true)
+    // Once the first lane is on the true sequence, what was found behind it before holds.
+    if synced && u.rest.len() > 0 { return }
+    u.rest.clear()
+    settle_rest(mut u, t, c, 0, first)
+}
+
+/// Adds the true samples of the lanes behind lane `at` to `rest`.
+priv fn settle_rest(mut u: Unit, t: Tables, c: Pattern, at: u64, from: Place) {
+    let place = from
+    let k = u.lanes[at].next
+    while k != NONE && !place.ends {
+        let (next, _) = join(mut u, t, c, k, place, false)
+        place = next
+        k = u.lanes[k].next
+    }
+    u.end = place
+}
+
+/// Adds the true samples of lane `k`. Also says whether the lane's own decoding met them.
+@overflow(wrap)
+priv fn join(mut u: Unit, t: Tables, c: Pattern, k: u64, begin: Place, head: bool) -> (Place, bool) {
+    let lane = u.lanes[k]
+    let fixed_from = u.fix.len()
+    let a = begin.bit
+    let phase = begin.phase
+    let b = lane.start
+    let other: u64 = 0
+    let taken: u64 = 0
+    let ended = false
+    let met = false
+    let steps: u64 = 0
+    loop {
+        if a == b && phase == other { met = true; break }
+        if a >= lane.stop { break }
+        steps += 1
+        if b <= a && taken < lane.count && steps < PATIENCE {
+            let (next, _) = code_at(u.data, t, lane.place + c.select[other & 15].to_u64(), b)
+            b = next
+            taken += 1
+            other += 1
+            if other == c.unit { other = 0 }
+            continue
+        }
+        let (next, value) = code_at(u.data, t, lane.place + c.select[phase & 15].to_u64(), a)
+        if next == a || (lane.last && next > lane.stop) { ended = true; break }
+        u.fix.push(value)
+        a = next
+        phase += 1
+        if phase == c.unit { phase = 0 }
+    }
+    let fixed = Piece { fixed: true, from: fixed_from, len: u.fix.len() - fixed_from }
+    let own = Piece { fixed: false, from: lane.out + taken, len: if met { lane.count - taken } else { 0 } }
+    for piece in [fixed, own] {
+        if piece.len == 0 { continue }
+        if head { u.head.push(piece) } else { u.rest.push(piece) }
+    }
+    if met { return (Place { bit: lane.pos, phase: (phase + own.len) % c.unit, ends: lane.ends }, true) }
+    (Place { bit: a, phase, ends: ended || lane.last && a >= lane.stop }, false)
+}

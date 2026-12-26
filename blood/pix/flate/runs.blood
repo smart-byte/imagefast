@@ -1,0 +1,91 @@
+/// Compressing filtered image rows at the highest speed: the only matches are repetitions of the bytes just before, and
+/// everything else is a literal.
+namespace pix.flate
+
+priv const RUNS_BYTES: u64 = 131072
+/// Shortest repetition that is looked at.
+priv const LEAST_RUN: u64 = 8
+
+/// Compresses `data[from..]` into one raw deflate piece like `deflate_rest`. What is before `from` was compressed
+/// earlier. Matches only repeat the `step` bytes in front of them.
+pub fn deflate_runs(data: [u8], from: u64, step: u64, last: bool) -> Vec<u8>
+    requires from <= data.len && step > 0 && step < 64
+{
+    let s = sink_for(data.len() - from)
+    let b = new_block(LEAST_RUN)
+    let i = from
+    while i < data.len() {
+        let end = std.num.min(i + RUNS_BYTES, data.len())
+        restart(mut b, i)
+        find_runs(data, i, end, step, mut b)
+        write_block(data[i..end], mut b, mut s, last && end == data.len())
+        i = end
+    }
+    if last {
+        if from == data.len() { put(mut s, 3, 10) }
+        align(mut s)
+    } else {
+        write_stored(data[0..0], mut s, false)
+    }
+    finish(move s)
+}
+
+/// Fills `b` with the symbols of `data[from..end]`.
+@inline(never) @overflow(wrap)
+priv fn find_runs(data: [u8], from: u64, end: u64, step: u64, mut b: Block) {
+    if end > data.len() || end > 1 << 60 || step > 64 { return }
+    // Four counters for each byte, because equal bytes often follow each other.
+    let counts = [0u32; 1024]
+    let i = from
+    if i < step { i = std.num.min(step, end) }
+    while i + 8 <= end && i >= step {
+        let v = std.bytes.load_u64_le(data, i)
+        if v == std.bytes.load_u64_le(data, i - step) {
+            let start = i
+            while start > b.run_from && start > step && data[start - 1] == data[start - 1 - step] {
+                start -= 1
+                counts[data[start].to_u64()] -= 1
+            }
+            i += 8
+            while i + 8 <= end {
+                let x = std.bytes.load_u64_le(data, i) ^ std.bytes.load_u64_le(data, i - step)
+                if x != 0 {
+                    i += x.trailing_zeros() / 8
+                    break
+                }
+                i += 8
+            }
+            while start < i {
+                // No rest that is too short for a match.
+                let left = i - start
+                let length = if left > 258 && left < 261 { left - 3 } else { std.num.min(left, 258) }
+                add_match(mut b, start, length, step)
+                start += length
+            }
+        } else {
+            count_word(v, mut counts)
+            i += 8
+        }
+    }
+    while i < end {
+        counts[data[i].to_u64()] += 1
+        i += 1
+    }
+    if from < step {
+        for k in from..std.num.min(step, end) { counts[data[k].to_u64()] += 1 }
+    }
+    for k in 0..256u64 { b.lits[k] += counts[k] + counts[256 + k] + counts[512 + k] + counts[768 + k] }
+    b.run = end - b.run_from
+}
+
+@inline(always) @overflow(wrap)
+priv fn count_word(v: u64, mut counts: [u32; 1024]) {
+    counts[v & 255] += 1
+    counts[256 | v >> 8 & 255] += 1
+    counts[512 | v >> 16 & 255] += 1
+    counts[768 | v >> 24 & 255] += 1
+    counts[v >> 32 & 255] += 1
+    counts[256 | v >> 40 & 255] += 1
+    counts[512 | v >> 48 & 255] += 1
+    counts[768 | v >> 56] += 1
+}

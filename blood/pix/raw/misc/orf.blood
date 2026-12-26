@@ -1,0 +1,169 @@
+/// Olympus and OM files: ORF.
+namespace pix.raw.misc
+
+/// The directory of the maker note that describes the picture, and the same in the first compact cameras.
+priv const TAG_ORF_PICTURE: u16 = 0x2040
+priv const TAG_ORF_PICTURE_EARLY: u16 = 0x3000
+/// Gains of red and blue in 1/256.
+priv const TAG_ORF_GAINS: u16 = 0x100
+priv const TAG_ORF_BLACK: u16 = 0x600
+/// The same for samples of 14 bits, which pictures put together from several shots can have.
+priv const TAG_ORF_BLACK_DEEP: u16 = 0x606
+priv const TAG_ORF_BITS: u16 = 0x611
+/// Left, top, width and height of the picture.
+priv const TAG_ORF_CROP: u16 = 0x612
+/// The same as the two above in the notes of the first cameras.
+priv const TAG_NOTE_BLACK: u16 = 0x1012
+priv const TAG_NOTE_RED: u16 = 0x1017
+/// The directory of the maker note with place and length of the preview.
+priv const TAG_ORF_CAMERA: u16 = 0x2020
+priv const TAG_ORF_PREVIEW: u16 = 0x101
+priv const TAG_ORF_PREVIEW_BYTES: u16 = 0x102
+
+priv fn orf_sniff(b: [u8]) -> bool {
+    if b.len() < 8 { return false }
+    if b[0] == 'I' && b[1] == 'I' { return b[2] == 'R' && (b[3] == 'O' || b[3] == 'S') }
+    b[0] == 'M' && b[1] == 'M' && b[2] == 'O' && b[3] == 'R'
+}
+
+/// The maker note. Newer cameras count its offsets from its own start.
+priv fn orf_note(first: pix.ifd.Directory) -> Option<pix.ifd.Directory> {
+    let t = first.tiff
+    let e = first.maker_note()?
+    let b = t.bytes(e)
+    if b.len() < 16 { return .None }
+    if b.starts_with(b"OLYMPUS\0") { return rebased(t, e.at, b[8] == 'M').directory(12) }
+    if b.starts_with(b"OM SYSTEM\0") { return rebased(t, e.at, b[12] == 'M').directory(16) }
+    if b.starts_with(b"OLYMP\0") { return t.directory(e.at + 8) }
+    .None
+}
+
+/// A directory inside the note: a field of bytes holds it, a number points to it.
+priv fn orf_inner(note: pix.ifd.Directory, tag: u16) -> Option<pix.ifd.Directory> {
+    let e = note.find(tag)?
+    note.tiff.directory(if e.kind == 7 { e.at } else { note.tiff.uint(e, 0)? })
+}
+
+/// The directory that describes the picture.
+priv fn orf_picture(note: Option<pix.ifd.Directory>) -> Option<pix.ifd.Directory> {
+    if orf_inner(note?, TAG_ORF_PICTURE) is .Some(p) { .Some(p) } else { orf_inner(note?, TAG_ORF_PICTURE_EARLY) }
+}
+
+priv fn orf_preview(first: pix.ifd.Directory) -> Option<(u64, u64)> {
+    let e = first.maker_note()?
+    let p = orf_inner(orf_note(first)?, TAG_ORF_CAMERA)?
+    // The first cameras count from the start of the file here too.
+    let from = p.number(TAG_ORF_PREVIEW)? + (if first.tiff.bytes(e).starts_with(b"OLYMP\0") { 0 } else { e.at })
+    .Some((from, from + p.number(TAG_ORF_PREVIEW_BYTES)?))
+}
+
+/// How the samples are packed, `.None` if they are coded. The files do not say, so the number of bytes decides.
+priv fn orf_packing(d: pix.ifd.Directory, s: Strips, w: u64, h: u64) -> Option<pix.raw.packed.Rows> fails { pix.Error } {
+    // Some compact cameras store the even rows first and then the odd ones.
+    let packing: pix.raw.packed.Packing = if s.second.is_some() {
+        .High(12)
+    } else if s.len >= w * h * 2 {
+        if d.tiff.big_endian { .Big(6) } else { .Little(4) }
+    } else if s.len * 5 == w * h * 8 {
+        .Low12Filled
+    } else if s.len * 2 == w * h * 3 {
+        .HighWords(12)
+    } else if d.number(TAG_BITS) == .Some(12) {
+        .High(12)
+    } else {
+        return .None
+    }
+    .Some(pix.raw.packed.Rows { odd: s.second, ..fitted(packing, w)? })
+}
+
+/// Every sample takes 6 bits or more: sign, two low bits, the end of the unary part and two bits.
+priv const LEAST_CODE: u64 = 6
+
+/// Rows that are read, and then turned into samples, at once.
+priv const ORF_ROWS: u64 = 32
+
+/// Where a row starts is only known when the one before it is read, and guessed starts do not fall into step here as
+/// they do with other codes. So one thread reads, and another one turns what it read before into samples.
+priv fn orf_decode(data: [u8], w: u64, h: u64) -> Vec<u16> needs { std.tasks.Tasks } fails { pix.Error } {
+    if w * h > data.len() * 8 / LEAST_CODE { fail .Malformed }
+    let out = Vec.filled<u16>(w * h, 0)
+    let size = w * ORF_ROWS
+    let pos = std.sync.Atomic.new(0u64)
+    // The last two rows that are done.
+    let above: Vec<u16> = []
+    for i in 0..=(h + ORF_ROWS - 1) / ORF_ROWS {
+        let from = if i == 0 { 0 } else { (i - 1) * size }
+        std.tasks.par_for_chunks_mut<u16>(mut out[from..std.num.min((i + 1) * size, w * h)], size) { k, mut chunk =>
+            if i > 0 && k == 0 {
+                predicted_rows(above, mut chunk, w)
+            } else {
+                pos.store(coded_rows(data, pos.load(.Relaxed), mut chunk, w), .Relaxed)
+            }
+        }
+        if pos.load(.Relaxed) > data.len() * 8 { fail .Malformed }
+        if i > 0 && i * size < w * h { above = out[i * size - w * 2..i * size].to_vec() }
+    }
+    out
+}
+
+priv fn orf_frame(bytes: [u8]) -> pix.raw.sensor.Frame fails { pix.Error } {
+    let d = pix.ifd.Directory.first(bytes) ?? { fail .Malformed }
+    let (w, h) = size_of(d)?
+    // Some cameras count one row less than they store.
+    h += h % 2
+    let coded = orf_packing(d, strips_of(d)?, w, h)?.is_none()
+    let picture = orf_picture(orf_note(d))
+    if coded && !(orf_bits(picture) is 12 | 14) { fail .Unsupported }
+    framed_by(orf_crop(picture, w, h), w, h, d.orientation())
+}
+
+/// Bits of coded samples.
+priv fn orf_bits(picture: Option<pix.ifd.Directory>) -> u64 { if picture is .Some(p) { p.number(TAG_ORF_BITS) ?? 12 } else { 12 } }
+
+/// The part that the camera calls the picture.
+priv fn orf_crop(picture: Option<pix.ifd.Directory>, w: u64, h: u64) -> Option<pix.raw.sensor.Area> {
+    let p = picture?
+    pix.raw.sensor.Area.inside(w, h, p.number(TAG_ORF_CROP)?, p.number(TAG_ORF_CROP + 1)?, p.number(TAG_ORF_CROP + 2)?, p.number(TAG_ORF_CROP + 3)?)
+}
+
+priv fn orf_read(bytes: [u8], f: pix.raw.sensor.Frame) -> pix.raw.sensor.Sensor needs { std.tasks.Tasks } fails { pix.Error } {
+    let d = pix.ifd.Directory.first(bytes) ?? { fail .Malformed }
+    let s = strips_of(d)?
+    let data = samples_from(d.tiff.data, s.at)?
+    let packing = orf_packing(d, s, f.w, f.h)?
+    let deep = packing.is_none() && orf_bits(orf_picture(orf_note(d))) == 14
+    let samples = if packing is .Some(p) {
+        pix.raw.packed.unpack(data, p, f.w, f.h)?
+    } else {
+        // The first bit comes after a head.
+        let head: u64 = if deep { 8 } else { 7 }
+        if data.len() <= head { fail .Malformed }
+        orf_decode(data[head..], f.w, f.h)?
+    }
+    let camera = camera_of(d.text(TAG_MAKE), d.text(TAG_MODEL))
+    let tile = tile_of(d) ?? [0, 1, 1, 2]
+    let black: [u64; 4] = [0; 4]
+    let gains: [f64; 2] = [0.0, 0.0]
+    if orf_note(d) is .Some(note) {
+        black = four(note, TAG_NOTE_BLACK) ?? black
+        if orf_picture(.Some(note)) is .Some(p) {
+            black = four(p, if deep { TAG_ORF_BLACK_DEEP } else { TAG_ORF_BLACK }) ?? black
+            if p.number(TAG_ORF_GAINS) is .Some(red) { gains = [red.to_f64(), (p.number_at(TAG_ORF_GAINS, 1) ?? 0).to_f64()] }
+        }
+        // Where both exist they can differ by one.
+        if note.number(TAG_NOTE_RED) is .Some(red) { gains = [red.to_f64(), (note.number(TAG_NOTE_RED + 1) ?? 0).to_f64()] }
+    }
+    pix.raw.sensor.Sensor {
+        w: f.w.to_u32(),
+        h: f.h.to_u32(),
+        samples,
+        mosaic: .Bayer(tile),
+        crop: f.crop,
+        black: placed(tile, black),
+        // The files with the high byte first have ten bits.
+        white: if deep { 16383 } else if packing is .Some(p) && p.packing is .Big(_) { 1023 } else if camera.white != 0 { camera.white } else { 4095 },
+        gains: gains_of(gains[0], 256.0, gains[1]),
+        from_xyz: camera.from_xyz,
+        orientation: f.orientation,
+    }
+}

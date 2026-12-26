@@ -1,0 +1,343 @@
+/// Shuffles, narrowings and products that `std.simd` lacks, in forms that compile to one or two instructions.
+///
+/// LLVM has to recognise these patterns, so their shape matters; the assembly was checked on arm64:
+/// - Interleaving works on 32 bytes at once with a new lane type at every level. Two levels with the same
+///   lane type, or halves built one by one, end in a chain of single-lane moves.
+/// - Narrowing with saturation clamps lane by lane inside `from_array`. A vector clamp before it does not fuse.
+/// - A product of widened 16-bit lanes, plus a rounding term, shifted and narrowed, becomes `smull` and `rshrn`.
+namespace pix.simd
+
+/// Bytes `a0 b0 a1 b1 ..` of the first and of the last eight lanes.
+@inline(always)
+pub fn zip(a: simd<u8, 16>, b: simd<u8, 16>) -> (simd<u8, 16>, simd<u8, 16>) {
+    let (x, y) = (a.to_array(), b.to_array())
+    let lo = std.simd.u8x16.from_array([
+        x[0], y[0], x[1], y[1], x[2], y[2], x[3], y[3], x[4], y[4], x[5], y[5], x[6], y[6], x[7], y[7],
+    ])
+    let hi = std.simd.u8x16.from_array([
+        x[8], y[8], x[9], y[9], x[10], y[10], x[11], y[11], x[12], y[12], x[13], y[13], x[14], y[14], x[15],
+        y[15],
+    ])
+    (lo, hi)
+}
+
+/// Interleaves byte pairs: two vectors from `zip` become the four-byte groups of 8 pixels.
+@inline(always)
+pub fn zip_pairs(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<i16, 16> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.u8x16.store(a, mut t, 0)
+    std.simd.u8x16.store(b, mut t, 16)
+    let z = std.simd.i16x16.load(t, 0).to_array()
+    std.simd.i16x16.from_array([
+        z[0], z[8], z[1], z[9], z[2], z[10], z[3], z[11], z[4], z[12], z[5], z[13], z[6], z[14], z[7], z[15],
+    ])
+}
+
+/// Sixteen pixels from four planes; store both vectors one after the other.
+@inline(always)
+pub fn interleave4(a: simd<u8, 16>, b: simd<u8, 16>, c: simd<u8, 16>, d: simd<u8, 16>) -> (simd<i16, 16>, simd<i16, 16>) {
+    let (ab0, ab1) = zip(a, b)
+    let (cd0, cd1) = zip(c, d)
+    (zip_pairs(ab0, cd0), zip_pairs(ab1, cd1))
+}
+
+/// The same bits as signed bytes.
+@inline(always)
+pub fn signed(v: simd<u8, 16>) -> simd<i8, 16> {
+    let x = v.to_array()
+    std.simd.i8x16.from_array([
+        x[0].to_i8(), x[1].to_i8(), x[2].to_i8(), x[3].to_i8(), x[4].to_i8(), x[5].to_i8(), x[6].to_i8(), x[7].to_i8(),
+        x[8].to_i8(), x[9].to_i8(), x[10].to_i8(), x[11].to_i8(), x[12].to_i8(), x[13].to_i8(), x[14].to_i8(), x[15].to_i8(),
+    ])
+}
+
+/// Saturates to 0..255. WebAssembly has no instruction that LLVM finds in the clamped lanes, so there the vector is clamped.
+@inline(always)
+pub fn narrow_u8(v: simd<i16, 16>) -> simd<u8, 16> {
+    if std.os.target() is .Wasm { return low_bytes(std.simd.i16x16.max(std.simd.i16x16.min(v, std.simd.i16x16.splat(255)), std.simd.i16x16.splat(0))) }
+    let x = v.to_array()
+    std.simd.u8x16.from_array([
+        clip(x[0]), clip(x[1]), clip(x[2]), clip(x[3]), clip(x[4]), clip(x[5]), clip(x[6]), clip(x[7]),
+        clip(x[8]), clip(x[9]), clip(x[10]), clip(x[11]), clip(x[12]), clip(x[13]), clip(x[14]), clip(x[15]),
+    ])
+}
+
+@inline(always)
+priv fn clip(x: i16) -> u8 { if x < 0 { 0 } else if x > 255 { 255 } else { x.to_u8() } }
+
+/// Keeps the low 16 bits of each lane.
+@inline(always)
+pub fn narrow_i16(v: simd<i32, 8>) -> simd<i16, 8> {
+    let x = v.to_array()
+    std.simd.i16x8.from_array([
+        x[0].to_i16(), x[1].to_i16(), x[2].to_i16(), x[3].to_i16(), x[4].to_i16(), x[5].to_i16(),
+        x[6].to_i16(), x[7].to_i16(),
+    ])
+}
+
+/// Saturates to the range of `i16`. In WebAssembly LLVM finds the instruction for this behind a clamped vector only.
+@inline(always)
+pub fn saturate_i16(v: simd<i32, 8>) -> simd<i16, 8> {
+    if std.os.target() is .Wasm { return narrow_i16(std.simd.i32x8.max(std.simd.i32x8.min(v, std.simd.i32x8.splat(32767)), std.simd.i32x8.splat(-32768))) }
+    let x = v.to_array()
+    std.simd.i16x8.from_array([
+        clip16(x[0]), clip16(x[1]), clip16(x[2]), clip16(x[3]), clip16(x[4]), clip16(x[5]), clip16(x[6]),
+        clip16(x[7]),
+    ])
+}
+
+@inline(always)
+priv fn clip16(x: i32) -> i16 { if x < -32768 { -32768 } else if x > 32767 { 32767 } else { x.to_i16() } }
+
+/// The lanes of `a`, then those of `b`.
+@inline(always)
+pub fn join(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 16> {
+    let (x, y) = (a.to_array(), b.to_array())
+    std.simd.i16x16.from_array([
+        x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7],
+    ])
+}
+
+/// The first eight lanes and the last eight.
+@inline(always)
+pub fn split(v: simd<i16, 16>) -> (simd<i16, 8>, simd<i16, 8>) {
+    let x = v.to_array()
+    let lo = std.simd.i16x8.from_array([
+        x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7],
+    ])
+    let hi = std.simd.i16x8.from_array([
+        x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15],
+    ])
+    (lo, hi)
+}
+
+/// Saturates to -128..127.
+@inline(always)
+pub fn saturate_i8(v: simd<i16, 16>) -> simd<i8, 16> {
+    if std.os.target() is .Wasm { return signed(low_bytes(std.simd.i16x16.max(std.simd.i16x16.min(v, std.simd.i16x16.splat(127)), std.simd.i16x16.splat(-128)))) }
+    let x = v.to_array()
+    std.simd.i8x16.from_array([
+        signed_clip(x[0]), signed_clip(x[1]), signed_clip(x[2]), signed_clip(x[3]), signed_clip(x[4]), signed_clip(x[5]),
+        signed_clip(x[6]), signed_clip(x[7]), signed_clip(x[8]), signed_clip(x[9]), signed_clip(x[10]), signed_clip(x[11]),
+        signed_clip(x[12]), signed_clip(x[13]), signed_clip(x[14]), signed_clip(x[15]),
+    ])
+}
+
+@inline(always)
+priv fn signed_clip(x: i16) -> i8 { if x < -128 { -128 } else if x > 127 { 127 } else { x.to_i8() } }
+
+/// The same bits as unsigned bytes.
+@inline(always)
+pub fn unsigned(v: simd<i8, 16>) -> simd<u8, 16> {
+    let x = v.to_array()
+    std.simd.u8x16.from_array([
+        x[0].to_u8(), x[1].to_u8(), x[2].to_u8(), x[3].to_u8(), x[4].to_u8(), x[5].to_u8(), x[6].to_u8(), x[7].to_u8(),
+        x[8].to_u8(), x[9].to_u8(), x[10].to_u8(), x[11].to_u8(), x[12].to_u8(), x[13].to_u8(), x[14].to_u8(), x[15].to_u8(),
+    ])
+}
+
+/// The same bits as numbers of 16 bits, the low byte first.
+@inline(always)
+pub fn words(v: simd<u8, 16>) -> simd<i16, 8> {
+    let t: [u8; 16] = [0; 16]
+    std.simd.u8x16.store(v, mut t, 0)
+    std.simd.i16x8.load(t, 0)
+}
+
+/// The same bits as bytes.
+@inline(always)
+pub fn bytes(v: simd<i16, 8>) -> simd<u8, 16> {
+    let t: [u8; 16] = [0; 16]
+    std.simd.i16x8.store(v, mut t, 0)
+    std.simd.u8x16.load(t, 0)
+}
+
+/// The mean of two bytes, rounded down.
+@inline(always) @overflow(wrap)
+pub fn mean_down(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> { (a & b) + ((a ^ b) >> std.simd.u8x16.splat(1)) }
+
+/// The mean of two bytes, rounded up.
+@inline(always) @overflow(wrap)
+pub fn mean_up(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> { (a | b) - ((a ^ b) >> std.simd.u8x16.splat(1)) }
+
+/// How far apart two bytes are.
+@inline(always) @overflow(wrap)
+pub fn distance(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> { std.simd.u8x16.max(a, b) - std.simd.u8x16.min(a, b) }
+
+/// The predictor of Paeth: whichever of the bytes to the left, above and above left is nearest to `a + b - c`, the first
+/// of them if there are more. The distances to `a` and `b` are `|b - c|` and `|a - c|`. That to `c` is smaller only if
+/// `c` lies between the two, and then it is the difference of the others.
+@inline(always) @overflow(wrap)
+pub fn paeth(a: simd<u8, 16>, b: simd<u8, 16>, c: simd<u8, 16>) -> simd<u8, 16> {
+    let (to_a, to_b) = (distance(b, c), distance(a, c))
+    let between = (b < c) ^ (a < c)
+    let nearer = distance(to_a, to_b) < std.simd.u8x16.min(to_a, to_b)
+    std.simd.u8x16.select(between & nearer, c, std.simd.u8x16.select(to_a <= to_b, a, b))
+}
+
+/// The 16-bit products of signed bytes with one factor.
+@inline(always) @overflow(wrap)
+pub fn times(v: simd<i8, 16>, factor: i8) -> simd<i16, 16> {
+    std.simd.i16x16.widen_i8(v) * std.simd.i16x16.widen_i8(std.simd.i8x16.splat(factor))
+}
+
+/// The lanes `a0 b0 a1 b1 ..`, whose products `std.simd.i16x16.madd` adds up two by two.
+@inline(always)
+pub fn pairs(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 16> {
+    let z = join(a, b).to_array()
+    std.simd.i16x16.from_array([
+        z[0], z[8], z[1], z[9], z[2], z[10], z[3], z[11], z[4], z[12], z[5], z[13], z[6], z[14], z[7], z[15],
+    ])
+}
+
+/// Widens with sign. `std.simd` does the same, but lane by lane in WebAssembly if the lanes come from memory.
+@inline(always)
+pub fn widen_i16(v: simd<i16, 8>) -> simd<i32, 8> {
+    if std.os.target() is .Wasm { return std.simd.i16x16.madd(pairs(v, std.simd.i16x8.splat(0)), std.simd.i16x16.splat(1)) }
+    std.simd.i32x8.widen_i16(v)
+}
+
+/// Whole numbers below, for values from 0 to 8388607. WebAssembly takes the conversion of `std.simd` lane by lane.
+@inline(always)
+pub fn whole(v: simd<f32, 8>) -> simd<i32, 8> { if std.os.target() is .Wasm { whole_by_sum(v) } else { std.simd.f32x8.to_i32(v) } }
+
+/// From 2^23 on the last bit of a significand counts ones, so a sum of that size holds the nearest whole number.
+@inline(always) @overflow(wrap)
+priv fn whole_by_sum(v: simd<f32, 8>) -> simd<i32, 8> {
+    let big = std.simd.f32x8.splat(8388608.0)
+    let near = v + big
+    let t: [u8; 32] = [0; 32]
+    std.simd.f32x8.store(near, mut t, 0)
+    let above = std.simd.i32x8.select(near - big > v, std.simd.i32x8.splat(-1), std.simd.i32x8.splat(0))
+    (std.simd.i32x8.load(t, 0) & std.simd.i32x8.splat(0x7fffff)) + above
+}
+
+/// Magnitudes. WebAssembly takes those of `std.simd` lane by lane.
+@inline(always)
+pub fn abs(v: simd<f32, 8>) -> simd<f32, 8> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.f32x8.store(v, mut t, 0)
+    std.simd.i32x8.store(std.simd.i32x8.load(t, 0) & std.simd.i32x8.splat(0x7fffffff), mut t, 0)
+    std.simd.f32x8.load(t, 0)
+}
+
+/// `x * a + y * b` in 32 bits, lane by lane.
+@inline(always) @overflow(wrap)
+pub fn sum_of_products(x: simd<i16, 8>, a: simd<i16, 8>, y: simd<i16, 8>, b: simd<i16, 8>) -> simd<i32, 8> {
+    if std.os.target() is .Wasm { return std.simd.i16x16.madd(pairs(x, y), pairs(a, b)) }
+    std.simd.i32x8.widen_i16(x) * std.simd.i32x8.widen_i16(a) + std.simd.i32x8.widen_i16(y) * std.simd.i32x8.widen_i16(b)
+}
+
+/// `sum_of_products` with the same factors for all lanes.
+@inline(always)
+pub fn products(x: simd<i16, 8>, a: i16, y: simd<i16, 8>, b: i16) -> simd<i32, 8> {
+    if std.os.target() is .Wasm { return products_by_pairs(x, a, y, b) }
+    sum_of_products(x, std.simd.i16x8.splat(a), y, std.simd.i16x8.splat(b))
+}
+
+@inline(always)
+priv fn products_by_pairs(x: simd<i16, 8>, a: i16, y: simd<i16, 8>, b: i16) -> simd<i32, 8> {
+    // One lane of 32 bits holds both factors.
+    let t: [u8; 32] = [0; 32]
+    std.simd.i32x8.store(std.simd.i32x8.splat((b.to_i32() << 16) | (a.to_i32() & 0xffff)), mut t, 0)
+    std.simd.i16x16.madd(pairs(x, y), std.simd.i16x16.load(t, 0))
+}
+
+@inline(always)
+priv fn zip16(a: simd<i16, 8>, b: simd<i16, 8>) -> [u8; 32] {
+    let t: [u8; 32] = [0; 32]
+    std.simd.i16x16.store(pairs(a, b), mut t, 0)
+    t
+}
+
+/// Rows become columns.
+@inline(always)
+pub fn transpose8(v: [simd<i16, 8>; 8]) -> [simd<i16, 8>; 8] {
+    let (a, b, c, d) = (zip16(v[0], v[1]), zip16(v[2], v[3]), zip16(v[4], v[5]), zip16(v[6], v[7]))
+    let (ab0, ab1) = (zip32(halves(a, b, 0)), zip32(halves(a, b, 16)))
+    let (cd0, cd1) = (zip32(halves(c, d, 0)), zip32(halves(c, d, 16)))
+    let (r01, r23) = (zip64(halves(ab0, cd0, 0)), zip64(halves(ab0, cd0, 16)))
+    let (r45, r67) = (zip64(halves(ab1, cd1, 0)), zip64(halves(ab1, cd1, 16)))
+    [
+        std.simd.i16x8.load(r01, 0), std.simd.i16x8.load(r01, 16), std.simd.i16x8.load(r23, 0), std.simd.i16x8.load(r23, 16),
+        std.simd.i16x8.load(r45, 0), std.simd.i16x8.load(r45, 16), std.simd.i16x8.load(r67, 0), std.simd.i16x8.load(r67, 16),
+    ]
+}
+
+/// Two vectors in a row.
+@inline(always)
+priv fn together(a: simd<u8, 16>, b: simd<u8, 16>) -> [u8; 32] {
+    let t: [u8; 32] = [0; 32]
+    std.simd.u8x16.store(a, mut t, 0)
+    std.simd.u8x16.store(b, mut t, 16)
+    t
+}
+
+/// The bytes with an even and those with an odd number, of two vectors in a row.
+@inline(always)
+pub fn unzip(a: simd<u8, 16>, b: simd<u8, 16>) -> (simd<u8, 16>, simd<u8, 16>) {
+    let z = std.simd.u8x32.load(together(a, b), 0).to_array()
+    let t: [u8; 32] = [0; 32]
+    std.simd.u8x32.store(std.simd.u8x32.from_array([
+        z[0], z[2], z[4], z[6], z[8], z[10], z[12], z[14], z[16], z[18], z[20], z[22], z[24], z[26], z[28], z[30],
+        z[1], z[3], z[5], z[7], z[9], z[11], z[13], z[15], z[17], z[19], z[21], z[23], z[25], z[27], z[29], z[31],
+    ]), mut t, 0)
+    (std.simd.u8x16.load(t, 0), std.simd.u8x16.load(t, 16))
+}
+
+/// The same for groups of four bytes.
+@inline(always)
+pub fn unzip_groups(a: simd<u8, 16>, b: simd<u8, 16>) -> (simd<u8, 16>, simd<u8, 16>) {
+    let z = std.simd.i32x8.load(together(a, b), 0).to_array()
+    let t: [u8; 32] = [0; 32]
+    std.simd.i32x8.store(std.simd.i32x8.from_array([z[0], z[2], z[4], z[6], z[1], z[3], z[5], z[7]]), mut t, 0)
+    (std.simd.u8x16.load(t, 0), std.simd.u8x16.load(t, 16))
+}
+
+/// A square of 4 by 4 four-byte groups: rows become columns.
+@inline(always)
+pub fn transpose4(v: [simd<u8, 16>; 4]) -> [simd<u8, 16>; 4] {
+    let (ab, cd) = (zip32(together(v[0], v[1])), zip32(together(v[2], v[3])))
+    let (r01, r23) = (zip64(halves(ab, cd, 0)), zip64(halves(ab, cd, 16)))
+    [std.simd.u8x16.load(r01, 0), std.simd.u8x16.load(r01, 16), std.simd.u8x16.load(r23, 0), std.simd.u8x16.load(r23, 16)]
+}
+
+/// The 16 bytes at `at` of two values, one after the other.
+@inline(always)
+priv fn halves(a: [u8; 32], b: [u8; 32], at: u64) -> [u8; 32] { together(std.simd.u8x16.load(a, at), std.simd.u8x16.load(b, at)) }
+
+/// Interleaves the 32-bit lanes of the two halves.
+@inline(always)
+priv fn zip32(v: [u8; 32]) -> [u8; 32] {
+    let z = std.simd.i32x8.load(v, 0).to_array()
+    let t: [u8; 32] = [0; 32]
+    std.simd.i32x8.store(std.simd.i32x8.from_array([z[0], z[4], z[1], z[5], z[2], z[6], z[3], z[7]]), mut t, 0)
+    t
+}
+
+/// The same for 64-bit lanes.
+@inline(always)
+priv fn zip64(v: [u8; 32]) -> [u8; 32] {
+    let z = std.simd.f64x4.load(v, 0).to_array()
+    let t: [u8; 32] = [0; 32]
+    std.simd.f64x4.store(std.simd.f64x4.from_array([z[0], z[2], z[1], z[3]]), mut t, 0)
+    t
+}
+
+/// The low byte of each lane.
+@inline(always)
+priv fn low_bytes(v: simd<i16, 16>) -> simd<u8, 16> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.i16x16.store(v, mut t, 0)
+    unzip(std.simd.u8x16.load(t, 0), std.simd.u8x16.load(t, 16)).0
+}
+
+/// `a * b + c`, rounded once where the processor can do that. WebAssembly cannot, and would call a function for each lane.
+@inline(always)
+pub fn mla(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>) -> simd<f32, 8> {
+    if std.os.target() is .Wasm { a * b + c } else { std.simd.f32x8.fma(a, b, c) }
+}
+
+/// The same for one number.
+@inline(always)
+pub fn mla1(a: f32, b: f32, c: f32) -> f32 { if std.os.target() is .Wasm { a * b + c } else { std.f32.fma(a, b, c) } }

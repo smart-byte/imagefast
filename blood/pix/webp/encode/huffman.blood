@@ -1,0 +1,170 @@
+/// Prefix codes for VP8L: length-limited Huffman lengths, canonical codes and the code-length header.
+namespace pix.webp.encode
+
+/// Canonical code over one alphabet. `codes` are stored bit-reversed, because VP8L reads bits LSB first.
+pub struct Code {
+    pub lens: Vec<u32>,
+    pub codes: Vec<u32>,
+    /// The symbol plus one when exactly one symbol is in use. Such a symbol costs no bits.
+    pub lone: u64,
+}
+
+/// Code lengths of at most `limit` bits. An empty histogram gets symbol 0 with length 1, and a lone
+/// used symbol gets length 1, which `Code` turns into a zero-bit code.
+priv fn code_lengths(freq: [u64], limit: u32) -> Vec<u32> {
+    let n = freq.len()
+    let f: Vec<u64> = Vec.with_capacity(n)
+    let used: u64 = 0
+    for s in 0..n {
+        f.push(freq[s])
+        if freq[s] > 0 { used += 1 }
+    }
+    let lens = Vec.filled<u32>(n, 0)
+    if used <= 1 {
+        for s in 0..n { if f[s] > 0 { lens[s] = 1 } }
+        if used == 0 { lens[0] = 1 }
+        return lens
+    }
+    loop {
+        lens = tree_depths(f)
+        if max_len(lens) <= limit { return lens }
+        // Flattening the weights shortens the deepest branches; every used symbol stays at weight >= 1.
+        for s in 0..n { if f[s] > 0 { f[s] = (f[s] >> 1) + 1 } }
+    }
+}
+
+priv fn max_len(lens: [u32]) -> u32 {
+    let m: u32 = 0
+    for s in 0..lens.len() { if lens[s] > m { m = lens[s] } }
+    m
+}
+
+/// Plain Huffman tree over the used symbols; returns the depth of each leaf. Nodes come into being in order of weight, so
+/// that the two lightest ones are always at the front of the sorted leaves or of the nodes.
+priv fn tree_depths(f: [u64]) -> Vec<u32> {
+    let leaves: Vec<u64> = []
+    for s in 0..f.len() { if f[s] > 0 { leaves.push((f[s] << 16) | s) } }
+    // `sort_unstable` keeps 32 KB of scratch on the stack, which threads of a host program may not have.
+    leaves.sort()
+    let n = leaves.len()
+    let weight = Vec.filled<u64>(n, 0)
+    // By leaf, then by node.
+    let parent = Vec.filled<u64>(2 * n, 0)
+    let (leaf, node): (u64, u64) = (0, 0)
+    for next in 0..n - 1 {
+        for _ in 0..2 {
+            let pick = if leaf < n && (node == next || leaves[leaf] >> 16 <= weight[node]) {
+                weight[next] += leaves[leaf] >> 16
+                leaf += 1
+                leaf - 1
+            } else {
+                weight[next] += weight[node]
+                node += 1
+                n + node - 1
+            }
+            parent[pick] = next
+        }
+    }
+    let depth = Vec.filled<u32>(n, 0)
+    // The last node, number n - 2, is the root.
+    for i in 3..n + 1 { depth[n - i] = depth[parent[2 * n - i]] + 1 }
+    let out = Vec.filled<u32>(f.len(), 0)
+    for i in 0..n { out[leaves[i] & 0xffff] = depth[parent[i]] + 1 }
+    out
+}
+
+/// Reverses the low `len` bits of `code`.
+priv fn reverse_bits(code: u32, len: u32) -> u32 {
+    let out: u32 = 0
+    let c = code
+    for _ in 0..len.to_u64() {
+        out = (out << 1) | (c & 1)
+        c >>= 1
+    }
+    out
+}
+
+/// Canonical codes (RFC 1951 assignment) for the given lengths.
+pub fn Code.of(move lens: Vec<u32>) -> Code {
+    let n = lens.len()
+    let count = Vec.filled<u32>(16, 0)
+    let lone: u64 = 0
+    let used: u64 = 0
+    for s in 0..n {
+        count[lens[s].to_u64()] += 1
+        if lens[s] > 0 {
+            used += 1
+            lone = s + 1
+        }
+    }
+    count[0] = 0
+    let next = Vec.filled<u32>(16, 0)
+    let code: u32 = 0
+    for bits in 1..16 {
+        code = (code + count[bits - 1]) << 1
+        next[bits] = code
+    }
+    let codes = Vec.filled<u32>(n, 0)
+    for s in 0..n {
+        let len = lens[s]
+        if len > 0 {
+            let l = len.to_u64()
+            codes[s] = reverse_bits(next[l], len)
+            next[l] += 1
+        }
+    }
+    Code { lens, codes, lone: if used == 1 { lone } else { 0 } }
+}
+
+/// Writes `symbol` with this code. A lone symbol writes nothing.
+pub fn Code.put(c: Code, mut b: Bits, symbol: u64) {
+    if c.lone == symbol + 1 { return }
+    b.put(c.codes[symbol], c.lens[symbol])
+}
+
+/// Order in which the code-length code's own lengths are stored.
+priv fn code_length_order(i: u64) -> u64 {
+    let order: [u64] = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    order[i]
+}
+
+/// Code lengths of a run of zeros up to `run`: the symbol for them, its extra bits, and how many zeros it covers.
+priv fn zero_run(run: u64) -> (u64, u32, u64) {
+    if run >= 11 { (18, 7, std.num.min(run, 138)) } else if run >= 3 { (17, 3, run) } else { (0, 0, 1) }
+}
+
+/// Writes the lengths of one alphabet: as a lone symbol, or as the code-length code and then all lengths, where symbols 17
+/// and 18 stand for runs of zeros.
+priv fn write_tree(mut b: Bits, lens: [u32]) {
+    let (used, last): (u64, u64) = (0, 0)
+    for s in 0..lens.len() { if lens[s] > 0 { used += 1; last = s } }
+    if used == 1 && last < 256 {
+        // A simple code, one symbol, of eight bits.
+        b.put(5, 3)
+        b.put(last.to_u32(), 8)
+        return
+    }
+    let symbols: Vec<(u64, u32, u64)> = []
+    let s: u64 = 0
+    while s < lens.len() {
+        let run: u64 = 0
+        while s + run < lens.len() && lens[s + run] == 0 { run += 1 }
+        let next: (u64, u32, u64) = if run == 0 { (lens[s].to_u64(), 0, 1) } else { zero_run(run) }
+        symbols.push(next)
+        s += next.2
+    }
+    let cl_freq = Vec.filled<u64>(19, 0)
+    for (symbol, _, _) in symbols { cl_freq[symbol] += 1 }
+    let cl_lens = code_lengths(cl_freq, 7)
+    let cl = Code.of(move cl_lens.clone())
+    b.put(0, 1)
+    let num: u64 = 19
+    while num > 4 && cl_lens[code_length_order(num - 1)] == 0 { num -= 1 }
+    b.put((num - 4).to_u32(), 4)
+    for i in 0..num { b.put(cl_lens[code_length_order(i)], 3) }
+    b.put(0, 1)
+    for (symbol, extra, covered) in symbols {
+        cl.put(mut b, symbol)
+        if extra > 0 { b.put((covered - (if extra == 3 { 3 } else { 11 })).to_u32(), extra) }
+    }
+}

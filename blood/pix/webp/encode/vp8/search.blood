@@ -1,0 +1,395 @@
+/// Chooses the prediction modes of a macroblock by rate and distortion, and codes it with them.
+namespace pix.webp.encode
+
+/// How hard to look, from the effort. Modes that are not tried in full are ruled out by their prediction error.
+@derive(Copy)
+priv struct Plan {
+    /// 4x4 modes tried in full per block: 1, 4 or 8.
+    pub candidates: u64,
+    /// Squared error of a whole prediction, in squared quantiser steps, up to which 4x4 modes are not tried: they hardly
+    /// ever pay there.
+    pub easy: i64,
+    /// How many of the four luma modes for whole macroblocks, and of the chroma modes, are tried in full.
+    pub whole_modes: u64,
+    /// Whether lost texture counts as an error.
+    pub texture: bool,
+    /// Trellis quantisation of the chosen modes, and of every candidate.
+    pub trellis: bool,
+    pub trellis_search: bool,
+    /// Limit for the cost of a macroblock's 4x4 modes, in 1/256 bit.
+    pub mode_budget: u32,
+    /// Predicts everything by its mean, which takes the least room in the frame header.
+    pub only_dc: bool,
+}
+
+/// Tables that stay the same for the whole picture.
+priv struct Tables {
+    pub rates: Rates,
+    pub estimates: Estimates,
+    pub mode4: Vec<u16>,
+}
+
+/// Which blocks around a macroblock have levels. Bits 0 to 3 are luma, 4 and 5 Cb, 6 and 7 Cr, 8 the luma DC block.
+@derive(Copy, Eq, Show)
+priv struct Coded { pub top: u32, pub left: u32 }
+
+pub struct Luma16 {
+    pub mode: u64,
+    pub dc: [i16; 16],
+    pub levels: [[simd<i16, 8>; 16]; 2],
+    pub pixels: [[simd<i16, 8>; 16]; 2],
+    /// Bit per block with AC levels.
+    pub filled: u32,
+    /// Rate and distortion, weighed to compare with other modes of this kind, and to compare with 4x4 modes.
+    pub weight: i64,
+    pub score: i64,
+    /// Whether only DC levels are left although the error is large.
+    pub blocky: bool,
+    /// Squared error of the closest prediction.
+    pub guess: i64,
+}
+
+priv struct Chroma {
+    pub mode: u64,
+    pub levels: [simd<i16, 8>; 16],
+    pub pixels: [simd<i16, 8>; 16],
+    pub filled: u32,
+    pub diffusion: Diffusion,
+}
+
+pub fn Luma16.new() -> Luma16 {
+    let none = [[splat16(0); 16]; 2]
+    Luma16 { mode: 0, dc: [0; 16], levels: none, pixels: none, filled: 0, weight: 0, score: 0, blocky: false, guess: 0 }
+}
+
+/// Number of blocks above and to the left that have levels, for the eight blocks of half a macroblock's luma.
+@inline(always) @overflow(wrap)
+priv fn luma_contexts(filled: u32, coded: Coded, half: u64) -> simd<i16, 8> {
+    let c: [i16; 8] = [0; 8]
+    let above = (filled << 4) | (coded.top & 15)
+    let row_starts = (coded.left & 1) | ((coded.left & 2) << 3) | ((coded.left & 4) << 6) | ((coded.left & 8) << 9)
+    let before = ((filled << 1) & 0xeeee) | row_starts
+    let shift = (half * 8).to_u32()
+    for k in 0..8 { c[k] = (((above >> (shift + k.to_u32())) & 1) + ((before >> (shift + k.to_u32())) & 1)).to_i16() }
+    std.simd.i16x8.from_array(c)
+}
+
+@inline(always) @overflow(wrap)
+priv fn chroma_contexts(filled: u32, coded: Coded) -> simd<i16, 8> {
+    let c: [i16; 8] = [0; 8]
+    for ch in 0..2 {
+        let base = 4 * ch
+        let shift = (4 + 2 * ch).to_u32()
+        let (top, left) = (coded.top >> shift, coded.left >> shift)
+        let own = filled >> (4 * ch).to_u32()
+        c[base] = ((top & 1) + (left & 1)).to_i16()
+        c[base + 1] = (((top >> 1) & 1) + (own & 1)).to_i16()
+        c[base + 2] = ((own & 1) + ((left >> 1) & 1)).to_i16()
+        c[base + 3] = (((own >> 1) & 1) + ((own >> 2) & 1)).to_i16()
+    }
+    std.simd.i16x8.from_array(c)
+}
+
+/// AC levels other than zero in each block.
+@inline(always) @overflow(wrap)
+priv fn count_ac(levels: [simd<i16, 8>; 16]) -> simd<i16, 8> {
+    let n = splat16(0)
+    for i in 1..16 { n = n + std.simd.i16x8.select(levels[i] == splat16(0), splat16(0), splat16(1)) }
+    n
+}
+
+/// Change of texture per block in 1/32, for the distortion.
+@inline(always) @overflow(wrap)
+priv fn texture_change(source: simd<i32, 8>, pixels: [simd<i16, 8>; 16]) -> simd<i32, 8> {
+    let d = texture(pixels) - source
+    std.simd.i32x8.max(d, std.simd.i32x8.splat(0) - d) >> std.simd.i32x8.splat(5)
+}
+
+@inline(always) @overflow(wrap)
+priv fn weigh_texture(sum: i64, seg: Segment) -> i64 { (seg.texture * sum + 128) >> 8 }
+
+@inline(always) @overflow(wrap)
+priv fn code_luma16(
+    source: [[simd<i16, 8>; 16]; 2], near: [Neighbours; 2], mode: u64, seg: Segment, tables: Tables, coded: Coded,
+    trellis_ac: bool, mut out: Luma16,
+) {
+    let guess = [predict_blocks(near[0], mode), predict_blocks(near[1], mode)]
+    let c = [forward_dct(subtract(source[0], guess[0])), forward_dct(subtract(source[1], guess[1]))]
+    let dc: [i16; 16] = [0; 16]
+    std.simd.i16x8.store_slice(c[0][0], mut dc, 0)
+    std.simd.i16x8.store_slice(c[1][0], mut dc, 8)
+    let second = code_luma_dc(dc, seg.y2)
+    out.mode = mode
+    out.dc = second.levels
+    out.filled = 0
+    out.blocky = false
+    if trellis_ac {
+        let filled: u32 = 0
+        for k in 0..16 {
+            let ctx = block_context(filled, coded, k)
+            let levels = trellis(take_lane(c[k >> 3], k & 7), seg.y1, tables.rates, LUMA_AC, 1, ctx, seg.lambda_trellis16)
+            if any_level(levels) { filled |= 1 << k.to_u32() }
+            put_lane(mut c[k >> 3], k & 7, levels)
+        }
+        for half in 0..2 { c[half] = scale_levels(c[half], seg.y1, mut out.levels[half]) }
+    } else {
+        for half in 0..2 {
+            quantize(mut c[half], seg.y1, mut out.levels[half])
+        }
+    }
+    for half in 0..2 {
+        out.levels[half][0] = splat16(0)
+        c[half][0] = std.simd.i16x8.load_slice(second.coeffs, half * 8)
+        out.pixels[half] = add_clamped(guess[half], inverse_dct(c[half]))
+        out.filled |= nonzero_lanes(out.levels[half]) << (half * 8).to_u32()
+    }
+}
+
+/// Levels in writing order, back in the lanes of raster positions.
+@inline(always)
+priv fn put_lane(mut v: [simd<i16, 8>; 16], lane: u64, levels: [i16; 16]) {
+    for n in 0..16 {
+        let a = v[ZIGZAG[n]].to_array()
+        a[lane & 7] = levels[n]
+        v[ZIGZAG[n]] = std.simd.i16x8.from_array(a)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn scale_levels(levels: [simd<i16, 8>; 16], m: Matrix, mut kept: [simd<i16, 8>; 16]) -> [simd<i16, 8>; 16] {
+    let out = levels
+    for i in 0..16 {
+        kept[i] = levels[i]
+        out[i] = levels[i] * splat16(m.step[std.num.min(i, 1)])
+    }
+    out
+}
+
+priv fn any_level(levels: [i16; 16]) -> bool {
+    let any: i16 = 0
+    for n in 0..16 { any |= levels[n] }
+    any != 0
+}
+
+/// Context of luma block `k` while `filled` holds the blocks before it.
+@inline(always) @overflow(wrap)
+priv fn block_context(filled: u32, coded: Coded, k: u64) -> u64 {
+    let at = k.to_u32()
+    let above = if k < 4 { (coded.top >> at) & 1 } else { (filled >> (at - 4)) & 1 }
+    let before = if k & 3 == 0 { (coded.left >> (at >> 2)) & 1 } else { (filled >> (at - 1)) & 1 }
+    (above + before).to_u64()
+}
+
+@inline(always) @overflow(wrap)
+priv fn rate_luma16(t: Luma16, tables: Tables, coded: Coded) -> i64 {
+    let dc_ctx = (((coded.top >> 8) & 1) + ((coded.left >> 8) & 1)).to_u64()
+    let sum = block_rate(tables.rates, LUMA_DC, t.dc, 0, dc_ctx)
+    for half in 0..2 {
+        let rates = estimate(tables.estimates, t.levels[half], LUMA_AC, 1, luma_contexts(t.filled, coded, half))
+        sum += 16 * widen(rates).reduce_add().to_u32()
+    }
+    sum.to_i64()
+}
+
+/// Whether all luma samples are the same.
+@inline(always)
+priv fn is_flat(source: [[simd<i16, 8>; 16]; 2]) -> bool {
+    let first = splat16(source[0][0].lane(0))
+    let any = splat16(0)
+    for half in 0..2 { for i in 0..16 { any = any | (source[half][i] ^ first) } }
+    std.simd.boolx8.all(any == splat16(0))
+}
+
+/// Prediction error against 1/256 bit when only predictions are compared.
+priv const GUESS_LAMBDA: i64 = 106
+
+/// Samples of a macroblock in rows of 16: its luma, or Cb and Cr side by side. The borders are alike.
+priv struct Rows {
+    pub goal: [simd<u8, 16>; 16],
+    pub top: simd<u8, 16>,
+    pub left: [simd<u8, 16>; 16],
+    pub corner: simd<u8, 16>,
+    pub mean: simd<u8, 16>,
+    pub count: u64,
+}
+
+priv fn luma_rows(band: [u8], at: u64, stride: u64, b: Borders) -> Rows {
+    let (top, left): (u32, u32) = (0, 0)
+    for i in 0..16 {
+        top += b.top[i].to_u32()
+        left += b.left[i].to_u32()
+    }
+    let zero = std.simd.u8x16.splat(0)
+    let r = Rows {
+        goal: [zero; 16], top: std.simd.u8x16.load(b.top, 0), left: [zero; 16], corner: std.simd.u8x16.splat(b.corner[0]),
+        mean: std.simd.u8x16.splat(border_mean(top, left, b, 16).to_u8()), count: 16,
+    }
+    for y in 0..16 {
+        r.goal[y] = std.simd.u8x16.load(band, at + y * stride)
+        r.left[y] = std.simd.u8x16.splat(b.left[y])
+    }
+    r
+}
+
+@inline(always)
+priv fn side_by_side(cb: u8, cr: u8) -> simd<u8, 16> {
+    std.simd.u8x16.from_array([cb, cb, cb, cb, cb, cb, cb, cb, cr, cr, cr, cr, cr, cr, cr, cr])
+}
+
+priv fn chroma_rows(band: [u8], cb: u64, cr: u64, stride: u64, b: Borders) -> Rows {
+    let sums: [u32; 4] = [0; 4]
+    for i in 0..8 {
+        sums[0] += b.top_cb[i].to_u32()
+        sums[1] += b.left_cb[i].to_u32()
+        sums[2] += b.top_cr[i].to_u32()
+        sums[3] += b.left_cr[i].to_u32()
+    }
+    let zero = std.simd.u8x16.splat(0)
+    let r = Rows {
+        goal: [zero; 16], top: load_pair(b.top_cb, b.top_cr), left: [zero; 16], corner: side_by_side(b.corner[1], b.corner[2]),
+        mean: side_by_side(border_mean(sums[0], sums[1], b, 8).to_u8(), border_mean(sums[2], sums[3], b, 8).to_u8()), count: 8,
+    }
+    for y in 0..8 {
+        r.goal[y] = load_pair(band[cb + y * stride..cb + y * stride + 8], band[cr + y * stride..cr + y * stride + 8])
+        r.left[y] = side_by_side(b.left_cb[y], b.left_cr[y])
+    }
+    r
+}
+
+/// Modes by prediction error, smallest first, and the squared error of the first.
+@inline(never) @overflow(wrap)
+priv fn closest_modes(r: Rows, costs: [u32; 4]) -> ([u64; 4], i64) {
+    let errors: [simd<u32, 4>; 4] = [std.simd.u32x4.splat(0); 4]
+    let slope = std.simd.i16x16.widen_u8(r.top) - std.simd.i16x16.widen_u8(r.corner)
+    for y in 0..std.num.min(r.count, 16) {
+        let (goal, left) = (r.goal[y], r.left[y])
+        errors[DC] = add_squares(errors[DC], goal, r.mean)
+        errors[TRUE_MOTION] = add_squares(errors[TRUE_MOTION], goal, pix.simd.narrow_u8(slope + std.simd.i16x16.widen_u8(left)))
+        errors[VERTICAL] = add_squares(errors[VERTICAL], goal, r.top)
+        errors[HORIZONTAL] = add_squares(errors[HORIZONTAL], goal, left)
+    }
+    let (sums, scores): ([i64; 4], [i64; 4]) = ([0; 4], [0; 4])
+    for m in 0..4 {
+        sums[m] = errors[m].reduce_add().to_i64()
+        scores[m] = 256 * sums[m] + GUESS_LAMBDA * costs[m].to_i64()
+    }
+    let order = ranked(scores)
+    (order, sums[order[0] & 3])
+}
+
+@inline(always) @overflow(wrap)
+priv fn add_squares(sum: simd<u32, 4>, a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u32, 4> {
+    let d = pix.simd.distance(a, b)
+    std.simd.u8x16.udot(sum, d, d)
+}
+
+@inline(always)
+priv fn ranked(scores: [i64; 4]) -> [u64; 4] {
+    let out: [u64; 4] = [0; 4]
+    for m in 0..4 {
+        let place: u64 = 0
+        for k in 0..4 { if scores[k] < scores[m] || (scores[k] == scores[m] && k < m) { place += 1 } }
+        out[place & 3] = m
+    }
+    out
+}
+
+/// Leaves the best whole-macroblock luma mode in one of `tries` and returns which. `textures` are those of the source, if
+/// the plan looks at them.
+@inline(never)
+priv fn search16(
+    source: [[simd<i16, 8>; 16]; 2], textures: [simd<i32, 8>; 2], rows: Rows, b: Borders, seg: Segment, tables: Tables,
+    coded: Coded, plan: Plan, mut tries: [Luma16; 2],
+) -> u64 {
+    let near = [luma_neighbours(b, 0), luma_neighbours(b, 1)]
+    let (order, guess): ([u64; 4], i64) = if plan.whole_modes < 4 && !plan.only_dc { closest_modes(rows, MODE16_COST) } else { ([0, 1, 2, 3], DEAD) }
+    let best: u64 = 0
+    weigh_luma16(source, textures, near, order[0], seg, tables, coded, plan, mut tries[0])
+    let count = if plan.only_dc { 1 } else { plan.whole_modes }
+    for i in 1..count {
+        weigh_luma16(source, textures, near, order[i & 3], seg, tables, coded, plan, mut tries[(best ^ 1) & 1])
+        if tries[(best ^ 1) & 1].weight < tries[best & 1].weight { best ^= 1 }
+    }
+    tries[best & 1].guess = guess
+    best
+}
+
+@inline(always) @overflow(wrap)
+priv fn weigh_luma16(
+    source: [[simd<i16, 8>; 16]; 2], textures: [simd<i32, 8>; 2], near: [Neighbours; 2], mode: u64, seg: Segment, tables: Tables,
+    coded: Coded, plan: Plan, mut t: Luma16,
+) {
+    code_luma16(source, near, mode, seg, tables, coded, plan.trellis_search, mut t)
+    let plain = (squared_error(source[0], t.pixels[0]) + squared_error(source[1], t.pixels[1])).reduce_add().to_i64()
+    let error = plain
+    if plan.texture {
+        let change = texture_change(textures[0], t.pixels[0]) + texture_change(textures[1], t.pixels[1])
+        error += weigh_texture(change.reduce_add().to_i64(), seg)
+    }
+    if t.filled == 0 {
+        if is_flat(source) { error *= 2 }
+        t.blocky = plain > seg.blocky_error && any_level(t.dc)
+    }
+    let rate = rate_luma16(t, tables, coded) + MODE16_COST[mode & 3].to_i64()
+    t.weight = rate * seg.lambda16 + 256 * error
+    t.score = rate * seg.lambda_mode + 256 * error
+}
+
+/// The same macroblock again with its levels chosen along a trellis.
+priv fn refine16(source: [[simd<i16, 8>; 16]; 2], b: Borders, seg: Segment, tables: Tables, coded: Coded, mut t: Luma16) {
+    let mode = t.mode
+    code_luma16(source, [luma_neighbours(b, 0), luma_neighbours(b, 1)], mode, seg, tables, coded, true, mut t)
+}
+
+/// Least number of AC levels a chroma mode other than DC should have, and what it costs extra otherwise: smooth areas
+/// look better with DC prediction.
+priv const FLAT_CHROMA: i16 = 2
+priv const FLAT_PENALTY: i64 = 140
+
+@inline(always) @overflow(wrap)
+priv fn code_chroma(
+    source: [simd<i16, 8>; 16], near: Neighbours, mode: u64, seg: Segment, from: Diffusion, diffuse: bool,
+) -> Chroma {
+    let guess = predict_blocks(near, mode)
+    let c = forward_dct(subtract(source, guess))
+    let diffusion = Diffusion { top: [0; 4], left: [0; 4] }
+    if diffuse {
+        let (dc, next) = diffuse_chroma(c[0].to_array(), seg.uv, from)
+        c[0] = std.simd.i16x8.from_array(dc)
+        diffusion = next
+    }
+    let out = Chroma { mode, levels: c, pixels: guess, filled: 0, diffusion }
+    quantize(mut c, seg.uv, mut out.levels)
+    out.pixels = add_clamped(guess, inverse_dct(c))
+    out.filled = nonzero_lanes(out.levels)
+    out
+}
+
+/// Best chroma mode.
+@inline(never) @overflow(wrap)
+priv fn search_chroma(
+    source: [simd<i16, 8>; 16], rows: Rows, b: Borders, seg: Segment, tables: Tables, coded: Coded, plan: Plan, from: Diffusion,
+    diffuse: bool,
+) -> Chroma {
+    let near = chroma_neighbours(b)
+    if plan.only_dc { return code_chroma(source, near, 0, seg, from, diffuse) }
+    let (order, _): ([u64; 4], i64) = if plan.whole_modes < 4 { closest_modes(rows, MODE_CHROMA_COST) } else { ([0, 1, 2, 3], 0) }
+    let out = code_chroma(source, near, order[0], seg, from, diffuse)
+    if plan.whole_modes == 1 { return out }
+    let best = weigh_chroma(source, out, seg, tables, coded)
+    for i in 1..plan.whole_modes {
+        let t = code_chroma(source, near, order[i & 3], seg, from, diffuse)
+        let score = weigh_chroma(source, t, seg, tables, coded)
+        if score < best { best = score; out = t }
+    }
+    out
+}
+
+@inline(always) @overflow(wrap)
+priv fn weigh_chroma(source: [simd<i16, 8>; 16], t: Chroma, seg: Segment, tables: Tables, coded: Coded) -> i64 {
+    let error = squared_error(source, t.pixels).reduce_add().to_i64()
+    let rate = MODE_CHROMA_COST[t.mode & 3].to_i64()
+    if t.mode > 0 && count_ac(t.levels).reduce_add() <= FLAT_CHROMA { rate += 8 * FLAT_PENALTY }
+    rate += 16 * widen(estimate(tables.estimates, t.levels, CHROMA, 0, chroma_contexts(t.filled, coded))).reduce_add().to_i64()
+    rate * seg.lambda_uv + 256 * error
+}

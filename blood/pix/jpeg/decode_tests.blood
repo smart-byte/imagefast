@@ -1,0 +1,391 @@
+namespace pix.jpeg
+
+/// Sizes 0 to 11 with codes of 4 bits each.
+pub fn plain_dc() -> Codebook {
+    let book = Codebook { present: true }
+    book.counts[4] = 12
+    for i in 0..12u64 { book.symbols[i] = i.to_u8() }
+    book
+}
+
+/// Writes just enough JPEG for these tests.
+struct Pen { out: Vec<u8> = [], bits: u64 = 0, count: u64 = 0 }
+
+@overflow(wrap)
+fn Pen.put(mut p: Pen, value: u64, size: u64) {
+    p.bits = p.bits << size | value & ((1 << size) - 1)
+    p.count += size
+    while p.count >= 8 {
+        p.count -= 8
+        let b = (p.bits >> p.count).to_u8()
+        p.out.push(b)
+        if b == 0xff { p.out.push(0) }
+    }
+}
+
+fn Pen.finish(mut p: Pen) { if p.count > 0 { p.put(0xff, 8 - p.count) } }
+
+/// The code of a symbol as `length << 16 | code`.
+fn codes(book: view Codebook) -> Vec<u64> {
+    let out = Vec.filled<u64>(256, 0)
+    let (code, next) = (0u64, 0u64)
+    for len in 1..=16u64 {
+        code <<= 1
+        for _ in 0..book.counts[len].to_u64() {
+            out[book.symbols[next].to_u64()] = len << 16 | code
+            code += 1
+            next += 1
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+fn Pen.value(mut p: Pen, table: [u64], run: u64, v: i64) {
+    let size: u64 = 64 - v.abs().to_u64().leading_zeros()
+    let code = table[run << 4 | size]
+    p.put(code, code >> 16)
+    p.put((if v < 0 { v - 1 } else { v }).to_u64(), size)
+}
+
+fn segment(mut out: Vec<u8>, code: u8, body: [u8]) {
+    out.push(0xff)
+    out.push(code)
+    out.push(((body.len() + 2) >> 8).to_u8())
+    out.push(((body.len() + 2) & 255).to_u8())
+    out.push_bytes(body)
+}
+
+/// A file up to its first scan. `factors` holds the sampling factors of each component as the frame header does.
+fn file_start(kind: u8, w: u32, height: u32, factors: [u8], dc: Codebook, ac: Codebook) -> Vec<u8> {
+    let out: Vec<u8> = [0xff, 0xd8]
+    let quant: Vec<u8> = [0]
+    for i in 0..64u8 { quant.push(1 + i / 4) }
+    segment(mut out, 0xdb, quant)
+    let frame: Vec<u8> = [8, (height >> 8).to_u8(), (height & 255).to_u8(), (w >> 8).to_u8(), (w & 255).to_u8(), factors.len().to_u8()]
+    for i in 0..factors.len() { frame.push_bytes([i.to_u8() + 1, factors[i], 0]) }
+    segment(mut out, kind, frame)
+    for table in 0..2u8 {
+        let book = if table == 0 { dc } else { ac }
+        let body: Vec<u8> = [table << 4]
+        let total: u64 = 0
+        for len in 1..17u64 {
+            body.push(book.counts[len])
+            total += book.counts[len].to_u64()
+        }
+        body.push_bytes(book.symbols[0..total])
+        segment(mut out, 0xc4, body)
+    }
+    out
+}
+
+/// The header of a scan of `count` components from number `first` on; `band` is the end of the header.
+fn scan_start(mut out: Vec<u8>, first: u8, count: u8, band: [u8]) {
+    let scan: Vec<u8> = [count]
+    for i in first..first + count { scan.push_bytes([i, 0]) }
+    scan.push_bytes(band)
+    segment(mut out, 0xda, scan)
+}
+
+/// A picture with random coefficients, `h` x `v` luma blocks per MCU, and two chroma components if `colour`.
+@overflow(wrap)
+fn sample(w: u32, height: u32, h: u32, v: u32, colour: bool, restart: u32, many: u64) -> Vec<u8> {
+    let factors: Vec<u8> = [(h << 4 | v).to_u8()]
+    if colour { factors.push_bytes([0x11, 0x11]) }
+    let out = file_start(0xc0, w, height, factors, plain_dc(), annex_k_luma_ac())
+    if restart > 0 { segment(mut out, 0xdd, [(restart >> 8).to_u8(), (restart & 255).to_u8()]) }
+    scan_start(mut out, 1, factors.len().to_u8(), [0, 63, 0])
+    let pen = Pen { out: move out }
+    let (dc, ac) = (codes(plain_dc()), codes(annex_k_luma_ac()))
+    let (across, down) = if colour { (div_up(w, h * 8), div_up(height, v * 8)) } else { (div_up(w, 8), div_up(height, 8)) }
+    let seed: u64 = 12345
+    for n in 0..(across * down).to_u64() {
+        if restart > 0 && n > 0 && n % restart.to_u64() == 0 {
+            pen.finish()
+            pen.out.push(0xff)
+            pen.out.push(0xd0 + ((n / restart.to_u64() - 1) & 7).to_u8())
+        }
+        for _ in 0..if colour { h * v + 2 } else { 1 } {
+            pen.value(dc, 0, dice(mut seed, 41).to_i64() - 20)
+            let run: u64 = 0
+            // Some blocks are full, most have a few values, some none.
+            let odds = [0u64, many, 4, 20][dice(mut seed, 4)]
+            for _ in 1..64u64 {
+                if odds == 0 || dice(mut seed, odds) > 1 {
+                    run += 1
+                    continue
+                }
+                while run > 15 {
+                    pen.put(ac[0xf0], ac[0xf0] >> 16)
+                    run -= 16
+                }
+                let size = dice(mut seed, 9)
+                let level = (dice(mut seed, 1 << size) + 1).to_i64()
+                pen.value(ac, run, if dice(mut seed, 2) == 0 { -level } else { level })
+                run = 0
+            }
+            if run > 0 { pen.put(ac[0], ac[0] >> 16) }
+        }
+    }
+    pen.finish()
+    pen.out.push(0xff)
+    pen.out.push(0xd9)
+    move pen.out
+}
+
+@overflow(wrap)
+fn dice(mut seed: u64, limit: u64) -> u64 {
+    seed = seed * 6364136223846793005 + 1442695040888963407
+    (seed >> 33) % limit
+}
+
+/// The planes as one of the two ways of decoding makes them.
+fn planes_of(bytes: [u8], side: u64, stored: bool) -> Vec<pix.Plane> needs { std.tasks.Tasks } fails { pix.Error } {
+    let h = Headers.start(bytes)?
+    if !h.advance(bytes, false)? { fail .Malformed }
+    let .Some(f) = h.frame else { fail .Malformed }
+    let planes = blank_planes(f, side.to_u32())
+    let found = markers(bytes, h.at)
+    let pool = Pool.new()
+    let result = if stored { try h.decode_stored(bytes, found, side, mut planes) } else { try h.decode_directly(bytes, found, side, mut planes, pool) }
+    Pool.close(move pool)
+    result?
+    planes
+}
+
+test "decoding on all cores gives the same pixels as reading one symbol after the other" {
+    provide { std.tasks.PoolTasks } {
+        for (w, height, h, v, colour, restart, many) in [
+            (900u32, 700u32, 2u32, 2u32, true, 0u32, 3u64),
+            (900, 700, 1, 1, true, 0, 2),
+            (641, 1203, 2, 1, true, 41, 3),
+            (333, 800, 1, 2, true, 3, 8),
+            (1200, 900, 1, 1, false, 0, 40),
+            (1200, 90, 1, 1, false, 150, 2),
+            // The last interval is a single block of a few bytes.
+            (1200, 904, 1, 1, false, 997, 4),
+            (5, 5, 2, 2, true, 1, 3),
+        ] {
+            let bytes = sample(w, height, h, v, colour, restart, many)
+            for side in [8u64, 4, 2, 1] {
+                let (a, b) = (planes_of(bytes, side, true)?, planes_of(bytes, side, false)?)
+                assert a.len() == b.len()
+                for i in 0..a.len() { assert a[i].data == b[i].data }
+            }
+        }
+    }
+}
+
+test "damaged files fail or give a picture" {
+    provide { std.tasks.PoolTasks } {
+        let bytes = sample(500, 400, 2, 2, true, 9, 3)
+        let seed: u64 = 1
+        let good: u64 = 0
+        for n in 0..150u64 {
+            let copy = bytes.clone()
+            if n % 5 == 0 { copy.truncate(dice(mut seed, copy.len())) }
+            for _ in 0..n % 7 {
+                let at = dice(mut seed, if n % 2 == 0 { std.num.min(copy.len(), 400) } else { copy.len() })
+                if at < copy.len() { copy[at] = dice(mut seed, 256).to_u8() }
+            }
+            for want in [0u32, 60] {
+                if (try decode(copy, pix.Options { long_edge: want, max_pixels: 1_000_000 })) is .Ok(_) { good += 1 }
+            }
+        }
+        assert good > 100 && good < 300
+    }
+}
+
+test "a missing restart interval leaves the others where they belong" {
+    provide { std.tasks.PoolTasks } {
+        let bytes = sample(800, 640, 1, 1, false, 100, 3)
+        let whole = planes_of(bytes, 8, false)?
+        // Without the marker RST2 and the interval behind it.
+        let found = markers(bytes, 400)
+        let cut = bytes[0..found[2]].to_vec()
+        cut.push_bytes(bytes[found[3]..bytes.len()])
+        let rest = planes_of(cut, 8, false)?
+        // Each row of blocks is one interval.
+        for row in 0..80u64 {
+            let same = rest[0].data[row * 6400..row * 6400 + 6400] == whole[0].data[row * 6400..row * 6400 + 6400]
+            assert same == (row != 3)
+        }
+    }
+}
+
+/// How `planes_of` decodes a sequential file, with the data cut for `width` threads and `batch` rows for each task.
+fn planes_cut(bytes: [u8], side: u64, width: u64, batch: u64) -> Vec<pix.Plane> needs { std.tasks.Tasks } fails { pix.Error } {
+    let h = Headers.start(bytes)?
+    if !h.advance(bytes, false)? { fail .Malformed }
+    let scan = h.scan(bytes)?
+    let .Some(f) = h.frame else { fail .Malformed }
+    let planes = blank_planes(f, side.to_u32())
+    let job = sequential_job(h, f, scan, side)?
+    let (parts, _) = h.spans(bytes, markers(bytes, h.at), job.grid.total(), job.grid.blocks)
+    let pool = Pool.new()
+    let pieces = plan(job.coder, bytes, parts, 1, width, pool)
+    job.run(bytes, pieces, batch, mut planes, pool)
+    Pool.close(move pool)
+    planes
+}
+
+test "nonsense gives the same picture wherever it is cut" {
+    provide { std.tasks.PoolTasks } {
+        // Codes of one or two bits for runs of sixteen zeros, so that a single lookup can leave the block several times over.
+        let (dc, ac) = (Codebook { present: true }, Codebook { present: true })
+        dc.counts[1] = 1
+        dc.counts[2] = 1
+        dc.symbols[1] = 1
+        for len in 1..5u64 { ac.counts[len] = 1 }
+        for (i, symbol) in [(0u64, 0xf0u8), (1, 0x01), (2, 0xf1)] { ac.symbols[i] = symbol }
+        let short = file_start(0xc0, 1200, 1200, [0x11], dc, ac)
+        scan_start(mut short, 1, 1, [0, 63, 0])
+        // The usual codes, whose DC values soon add up to more than a lane has room for. There is data for all blocks.
+        let usual = file_start(0xc0, 1200, 500, [0x21, 0x11, 0x11], plain_dc(), annex_k_luma_ac())
+        scan_start(mut usual, 1, 3, [0, 63, 0])
+        let seed: u64 = 3
+        for _ in 0..100_000 {
+            let odds = dice(mut seed, 6)
+            short.push(if odds < 3 { 0 } else if odds < 5 { 0x55 } else { dice(mut seed, 255).to_u8() })
+            for _ in 0..3 { usual.push(dice(mut seed, 255).to_u8()) }
+        }
+        for (bytes, side) in [(short, 8u64), (usual.clone(), 8), (usual.clone(), 4), (usual, 1)] {
+            let whole = planes_of(bytes, side, true)?
+            for (width, batch) in [(1u64, 1000u64), (2, 40), (16, 7)] {
+                let planes = planes_cut(bytes, side, width, batch)?
+                for i in 0..planes.len() { assert planes[i].data == whole[i].data }
+            }
+        }
+    }
+}
+
+test "nonsense in one scan does not reach the next" {
+    provide { std.tasks.PoolTasks } {
+        let bytes = file_start(0xc0, 1200, 500, [0x11, 0x11, 0x11], plain_dc(), annex_k_luma_ac())
+        let seed: u64 = 4
+        for i in 1..=3u8 {
+            scan_start(mut bytes, i, 1, [0, 63, 0])
+            for _ in 0..200_000 { bytes.push(dice(mut seed, 255).to_u8()) }
+        }
+        let (a, b) = (planes_of(bytes, 4, true)?, planes_of(bytes, 4, false)?)
+        for i in 0..3u64 { assert a[i].data == b[i].data }
+    }
+}
+
+test "an interval with too many blocks leaves the others where they belong" {
+    provide { std.tasks.PoolTasks } {
+        // Four intervals of twenty rows of blocks; the first one gets the data of three.
+        let bytes = sample(1600, 640, 1, 1, false, 4000, 2)
+        let found = markers(bytes, 400)
+        let start = Headers.start(bytes)?
+        let _ = start.advance(bytes, false)?
+        let _ = start.scan(bytes)?
+        let long = bytes[0..found[0]].to_vec()
+        for _ in 0..2 { long.push_bytes(bytes[start.at..found[0]]) }
+        long.push_bytes(bytes[found[0]..bytes.len()])
+        for side in [8u64, 1] {
+            let (whole, rest) = (planes_of(bytes, side, false)?, planes_of(long, side, false)?)
+            let quarter = whole[0].data.len() / 4
+            assert rest[0].data[quarter..quarter * 4] == whole[0].data[quarter..quarter * 4]
+        }
+    }
+}
+
+test "the scan header may end in FF, which is no part of the data" {
+    provide { std.tasks.PoolTasks } {
+        let bytes = sample(400, 320, 1, 1, false, 0, 3)
+        let h = Headers.start(bytes)?
+        let _ = h.advance(bytes, false)?
+        let whole = planes_of(bytes, 8, false)?
+        let _ = h.scan(bytes)?
+        bytes[h.at - 1] = 0xff
+        assert planes_of(bytes, 8, false)?[0].data == whole[0].data
+    }
+}
+
+test "a component without a scan is gray, and one with two is an error" {
+    provide { std.tasks.PoolTasks } {
+        let gray = sample(400, 320, 1, 1, false, 0, 3)
+        let h = Headers.start(gray)?
+        let _ = h.advance(gray, false)?
+        let from = h.at
+        for stored in [true, false] {
+            let luma = file_start(0xc0, 400, 320, [0x11, 0x11, 0x11], plain_dc(), annex_k_luma_ac())
+            luma.push_bytes(gray[from..gray.len()])
+            let planes = planes_of(luma, 8, stored)?
+            assert planes[0].data == planes_of(gray, 8, stored)?[0].data
+            for c in 1..3u64 { assert !planes[c].data.view_of().any { v => v != 128 } }
+            // Its end marker makes room for the same scan once more.
+            luma.truncate(luma.len() - 2)
+            luma.push_bytes(gray[from..gray.len()])
+            assert (try planes_of(luma, 8, stored)) is .Err(.Malformed)
+        }
+    }
+}
+
+test "scans that repeat themselves without end are refused" {
+    provide { std.tasks.PoolTasks } {
+        let ends = Codebook { present: true }
+        // All blocks of the picture in one symbol: a run of 64 and none of its bits set.
+        ends.counts[1] = 1
+        ends.symbols[0] = 0x60
+        let bytes = file_start(0xc2, 64, 64, [0x11], plain_dc(), ends)
+        scan_start(mut bytes, 1, 1, [0, 0, 0])
+        bytes.push_bytes([0u8; 32])
+        for n in 1..=500u64 {
+            if n == 500 { assert planes_of(bytes, 8, true)?[0].data[0] == 128 }
+            scan_start(mut bytes, 1, 1, [1, 63, 0])
+            bytes.push(1)
+        }
+        assert (try planes_of(bytes, 8, true)) is .Err(.Unsupported)
+        assert scan_limit(4000, 3000) == 178 && scan_limit(16384, 16384) == 32
+    }
+}
+
+test "a file without Huffman tables means those of the standard" {
+    provide { std.tasks.PoolTasks } {
+        let t = pix.jpeg.tables.standard()
+        let start = file_start(0xc0, 24, 8, [0x11], Codebook.of(t[0]), Codebook.of(t[1]))
+        let scan: Vec<u8> = []
+        scan_start(mut scan, 1, 1, [0, 63, 0])
+        scan.push_bytes([0b1110_1100, 0b1010_1001, 0b1101_1010, 0b0010_1011])
+        // The tables are the last two segments in front of the scan.
+        let bare = start[..start.len() - (21 + 12) - (21 + 162)].to_vec()
+        let whole = move start
+        whole.push_bytes(scan)
+        bare.push_bytes(scan)
+        let (a, b) = (planes_of(whole, 8, true)?, planes_of(bare, 8, true)?)
+        assert a[0].data == b[0].data && a[0].data[0] != a[0].data[23]
+    }
+}
+
+test "blocks that would run past the end of the data are not read" {
+    provide { std.tasks.PoolTasks } {
+        // Zeros stand for the longest values, so that the four blocks of an MCU take more than what follows the data.
+        let (dc, ac) = (Codebook { present: true }, Codebook { present: true })
+        dc.counts[1] = 1
+        dc.symbols[0] = 15
+        ac.counts[1] = 1
+        ac.counts[2] = 1
+        ac.symbols[0] = 15
+        for (kind, bits) in [(0xc0u8, 8u8), (0xc1, 12)] {
+            let bytes = file_start(kind, 8, 8, [0x11, 0x11, 0x11, 0x11], dc, ac)
+            bytes[75] = bits
+            scan_start(mut bytes, 1, 4, [0, 63, 0])
+            bytes.push_bytes([0xff, 0xd9])
+            assert decode(bytes, pix.Options {})?.full_w == 8
+        }
+    }
+}
+
+test "the profile comes together from its parts in the order of their numbers" {
+    let bytes = file_start(0xc0, 8, 8, [0x11], plain_dc(), annex_k_luma_ac())
+    for number in [2u8, 3, 1] {
+        let part = b"ICC_PROFILE\0".to_vec()
+        part.push_bytes([number, 3, number * 10, number * 10 + 1])
+        segment(mut bytes, 0xe2, part)
+    }
+    let h = Headers.start(bytes)?
+    let _ = h.advance(bytes, false)?
+    assert h.profile(bytes) == [10u8, 11, 20, 21, 30, 31]
+}

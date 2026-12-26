@@ -1,0 +1,199 @@
+/// DNG: the tags that say where the raw samples are and how they are stored.
+namespace pix.raw.dng
+
+priv const COMPRESSION_NONE: u64 = 1
+priv const COMPRESSION_JPEG: u64 = 7
+priv const COMPRESSION_DEFLATE: u64 = 8
+priv const COMPRESSION_DEFLATE_OLD: u64 = 32946
+priv const COMPRESSION_LOSSY: u64 = 34892
+priv const COMPRESSION_JXL: u64 = 52546
+priv const PHOTOMETRIC_CFA: u64 = 32803
+priv const PHOTOMETRIC_LINEAR: u64 = 34892
+/// No sensible file has more numbers in a tag that this reader copies.
+priv const TAG_VALUES_MAX: u64 = 1 << 24
+/// A block of this many pixels may stand around an image of any size.
+priv const BLOCK_PIXELS_FREE: u64 = 1 << 22
+/// And all blocks of an image of any size may have this many.
+priv const PIXELS_FREE: u64 = 1 << 26
+
+/// One stored block of the image. Blocks at the right and bottom edges may reach past it.
+@derive(Copy)
+priv struct Chunk {
+    /// Place of its first pixel, and the part of it inside the image.
+    x: u64,
+    y: u64,
+    w: u64,
+    h: u64,
+    /// Rows that are stored, with those past the image.
+    rows: u64,
+    offset: u64,
+    bytes: u64,
+}
+
+/// Where the raw samples are, how they are stored and what they mean.
+priv struct Layout {
+    w: u64,
+    h: u64,
+    /// Bits per sample.
+    bits: u64,
+    /// Samples per pixel, side by side: 1 for a mosaic, 3 for linear RGB.
+    spp: u64,
+    compression: u64,
+    /// TIFF predictor: 1 none, 2 horizontal differences, 3 floating point, or their DNG variants.
+    predictor: u64,
+    photometric: u64,
+    float: bool,
+    /// Factor from floating point samples to integers.
+    scale: f64 = 1.0,
+    big_endian: bool,
+    /// Stored size of each block.
+    full_w: u64 = 0,
+    full_h: u64 = 0,
+    /// How many fields the rows and the columns of each block are stored in, one after the other: 1 if in their order.
+    row_fields: u64,
+    column_fields: u64,
+    chunks: Vec<Chunk> = [],
+    /// Lossless JPEG as written before DNG 1.1.
+    dialect: pix.ljpeg.Dialect,
+    /// LinearizationTable: stored values to linear ones. Empty when they are linear.
+    table: Vec<u16> = [],
+    /// JPEGTables: what the streams of lossy blocks share.
+    jpeg_tables: Vec<u8> = [],
+}
+
+/// Every integer of a tag, empty when the tag is absent.
+priv fn tag_uints(dir: pix.ifd.Directory, tag: u16) -> Vec<u64> {
+    let e = dir.find(tag) ?? { return [] }
+    let n = std.num.min(e.count, TAG_VALUES_MAX)
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { out.push(dir.tiff.uint(e, i) ?? 0) }
+    out
+}
+
+/// Every number of a tag, empty when the tag is absent.
+priv fn tag_reals(dir: pix.ifd.Directory, tag: u16) -> Vec<f64> {
+    let e = dir.find(tag) ?? { return [] }
+    let n = std.num.min(e.count, TAG_VALUES_MAX)
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n { out.push(dir.tiff.real(e, i) ?? 0.0) }
+    out
+}
+
+/// How the raw directory says the samples are stored; fails for what this reader does not handle.
+priv fn layout_of(main: pix.ifd.Directory, dir: pix.ifd.Directory) -> Layout fails { pix.Error } {
+    let w = dir.number(TAG_WIDTH) ?? { fail .Malformed }
+    let h = dir.number(TAG_HEIGHT) ?? { fail .Malformed }
+    if w == 0 || h == 0 || w > 65535 || h > 65535 { fail .Malformed }
+    let depths = tag_uints(dir, TAG_BITS)
+    if depths.is_empty() { fail .Malformed }
+    for b in depths { if b != depths[0] { fail .Unsupported } }
+    let version = tag_uints(main, TAG_VERSION)
+    let l = Layout {
+        w, h, bits: depths[0],
+        spp: dir.number(TAG_SAMPLES_PER_PIXEL) ?? 1,
+        compression: dir.number(TAG_COMPRESSION) ?? COMPRESSION_NONE,
+        predictor: dir.number(TAG_PREDICTOR) ?? 1,
+        photometric: dir.number(TAG_PHOTOMETRIC) ?? 0,
+        float: dir.number(TAG_SAMPLE_FORMAT) == .Some(3),
+        big_endian: dir.tiff.big_endian,
+        row_fields: std.num.max(dir.number(TAG_ROW_INTERLEAVE) ?? 1, 1),
+        column_fields: std.num.max(dir.number(TAG_COLUMN_INTERLEAVE) ?? 1, 1),
+        dialect: pix.ljpeg.Dialect { wide_category_16: version.len() >= 2 && version[0] == 1 && version[1] == 0 },
+    }
+    if l.compression == COMPRESSION_DEFLATE_OLD { l.compression = COMPRESSION_DEFLATE }
+    check_storage(l, dir.number(TAG_PLANAR) ?? 1)?
+    l
+}
+
+/// Adds what it takes to read the samples: where the blocks are, and the tables that they share.
+priv fn add_blocks(mut l: Layout, dir: pix.ifd.Directory) fails { pix.Error } {
+    let tiled = dir.find(TAG_TILE_WIDTH).is_some()
+    l.full_w = if tiled { dir.number(TAG_TILE_WIDTH) ?? 0 } else { l.w }
+    l.full_h = if tiled { dir.number(TAG_TILE_HEIGHT) ?? 0 } else { std.num.min(dir.number(TAG_ROWS_PER_STRIP) ?? l.h, l.h) }
+    if l.full_w == 0 || l.full_h == 0 || l.full_w > 1 << 24 || l.full_h > 1 << 24 { fail .Malformed }
+    // Blocks are padded past the image, but their buffers are as large as they claim to be.
+    if l.full_w * l.full_h > std.num.max(4 * l.w * l.h, BLOCK_PIXELS_FREE) { fail .Malformed }
+    let offsets = tag_uints(dir, if tiled { TAG_TILES } else { TAG_STRIPS })
+    let counts = tag_uints(dir, if tiled { TAG_TILE_BYTES } else { TAG_STRIP_BYTES })
+    l.chunks = chunks_of(l, tiled, offsets, counts, dir.tiff.data.len())?
+    let first = l.chunks[0]
+    // Cinema cameras write lossy JPEGs under the number of lossless ones, whose frames `pix.jpeg` does not know.
+    if l.compression == COMPRESSION_JPEG && (try pix.jpeg.probe(dir.tiff.data[first.offset..first.offset + first.bytes])) is .Ok(_) {
+        l.compression = COMPRESSION_LOSSY
+    }
+    check_size(l, dir.tiff.data.len())?
+    if dir.find(TAG_JPEG_TABLES) is .Some(e) { l.jpeg_tables = dir.tiff.bytes(e).to_vec() }
+    for v in tag_uints(dir, TAG_LINEARIZATION) { l.table.push(std.num.min(v, 65535).to_u16()) }
+    // Values past the end take the last entry.
+    if !l.table.is_empty() {
+        let last = l.table[l.table.len() - 1]
+        l.table.reserve(65536)
+        for _ in l.table.len()..std.num.max(l.table.len(), 65536) { l.table.push(last) }
+    }
+}
+
+priv fn check_storage(l: Layout, planar: u64) fails { pix.Error } {
+    if l.spp == 0 || (planar != 1 && l.spp > 1) { fail .Unsupported }
+    match l.photometric {
+        PHOTOMETRIC_CFA => if l.spp != 1 { fail .Unsupported },
+        PHOTOMETRIC_LINEAR => if l.spp != 1 && l.spp != 3 { fail .Unsupported },
+        _ => fail .Unsupported,
+    }
+    if l.float {
+        if l.compression == COMPRESSION_JPEG || !(l.bits == 16 || l.bits == 24 || l.bits == 32) { fail .Unsupported }
+        if !(l.predictor == 1 || l.predictor == 3 || l.predictor == 34894 || l.predictor == 34895) { fail .Unsupported }
+    } else {
+        if l.bits < 2 || l.bits > 16 { fail .Unsupported }
+        if !(l.predictor == 1 || l.predictor == 2 || l.predictor == 34892 || l.predictor == 34893) { fail .Unsupported }
+    }
+    match l.compression {
+        COMPRESSION_NONE | COMPRESSION_JPEG | COMPRESSION_DEFLATE => {},
+        COMPRESSION_LOSSY => if l.bits != 8 || l.float || l.predictor != 1 { fail .Unsupported },
+        COMPRESSION_JXL => if l.predictor != 1 { fail .Unsupported },
+        _ => fail .Unsupported,
+    }
+}
+
+/// The blocks of the image: strips from top to bottom, or tiles row by row.
+priv fn chunks_of(l: Layout, tiled: bool, offsets: Vec<u64>, counts: Vec<u64>, size: u64) -> Vec<Chunk> fails { pix.Error } {
+    let across = (l.w - 1) / l.full_w + 1
+    let down = (l.h - 1) / l.full_h + 1
+    let n = across * down
+    if across * l.full_w * (down * l.full_h) > std.num.max(4 * l.w * l.h, PIXELS_FREE) { fail .Malformed }
+    if offsets.len() < n || counts.len() < n { fail .Malformed }
+    let out: Vec<Chunk> = Vec.with_capacity(n)
+    for i in 0..n {
+        let x = i % across * l.full_w
+        let y = i / across * l.full_h
+        if offsets[i] > size { fail .Malformed }
+        let (w, h) = (std.num.min(l.full_w, l.w - x), std.num.min(l.full_h, l.h - y))
+        let rows = if tiled { l.full_h } else { h }
+        // Some drones count the bytes of the lit columns alone, though they store them all.
+        let count = if l.compression == COMPRESSION_NONE { std.num.max(counts[i], row_bytes(l) * rows) } else { counts[i] }
+        // Some writers claim a few bytes more than the file has.
+        out.push(Chunk { x, y, w, h, rows, offset: offsets[i], bytes: std.num.min(count, size - offsets[i]) })
+    }
+    out
+}
+
+/// Refuses images that the stored bytes cannot fill, before anything is allocated for them.
+priv fn check_size(l: Layout, size: u64) fails { pix.Error } {
+    let stored: u64 = 0
+    for c in l.chunks { stored += c.bytes }
+    // Blocks that share their bytes would cost far more time than the file's size suggests.
+    if stored / 2 > size { fail .Malformed }
+    let samples = l.w * l.h * l.spp
+    let most = match l.compression {
+        COMPRESSION_NONE => stored * 8 / l.bits,
+        COMPRESSION_JPEG => stored * 8,
+        COMPRESSION_LOSSY => stored * 1024,
+        // An even picture of any size takes a few bytes, and the limit on pixels is what holds.
+        COMPRESSION_JXL => samples,
+        // Deflate shrinks to 1/1032 at best.
+        _ => stored * 1032 * 8 / l.bits,
+    }
+    if samples > most { fail .Malformed }
+}
+
+/// Bytes per stored row of a block.
+priv fn row_bytes(l: Layout) -> u64 { (l.full_w * l.spp * l.bits + 7) / 8 }

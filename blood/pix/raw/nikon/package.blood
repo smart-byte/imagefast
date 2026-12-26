@@ -1,0 +1,13 @@
+/// Nikon NEF and NRW: TIFF files whose sensor data is Huffman coded or packed.
+Package {
+    name: "pix.raw.nikon"
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.raw.sensor" }
+        Dep { name: "pix.raw.matrix" }
+        Dep { name: "pix.raw.packed" }
+        Dep { name: "pix.raw.stream" }
+    ]
+}

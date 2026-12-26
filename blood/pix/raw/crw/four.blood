@@ -1,0 +1,157 @@
+/// The PowerShot G1 and Pro90 IS have green, magenta, yellow and cyan filters. The developer knows red, green and blue
+/// only, so their samples become these here, at every photosite.
+namespace pix.raw.crw
+
+/// CIE XYZ under D65 to the colours of a 2x2 tile: green and magenta, yellow and cyan. dcraw's matrices.
+priv const G1: [[f64; 3]; 4] = [[-0.4778, 0.9467, 0.2172], [0.4743, -0.1141, 0.4344], [-0.1566, 1.1051, 0.0557], [-0.5146, 0.9908, 0.6077]]
+priv const PRO90: [[f64; 3]; 4] = [[-0.4963, 0.9896, 0.2235], [0.4642, -0.0987, 0.4294], [-0.1770, 1.1230, 0.0577], [-0.5162, 1.0011, 0.5859]]
+
+/// Linear sRGB to CIE XYZ.
+priv const TO_XYZ: [[f64; 3]; 3] = [[0.412453, 0.357580, 0.180423], [0.212671, 0.715160, 0.072169], [0.019334, 0.119193, 0.950227]]
+
+/// How samples of four colours become red, green and blue.
+priv struct FourColors {
+    /// For each position in a tile what makes white 1.
+    scale: [f32; 4],
+    black: [u16; 4],
+    /// The least squares inverse of the filters, a row for each of red, green and blue. White stays 1.
+    to_rgb: [[f32; 4]; 3],
+}
+
+priv fn four_colors_of(records: Vec<Record>, black: [u16; 4], white: u16) -> Option<FourColors> {
+    let model = names_of(records).1
+    let from_xyz = if model.ends_with("G1") { G1 } else if model.contains("Pro90") { PRO90 } else { return .None }
+    let from_rgb: [[f64; 3]; 4] = [[0.0; 3]; 4]
+    let gains: [f64; 4] = [1.0; 4]
+    for i in 0..4u64 {
+        let sum = 0.0
+        for j in 0..3u64 {
+            for k in 0..3u64 { from_rgb[i][j] += from_xyz[i][k] * TO_XYZ[k][j] }
+            sum += from_rgb[i][j]
+        }
+        for j in 0..3u64 { from_rgb[i][j] /= sum }
+        gains[i] = 1.0 / sum
+    }
+    // Cyan, yellow, green and magenta.
+    let v = four_from(bytes_of(records, BALANCE_OLD), 60)
+    if gains_of(v[0], v[2], v[1]).is_some() && gains_of(v[3], v[2], v[3]).is_some() { gains = [v[2].to_f64(), v[3].to_f64(), v[1].to_f64(), v[0].to_f64()] }
+    // The colour that is full first limits the others, so that light behind it stays white.
+    let full = std.f64.MAX
+    for i in 0..4u64 { full = std.num.min(full, (white - std.num.min(black[i], white - 1)).to_f64() * gains[i]) }
+    let scale: [f32; 4] = [0.0; 4]
+    for i in 0..4u64 { scale[i] = (gains[i] / full).to_f32() }
+    .Some(FourColors { scale, black, to_rgb: inverse_of(from_rgb) })
+}
+
+/// The matrix that leads back with the least squares.
+priv fn inverse_of(m: [[f64; 3]; 4]) -> [[f32; 4]; 3] {
+    let square: [[f64; 3]; 3] = [[0.0; 3]; 3]
+    for i in 0..3u64 { for j in 0..3u64 { for k in 0..4u64 { square[i][j] += m[k][i] * m[k][j] } } }
+    let cofactor: [[f64; 3]; 3] = [[0.0; 3]; 3]
+    for i in 0..3u64 {
+        for j in 0..3u64 {
+            let (a, b, c, d) = ((i + 1) % 3, (i + 2) % 3, (j + 1) % 3, (j + 2) % 3)
+            cofactor[i][j] = square[a][c] * square[b][d] - square[a][d] * square[b][c]
+        }
+    }
+    let determinant = square[0][0] * cofactor[0][0] + square[0][1] * cofactor[0][1] + square[0][2] * cofactor[0][2]
+    let out: [[f32; 4]; 3] = [[0.0; 4]; 3]
+    for i in 0..3u64 {
+        for k in 0..4u64 {
+            let sum = 0.0
+            for j in 0..3u64 { sum += cofactor[i][j] * m[k][j] }
+            out[i][k] = (sum / determinant).to_f32()
+        }
+    }
+    out
+}
+
+/// The values of no light and of white in the converted samples. The room above white is for strong colours.
+priv const FLOOR: u16 = 4096
+priv const FULL: u16 = 20480
+
+/// Turns a frame into one of red, green and blue.
+///
+/// What a photosite has more than the smoothed picture of its own colour is taken for brightness, and the smoothed
+/// pictures give the colour.
+priv fn convert_four(samples: [u16], w: u64, h: u64, c: FourColors) -> Vec<u16> needs { std.tasks.Tasks } {
+    let out = Vec.filled<u16>(w * h * 3, 0)
+    std.tasks.par_for_chunks_mut<u16>(mut out.view_of_mut(), w * 3 * ROWS) { i, mut chunk =>
+        let rows = chunk.len() / (w * 3)
+        let level = Vec.filled<f32>((rows + 4) * w, 0.0)
+        for k in 0..rows + 4 { balance(samples, mirrored(i * ROWS + k, h), c, mut level.slice_mut(k * w, (k + 1) * w)) }
+        let (same, other) = (Vec.filled<f32>(w + 4, 0.0), Vec.filled<f32>(w + 4, 0.0))
+        for k in 0..rows {
+            let near = level[k * w..(k + 5) * w]
+            smooth_down(near, w, mut same.slice_mut(2, w + 2), mut other.slice_mut(2, w + 2))
+            for x in [0u64, 1, w + 2, w + 3] {
+                same[x] = same[mirrored(x, w) + 2]
+                other[x] = other[mirrored(x, w) + 2]
+            }
+            convert_row(near[2 * w..3 * w], same, other, tile_weights(c.to_rgb, (i * ROWS + k) & 1), mut chunk[k * w * 3..(k + 1) * w * 3])
+        }
+    }
+    out
+}
+
+/// Rows of a task: few, so that they stay in the first cache.
+priv const ROWS: u64 = 8
+
+/// Place `i - 2` in a line of `n`, mirrored at the ends such that its colour stays the same.
+priv fn mirrored(i: u64, n: u64) -> u64 { if n == 2 { i & 1 } else if i < 2 { 2 - i } else if i - 2 < n { i - 2 } else { 2 * n - i } }
+
+/// Row `y` such that white is 1 in all colours, and no more than that.
+priv fn balance(samples: [u16], y: u64, c: FourColors, mut out: [f32]) {
+    let row = samples[y * out.len()..(y + 1) * out.len()]
+    let k = (y & 1) * 2
+    let (black, scale) = ([c.black[k].to_f32(), c.black[k + 1].to_f32()], [c.scale[k], c.scale[k + 1]])
+    for i in 0..out.len() / 2 {
+        let (a, b) = ((row[2 * i].to_f32() - black[0]) * scale[0], (row[2 * i + 1].to_f32() - black[1]) * scale[1])
+        out[2 * i] = if a < 1.0 { a } else { 1.0 }
+        out[2 * i + 1] = if b < 1.0 { b } else { 1.0 }
+    }
+}
+
+/// From five rows, smoothed downwards: the colours of the middle one and those of the ones beside it.
+priv fn smooth_down(rows: [f32], w: u64, mut same: [f32], mut other: [f32]) requires rows.len() == 5 * w && same.len == w && other.len == w {
+    let (r0, r1, r2, r3, r4) = (rows[..w], rows[w..2 * w], rows[2 * w..3 * w], rows[3 * w..4 * w], rows[4 * w..5 * w])
+    for x in 0..w {
+        same[x] = (r0[x] + 6.0 * r2[x] + r4[x]) * 0.125
+        other[x] = (r1[x] + r3[x]) * 0.5
+    }
+}
+
+/// The matrix for even and odd columns of a row. Its columns are the colours of the photosite, of the one beside it, of the
+/// one below and of the one beside that.
+priv fn tile_weights(m: [[f32; 4]; 3], odd: u64) -> [[[f32; 8]; 4]; 3] {
+    let out: [[[f32; 8]; 4]; 3] = [[[0.0; 8]; 4]; 3]
+    for k in 0..3u64 { for i in 0..4u64 { for x in 0..8u64 { out[k][i][x] = m[k][i ^ (x & 1) ^ (odd * 2)] * (FULL - FLOOR).to_f32() } } }
+    out
+}
+
+/// Kernel: smooths along the row and applies the matrix, for a multiple of eight photosites.
+/// Reference: `plain_four` in the tests.
+/// Test: "four colours become red, green and blue".
+@overflow(wrap)
+priv fn convert_row(
+    site: [f32], same: [f32], other: [f32], m: [[[f32; 8]; 4]; 3], mut out: [u16],
+) requires same.len() == site.len() + 4 && other.len() == site.len() + 4 && out.len() == site.len() * 3 {
+    let (six, eighth, half) = (std.simd.f32x8.splat(6.0), std.simd.f32x8.splat(0.125), std.simd.f32x8.splat(0.5))
+    let (full, floor) = (std.simd.f32x8.splat((FULL - FLOOR).to_f32()), std.simd.f32x8.splat(FLOOR.to_f32() + 0.5))
+    let x: u64 = 0
+    while x + 8 <= site.len() {
+        let a = (std.simd.f32x8.load_slice(same, x) + six * std.simd.f32x8.load_slice(same, x + 2) + std.simd.f32x8.load_slice(same, x + 4)) * eighth
+        let b = (std.simd.f32x8.load_slice(same, x + 1) + std.simd.f32x8.load_slice(same, x + 3)) * half
+        let c = (std.simd.f32x8.load_slice(other, x) + six * std.simd.f32x8.load_slice(other, x + 2) + std.simd.f32x8.load_slice(other, x + 4)) * eighth
+        let d = (std.simd.f32x8.load_slice(other, x + 1) + std.simd.f32x8.load_slice(other, x + 3)) * half
+        let detail = (std.simd.f32x8.load_slice(site, x) - a) * full + floor
+        for k in 0..3u64 {
+            let v: [f32; 8] = [0.0; 8]
+            let sum = detail + std.simd.f32x8.from_array(m[k][0]) * a + std.simd.f32x8.from_array(m[k][1]) * b
+                + std.simd.f32x8.from_array(m[k][2]) * c + std.simd.f32x8.from_array(m[k][3]) * d
+            std.simd.f32x8.store_slice(sum, mut v, 0)
+            for i in 0..8u64 { out[(x + i) * 3 + k] = v[i].to_u16() }
+        }
+        x += 8
+    }
+}

@@ -1,0 +1,307 @@
+/// The stream of Hasselblad files, which only looks like lossless JPEG from outside: bits come in little-endian words
+/// of 32, from the top one down, and samples in pairs, first the two code words and then the two differences.
+///
+/// Every row starts from the same value, so all that a thread needs to know is where a pair begins and which one it is.
+/// As in `pieces.blood`, the stream is cut at arbitrary bits, each piece is read from there, and `join_pairs` finds
+/// where it falls into step with the piece before.
+namespace pix.raw.stream
+
+/// Code words of a DHT segment, and pairs of short ones ready to use.
+pub struct PairTable {
+    /// By the next 13 bits: bits 0..5 the length of both code words, 6..12 that of the whole pair, 13..17 and 18..22
+    /// the sizes of the differences. 0 where the words do not fit into the index or a difference has 16 bits.
+    at: Box<[u32; 8192]>,
+    /// For each length: the first code word, how many there are and where their symbols start.
+    first: [u32; 17],
+    count: [u32; 17],
+    symbols: [u32; 17],
+    size: [u8; 256],
+}
+
+/// Fewest bits that a pair takes: two code words of one bit.
+priv const LEAST_PAIR: u64 = 2
+priv const PAIR_INDEX: u64 = 13
+
+/// `body` is a DHT segment behind its length: class and number, 16 counts and the symbols.
+@overflow(wrap)
+pub fn PairTable.of(body: [u8]) -> PairTable fails { pix.Error } {
+    let t = PairTable { at: Box.new([0; 8192]), first: [0; 17], count: [0; 17], symbols: [0; 17], size: [0; 256] }
+    if body.len() < 17 { fail .Malformed }
+    let (code, n) = (0u32, 0u32)
+    for len in 1..17u64 {
+        code <<= 1
+        t.first[len] = code
+        t.symbols[len] = n
+        t.count[len] = body[len].to_u32()
+        code += t.count[len]
+        n += t.count[len]
+        if code > 1u32 << len.to_u32() { fail .Malformed }
+    }
+    if n == 0 || n > 256 || body.len() < 17 + n.to_u64() { fail .Malformed }
+    for i in 0..n.to_u64() {
+        if body[17 + i] > 16 { fail .Malformed }
+        t.size[i] = body[17 + i]
+    }
+    for i in 0..8192u64 {
+        let bits = i << (64 - PAIR_INDEX)
+        let (a, n) = t.word(bits)
+        let (b, m) = t.word(bits << a)
+        if a + b <= PAIR_INDEX && n < 16 && m < 16 {
+            let at = t.at.view_of_mut()
+            at[0][i] = (a + b | (a + b + n + m) << 6 | n << 13 | m << 18).to_u32()
+        }
+    }
+    t
+}
+
+/// Length and symbol of the code word at the top of `bits`. Bits that are none count as one bit without a difference.
+@overflow(wrap)
+priv fn PairTable.word(t: view PairTable, bits: u64) -> (u64, u64) {
+    for len in 1..17u64 {
+        let i = (bits >> (64 - len)).to_u32() - t.first[len]
+        if i < t.count[len] { return (len, t.size[(t.symbols[len] + i).to_u64() & 255].to_u64()) }
+    }
+    (1, 0)
+}
+
+/// The difference of `n` bits at the top of `bits`, modulo 65536, for `n` below 16.
+@inline(always) @overflow(wrap)
+priv fn small_difference(bits: u64, n: u64) -> u64 {
+    let low = bits >> 63 ^ 1
+    (bits >> 1 >> (63 - n)) - (low << n) + low
+}
+
+/// A pair that the index does not hold: the bits it takes and both differences.
+@inline(never) @overflow(wrap)
+priv fn long_pair(t: view PairTable, data: [u8], pos: u64) -> (u64, u16, u16) {
+    let bits = word_bits(data, pos)
+    let (a, n) = t.word(bits)
+    let (b, m) = t.word(bits << a)
+    let v = word_bits(data, pos + a + b)
+    (a + b + n + m, long_difference(v, n), long_difference(v << n, m))
+}
+
+@overflow(wrap)
+priv fn long_difference(bits: u64, n: u64) -> u16 {
+    if n < 16 { return small_difference(bits, n).to_u16() }
+    let v = (bits >> 48).to_u16()
+    if v == 0xffff { 0x8000 } else if v < 0x8000 { v + 1 } else { v }
+}
+
+/// One pair at the end of a piece.
+@inline(always) @overflow(wrap)
+priv fn append_pair(t: view PairTable, data: [u8], mut p: Piece) {
+    let (used, a, b) = long_pair(t, data, p.pos)
+    grow(mut p)
+    p.found[p.count] = a
+    p.found[p.count + 1] = b
+    p.pos += used
+    p.count += 2
+}
+
+/// Reads on until the piece reaches its end.
+@inline(never) @overflow(wrap)
+priv fn finish_pairs(t: view PairTable, data: [u8], mut p: Piece) {
+    if data.len() >= 24 {
+        let end = std.num.min(p.end, (data.len() - 24) << 3)
+        while p.pos < end {
+            grow(mut p)
+            let used = quick_pair(t.at.view(), data, p.pos, mut p.found.slice_mut(p.count, p.count + 2))
+            if used == 0 { used = put_long(t, data, p.pos, mut p.found.slice_mut(p.count, p.count + 2)) }
+            p.pos += used
+            p.count += 2
+        }
+    }
+    while p.pos < p.end { append_pair(t, data, mut p) }
+}
+
+/// Most bits that a pair takes: two code words and two differences of 16 bits.
+priv const LONGEST_PAIR: u64 = 64
+
+/// One pair of a lane. Returns the bits it takes, or 0 if the index does not hold it.
+@inline(always) @overflow(wrap)
+priv fn quick_pair(at: view [u32; 8192], data: [u8], pos: u64, mut out: [u16]) -> u64 requires out.len == 2 {
+    let e = at[load_words(data, pos) >> (64 - PAIR_INDEX)].to_u64()
+    let v = load_words(data, pos + (e & 63))
+    let n = e >> 13 & 31
+    out[0] = small_difference(v, n).to_u16()
+    out[1] = small_difference(v << n, e >> 18).to_u16()
+    e >> 6 & 127
+}
+
+@inline(always) @overflow(wrap)
+priv fn load_words(data: [u8], pos: u64) -> u64 {
+    let v = std.bytes.load_u64_le(data, (pos >> 5) * 4)
+    (v << 32 | v >> 32) << (pos & 31)
+}
+
+/// Streams that one thread reads in turns.
+priv const PAIR_LANES: u64 = 4
+
+/// Moves four lanes on by the same number of samples, and returns it.
+///
+/// Kernel: table lookups of independent streams, interleaved.
+/// Reference: `append_pair`, which takes one pair at a time.
+/// Test: "pairs give back their samples".
+@inline(never) @overflow(wrap)
+priv fn run_pairs(
+    t: view PairTable, data: [u8], mut pos: [u64; 4], ends: [u64; 4], mut o0: [u16], mut o1: [u16], mut o2: [u16], mut o3: [u16],
+) -> u64
+    requires data.len >= 24 && o1.len == o0.len && o2.len == o0.len && o3.len == o0.len
+{
+    let at = t.at.view()
+    let last = (data.len() - 24) << 3
+    let (p0, p1, p2, p3) = (pos[0], pos[1], pos[2], pos[3])
+    let (e0, e1, e2, e3) = (std.num.min(ends[0], last), std.num.min(ends[1], last), std.num.min(ends[2], last), std.num.min(ends[3], last))
+    let n: u64 = 0
+    while n + 2 <= o0.len() && p0 < e0 && p1 < e1 && p2 < e2 && p3 < e3 {
+        let u0 = quick_pair(at, data, p0, mut o0[n..n + 2])
+        let u1 = quick_pair(at, data, p1, mut o1[n..n + 2])
+        let u2 = quick_pair(at, data, p2, mut o2[n..n + 2])
+        let u3 = quick_pair(at, data, p3, mut o3[n..n + 2])
+        if u0 == 0 { u0 = put_long(t, data, p0, mut o0[n..n + 2]) }
+        if u1 == 0 { u1 = put_long(t, data, p1, mut o1[n..n + 2]) }
+        if u2 == 0 { u2 = put_long(t, data, p2, mut o2[n..n + 2]) }
+        if u3 == 0 { u3 = put_long(t, data, p3, mut o3[n..n + 2]) }
+        p0 += u0
+        p1 += u1
+        p2 += u2
+        p3 += u3
+        n += 2
+    }
+    pos = [p0, p1, p2, p3]
+    n
+}
+
+@inline(never)
+priv fn put_long(t: view PairTable, data: [u8], pos: u64, mut out: [u16]) -> u64 requires out.len == 2 {
+    let (used, a, b) = long_pair(t, data, pos)
+    out[0] = a
+    out[1] = b
+    used
+}
+
+/// Extends `p` until it falls into step with the piece that starts at bit `guess`, and returns how many samples that
+/// one reads before. `.None` if they do not meet before bit `limit`.
+@overflow(wrap)
+priv fn join_pairs(t: view PairTable, data: [u8], mut p: Piece, guess: u64, limit: u64) -> Option<u64> {
+    let (other, skip) = (guess, 0u64)
+    while p.pos != other {
+        if other < p.pos {
+            let (used, _, _) = long_pair(t, data, other)
+            other += used
+            skip += 2
+        } else {
+            if p.pos >= limit { return .None }
+            append_pair(t, data, mut p)
+        }
+    }
+    .Some(skip)
+}
+
+/// The bit behind sample `n`, an even number, of the joined pieces.
+@overflow(wrap)
+priv fn pair_end(t: view PairTable, data: [u8], pieces: [Piece], n: u64) -> u64 {
+    let end = place_at(pieces, n)
+    let pos = pieces[end.piece].begin
+    for _ in 0..end.symbol / 2 { pos += long_pair(t, data, pos).0 }
+    pos
+}
+
+/// Four pieces that follow each other, and for each what `join_pairs` said about the one behind it.
+priv struct Quad { pieces: Vec<Piece>, skips: [Option<u64>; 4] }
+
+/// `mark` tells where each of the four pieces starts, where the last one ends and where the one after it does.
+priv fn read_quad(t: view PairTable, data: [u8], size: u64, mark: [u64; 6]) -> Quad {
+    let p0 = piece_new(mark[0], mark[1], size, [])
+    let p1 = piece_new(mark[1], mark[2], size, [])
+    let p2 = piece_new(mark[2], mark[3], size, [])
+    let p3 = piece_new(mark[3], mark[4], size, [])
+    let room = std.num.min(std.num.min(p0.found.len(), p1.found.len()), std.num.min(p2.found.len(), p3.found.len()))
+    let pos = [mark[0], mark[1], mark[2], mark[3]]
+    if data.len() >= 24 {
+        let n = run_pairs(
+            t, data, mut pos, [mark[1], mark[2], mark[3], mark[4]],
+            mut p0.found.slice_mut(0, room), mut p1.found.slice_mut(0, room), mut p2.found.slice_mut(0, room), mut p3.found.slice_mut(0, room),
+        )
+        p0.count = n
+        p1.count = n
+        p2.count = n
+        p3.count = n
+    }
+    p0.pos = pos[0]
+    p1.pos = pos[1]
+    p2.pos = pos[2]
+    p3.pos = pos[3]
+    let pieces: Vec<Piece> = []
+    pieces.push(move p0)
+    pieces.push(move p1)
+    pieces.push(move p2)
+    pieces.push(move p3)
+    let skips: [Option<u64>; 4] = [.None; 4]
+    for i in 0..PAIR_LANES {
+        finish_pairs(t, data, mut pieces[i])
+        skips[i] = join_pairs(t, data, mut pieces[i], mark[i + 1], mark[i + 2])
+    }
+    Quad { pieces, skips }
+}
+
+/// Bits of a piece. The four of a thread fit into its second-level cache with their samples.
+priv const PAIR_PIECE: u64 = 32768 * 8
+
+/// Decodes `h` rows of `w` samples, an even number, each starting from `start`. Fails if the data ends too early.
+pub fn PairTable.decode(t: view PairTable, data: [u8], w: u64, h: u64, start: u16) -> Vec<u16> needs { std.tasks.Tasks } fails { pix.Error } {
+    // The first bits of a word stand in its last byte.
+    let (total, have_bits) = (w * h, data.len() / 4 * 32)
+    if total / 2 > have_bits / LEAST_PAIR { fail .Malformed }
+    let out = Vec.filled<u16>(total, 0)
+    let state = State { last: [0; 4], rows: [[start; 4]; 2] }
+    let quads = if std.tasks.Tasks.width() == 1 { 1 } else { std.tasks.Tasks.width() * 4 }
+    let (done, pos): (u64, u64) = (0, 0)
+    while done < total {
+        if pos >= have_bits { fail .Malformed }
+        let bits = std.num.max(std.num.min(have_bits - pos, quads * PAIR_LANES * PAIR_PIECE), PAIR_LANES * LONGEST_PAIR)
+        let n = std.num.min(quads, bits / (PAIR_LANES * LONGEST_PAIR))
+        // Nobody knows yet how large a sample is; the first pieces grow if it is less than this.
+        let size = if done == 0 { 8 } else { std.num.max(pos / done, 1) }
+        let from = pos
+        let numbers = [i for i in 0..n]
+        let found = std.tasks.par_map_dynamic<u64, Quad>(numbers, 1) { q =>
+            let mark: [u64; 6] = [0; 6]
+            for i in 0..6u64 { mark[i] = from + bits * (q * PAIR_LANES + i) / (n * PAIR_LANES) }
+            read_quad(t, data, size, mark)
+        }
+        let pieces: Vec<Piece> = []
+        let have: u64 = 0
+        let skip: Option<u64> = .Some(0)
+        for quad in move found {
+            let i: u64 = 0
+            for p in move quad.pieces {
+                if done + have >= total { break }
+                if skip is .Some(s) && s <= p.count {
+                    p.skip = s
+                    skip = quad.skips[i]
+                } else {
+                    // Out of step: read the piece again from where the one before ended.
+                    p.count = 0
+                    p.skip = 0
+                    p.begin = pos
+                    p.pos = pos
+                    finish_pairs(t, data, mut p)
+                    let guess = p.end
+                    skip = join_pairs(t, data, mut p, guess, guess + bits / (n * PAIR_LANES))
+                }
+                i += 1
+                have += p.count - p.skip
+                pos = p.pos
+                pieces.push(move p)
+            }
+        }
+        let take = std.num.min(have, total - done)
+        // Pieces go on behind the end of the data, where they read zeros.
+        if pos > have_bits && pair_end(t, data, pieces, take) > have_bits { fail .Malformed }
+        write_rows(pieces, .Alike, w, done, mut state, mut out[done..done + take])
+        done += take
+    }
+    out
+}

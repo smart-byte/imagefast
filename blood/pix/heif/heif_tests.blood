@@ -1,0 +1,401 @@
+namespace pix.heif
+
+/// Numbers of two bytes each.
+priv fn words(values: [u16]) -> std.bytes.Writer {
+    let out = std.bytes.Writer.new()
+    for v in values { out.push_u16_be(v) }
+    out
+}
+
+priv fn raw(bytes: [u8]) -> std.bytes.Writer {
+    let out = std.bytes.Writer.new()
+    out.push_bytes(bytes)
+    out
+}
+
+/// The parts one after the other.
+priv fn run(parts: [std.bytes.Writer]) -> std.bytes.Writer {
+    let out = std.bytes.Writer.new()
+    for p in parts { out.push_bytes(p.view_of()) }
+    out
+}
+
+/// A box with the given type; `body` is its content.
+priv fn boxed(kind: [u8; 4], body: std.bytes.Writer) -> std.bytes.Writer {
+    let out = std.bytes.Writer.new()
+    out.push_u32_be((8 + body.view_of().len()).to_u32())
+    run([out, raw(kind), body.clone()])
+}
+
+/// A FullBox of `version` with no flags before `body`.
+priv fn full(kind: [u8; 4], version: u8, body: std.bytes.Writer) -> std.bytes.Writer {
+    boxed(kind, run([raw([version, 0, 0, 0]), body.clone()]))
+}
+
+priv fn file_with(meta: [std.bytes.Writer]) -> Vec<u8> {
+    let ftyp = boxed(b"ftyp", raw(b"heic\x00\x00\x00\x00mif1"))
+    run([ftyp, full(b"meta", 0, run(meta))]).view_of().to_vec()
+}
+
+@derive(Copy)
+priv struct Entry { kind: [u8; 4], w: u32, h: u32 }
+
+/// A file with the items 1, 2, .., all turned by a quarter and with the same eight bytes of data. The first is the picture,
+/// the others are thumbnails of it.
+priv fn file_of(items: [Entry]) -> Vec<u8> {
+    let n = items.len().to_u16()
+    let (names, places, props) = (words([n]), words([0x4400, n]), boxed(b"irot", raw([1])))
+    let (links, refs) = (words([0, n]), std.bytes.Writer.new())
+    for i in 0..n {
+        let (e, id) = (items[i.to_u64()], i + 1)
+        names = run([names, full(b"infe", 2, run([words([id, 0]), raw(e.kind), raw([0])]))])
+        // One extent in the `idat` box.
+        places = run([places, words([id, 1, 0, 1, 0, 0, 0, 8])])
+        let size = std.bytes.Writer.new()
+        size.push_u32_be(e.w)
+        size.push_u32_be(e.h)
+        props = run([props, full(b"ispe", 0, size)])
+        links = run([links, words([id]), raw([2, i.to_u8() + 2, 1])])
+        if i > 0 { refs = run([refs, boxed(b"thmb", words([id, 1, 1]))]) }
+    }
+    file_with([
+        full(b"pitm", 0, words([1])),
+        full(b"iinf", 0, names),
+        full(b"iloc", 1, places),
+        boxed(b"iprp", run([boxed(b"ipco", props), full(b"ipma", 0, links)])),
+        full(b"iref", 0, refs),
+        boxed(b"idat", raw(b"12345678")),
+    ])
+}
+
+/// A file whose picture is a grid of `n` by `n` tiles with sides of `side`.
+priv fn grid_file(n: u16, side: u16) -> Vec<u8> {
+    let last = n * n + 1
+    let (names, places) = (words([last]), words([0x4400, last]))
+    let (links, tiles) = (words([0, last]), words([1, last - 1]))
+    for id in 1..=last {
+        let kind: [u8; 4] = if id == 1 { b"grid" } else { b"hvc1" }
+        names.push_bytes(full(b"infe", 2, run([words([id, 0]), raw(kind), raw([0])])).view_of())
+        places.push_bytes(words([id, 1, 0, 1, 0, 0, 0, 8]).view_of())
+        links.push_bytes(run([words([id]), raw([1, 1])]).view_of())
+        if id > 1 { tiles.push_u16_be(id) }
+    }
+    file_with([
+        full(b"pitm", 0, words([1])),
+        full(b"iinf", 0, names),
+        full(b"iloc", 1, places),
+        boxed(b"iprp", run([boxed(b"ipco", full(b"ispe", 0, words([0, side, 0, side]))), full(b"ipma", 0, links)])),
+        full(b"iref", 0, boxed(b"dimg", tiles)),
+        boxed(b"idat", run([raw([0, 0, (n - 1).to_u8(), (n - 1).to_u8()]), words([n * side, n * side])])),
+    ])
+}
+
+test "a grid has many tiles or small ones, but not both" {
+    assert open(grid_file(33, 64))?.picture.size() == (2112, 2112)
+    assert open(grid_file(32, 8))?.picture.size() == (256, 256)
+    assert (try open(grid_file(33, 63))) is .Err(.Unsupported)
+}
+
+test "a rotated single item is planned with its size and transform" {
+    let file = file_of([Entry { kind: b"hvc1", w: 640, h: 480 }])
+    assert sniff(file)
+    let plan = open(file)?
+    assert plan.picture.size() == (640, 480)
+    assert plan.picture.upright_size() == (480, 640)
+    assert plan.picture.transform == (Transform { orientation: .Rotate270 })
+    assert plan.smaller.len() == 0
+    assert plan.info() == (pix.Info { w: 640, h: 480, orientation: .Rotate270 })
+}
+
+test "coded items are listed with their bytes" {
+    let file = file_of([Entry { kind: b"hvc1", w: 640, h: 480 }])
+    let items = coded_items(file)?
+    assert items.len() == 1
+    assert (items[0].w, items[0].h) == (640, 480)
+    assert item_bytes(file, items[0])? == b"12345678"
+}
+
+test "anything that is not a HEIF brand is refused" {
+    let w = std.bytes.Writer.new()
+    w.push_bytes(b"AAAA")
+    assert !sniff(w.view_of())
+    assert (try open(w.view_of())).is_err()
+}
+
+test "clean aperture crops around the centre" {
+    let props = [Prop.Clap { wn: 2, wd: 1, hn: 2, hd: 1, hon: 0, hod: 1, von: 0, vod: 1 }]
+    let .Some(t) = (try fold(props, 4, 4)).ok() else { assert false; return }
+    assert t.crop == .Some(Rect { x: 1, y: 1, w: 2, h: 2 })
+    assert t.orientation == pix.Orientation.Up
+}
+
+/// One transform applied to a raster by its definition.
+priv fn applied(r: pix.Raster, p: Prop) -> pix.Raster {
+    let (w, h) = (r.w.to_u64(), r.h.to_u64())
+    let (ow, oh) = match p {
+        .Irot => (h, w),
+        .Clap { wn, hn, .. } => (wn, hn),
+        _ => (w, h),
+    }
+    let data: Vec<u8> = []
+    for y in 0..oh {
+        for x in 0..ow {
+            let (sx, sy) = match p {
+                .Irot => (w - 1 - y, x),
+                .Imir { axis } => if axis == 0 { (x, h - 1 - y) } else { (w - 1 - x, y) },
+                _ => ((w - ow) / 2 + x, (h - oh) / 2 + y),
+            }
+            data.push(r.data[sy * w + sx])
+        }
+    }
+    pix.Raster { w: ow.to_u32(), h: oh.to_u32(), layout: .Gray, data }
+}
+
+test "transforms in any order end as one crop and one orientation" {
+    let turn = Prop.Irot { turns: 1 }
+    let upend = Prop.Imir { axis: 0 }
+    let mirror = Prop.Imir { axis: 1 }
+    let tall = Prop.Clap { wn: 2, wd: 1, hn: 4, hd: 1, hon: 0, hod: 1, von: 0, vod: 1 }
+    let small = Prop.Clap { wn: 2, wd: 1, hn: 2, hd: 1, hon: 0, hod: 1, von: 0, vod: 1 }
+    provide { std.tasks.PoolTasks } {
+        for a in [turn, upend, mirror, tall] {
+            for b in [turn, upend, mirror, small] {
+                for c in [turn, upend, mirror, small] {
+                    let step = pix.Raster { w: 8, h: 6, layout: .Gray, data: Vec.from_fn(48, { i => i.to_u8() }) }
+                    let stored = step.clone()
+                    for p in [a, b, c] { step = applied(step, p) }
+                    let t = fold([a, b, c], 8, 6)?
+                    let pixels = pix.Pixels.Packed(move stored)
+                    if t.crop is .Some(r) { pixels = cropped(move pixels, r) }
+                    let .Packed(r) = move pixels else { assert false; return }
+                    let whole = pix.resize.orient(move r, t.orientation)
+                    assert (whole.w, whole.h) == (step.w, step.h)
+                    assert whole.data == step.data
+                }
+            }
+        }
+    }
+}
+
+/// A 6x4 picture in 4:2:0 whose samples count up in each plane.
+priv fn counting_planes() -> pix.Yuv {
+    pix.Yuv { w: 6, h: 4, y: counting(6, 4), cb: counting(3, 2), cr: counting(3, 2) }
+}
+
+priv fn counting(w: u32, h: u32) -> pix.Plane {
+    pix.Plane { w, h, stride: w.to_u64(), data: Vec.from_fn((w * h).to_u64(), { i => i.to_u8() * 5 }) }
+}
+
+test "a crop keeps planes unless it splits a chroma sample" {
+    provide { std.tasks.PoolTasks } {
+        let .Planar(y) = cropped(.Planar(counting_planes()), Rect { x: 2, y: 2, w: 3, h: 2 }) else { assert false; return }
+        assert (y.w, y.h, y.cb.w, y.cb.h) == (3, 2, 2, 1)
+        let luma: Vec<u8> = [70, 75, 80, 100, 105, 110]
+        let chroma: Vec<u8> = [20, 25]
+        assert y.y.data == luma
+        assert y.cb.data == chroma
+        let .Packed(r) = cropped(.Planar(counting_planes()), Rect { x: 1, y: 2, w: 3, h: 2 }) else { assert false; return }
+        let whole = pix.color.yuv_to_rgba(counting_planes())
+        assert (r.w, r.h) == (3, 2)
+        assert r.data[0..12] == whole.data[52..64]
+    }
+}
+
+test "a crop that leaves the picture is malformed" {
+    let props = [Prop.Clap { wn: 9, wd: 1, hn: 2, hd: 1, hon: 0, hod: 1, von: 0, vod: 1 }]
+    assert (try fold(props, 4, 4)).is_err()
+}
+
+test "tiles are placed and the last row and column are cut" {
+    let tiles: Vec<pix.Pixels> = []
+    for i in 0..4 {
+        let v = i.to_u8()
+        tiles.push(.Packed(pix.Raster { w: 2, h: 2, layout: .Gray, data: [v, v + 10, v + 20, v + 30] }))
+    }
+    provide { std.tasks.PoolTasks } {
+        let .Packed(p) = joined_tiles(move tiles, 2, 3, 3)? else { assert false; return }
+        let expected: Vec<u8> = [0, 10, 1, 20, 30, 21, 2, 12, 3]
+        assert p.data == expected
+    }
+}
+
+test "layers cover what lies below them as far as they are opaque" {
+    provide { std.tasks.PoolTasks } {
+        let canvas = pix.Raster { w: 2, h: 2, layout: .Rgba, data: filled_canvas(4, [0xffff, 0, 0, 0xffff]) }
+        let layer = pix.Raster { w: 2, h: 1, layout: .Rgba, data: [0, 0, 255, 255, 0, 255, 0, 51] }
+        draw(mut canvas, layer, -1, 1)
+        draw(mut canvas, layer, 1, 0)
+        let expected: Vec<u8> = [255, 0, 0, 255, 0, 0, 255, 255, 204, 51, 0, 255, 255, 0, 0, 255]
+        assert canvas.data == expected
+    }
+}
+
+/// A file with `n` items of an unknown type that each claim `extents` extents and give none.
+priv fn many_items_file(n: u16, extents: u16) -> Vec<u8> {
+    let (names, places) = (words([n]), words([0, n]))
+    for id in 1..n + 1 {
+        names.push_bytes(full(b"infe", 2, run([words([id, 0]), raw(b"junk\x00")])).view_of())
+        places.push_bytes(words([id, 0, extents]).view_of())
+    }
+    file_with([full(b"pitm", 0, words([1])), full(b"iinf", 0, names), full(b"iloc", 0, places)])
+}
+
+test "many items are planned without quadratic lookups" {
+    assert (try open(many_items_file(60000, 0))).is_err()
+}
+
+test "an item cannot claim more extents than the box holds" {
+    assert (try open(many_items_file(1, 65535))).is_err()
+}
+
+test "cut and damaged files end in a plan or an error" {
+    let good = file_of([Entry { kind: b"hvc1", w: 640, h: 480 }, Entry { kind: b"hvc1", w: 64, h: 48 }])
+    assert (try open(good)).is_ok()
+    for n in 0..good.len() { let _ = try open(good[0..n]) }
+    let seed: u64 = 12345
+    for _ in 0..3000 {
+        let bad = good.clone()
+        for _ in 0..3 {
+            seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f)
+            bad[(seed >> 33) % good.len()] = (seed >> 20 & 255).to_u8()
+        }
+        let _ = try open(bad)
+    }
+}
+
+test "a thumbnail of the same shape is kept, one that cannot be decoded is left out" {
+    let picture = Entry { kind: b"hvc1", w: 640, h: 480 }
+    let kept = open(file_of([picture, Entry { kind: b"hvc1", w: 160, h: 120 }]))?
+    assert kept.smaller.len() == 1 && kept.smaller[0].size() == (160, 120)
+    assert open(file_of([picture, Entry { kind: b"hvc1", w: 160, h: 160 }]))?.smaller.len() == 0
+    // The data is no grid.
+    assert open(file_of([picture, Entry { kind: b"grid", w: 160, h: 120 }]))?.smaller.len() == 0
+}
+
+test "sizes near the limit of 32 bits are compared without overflow" {
+    let huge = [Entry { kind: b"hvc1", w: 0xffff_ffff, h: 0xffff_ffff }, Entry { kind: b"hvc1", w: 0xffff_fffe, h: 0xffff_fffe }]
+    assert open(file_of(huge))?.smaller.len() == 1
+}
+
+test "a coded item may be decoded only a little beyond the size it states" {
+    let c = Coded { w: 640, h: 480, config: .Hevc(ByteRange { from: 0, to: 0 }), record: [], data: [] }
+    assert c.max_pixels(pix.Options {}) == 768 * 608
+    assert c.max_pixels(pix.Options { max_pixels: 1000 }) == 1000
+}
+
+priv fn section(b: std.bytes.Writer) -> pix.bmff.Section fails { pix.Error } {
+    pix.bmff.read(b.view_of(), 0, b.view_of().len()) ?? fail .Malformed
+}
+
+test "an item has a limited number of properties and auxiliary pictures" {
+    let ipma = std.bytes.Writer.new()
+    ipma.push_u32_be(2)
+    for _ in 0..2 {
+        ipma.push_u16_be(1)
+        ipma.push_u8(200)
+        for _ in 0..200 { ipma.push_u8(1) }
+    }
+    let many = full(b"ipma", 0, ipma)
+    let t = Tables {}
+    assert (try read_ipma(mut t, many.view_of(), section(many)?)) is .Err(.Malformed)
+
+    let auxl = std.bytes.Writer.new()
+    auxl.push_u16_be(2)
+    auxl.push_u16_be(40)
+    for _ in 0..40 { auxl.push_u16_be(1) }
+    let refs = std.bytes.Writer.new()
+    refs.push_bytes(boxed(b"auxl", auxl).view_of())
+    let iref = full(b"iref", 0, refs)
+    assert (try read_iref(mut t, iref.view_of(), section(iref)?)) is .Err(.Malformed)
+}
+
+test "looking up extents is paid for, even when they hold nothing" {
+    let file: Vec<u8> = Vec.filled(64, 0)
+    let info = ItemInfo { id: 1, extents: Vec.from_fn(1000, { _ => Extent { at: 64, len: 0, source: 0 } }) }
+    let t = Tables {}
+    let work: u64 = 100_000
+    assert t.ranges(file, info, 0, mut work)?.len() == 0
+    assert work == 68_000
+    assert (try t.ranges(file, info, 0, mut work)).is_ok()
+    assert (try t.ranges(file, info, 0, mut work)).is_ok()
+    assert (try t.ranges(file, info, 0, mut work)) is .Err(.Malformed)
+}
+
+test "a count that claims more than its box holds does not read on into the file" {
+    let dimg = std.bytes.Writer.new()
+    dimg.push_u16_be(1)
+    dimg.push_u16_be(65535)
+    let refs = std.bytes.Writer.new()
+    refs.push_bytes(boxed(b"dimg", dimg).view_of())
+    let iref = full(b"iref", 0, refs)
+    let s = section(iref)?
+    // What follows the box in a file.
+    for _ in 0..200_000 { iref.push_u8(0) }
+    let t = Tables {}
+    assert (try read_iref(mut t, iref.view_of(), s)) is .Err(.Malformed)
+}
+
+test "a second location table is refused" {
+    let meta = std.bytes.Writer.new()
+    for _ in 0..2 {
+        let iloc = std.bytes.Writer.new()
+        iloc.push_u16_be(0)
+        iloc.push_u16_be(0)
+        meta.push_bytes(full(b"iloc", 0, iloc).view_of())
+    }
+    let whole = full(b"meta", 0, meta)
+    assert (try Tables.read(whole.view_of(), section(whole)?)) is .Err(.Malformed)
+}
+
+/// Gray pictures of `w` by `h`, as a decoder returns them.
+priv fn gray(w: u32, h: u32) -> Vec<pix.Yuv> {
+    let none = pix.Plane { w: 0, h: 0, stride: 0, data: [] }
+    let y = pix.Plane { w, h, stride: w.to_u64(), data: Vec.filled((w * h).to_u64(), 7) }
+    [pix.Yuv { w, h, y, cb: none.clone(), cr: none }]
+}
+
+priv fn one_tile_grid(w: u32, h: u32) -> Plan {
+    let item = Item { id: 1, w: 16, h: 16, ranges: [], config: .Some(.Hevc(ByteRange { from: 0, to: 0 })) }
+    let tile = Picture { shape: .Coded(move item), w: 16, h: 16, transform: Transform {} }
+    Plan { picture: Picture { shape: .Grid { cols: 1, tiles: [move tile] }, w, h, transform: Transform {} } }
+}
+
+test "a grid of one tile takes the mosaic, reduced or not, and cuts a tile that comes back as coded" {
+    provide { std.tasks.PoolTasks } {
+        let reduced = render_with([], one_tile_grid(12, 10), pix.Options { long_edge: 6 }) { _, _, _ => .Ok(gray(6, 5)) }?
+        let .Packed(r) = reduced.pixels else { assert false; return }
+        assert (r.w, r.h, reduced.full_w, reduced.full_h) == (6, 5, 12, 10)
+        let mosaic = render_with([], one_tile_grid(12, 10), pix.Options {}) { _, _, _ => .Ok(gray(12, 10)) }?
+        let .Packed(m) = mosaic.pixels else { assert false; return }
+        assert (m.w, m.h) == (12, 10)
+        let cut = render_with([], one_tile_grid(12, 10), pix.Options {}) { _, _, _ => .Ok(gray(16, 16)) }?
+        let .Packed(c) = cut.pixels else { assert false; return }
+        assert (c.w, c.h) == (12, 10)
+    }
+}
+
+test "a picture one sample wide shrinks by its height" {
+    provide { std.tasks.PoolTasks } {
+        let out = render_with([], one_tile_grid(1, 100), pix.Options { long_edge: 50 }) { _, _, _ => .Ok(gray(1, 50)) }?
+        let .Packed(r) = out.pixels else { assert false; return }
+        assert (r.w, r.h, out.full_w, out.full_h) == (1, 50, 1, 100)
+    }
+}
+
+/// An overlay of `size` by `size` pixels that draws `parts` at its corner.
+priv fn overlay(size: u32, move parts: Vec<Picture>) -> Picture {
+    let placed: Vec<Placement> = []
+    for p in move parts { placed.push(Placement { picture: move p, x: 0, y: 0 }) }
+    Picture { shape: .Overlay { fill: [0; 4], parts: move placed }, w: size, h: size, transform: Transform {} }
+}
+
+test "the canvases of nested overlays count as work" {
+    let empty: Vec<Picture> = []
+    for _ in 0..100 { empty.push(overlay(4000, [])) }
+    provide { std.tasks.PoolTasks } {
+        let out = try render_with([], Plan { picture: overlay(4000, move empty) }, pix.Options { max_pixels: 16_000_000 }) { _, _, _ =>
+            .Err(.Malformed)
+        }
+        assert out is .Err(.TooLarge)
+    }
+}

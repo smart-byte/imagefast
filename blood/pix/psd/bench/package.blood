@@ -1,0 +1,11 @@
+/// Times the PSD decoder against the reference tools: `psd LIB decode FILE --want N`.
+Package {
+    name: "pix.psd.bench"
+    entry: "pix.psd.bench.main"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.psd" }
+        Dep { name: "pix.harness", caps: [.Fs, .Stdio, .Scheduler] }
+    ]
+}

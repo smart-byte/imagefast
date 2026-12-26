@@ -1,0 +1,11 @@
+/// BMP, TGA, QOI, PNM (with PAM) and ICO (with CUR): decoders on all cores, and encoders.
+Package {
+    name: "pix.basic"
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.resize" }
+        Dep { name: "pix.simd" }
+    ]
+}

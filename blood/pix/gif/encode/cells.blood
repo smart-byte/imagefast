@@ -1,0 +1,269 @@
+/// Tables of the nearest palette colour for every colour there is: one entry for four levels of each channel, and an
+/// exact block for cells where that would cost too much quality.
+namespace pix.gif.encode
+
+/// `rough` holds for 64 levels of red, green and blue the number of a block. Each block in `fine` has the palette index
+/// for the 64 colours of a cell; the first 256 blocks belong to a palette index each. If no cell needs more than these,
+/// `plain` is set and block numbers are palette indices. A hole has a cell of its own, behind all others.
+pub struct Cells { rough: Vec<u16>, fine: Vec<u8>, plain: bool }
+
+/// Cells of a sixteenth of all blues.
+priv struct Slab { rough: Vec<u16>, fine: Vec<u8> }
+
+priv const SLAB: u64 = 4 * 64 * 64
+/// Blocks beside those of the palette colours, at most.
+priv const MOST_BLOCKS: u64 = 32768
+/// A cell gets its own block if its share of the pixels times what a pixel can lose in it is at least this part of the
+/// error of the whole picture.
+priv const WORTH: f64 = 0.0003
+
+/// Cells of all opaque colours.
+priv const CELLS: u64 = 64 * 64 * 64
+/// Length of `rough`: a power of two saves the check of the index.
+priv const ROOM: u64 = 2 * CELLS
+
+/// The cell of each pixel and, in the low six bits, the place in it: the low two bits of the channels side by side.
+@inline(always) @overflow(wrap)
+priv fn places_of(colors: simd<u32, 4>) -> simd<u32, 4> {
+    let v = colors ^ std.simd.u32x4.splat(0xff00_0000)
+    let red = (v & std.simd.u32x4.splat(0xfc)) << std.simd.u32x4.splat(4)
+    let green = (v & std.simd.u32x4.splat(0xfc00)) << std.simd.u32x4.splat(2)
+    let blue = v & std.simd.u32x4.splat(0x1fc_0000)
+    let low = (((v & std.simd.u32x4.splat(0x03_0303)) * std.simd.u32x4.splat(0x1_0410)) >> std.simd.u32x4.splat(16)) & std.simd.u32x4.splat(63)
+    red | green | blue | low
+}
+
+/// The index at a place out of `places_of`.
+@inline(always) @overflow(wrap)
+priv fn look_up(rough: [u16], fine: [u8], place: u32) -> u8 requires rough.len() == ROOM {
+    fine[(rough[(place >> 6).to_u64() & (ROOM - 1)].to_u64() << 6) | (place & 63).to_u64()]
+}
+
+/// The index of an opaque colour.
+@inline(always)
+pub fn Cells.index(cells: Cells, color: u32) -> u8 {
+    let place = std.simd.u32x4.to_array(places_of(std.simd.u32x4.splat(color)))[0]
+    look_up(cells.rough.view_of()[0..ROOM], cells.fine, place)
+}
+
+@inline(never) @overflow(wrap)
+pub fn Cells.match_row(cells: Cells, row: [u32], mut out: [u8]) {
+    let n = std.num.min(row.len(), out.len())
+    let rough = cells.rough.view_of()[0..ROOM]
+    let fine = cells.fine.view_of()
+    let places: [u32; 16] = [0; 16]
+    let at: u64 = 0
+    while at < n {
+        // The last pixels go again with some before them, if there are enough.
+        if n - at < 16 && n >= 16 { at = n - 16 }
+        if n - at < 16 {
+            for i in at..n { out[i] = cells.index(row[i]) }
+            return
+        }
+        for k in [0u64, 4, 8, 12] { std.simd.u32x4.store_slice(places_of(std.simd.u32x4.load_slice(row, at + k)), mut places, k) }
+        if cells.plain { put_plain(rough, places, mut out[at..at + 16]) } else { put_fine(rough, fine, places, mut out[at..at + 16]) }
+        at += 16
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn put_plain(rough: [u16], places: [u32; 16], mut out: [u8]) requires rough.len() == ROOM requires out.len() == 16 {
+    for i in 0..16u64 { out[i] = rough[(places[i] >> 6).to_u64() & (ROOM - 1)].to_u8() }
+}
+
+@inline(always) @overflow(wrap)
+priv fn put_fine(rough: [u16], fine: [u8], places: [u32; 16], mut out: [u8]) requires rough.len() == ROOM requires out.len() == 16 {
+    for i in 0..16u64 { out[i] = look_up(rough, fine, places[i]) }
+}
+
+priv fn cells_of(inks: Inks, dithers: bool) -> Cells needs { std.tasks.Tasks } {
+    // Error diffusion makes colours that are not in the picture.
+    let cubes = if dithers { widened(widened(widened(inks.cubes, 1), 32), 1024) } else { inks.cubes.clone() }
+    let all = all_of(near_of(inks.colors))
+    let numbers: Vec<u64> = [i for i in 0..16]
+    let worth = inks.error * WORTH
+    loop {
+        let slabs = std.tasks.par_map_dynamic(numbers, 1) { b => slab_of(all, cubes, b, dithers, worth) }
+        let blocks: u64 = 0
+        for s in slabs { blocks += s.fine.len() / 64 }
+        if blocks <= MOST_BLOCKS { return joined(slabs, blocks, inks.colors.len()) }
+        worth = worth * 4.0 + 1.0
+    }
+}
+
+priv fn joined(slabs: [Slab], blocks: u64, hole: u64) -> Cells {
+    let rough = Vec.filled<u16>(ROOM, 0)
+    let fine = Vec.with_capacity<u8>((256 + blocks) * 64)
+    for i in 0..256u64 { fine.push_bytes([i.to_u8(); 64]) }
+    for b in 0..slabs.len() {
+        renumber(slabs[b].rough, (fine.len() / 64 - 256).to_u16(), mut rough[b * SLAB..(b + 1) * SLAB])
+        fine.push_bytes(slabs[b].fine)
+    }
+    rough[CELLS] = (hole & 255).to_u16()
+    Cells { rough: move rough, fine: move fine, plain: blocks == 0 }
+}
+
+/// Copies block numbers, those that do not belong to a palette index with `shift` added.
+@overflow(wrap)
+priv fn renumber(from: [u16], shift: u16, mut to: [u16]) {
+    for i in 0..std.num.min(from.len(), to.len()) { to[i] = if from[i] < 256 { from[i] } else { from[i] + shift } }
+}
+
+/// For each cube the most samples of itself and its two neighbours along an axis.
+@overflow(wrap)
+priv fn widened(cubes: [u32], stride: u64) -> Vec<u32> {
+    let out: Vec<u32> = cubes.to_vec()
+    for i in 0..CUBES {
+        let along = (i / stride) & 31
+        if along > 0 { out[i] = std.num.max(out[i], cubes[i - stride]) }
+        if along < 31 { out[i] = std.num.max(out[i], cubes[i + stride]) }
+    }
+    out
+}
+
+/// Goes from cubes of 16 levels over those of 8 levels to cells and looks each time only at the colours that can be
+/// nearest anywhere inside. Where the picture has no pixels, the whole cube gets one colour, unless it `dithers`.
+@overflow(wrap)
+priv fn slab_of(all: Choice, cubes: [u32], b: u64, dithers: bool, worth: f64) -> Slab {
+    let slab = Slab { rough: Vec.filled<u16>(SLAB, 0), fine: [] }
+    for g in 0..16u64 {
+        for r in 0..16u64 {
+            let samples: [u32; 8] = [0; 8]
+            let any = dithers
+            for k in 0..8u64 {
+                samples[k] = cubes[((b * 2 + (k >> 2)) * 32 + g * 2 + ((k >> 1) & 1)) * 32 + r * 2 + (k & 1)]
+                any = any || samples[k] > 0
+            }
+            let middle = middle_of(r, g, b, 16)
+            let found = all.near.find(middle[0], middle[1], middle[2])
+            if !any {
+                fill(mut slab, r * 4, g * 4, 0, 4, (found & 255).to_u16())
+                continue
+            }
+            let some = all.close_to(middle, farthest(found, 15))
+            for k in 0..8u64 {
+                let (x, y, z) = (r * 2 + (k & 1), g * 2 + ((k >> 1) & 1), b * 2 + (k >> 2))
+                let middle = middle_of(x, y, z, 8)
+                let found = some.near.find(middle[0], middle[1], middle[2])
+                if samples[k] == 0 && !dithers {
+                    fill(mut slab, x * 2, y * 2, (k >> 2) * 2, 2, some.places[(found & 255).to_u64()].to_u16())
+                } else {
+                    fill_cube(mut slab, some.close_to(middle, farthest(found, 7)), x, y, z, samples[k].to_f64(), worth)
+                }
+            }
+        }
+    }
+    slab
+}
+
+/// The middle of cube x, y, z of `side` levels, doubled.
+@inline @overflow(wrap)
+priv fn middle_of(x: u64, y: u64, z: u64, side: u64) -> [u32; 3] {
+    [((2 * x + 1) * side - 1).to_u32(), ((2 * y + 1) * side - 1).to_u32(), ((2 * z + 1) * side - 1).to_u32()]
+}
+
+/// The square of the distance from the middle of a cube up to which colours can be nearest to something in it, if
+/// `found` is nearest to the middle and it is `across` levels from the first to the last: that and the whole diagonal.
+@inline @overflow(wrap)
+priv fn farthest(found: u32, across: u32) -> u32 {
+    let reach = std.f64.sqrt((found >> 8).to_f64()) + across.to_f64() * 2.0 * 1.7321
+    (reach * reach).to_u32() + 1
+}
+
+/// Sets `side` cells along each axis to one block.
+@overflow(wrap)
+priv fn fill(mut slab: Slab, x: u64, y: u64, z: u64, side: u64, block: u16) {
+    for c in z..z + side { for b in y..y + side { for a in x..x + side { slab.rough[(c * 64 + b) * 64 + a] = block } } }
+}
+
+/// The cells of a cube of 8 levels.
+@overflow(wrap)
+priv fn fill_cube(mut slab: Slab, some: Choice, x: u64, y: u64, z: u64, samples: f64, worth: f64) {
+    for k in 0..8u64 {
+        let (a, b, c) = (x * 2 + (k & 1), y * 2 + ((k >> 1) & 1), z * 2 + (k >> 2))
+        let middle = middle_of(a, b, c, 4)
+        let found = some.near.find(middle[0], middle[1], middle[2])
+        let at = ((c & 3) * 64 + b) * 64 + a
+        if samples > 0.0 && loss(some.near, found, middle) * samples > worth {
+            slab.rough[at] = (256 + slab.fine.len() / 64).to_u16()
+            push_block(some.close_to(middle, farthest(found, 3)), middle, mut slab.fine)
+        } else {
+            slab.rough[at] = some.places[(found & 255).to_u64()].to_u16()
+        }
+    }
+}
+
+/// Some colours of a palette, and where they are in it.
+pub struct Choice { near: Near, places: [u8; 256] }
+
+priv fn all_of(near: Near) -> Choice {
+    let c = Choice { near: near.clone(), places: [0; 256] }
+    for i in 0..256u64 { c.places[i] = i.to_u8() }
+    c
+}
+
+/// Those whose doubled distance from the point has a square of at most `most`.
+@inline(never) @overflow(wrap)
+pub fn Choice.close_to(c: Choice, point: [u32; 3], most: u32) -> Choice {
+    let out = Choice { near: Near { rg: [NOWHERE; 512], b: [0; 512], groups: 0 }, places: [0; 256] }
+    let (r, g, b) = (point[0].to_i16(), point[1].to_i16(), point[2].to_i16())
+    let n: u64 = 0
+    for i in 0..std.num.min(c.near.groups * 8, 256) {
+        let (x, y, z) = (c.near.rg[2 * i], c.near.rg[2 * i + 1], c.near.b[2 * i])
+        let (d, e, f) = ((x - r).to_i32(), (y - g).to_i32(), (z - b).to_i32())
+        // Written in any case, and kept if it is close: a branch would be hard to predict.
+        let at = n & 255
+        out.near.rg[2 * at] = x
+        out.near.rg[2 * at + 1] = y
+        out.near.b[2 * at] = z
+        out.places[at] = c.places[i]
+        n += if (d * d + e * e + f * f).to_u32() <= most { 1u64 } else { 0u64 }
+    }
+    // The one behind the last does not count.
+    if n < 256 {
+        out.near.rg[2 * n] = NOWHERE
+        out.near.rg[2 * n + 1] = NOWHERE
+        out.near.b[2 * n] = 0
+    }
+    out.near.groups = (n + 7) / 8
+    out
+}
+
+/// The most that the squared error of a pixel in the cell can grow if it takes the colour `found` for its middle. A
+/// colour is nearer somewhere in the cell if its distance from the middle is larger by less than twice the way to a
+/// corner, along each axis, times what the two colours differ there.
+@inline @overflow(wrap)
+priv fn loss(near: Near, found: u32, middle: [u32; 3]) -> f64 {
+    let own = (found & 255).to_u64() * 2
+    let (x, y, z) = (near.rg[own], near.rg[own + 1], near.b[own])
+    let own_rg = std.simd.i16x16.from_array([x, y, x, y, x, y, x, y, x, y, x, y, x, y, x, y])
+    let own_b = std.simd.i16x16.from_array([z, 0, z, 0, z, 0, z, 0, z, 0, z, 0, z, 0, z, 0])
+    let (r, g, b) = (middle[0].to_i16(), middle[1].to_i16(), middle[2].to_i16())
+    let rg = std.simd.i16x16.from_array([r, g, r, g, r, g, r, g, r, g, r, g, r, g, r, g])
+    let bz = std.simd.i16x16.from_array([b, 0, b, 0, b, 0, b, 0, b, 0, b, 0, b, 0, b, 0])
+    let six = std.simd.i16x16.splat(6)
+    let most = std.simd.i32x8.splat(0)
+    let base = std.simd.i32x8.splat((found >> 8).to_i32())
+    for k in 0..near.groups {
+        let (p, q) = (std.simd.i16x16.load_slice(near.rg, (k & 31) * 16), std.simd.i16x16.load_slice(near.b, (k & 31) * 16))
+        let (d, e) = (p - rg, q - bz)
+        let far = std.simd.i16x16.madd(d, d) + std.simd.i16x16.madd(e, e)
+        let (u, v) = (std.simd.i16x16.max(p - own_rg, own_rg - p), std.simd.i16x16.max(q - own_b, own_b - q))
+        most = std.simd.i32x8.max(most, base + std.simd.i16x16.madd(u + v, six) - far)
+    }
+    let all = std.simd.i32x8.to_array(most)
+    let largest = all[0]
+    for v in all { largest = std.num.max(largest, v) }
+    largest.to_f64() / 4.0
+}
+
+/// Adds the palette index for each colour of the cell around `middle`.
+@overflow(wrap)
+priv fn push_block(some: Choice, middle: [u32; 3], mut out: Vec<u8>) {
+    let block: [u8; 64] = [0; 64]
+    for k in 0..64u64 {
+        let found = some.near.find(middle[0] - 3 + 2 * (k & 3).to_u32(), middle[1] - 3 + 2 * ((k >> 2) & 3).to_u32(), middle[2] - 3 + 2 * (k >> 4).to_u32())
+        block[k] = some.places[(found & 255).to_u64()]
+    }
+    out.push_bytes(block)
+}

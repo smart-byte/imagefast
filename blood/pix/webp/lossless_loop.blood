@@ -1,0 +1,304 @@
+// Kernel: plain_run and cached_run decode the pixels of one code group: literals, colour cache hits and matches.
+// Reference: pix/webp/lossless_tests.blood#ref_pixels
+// Test: pix/webp/lossless_tests.blood#pixel loops equal the plain decoder
+/// The pixel loops of VP8L (WebP lossless specification, section 5). The bit reader's state stays in registers:
+/// what limits the speed is the chain from one table entry through the shift by its length to the next entry.
+namespace pix.webp
+
+/// Index bits of the two tables of a hot group.
+priv const GREEN_BITS: u32 = 10
+priv const REST_BITS: u32 = 10
+/// In a `rest` entry: red, blue and alpha together take more than `REST_BITS`.
+priv const REST_MISS: u32 = 0x80
+/// Bytes that one round of a loop may read past the position it began at.
+priv const LOOP_SLACK: u64 = 32
+
+/// The five codes of a group and what follows from them.
+@derive(Copy)
+priv struct LGroup {
+    green: LCode = LCode {},
+    red: LCode = LCode {},
+    blue: LCode = LCode {},
+    alpha: LCode = LCode {},
+    dist: LCode = LCode {},
+    /// `1 << REST_BITS` entries for red, blue and alpha together: the number of bits, blue from bit 8, red and alpha
+    /// where they are in a pixel.
+    rest: u32 = 0,
+    /// Red, blue and alpha take no bits; `fixed` holds them.
+    flat: bool = false,
+    fixed: u32 = 0,
+    /// The green table has `GREEN_BITS` bits and `rest` exists unless the group is flat.
+    hot: bool = false,
+}
+
+/// Where a loop stands: the bit reader and the next pixel. `at` is `BROKEN` after an error.
+@derive(Copy)
+priv struct LCursor { pos: u64, buf: u64, nbits: u64, at: u64 }
+
+priv const BROKEN: u64 = 0xffff_ffff_ffff_ffff
+
+/// What does not change while the pixels of an image are decoded.
+@derive(Copy)
+priv struct LStream { pool: [u32], width: u64, total: u64, cache_bits: u32 }
+
+@inline(always) @overflow(wrap)
+priv fn cache_slot(argb: u32, bits: u32) -> u64 { ((argb * 0x1e35_a7bd) >> (32 - bits)).to_u64() }
+
+/// Copies `len` pixels from `dist` pixels back, whole vectors at a time: up to seven pixels behind the match are
+/// overwritten.
+@inline(never) @overflow(wrap)
+priv fn copy_match(mut px: [u32], at: u64, dist: u64, len: u64) {
+    if dist == 0 || dist > at || at + len + 8 > px.len() { return }
+    let i: u64 = 0
+    if dist >= 8 {
+        while i < len {
+            std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(px, at + i - dist), mut px, at + i)
+            i += 8
+        }
+    } else if dist == 1 {
+        let v = std.simd.u32x8.splat(px[at - 1])
+        while i < len {
+            std.simd.u32x8.store_slice(v, mut px, at + i)
+            i += 8
+        }
+    } else {
+        // The vector just written is the source of the next one.
+        let step = std.num.min(dist, 4)
+        while i < len {
+            std.simd.u32x4.store_slice(std.simd.u32x4.load_slice(px, at + i - dist), mut px, at + i)
+            i += step
+        }
+    }
+}
+
+/// Puts pixels `from..to` into the colour cache. Of a run of equal pixels only the first matters.
+@inline(never) @overflow(wrap)
+priv fn cache_pixels(px: [u32], from: u64, to: u64, bits: u32, mut cache: [u32]) {
+    if from >= to || to > px.len() { return }
+    cache[cache_slot(px[from], bits)] = px[from]
+    let i = from + 1
+    while i + 4 <= to {
+        let v = std.simd.u32x4.load_slice(px, i) ^ std.simd.u32x4.load_slice(px, i - 1)
+        let t: [u8; 16] = [0; 16]
+        std.simd.u32x4.store(v, mut t, 0)
+        if std.bytes.load_u64_le(t, 0) | std.bytes.load_u64_le(t, 8) != 0 {
+            for p in px[i..i + 4] { cache[cache_slot(p, bits)] = p }
+        }
+        i += 4
+    }
+    while i < to {
+        cache[cache_slot(px[i], bits)] = px[i]
+        i += 1
+    }
+}
+
+/// Decodes the symbol whose first-level entry is `e` in the general way. The caller has made sure that
+/// `LOOP_SLACK` bytes can be read.
+@inline(never) @overflow(wrap)
+priv fn any_symbol(s: LStream, g: LGroup, src: [u8], mut px: [u32], mut cache: [u32], c: LCursor, first: u32) -> LCursor {
+    let e = if first < ENTRY_LINK { first } else { code_follow(s.pool, g.green, first, c.buf) }
+    let taken = e.to_u64() & ENTRY_BITS
+    let n = c.nbits - taken
+    let w = (c.buf >> taken) | (std.bytes.load_u64_le(src, c.pos) << n)
+    let pos = c.pos + ((63 - n) >> 3)
+    n |= 56
+    if e & ENTRY_OTHER == 0 {
+        let r = code_lookup(s.pool, g.red, w)
+        w >>= r.to_u64() & ENTRY_BITS
+        let b = code_lookup(s.pool, g.blue, w)
+        w >>= b.to_u64() & ENTRY_BITS
+        let a = code_lookup(s.pool, g.alpha, w)
+        w >>= a.to_u64() & ENTRY_BITS
+        let p = (a >> 8 << 24) | (r >> 8 << 16) | (e & 0xff00) | (b >> 8)
+        px[c.at] = p
+        if s.cache_bits > 0 { cache[cache_slot(p, s.cache_bits)] = p }
+        return LCursor { pos, buf: w, nbits: n - (r.to_u64() & ENTRY_BITS) - (b.to_u64() & ENTRY_BITS) - (a.to_u64() & ENTRY_BITS), at: c.at + 1 }
+    }
+    let symbol = ((e & 0x1fff_ffff) >> 8).to_u64()
+    if e & ENTRY_COPY == 0 {
+        px[c.at] = cached(symbol, mut cache)
+        return LCursor { pos, buf: w, nbits: n, at: c.at + 1 }
+    }
+    let (len, len_bits) = prefix_value(symbol, w)
+    w >>= len_bits
+    let d = code_lookup(s.pool, g.dist, w)
+    w >>= d.to_u64() & ENTRY_BITS
+    let (code, dist_bits) = prefix_value((d >> 8).to_u64(), w)
+    w >>= dist_bits
+    n -= len_bits + (d.to_u64() & ENTRY_BITS) + dist_bits
+    let dist = plane_distance(s.width, code)
+    if dist > c.at || len > s.total - c.at { return LCursor { pos, buf: w, nbits: n, at: BROKEN } }
+    copy_match(mut px, c.at, dist, len)
+    // A repeated pattern leaves the cache as its last repetition does.
+    if s.cache_bits > 0 { cache_pixels(px, c.at + len - std.num.min(len, dist), c.at + len, s.cache_bits, mut cache) }
+    LCursor { pos, buf: w, nbits: n, at: c.at + len }
+}
+
+/// The pixel in slot `key`. It needs no insertion, since it hashes to its own slot; only a slot that was never
+/// written is different: its zero belongs into slot 0.
+@inline(always)
+priv fn cached(key: u64, mut cache: [u32]) -> u32 {
+    let p = cache[key]
+    if p == 0 { cache[0] = 0 }
+    p
+}
+
+/// The value of a length or distance prefix symbol, and how many extra bits of `w` it takes.
+@inline(always) @overflow(wrap)
+priv fn prefix_value(symbol: u64, w: u64) -> (u64, u64) {
+    if symbol < 4 { return (symbol + 1, 0) }
+    let extra = (symbol - 2) >> 1
+    (((2 + (symbol & 1)) << extra) + (w & ((1u64 << extra) - 1)) + 1, extra)
+}
+
+/// A distance from its code: up to 120 they name a neighbour in the image, others are literal.
+@inline(always) @overflow(wrap)
+priv fn plane_distance(width: u64, code: u64) -> u64 {
+    if code > 120 { return code - 120 }
+    let d = WEBP_DIST_X[code - 1].to_i64() + WEBP_DIST_Y[code - 1].to_i64() * width.to_i64()
+    if d < 1 { 1 } else { d.to_u64() }
+}
+
+/// Red, blue and alpha one after the other, as an entry of `rest` in the low half and the number of bits in the high
+/// one. They take 45 bits at most.
+@inline(never) @overflow(wrap)
+priv fn slow_rest(pool: [u32], g: LGroup, buf: u64) -> u64 {
+    let r = code_lookup(pool, g.red, buf)
+    let used = r.to_u64() & ENTRY_BITS
+    let b = code_lookup(pool, g.blue, buf >> used)
+    used += b.to_u64() & ENTRY_BITS
+    let a = code_lookup(pool, g.alpha, buf >> used)
+    used += a.to_u64() & ENTRY_BITS
+    (used << 32) | ((a >> 8 << 24) | (r >> 8 << 16) | (b >> 8 << 8)).to_u64()
+}
+
+@inline(always) @overflow(wrap)
+priv fn rest_pixel(green: u32, rest: u32) -> u32 { (rest & 0xffff_0000) | ((rest >> 8) & 0xff) | (green & 0xff00) }
+
+/// Decodes pixels of a hot group that has red, blue and alpha codes, without a colour cache, until `end` is reached
+/// or input runs out.
+@inline(never) @overflow(wrap)
+priv fn plain_run(s: LStream, g: LGroup, src: [u8], mut px: [u32], end: u64, c: LCursor) -> LCursor {
+    if src.len() < LOOP_SLACK { return c }
+    let limit = src.len() - LOOP_SLACK
+    let green = s.pool[g.green.at.to_u64()..g.green.at.to_u64() + 1024]
+    let rest = s.pool[g.rest.to_u64()..g.rest.to_u64() + 1024]
+    let no_cache: [u32; 1] = [0]
+    let LCursor { pos, buf: w, nbits: n, at } = c
+    while at < end && pos <= limit {
+        w |= std.bytes.load_u64_le(src, pos) << n
+        pos += (63 - n) >> 3
+        n |= 56
+        let e = green[w & 1023]
+        if e >= ENTRY_OTHER {
+            let to = any_symbol(s, g, src, mut px, mut no_cache, LCursor { pos, buf: w, nbits: n, at }, e)
+            pos = to.pos
+            w = to.buf
+            n = to.nbits
+            at = to.at
+            continue
+        }
+        let w1 = w >> (e.to_u64() & ENTRY_BITS)
+        n -= e.to_u64() & ENTRY_BITS
+        let r = rest[w1 & 1023]
+        if r & REST_MISS != 0 {
+            let q = slow_rest(s.pool, g, w1)
+            px[at] = rest_pixel(e, q.to_u32())
+            at += 1
+            w = w1 >> (q >> 32)
+            n -= q >> 32
+            continue
+        }
+        px[at] = rest_pixel(e, r)
+        at += 1
+        w = w1 >> (r.to_u64() & ENTRY_BITS)
+        n -= r.to_u64() & ENTRY_BITS
+        // The bits left suffice for a second literal.
+        let e2 = green[w & 1023]
+        let w2 = w >> (e2.to_u64() & ENTRY_BITS)
+        let r2 = rest[w2 & 1023]
+        if e2 >= ENTRY_OTHER || r2 & REST_MISS != 0 || at == end { continue }
+        px[at] = rest_pixel(e2, r2)
+        at += 1
+        w = w2 >> (r2.to_u64() & ENTRY_BITS)
+        n -= (e2.to_u64() & ENTRY_BITS) + (r2.to_u64() & ENTRY_BITS)
+    }
+    LCursor { pos, buf: w, nbits: n, at }
+}
+
+/// `plain_run` for images with a colour cache.
+@inline(never) @overflow(wrap)
+priv fn cached_run(s: LStream, g: LGroup, src: [u8], mut px: [u32], mut cache: [u32], end: u64, c: LCursor) -> LCursor {
+    if src.len() < LOOP_SLACK { return c }
+    let limit = src.len() - LOOP_SLACK
+    let slots = cache.len() - 1
+    let green = s.pool[g.green.at.to_u64()..g.green.at.to_u64() + 1024]
+    let rest = s.pool[g.rest.to_u64()..g.rest.to_u64() + 1024]
+    let LCursor { pos, buf: w, nbits: n, at } = c
+    while at < end && pos <= limit {
+        w |= std.bytes.load_u64_le(src, pos) << n
+        pos += (63 - n) >> 3
+        n |= 56
+        let e = green[w & 1023]
+        let w1 = w >> (e.to_u64() & ENTRY_BITS)
+        let hit = e & ENTRY_OTHER != 0
+        let r = if hit { 0 } else { rest[w1 & 1023] }
+        if e >> 29 > 2 || r & REST_MISS != 0 {
+            let to = any_symbol(s, g, src, mut px, mut cache, LCursor { pos, buf: w, nbits: n, at }, e)
+            pos = to.pos
+            w = to.buf
+            n = to.nbits
+            at = to.at
+            continue
+        }
+        let p = if hit { cache[((e >> 8) & 0x7ff).to_u64() & slots] } else { rest_pixel(e, r) }
+        px[at] = p
+        cache[cache_slot(p, s.cache_bits) & slots] = p
+        at += 1
+        w = w1 >> (r.to_u64() & ENTRY_BITS)
+        n -= (e.to_u64() & ENTRY_BITS) + (r.to_u64() & ENTRY_BITS)
+        let e2 = green[w & 1023]
+        let w2 = w >> (e2.to_u64() & ENTRY_BITS)
+        let hit2 = e2 & ENTRY_OTHER != 0
+        let r2 = if hit2 { 0 } else { rest[w2 & 1023] }
+        if e2 >> 29 > 2 || r2 & REST_MISS != 0 || at == end { continue }
+        let p2 = if hit2 { cache[((e2 >> 8) & 0x7ff).to_u64() & slots] } else { rest_pixel(e2, r2) }
+        px[at] = p2
+        cache[cache_slot(p2, s.cache_bits) & slots] = p2
+        at += 1
+        w = w2 >> (r2.to_u64() & ENTRY_BITS)
+        n -= (e2.to_u64() & ENTRY_BITS) + (r2.to_u64() & ENTRY_BITS)
+    }
+    LCursor { pos, buf: w, nbits: n, at }
+}
+
+/// Any group, with or without a colour cache. Groups whose red, blue and alpha take no bits need nothing faster.
+@inline(never) @overflow(wrap)
+priv fn general_run(s: LStream, g: LGroup, src: [u8], mut px: [u32], mut cache: [u32], end: u64, c: LCursor) -> LCursor {
+    if src.len() < LOOP_SLACK { return c }
+    let limit = src.len() - LOOP_SLACK
+    let green = s.pool[g.green.at.to_u64()..]
+    let mask = (1u64 << g.green.bits.to_u64()) - 1
+    let LCursor { pos, buf: w, nbits: n, at } = c
+    while at < end && pos <= limit {
+        w |= std.bytes.load_u64_le(src, pos) << n
+        pos += (63 - n) >> 3
+        n |= 56
+        let e = green[w & mask]
+        if g.flat && e < ENTRY_OTHER {
+            let p = g.fixed | (e & 0xff00)
+            px[at] = p
+            if s.cache_bits > 0 { cache[cache_slot(p, s.cache_bits)] = p }
+            at += 1
+            w >>= e.to_u64() & ENTRY_BITS
+            n -= e.to_u64() & ENTRY_BITS
+            continue
+        }
+        let to = any_symbol(s, g, src, mut px, mut cache, LCursor { pos, buf: w, nbits: n, at }, e)
+        pos = to.pos
+        w = to.buf
+        n = to.nbits
+        at = to.at
+    }
+    LCursor { pos, buf: w, nbits: n, at }
+}

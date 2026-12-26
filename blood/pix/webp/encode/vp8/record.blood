@@ -1,0 +1,151 @@
+/// Levels as tokens for the coder: `2 * probability + bit`.
+namespace pix.webp.encode
+
+/// Room that the levels of one macroblock need at most: 25 blocks of 16 levels of 18 tokens.
+priv const MACROBLOCK_TOKENS: u64 = 8192
+
+/// The largest level with a ready list of tokens, and the number of lists per context: levels, then their negatives. The
+/// list for a negative zero ends the block.
+priv const READY: i16 = 6
+priv const LISTS: u64 = 14
+
+/// Which decisions lead to a level of 0 to 6: the node, plus 16 for a 1.
+priv const PATHS: [[i32; 5]; 7] = [
+    [1, -1, -1, -1, -1], [17, 2, -1, -1, -1], [17, 18, 3, 4, -1], [17, 18, 3, 20, 5], [17, 18, 3, 20, 21],
+    [17, 18, 19, 6, 7], [17, 18, 19, 6, 7],
+]
+
+/// By kind: 3 times the band of each position, and 24 per kind; plus the size class before it, this is the context.
+priv const PLACES: [[i16; 16]; 4] = level_places()
+
+priv fn level_places() -> [[i16; 16]; 4] {
+    let out: [[i16; 16]; 4] = [[0; 16]; 4]
+    for kind in 0..4 { for n in 0..16 { out[kind][n] = ((kind * 8 + BANDS[n]) * 3).to_i16() } }
+    out
+}
+
+/// Token lists of all contexts under one set of probabilities. They live on the heap, because the threads of a host program
+/// may have little stack.
+pub struct Lists {
+    /// By `LISTS` * context + level (+ 7 if it is negative): a decision to go on, if the level before was not zero, then
+    /// the size and the sign.
+    tokens: [[i16; 8]; 1344],
+    len: [u8; 1344],
+    /// A single token, by context and node.
+    zero: [i16; 1056],
+}
+
+pub fn Lists.of(probs: [u8]) -> Box<Lists> {
+    let made = Box.new(Lists { tokens: [[0; 8]; 1344], len: [0; 1344], zero: [0; 1056] })
+    let out = made.view_of_mut()
+    for i in 0..1056 { out[0].zero[i] = 2 * probs[i].to_i16() }
+    for context in 0..96 {
+        for v in 0..7 {
+            let list: [i16; 8] = [0; 8]
+            let n: u64 = 0
+            if context % 3 > 0 { list[0] = out[0].zero[context * 11] + 1; n = 1 }
+            for step in PATHS[v] {
+                if step < 0 { continue }
+                list[n] = out[0].zero[context * 11 + (step & 15).to_u64()] + if step >= 16 { 1 } else { 0 }
+                n += 1
+            }
+            if v >= 5 { list[n] = 2 * 159 + if v == 6 { 1 } else { 0 }; n += 1 }
+            let at = context * LISTS + v
+            if v > 0 {
+                list[n] = 256
+                out[0].tokens[at] = list
+                list[n] = 257
+                out[0].tokens[at + 7] = list
+                n += 1
+                out[0].len[at + 7] = n.to_u8()
+            } else {
+                out[0].tokens[at] = list
+                out[0].tokens[at + 7][0] = out[0].zero[context * 11]
+                out[0].len[at + 7] = 1
+            }
+            out[0].len[at] = n.to_u8()
+        }
+    }
+    made
+}
+
+/// Writes the tokens of one block from `from` on and returns their end. Level 0 of blocks that start at 1 must be 0.
+@inline(always) @overflow(wrap)
+priv fn record(mut out: [i16], from: u64, levels: simd<i16, 16>, kind: u64, first: u64, ctx: u64, lists: Lists) -> u64
+    requires out.len == 8192
+{
+    let zero = std.simd.i16x16.splat(0)
+    let mask = std.simd.boolx16.bitmask(levels != zero)
+    let start = lists.zero[std.num.min(((kind * 8 + first) * 3 + ctx) * 11, 1055)]
+    if mask == 0 {
+        out[from & 8191] = start
+        return from + 1
+    }
+    // The decision to begin is part of the first list only where there are neighbours with levels.
+    out[from & 8191] = start + 1
+    let k = from + if ctx == 0 { 1 } else { 0 }
+    let last = (31 - std.u32.leading_zeros(mask)).to_u64()
+    let size = std.simd.i16x16.max(levels, zero - levels)
+    let s = std.simd.i16x16.min(size, std.simd.i16x16.splat(2)).to_array()
+    let c = ctx.to_i16()
+    let before = std.simd.i16x16.from_array([
+        if first == 0 { c } else { 0 }, if first == 0 { s[0] } else { c }, s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9],
+        s[10], s[11], s[12], s[13], s[14],
+    ])
+    let context = std.simd.i16x16.load_slice(PLACES[kind & 3], 0) + before
+    if std.simd.boolx16.any(size > std.simd.i16x16.splat(READY)) {
+        return record_large(mut out, k, levels.to_array(), context.to_array(), first, last, lists)
+    }
+    let sign = (levels >> std.simd.i16x16.splat(15)) & std.simd.i16x16.splat(7)
+    let at = (context * std.simd.i16x16.splat(LISTS.to_i16()) + size + sign).to_array()
+    for n in first..last + 1 { k = put_list(mut out, k, at[n & 15].to_u64(), lists) }
+    if last < 15 { k = put_list(mut out, k, at[(last + 1) & 15].to_u64() + 7, lists) }
+    k
+}
+
+@inline(always) @overflow(wrap)
+priv fn put_list(mut out: [i16], k: u64, at: u64, lists: Lists) -> u64
+    requires out.len == 8192
+{
+    let i = std.num.min(at, 1343)
+    std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(lists.tokens[i], 0), mut out, k & 8191)
+    k + lists.len[i].to_u64()
+}
+
+/// The same for blocks with levels of any size.
+@inline(never) @overflow(wrap)
+priv fn record_large(mut out: [i16], from: u64, levels: [i16; 16], contexts: [i16; 16], first: u64, last: u64, lists: Lists) -> u64
+    requires out.len == 8192
+{
+    let k = from
+    for n in first..last + 1 {
+        let (level, context) = (levels[n & 15].to_i32(), contexts[n & 15].to_u64())
+        let v = level.abs().to_u32()
+        if v <= READY.to_u32() { k = put_list(mut out, k, context * LISTS + v.to_u64() + if level < 0 { 7 } else { 0 }, lists) } else {
+            let p = lists.zero[context * 11..context * 11 + 11]
+            if context % 3 > 0 { out[k & 8191] = p[0] + 1; k += 1 }
+            for i in 1..4 { out[k & 8191] = p[i] + 1; k += 1 }
+            let cat: u64 = 1
+            while v >= CATEGORY_BASE[cat + 1] { cat += 1 }
+            let pair: [i16; 3] = match cat {
+                1 => [p[6], p[7] + 1, 0],
+                2 => [p[6] + 1, p[8], p[9]],
+                3 => [p[6] + 1, p[8], p[9] + 1],
+                4 => [p[6] + 1, p[8] + 1, p[10]],
+                _ => [p[6] + 1, p[8] + 1, p[10] + 1],
+            }
+            let nodes: u64 = if cat == 1 { 2 } else { 3 }
+            for i in 0..nodes { out[k & 8191] = pair[i]; k += 1 }
+            let extra = v - CATEGORY_BASE[cat]
+            let bits = EXTRA_FROM[cat + 1] - EXTRA_FROM[cat]
+            for b in 0..bits {
+                out[k & 8191] = 2 * EXTRA_BITS[EXTRA_FROM[cat] + b].to_i16() + ((extra >> (bits - 1 - b).to_u32()) & 1).to_i16()
+                k += 1
+            }
+            out[k & 8191] = if level < 0 { 257 } else { 256 }
+            k += 1
+        }
+    }
+    if last < 15 { k = put_list(mut out, k, contexts[last + 1].to_u64() * LISTS + 7, lists) }
+    k
+}

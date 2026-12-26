@@ -1,0 +1,48 @@
+/// Pictures to files.
+namespace imagefast
+
+/// Quality runs from 0 to 100, for each format on the scale of its usual library: libjpeg, libwebp, libavif, libjxl. The level
+/// of a PNG file runs from 0 over 1 (fastest) to 9 (smallest). Larger numbers count as the largest.
+@derive(Eq, Show, Copy)
+pub enum Encoding {
+    Jpeg { quality: u32 },
+    Webp { quality: u32 },
+    WebpLossless,
+    Avif { quality: u32 },
+    Jxl { quality: u32 },
+    JxlLossless,
+    Png { level: u8 },
+    Gif,
+    Bmp,
+    Qoi,
+    Pnm,
+    Tga,
+}
+
+/// Whether the file stores planes. A picture for one that does not is better scaled to RGBA: see `Box.packed`.
+pub fn Encoding.takes_planes(e: Encoding) -> bool { e is .Jpeg | .Webp | .Avif }
+
+/// Writes a picture as a file. Fails `TooLarge` for sides that the format has no room for: above 16383 pixels in WebP,
+/// above 65535 in JPEG, GIF and TGA, and above 65536 in AVIF.
+pub fn encode(pixels: pix.Pixels, encoding: Encoding) -> Vec<u8> needs { std.tasks.Tasks } fails { pix.Error } {
+    let _ = pixels.size()?
+    if !encoding.takes_planes() && pixels is .Planar(planes) { return encode(.Packed(pix.color.yuv_to_rgba(planes)), encoding)? }
+    match encoding {
+        .Jpeg { quality } => pix.jpeg.encode.encode(pixels, pix.jpeg.encode.Options { quality })?,
+        .Webp { quality } => pix.webp.encode.encode(pixels, pix.webp.encode.Options { quality })?,
+        .WebpLossless => pix.webp.encode.encode(pixels, pix.webp.encode.Options { lossless: true })?,
+        .Avif { quality } => pix.avif.encode.encode(pixels, pix.avif.encode.Options { quality })?,
+        .Jxl { quality } => pix.jxl.encode.encode(pixels, pix.jxl.encode.Options { quality })?,
+        .JxlLossless => pix.jxl.encode.encode(pixels, pix.jxl.encode.Options { lossless: true })?,
+        .Png { level } => pix.png.encode.encode(pixels, pix.png.encode.Options { level })?,
+        .Gif => pix.gif.encode.encode(pixels, pix.gif.encode.Options { dither: true })?,
+        .Bmp => pix.basic.bmp.encode(pixels, pix.basic.bmp.Options {})?,
+        .Qoi => {
+            // The format has no gray.
+            if pixels is .Packed(r) && r.layout.channels() < 3 { return encode(.Packed(pix.color.into_rgba(pixels.clone())), .Qoi)? }
+            pix.basic.qoi.encode(pixels, pix.basic.qoi.Options {})?
+        },
+        .Pnm => pix.basic.pnm.encode(pixels, pix.basic.pnm.Options {})?,
+        .Tga => pix.basic.tga.encode(pixels, pix.basic.tga.Options { rle: true })?,
+    }
+}

@@ -1,0 +1,75 @@
+/// Times JPEG XL decoding: `decode FILE`. `icc FILE --dump OUT` writes the profile that comes with the pixels.
+/// `samples FILE [SCALE]` times the samples of 16 bits, and `--dump OUT` writes them in little-endian order. `fuzz` and `tags`
+/// read each damaged file both ways. `sums FILE..` prints checksums of each picture at full size, 1/2, 1/4 and 1/8, to compare builds and numbers of threads.
+namespace pix.jxl.bench
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, pix.harness.Error, pix.Error } {
+    provide { std.tasks.PoolTasks } {
+        let job = pix.harness.Job.parse(std.os.args())?
+        if job.args[0] == "icc" {
+            let image = pix.jxl.decode(std.sys.Fs.read(job.args[1])?, pix.Options {})?
+            std.sys.Fs.write_atomic(job.dump, image.icc)?
+            return 0
+        }
+        if job.args[0] == "sums" {
+            for file in job.args[1..] {
+                let line = sums(std.sys.Fs.read(file)?)
+                std.sys.Stdio.write_out("$file$line\n")?
+            }
+            return 0
+        }
+        if job.args[0] == "samples" {
+            time_samples(job)?
+            return 0
+        }
+        if job.args[0] is "fuzz" | "tags" {
+            pix.harness.decode(job, "pix.jxl") { bytes, options =>
+                let _ = try pix.jxl.samples(bytes, 1.0, options)
+                try pix.jxl.decode(bytes, options)
+            }?
+            return 0
+        }
+        pix.harness.decode(job, "pix.jxl") { bytes, options => try pix.jxl.decode(bytes, options) }?
+        0
+    }
+}
+
+priv fn time_samples(job: pix.harness.Job) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, pix.harness.Error } {
+    let bytes = std.sys.Fs.read(job.args[1])?
+    let scale = if job.args.len() > 2 { job.number(2)?.to_f32() } else { 1.0 }
+    pix.harness.run(job, "pix.jxl") {
+        match try pix.jxl.samples(bytes, scale, pix.Options {}) {
+            .Ok(s) => {
+                let out = pix.harness.Output { w: s.w, h: s.h, bytes: [] }
+                if job.dump.len() > 0 { for v in s.data { out.bytes.push_u16_le(v) } }
+                out
+            },
+            .Err(_) => pix.harness.Output { w: 0, h: 0, bytes: [] },
+        }
+    }?
+}
+
+priv fn sums(bytes: [u8]) -> str needs { std.tasks.Tasks } {
+    let line = ""
+    let edge: u32 = 0
+    for level in 0..4u32 {
+        match try pix.jxl.decode(bytes, pix.Options { long_edge: edge >> level, max_pixels: 100_000_000 }) {
+            .Err(e) => line.push(" $e"),
+            .Ok(image) => {
+                if level == 0 { edge = std.num.max(image.full_w, image.full_h) }
+                if image.pixels is .Packed(r) {
+                    line.push(" ${r.w}x${r.h}:")
+                    std.text.push_hex_u64(mut line, checksum(r.data), 16)
+                }
+            },
+        }
+    }
+    line
+}
+
+@overflow(wrap)
+priv fn checksum(bytes: [u8]) -> u64 {
+    let h: u64 = bytes.len()
+    for b in bytes { h = (h ^ b.to_u64()) * 0x100_0000_01b3 }
+    h
+}

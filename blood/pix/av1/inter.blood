@@ -1,0 +1,212 @@
+/// Mode info of blocks that are predicted from other frames (AV1 sections 5.11.18 to 5.11.33).
+namespace pix.av1
+
+/// Row of the symbols that depend on the block size: 0 for the smallest blocks to 3 for the largest.
+priv const SIZE_GROUP: [u8; 22] = [3, 3, 3, 3, 3, 2, 3, 3, 2, 1, 2, 2, 2, 1, 0, 1, 1, 1, 0, 0, 0, 0]
+/// Row of the wedge symbols, or 9 for sizes without wedges.
+priv const WEDGE_GROUP: [u8; 22] = [9, 9, 9, 9, 9, 9, 9, 6, 5, 8, 9, 4, 3, 2, 9, 7, 1, 0, 9, 9, 9, 9]
+/// Mode of each half for the modes with two references.
+priv const PAIR_MODES: [u8; 16] = [0, 0, 1, 1, 0, 3, 3, 0, 1, 3, 3, 1, 2, 2, 3, 3]
+/// Modes with two references that code a new vector, as bits.
+priv const NEW_PAIRS: u64 = 0xbc
+priv const BS_32X8: u8 = 9
+priv const BS_8X32: u8 = 15
+
+/// is_inter: whether the block is predicted from other frames.
+pub fn Tile.is_inter(mut t: Tile, f: Frame, data: [u8], b: Block) -> bool {
+    let s = (b.segment & 7).to_u64()
+    let seg = f.header.seg
+    if seg.refs[s] >= 0 || seg.global_mv[s] { return seg.refs[s] != 0 }
+    t.m.flag(data, mut t.cdf, AT_INTRA + t.near_refs().intra_ctx() * 2)
+}
+
+/// skip_mode: whether the block takes everything from its neighbours.
+pub fn Tile.skip_mode(mut t: Tile, f: Frame, data: [u8], b: Block, e: Extent) -> bool {
+    let .Some(i) = f.header.inter else { return false }
+    let s = (b.segment & 7).to_u64()
+    let seg = f.header.seg
+    if !i.skip_mode || std.num.min(e.w, e.h) < 2 || seg.global_mv[s] || seg.refs[s] >= 0 || seg.skip[s] { return false }
+    let ctx = ((t.ctx[CTX_REFS + t.above()] >> 6) & 1) + ((t.ctx[CTX_REFS + t.left()] >> 6) & 1)
+    t.m.flag(data, mut t.cdf, AT_SKIP_MODE + ctx.to_u64() * 2)
+}
+
+/// inter_block_mode_info()
+pub fn Tile.prediction(mut t: Tile, f: Frame, i: InterHeader, data: [u8], b: Block, e: Extent, skip_mode: bool) -> Prediction {
+    let p = Prediction {}
+    let n = t.near_refs()
+    if skip_mode {
+        p.refs = [i.skip_refs[0].to_i8(), i.skip_refs[1].to_i8()]
+        p.join = JOIN_AVERAGE
+        let c = t.candidates(f, b.size, b.edges, [p.refs[0] + 1, p.refs[1] + 1])
+        p.set_mv(0, rounded(i, c.mv[0].to_u32()))
+        p.set_mv(1, rounded(i, (c.mv[0] >> 32).to_u32()))
+        if i.filter < 4 { p.filter = [i.filter.to_u8(), i.filter.to_u8()] }
+        return p
+    }
+    let s = (b.segment & 7).to_u64()
+    let seg = f.header.seg
+    let fixed = seg.refs[s] >= 0 || seg.global_mv[s] || seg.skip[s]
+    let is_small = std.num.min(e.w, e.h) < 2
+    let pair = !fixed && i.compound && !is_small && t.m.flag(data, mut t.cdf, AT_COMP + n.compound_ctx() * 2)
+    let has_filter = if pair {
+        let refs = t.pair_of_refs(data, n)
+        p.refs = [refs[0].to_i8(), refs[1].to_i8()]
+        let moves = t.pair_mode(f, i, data, mut p, b, e)
+        t.pair_join(f, i, data, mut p, b, n)
+        moves
+    } else {
+        p.refs[0] = if seg.refs[s] > 0 { seg.refs[s].to_i8() - 1 } else if fixed { 0 } else { t.single_ref(data, n).to_i8() }
+        let moves = t.single_mode(f, i, data, mut p, b, e, seg.skip[s] || seg.global_mv[s])
+        t.intra_part(f, data, mut p, b)
+        t.motion_kind(i, data, mut p, b, e)
+        moves && p.motion != MOTION_WARP
+    }
+    if i.filter < 4 {
+        p.filter = [i.filter.to_u8(), i.filter.to_u8()]
+    } else if has_filter {
+        let r = p.refs[0].to_u64() + 1
+        p.filter[0] = t.m.symbol(data, mut t.cdf, AT_FILTER + n.filter_ctx(0, r, pair) * 4, 2).to_u8()
+        p.filter[1] = if f.seq.enable_dual_filter {
+            t.m.symbol(data, mut t.cdf, AT_FILTER + (8 + n.filter_ctx(1, r, pair)) * 4, 2).to_u8()
+        } else {
+            p.filter[0]
+        }
+    }
+    p
+}
+
+/// Reads up to two flags that each go one candidate further, starting at `from`.
+priv fn Tile.candidate(mut t: Tile, data: [u8], c: Candidates, from: u64) -> u64 {
+    let at = from
+    while at < from + 2 && c.n > at + 1 && t.m.flag(data, mut t.cdf, AT_DRL_BIT + c.drop_ctx(at) * 2) { at += 1 }
+    at
+}
+
+/// The mode and vector of a block with one reference. Returns whether its filter is coded.
+priv fn Tile.single_mode(mut t: Tile, f: Frame, i: InterHeader, data: [u8], mut p: Prediction, b: Block, e: Extent, is_global: bool) -> bool {
+    let c = t.candidates(f, b.size, b.edges, [p.refs[0] + 1, -1])
+    if !is_global && !t.m.flag(data, mut t.cdf, AT_NEWMV_MODE + (c.ctx & 7) * 2) {
+        p.mode = MODE_NEW
+        let at = t.candidate(data, c, 0)
+        let v = c.mv[at].to_u32()
+        p.set_mv(0, t.new_mv(i, data, if c.n > 1 { v } else { rounded(i, v) }))
+        return true
+    }
+    if is_global || !t.m.flag(data, mut t.cdf, AT_GLOBALMV_MODE + ((c.ctx >> 3) & 1) * 2) {
+        p.mode = MODE_GLOBAL
+        let g = i.global[p.refs[0].to_u64()]
+        p.set_mv(0, global_mv(i, g, t.x, t.y, e.w, e.h))
+        return std.num.min(e.w, e.h) == 1 || g.kind == .Translation
+    }
+    let at: u64 = 0
+    if t.m.flag(data, mut t.cdf, AT_REFMV_MODE + (c.ctx >> 4) * 2) {
+        p.mode = MODE_NEAR
+        at = t.candidate(data, c, 1)
+    }
+    let v = c.mv[at].to_u32()
+    p.set_mv(0, if at < 2 { rounded(i, v) } else { v })
+    true
+}
+
+/// The same for two references.
+priv fn Tile.pair_mode(mut t: Tile, f: Frame, i: InterHeader, data: [u8], mut p: Prediction, b: Block, e: Extent) -> bool {
+    let c = t.candidates(f, b.size, b.edges, [p.refs[0] + 1, p.refs[1] + 1])
+    p.mode = t.m.symbol(data, mut t.cdf, AT_COMP_INTER_MODE + c.ctx * 8, 7).to_u8()
+    let halves = [PAIR_MODES[p.mode.to_u64() * 2], PAIR_MODES[p.mode.to_u64() * 2 + 1]]
+    let at: u64 = 0
+    if halves == [MODE_NEW, MODE_NEW] {
+        at = t.candidate(data, c, 0)
+    } else if halves[0] == MODE_NEAR || halves[1] == MODE_NEAR {
+        at = t.candidate(data, c, 1)
+    }
+    let has_filter = halves[0] != MODE_GLOBAL
+    for k in 0..2u64 {
+        let v = (c.mv[at] >> (k * 32)).to_u32()
+        let mv = if halves[k] == MODE_NEW {
+            t.new_mv(i, data, v)
+        } else if halves[k] == MODE_GLOBAL {
+            let g = i.global[p.refs[k].to_u64()]
+            if g.kind == .Translation { has_filter = true }
+            global_mv(i, g, t.x, t.y, e.w, e.h)
+        } else {
+            rounded(i, v)
+        }
+        p.set_mv(k, mv)
+    }
+    has_filter
+}
+
+/// read_compound_type()
+priv fn Tile.pair_join(mut t: Tile, f: Frame, i: InterHeader, data: [u8], mut p: Prediction, b: Block, n: RefNeighbours) {
+    if f.seq.enable_masked_compound && t.m.flag(data, mut t.cdf, AT_MASK_COMP + n.mask_ctx() * 2) {
+        let group = WEDGE_GROUP[(b.size & 31).to_u64()].to_u64()
+        p.join = JOIN_DIFFERENCE
+        if group < 9 && !t.m.flag(data, mut t.cdf, AT_WEDGE_COMP + group * 2) {
+            p.join = JOIN_WEDGE
+            p.wedge = t.m.symbol(data, mut t.cdf, AT_WEDGE_IDX + group * 16, 15).to_u8()
+        }
+        p.inverted = t.m.bit(data) == 1
+        return
+    }
+    p.join = JOIN_AVERAGE
+    if !f.seq.enable_jnt_comp { return }
+    let bits = f.seq.order_hint_bits
+    let first = distance(bits, i.hints[p.refs[0].to_u64()], f.header.order_hint)
+    let second = distance(bits, f.header.order_hint, i.hints[p.refs[1].to_u64()])
+    let ctx = n.average_ctx(first == second || first == -second)
+    if !t.m.flag(data, mut t.cdf, AT_JNT_COMP + ctx * 2) { p.join = JOIN_DISTANCE }
+}
+
+/// interintra: an intra prediction blended over the one from the reference.
+priv fn Tile.intra_part(mut t: Tile, f: Frame, data: [u8], mut p: Prediction, b: Block) {
+    let wedge = WEDGE_GROUP[(b.size & 31).to_u64()].to_u64()
+    if !f.seq.enable_interintra || wedge == 9 || b.size == BS_32X8 || b.size == BS_8X32 { return }
+    let group = SIZE_GROUP[(b.size & 31).to_u64()].to_u64() - 1
+    if !t.m.flag(data, mut t.cdf, AT_INTERINTRA + group * 2) { return }
+    p.intra_mode = t.m.symbol(data, mut t.cdf, AT_INTERINTRA_MODE + group * 4, 3).to_i8()
+    p.has_wedge = t.m.flag(data, mut t.cdf, AT_INTERINTRA_WEDGE + wedge * 2)
+    if p.has_wedge { p.wedge = t.m.symbol(data, mut t.cdf, AT_WEDGE_IDX + wedge * 16, 15).to_u8() }
+}
+
+/// read_motion_mode()
+priv fn Tile.motion_kind(mut t: Tile, i: InterHeader, data: [u8], mut p: Prediction, b: Block, e: Extent) {
+    if !i.switchable_motion || p.intra_mode >= 0 || std.num.min(e.w, e.h) < 2 { return }
+    let r = p.refs[0].to_u64()
+    let kind = i.global[r].kind
+    if !i.integer_mv && p.mode == MODE_GLOBAL && (kind == .RotZoom || kind == .Affine) { return }
+    let beside = t.y > t.out.y0 && t.has_inter(CTX_REFS + t.above(), e.in_w) || t.x > t.out.x0 && t.has_inter(CTX_REFS + t.left(), e.in_h)
+    if !beside { return }
+    let samples: Vec<Sample> = []
+    if i.warped_motion && !i.integer_mv && !i.scaled[r] {
+        samples = t.warp_samples(b.edges, e.w, e.h, e.in_w, e.in_h, p.refs[0] + 1)
+    }
+    if samples.len() == 0 {
+        if t.m.flag(data, mut t.cdf, AT_OBMC + b.size.to_u64() * 2) { p.motion = MOTION_OVERLAPPED }
+        return
+    }
+    p.motion = t.m.symbol(data, mut t.cdf, AT_MOTION_MODE + b.size.to_u64() * 4, 2).to_u8()
+    if p.motion == MOTION_WARP { p.warp = local_warp(samples, t.x, t.y, e.w, e.h, pack_mv(p.mv[0][0].to_i64(), p.mv[0][1].to_i64())) }
+}
+
+/// Whether one of the neighbours along `n` units, looked at in steps of eight pixels, is no intra block.
+priv fn Tile.has_inter(t: Tile, at: u64, n: u64) -> bool {
+    for k in 0..n / 2 { if t.ctx[at + 1 + k * 2] & 7 != 0 { return true } }
+    false
+}
+
+/// Leaves the traces of a predicted or intra block in an inter frame.
+pub fn Tile.remember_refs(mut t: Tile, b: Block, p: Prediction, e: Extent, flags: Flags) {
+    let refs = (p.refs[0] + 1).to_u8() | (p.refs[1] + 1).to_u8() << 3
+    let marks: u8 = (if flags.skip_mode { 64u8 } else { 0 }) + (if flags.old_segment { 128u8 } else { 0 })
+    t.mark_both(CTX_REFS, e.log2_w, e.log2_h, refs | marks)
+    t.mark_both(CTX_JOIN, e.log2_w, e.log2_h, join_mark(p))
+    let left = Moved { size: b.size }
+    if b.inter {
+        let pair = p.refs[1] >= 0
+        left.refs = [p.refs[0] + 1, if pair { p.refs[1] + 1 } else if p.intra_mode >= 0 { 0 } else { -1 }]
+        left.mv = [pack_mv(p.mv[0][0].to_i64(), p.mv[0][1].to_i64()), pack_mv(p.mv[1][0].to_i64(), p.mv[1][1].to_i64())]
+        left.global = if pair { p.mode == PAIR_GLOBAL } else { p.mode == MODE_GLOBAL && std.num.min(e.w, e.h) >= 2 }
+        left.new = if pair { (NEW_PAIRS >> p.mode.to_u64()) & 1 == 1 } else { p.mode == MODE_NEW }
+    }
+    t.out.motion.set(t.above(), t.y - t.out.y0, left)
+}

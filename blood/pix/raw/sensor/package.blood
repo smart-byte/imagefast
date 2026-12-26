@@ -1,0 +1,6 @@
+/// Undeveloped sensor samples: what the camera readers produce and the developer consumes.
+Package {
+    name: "pix.raw.sensor"
+    caps: []
+    deps: [Dep { name: "pix" }]
+}

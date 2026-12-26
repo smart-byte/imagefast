@@ -1,0 +1,230 @@
+/// Pixels to quantised blocks, one strip of an MCU row at a time.
+namespace pix.jpeg.encode
+
+/// Bytes between the rows of a strip. The kernels write and read up to 16 bytes past the samples.
+priv const STRIDE: u64 = STRIP_WIDTH + 32
+
+/// Working memory for one strip: its samples, two pixel rows for edges and conversions, and the blocks made from it.
+pub struct Strip {
+    y: Vec<u8>,
+    cb: Vec<u8>,
+    cr: Vec<u8>,
+    top: Vec<u8>,
+    bottom: Vec<u8>,
+    /// Quantised coefficients of the blocks in file order, each in natural order.
+    pub coefs: Vec<i16>,
+    /// One bit per coefficient that is not zero, in zigzag order.
+    pub masks: Vec<u64>,
+}
+
+/// Most blocks in one strip.
+priv const STRIP_BLOCKS: u64 = 3 * STRIP_WIDTH / 8
+
+pub fn Strip.new() -> Strip {
+    Strip {
+        y: Vec.filled(16 * STRIDE, 0),
+        cb: Vec.filled(8 * STRIDE, 0),
+        cr: Vec.filled(8 * STRIDE, 0),
+        top: Vec.filled(4 * STRIP_WIDTH, 0),
+        bottom: Vec.filled(4 * STRIP_WIDTH, 0),
+        coefs: Vec.filled(64 * STRIP_BLOCKS, 0),
+        masks: Vec.filled(STRIP_BLOCKS, 0),
+    }
+}
+
+/// Makes the blocks of MCUs `from..to` of MCU row `row`, which must fit one strip. `quant` is for luma and chroma.
+pub fn Strip.fill(mut strip: Strip, pixels: pix.Pixels, l: Layout, quant: [Quantizer], row: u64, from: u64, to: u64) {
+    match pixels {
+        .Packed(r) => {
+            if r.layout is .Gray { return strip.fill_luma(r.data, l.w, l, quant[0], row, from, to) }
+            packed_samples(r, l, row, from, to, mut strip)
+            strip.transform_samples(l, quant, row, from, to)
+        }
+        .Planar(p) => {
+            strip.fill_luma(p.y.data, p.y.stride, l, quant[0], row, from, to)
+            if l.colour {
+                strip.fill_chroma(p.cb, l, quant[1], l.hs * l.vs, row, from, to)
+                strip.fill_chroma(p.cr, l, quant[1], l.hs * l.vs + 1, row, from, to)
+            }
+        }
+    }
+}
+
+/// Makes the luma blocks from a plane, straight from its memory unless they reach over its edge.
+priv fn Strip.fill_luma(mut strip: Strip, data: [u8], stride: u64, l: Layout, q: Quantizer, row: u64, from: u64, to: u64) {
+    let (x, y, w, h) = (from * 8 * l.hs, row * 8 * l.vs, (to - from) * 8 * l.hs, 8 * l.vs)
+    if inside(data, stride, l.w, l.h, x, y, w, h) {
+        luma(data, y * stride + x, stride, l, q, row, from, to - from, mut strip.coefs, mut strip.masks)
+    } else {
+        copy_plane(data, stride, l.w, l.h, x, y, w, h, mut strip.y)
+        luma(strip.y, 0, STRIDE, l, q, row, from, to - from, mut strip.coefs, mut strip.masks)
+    }
+}
+
+/// The same for a chroma plane, whose block has place `at` in each MCU.
+priv fn Strip.fill_chroma(mut strip: Strip, p: pix.Plane, l: Layout, q: Quantizer, at: u64, row: u64, from: u64, to: u64) {
+    let (cw, ch) = l.chroma_size()
+    let (x, y, count) = (from * 8, row * 8, to - from)
+    if inside(p.data, p.stride, cw, ch, x, y, count * 8, 8) {
+        block_run(p.data, y * p.stride + x, p.stride, q, at, 1, l.blocks(), count, mut strip.coefs, mut strip.masks)
+    } else {
+        copy_plane(p.data, p.stride, cw, ch, x, y, count * 8, 8, mut strip.cb)
+        block_run(strip.cb, 0, STRIDE, q, at, 1, l.blocks(), count, mut strip.coefs, mut strip.masks)
+    }
+}
+
+/// Whether the samples lie in a plane of `pw` by `ph` samples, with 8 more bytes that the transform reads in each row.
+priv fn inside(data: [u8], stride: u64, pw: u64, ph: u64, x: u64, y: u64, w: u64, h: u64) -> bool {
+    x + w <= pw && y + h <= ph && (y + h - 1) * stride + x + w + 8 <= data.len()
+}
+
+/// DC value of the last block of each component before MCU row `row`; zero where the file restarts the prediction.
+pub fn Strip.last_dc(mut strip: Strip, pixels: pix.Pixels, l: Layout, quant: [Quantizer], restart: u64, row: u64) -> [i32; 3] {
+    let last = [0i32; 3]
+    if row == 0 || (restart > 0 && row * l.mcux % restart == 0) { return last }
+    strip.fill(pixels, l, quant, row - 1, l.mcux - 1, l.mcux)
+    let lumas = l.hs * l.vs
+    last[0] = strip.coefs[(lumas - 1) * 64].to_i32()
+    if l.colour {
+        last[1] = strip.coefs[lumas * 64].to_i32()
+        last[2] = strip.coefs[(lumas + 1) * 64].to_i32()
+    }
+    last
+}
+
+priv fn Strip.transform_samples(mut strip: Strip, l: Layout, quant: [Quantizer], row: u64, from: u64, to: u64) {
+    let count = to - from
+    luma(strip.y, 0, STRIDE, l, quant[0], row, from, count, mut strip.coefs, mut strip.masks)
+    if l.colour {
+        block_run(strip.cb, 0, STRIDE, quant[1], l.hs * l.vs, 1, l.blocks(), count, mut strip.coefs, mut strip.masks)
+        block_run(strip.cr, 0, STRIDE, quant[1], l.hs * l.vs + 1, 1, l.blocks(), count, mut strip.coefs, mut strip.masks)
+    }
+}
+
+/// Transforms the luma blocks. A block that lies outside the picture only repeats the DC value of the block before it.
+priv fn luma(s: [u8], at: u64, stride: u64, l: Layout, q: Quantizer, row: u64, from: u64, count: u64, mut coefs: [i16], mut masks: [u64]) {
+    let per = l.blocks()
+    for v in 0..l.vs {
+        let real = if row * l.vs + v < l.bh { std.num.min(count * l.hs, l.bw - from * l.hs) } else { 0 }
+        block_run(s, at + v * 8 * stride, stride, q, v * l.hs, l.hs, per, real, mut coefs, mut masks)
+        for x in real..count * l.hs {
+            let i = x / l.hs * per + v * l.hs + x % l.hs
+            for k in 0..64 { coefs[i * 64 + k] = 0 }
+            coefs[i * 64] = coefs[i * 64 - 64]
+            masks[i] = 0
+        }
+    }
+}
+
+/// Transforms `count` blocks side by side. Runs of `hs` of them go to places `per` blocks apart, from `first` on.
+/// Every component comes through here, so that the transform is inlined into one loop.
+@inline(never)
+priv fn block_run(s: [u8], at: u64, stride: u64, q: Quantizer, first: u64, hs: u64, per: u64, count: u64, mut coefs: [i16], mut masks: [u64]) {
+    let shift = std.simd.i16x8.splat(q.shift)
+    let i = first
+    let inner: u64 = 0
+    for x in 0..count {
+        masks[i] = transform(s, at + x * 8, stride, q, shift, std.os.target() is .Wasm, mut coefs[i * 64..i * 64 + 64])
+        inner += 1
+        i += 1
+        if inner == hs {
+            inner = 0
+            i += per - hs
+        }
+    }
+}
+
+/// Copies `w` by `h` samples from `x`, `y` on; past `pw` by `ph` the last column and row repeat.
+priv fn copy_plane(data: [u8], stride: u64, pw: u64, ph: u64, x: u64, y: u64, w: u64, h: u64, mut out: [u8]) {
+    let have = std.num.min(w, pw - x)
+    for r in 0..h {
+        let at = std.num.min(y + r, ph - 1) * stride + x
+        let to = r * STRIDE
+        std.slice.copy_bytes(mut out[to..to + have], data[at..at + have])
+        for i in to + have..to + w { out[i] = out[i - 1] }
+    }
+}
+
+/// Converts the pixels of a strip. As in libjpeg, rows below the picture repeat the last row of luma and the last
+/// averaged row of chroma, and columns beside it repeat the last pixel before chroma is averaged.
+priv fn packed_samples(r: pix.Raster, l: Layout, row: u64, from: u64, to: u64, mut strip: Strip) {
+    let channels = r.layout.channels()
+    let x = from * 8 * l.hs
+    let width = (to - from) * 8 * l.hs
+    let have = std.num.min(width, l.w - x)
+    let groups = (width + 15) / 16
+    // Whole strips of RGBA are converted where they are; the rest goes through a row of its own.
+    let direct = channels == 4 && have % 16 == 0 && have == width
+    let step = l.vs
+    for i in 0..8 * l.vs / step {
+        let first = row * 8 * l.vs + i * step
+        if first >= l.h {
+            strip.repeat_row(l, i, step)
+            continue
+        }
+        let second = std.num.min(first + step - 1, l.h - 1)
+        let a = (first * l.w + x) * channels
+        let b = (second * l.w + x) * channels
+        let top = r.data[a..a + have * channels]
+        let bottom = r.data[b..b + have * channels]
+        if direct && convert_rows(top, bottom, l, i, groups, mut strip.y, mut strip.cb, mut strip.cr) { continue }
+        opaque_pixels(top, channels, mut strip.top[..groups * 64])
+        if step == 2 { opaque_pixels(bottom, channels, mut strip.bottom[..groups * 64]) }
+        convert_rows(strip.top, strip.bottom, l, i, groups, mut strip.y, mut strip.cb, mut strip.cr)
+    }
+}
+
+/// Converts row `i`, or for 4:2:0 row pair `i`, of a strip. Returns false if a pixel is not opaque.
+priv fn convert_rows(top: [u8], bottom: [u8], l: Layout, i: u64, groups: u64, mut y: [u8], mut cb: [u8], mut cr: [u8]) -> bool {
+    let at = i * STRIDE
+    if !l.colour { return convert_luma(top, mut y[at..], groups) }
+    if l.hs == 1 { return convert_444(top, mut y[at..], mut cb[at..], mut cr[at..], groups) }
+    if l.vs == 1 { return convert_422(top, mut y[at..], mut cb[at..], mut cr[at..], groups) }
+    convert_420(top, bottom, mut y[2 * at..], STRIDE, mut cb[at..], mut cr[at..], groups)
+}
+
+priv fn Strip.repeat_row(mut strip: Strip, l: Layout, i: u64, step: u64) {
+    for r in i * step..(i + 1) * step { std.slice.copy_within(mut strip.y, r * STRIDE, (r - 1) * STRIDE, STRIDE) }
+    if l.colour {
+        std.slice.copy_within(mut strip.cb, i * STRIDE, (i - 1) * STRIDE, STRIDE)
+        std.slice.copy_within(mut strip.cr, i * STRIDE, (i - 1) * STRIDE, STRIDE)
+    }
+}
+
+/// Whether the planes that the layout has are of the size that it has for them.
+priv fn fits(p: pix.Yuv, l: Layout) -> bool { !l.colour || (size_of(p.cb) == l.chroma_size() && size_of(p.cr) == l.chroma_size()) }
+
+priv fn size_of(p: pix.Plane) -> (u64, u64) { (p.w.to_u64(), p.h.to_u64()) }
+
+/// Brings every plane to the size that the layout has for it.
+priv fn resampled(p: pix.Yuv, l: Layout) -> pix.Yuv needs { std.tasks.Tasks } {
+    let (cw, ch) = l.chroma_size()
+    let y = resample(p.y, l.w, l.h)
+    if !l.colour {
+        // Nobody reads the chroma of a gray layout.
+        let none = pix.Plane { w: 0, h: 0, stride: 0, data: [] }
+        return pix.Yuv { w: p.w, h: p.h, y, cb: none.clone(), cr: none }
+    }
+    pix.Yuv { w: p.w, h: p.h, y, cb: resample(p.cb, cw, ch), cr: resample(p.cr, cw, ch) }
+}
+
+/// Averages the samples that fall on each output sample; where the plane grows, the nearest one is taken.
+priv fn resample(p: pix.Plane, w: u64, h: u64) -> pix.Plane needs { std.tasks.Tasks } {
+    let (sw, sh) = size_of(p)
+    let data = Vec.filled<u8>(w * h, 0)
+    std.tasks.par_for_chunks_mut<u8>(mut data.view_of_mut(), w) { y, mut line =>
+        let y0 = y * sh / h
+        let y1 = std.num.max(y0 + 1, (y + 1) * sh / h)
+        for x in 0..w {
+            let x0 = x * sw / w
+            let x1 = std.num.max(x0 + 1, (x + 1) * sw / w)
+            let sum: u64 = 0
+            for r in y0..y1 {
+                for i in x0..x1 { sum += p.data[r * p.stride + i].to_u64() }
+            }
+            let count = (y1 - y0) * (x1 - x0)
+            line[x] = ((sum + count / 2) / count).to_u8()
+        }
+    }
+    pix.Plane { w: w.to_u32(), h: h.to_u32(), stride: w, data: move data }
+}

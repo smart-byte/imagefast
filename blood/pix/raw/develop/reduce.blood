@@ -1,0 +1,323 @@
+/// Reduced Bayer pictures: every output pixel is the mean of its block of `n` x `n` photosites, `n`
+/// being even.
+///
+/// Red sits at one corner of each 2x2 cell and blue at another, so plain means would show each colour
+/// from a slightly different place, which draws coloured lines along edges. The sums therefore reach
+/// half a cell further on the side away from their photosites: weights 3 4 .. 4 1 or 1 4 .. 4 3 along both
+/// axes centre all colours on the block. That softens a little, which the greens undo: red and blue are
+/// scaled by the plain mean of the greens over their weighted one.
+namespace pix.raw.develop
+
+/// Sums of one output row, a value per block.
+priv struct Sums {
+    /// Weighted sums of the four places of the cell, one after the other, `stride` apart.
+    weighted: Vec<u32>,
+    /// Plain sums of the two greens.
+    green: Vec<u32>,
+    stride: u64,
+}
+
+/// Row `y` of the crop.
+@inline(always) @overflow(wrap)
+pub fn Job.row(j: Job, samples: [u16], y: u64) -> [u16] {
+    let from = (j.y + y) * j.stride + j.x
+    samples[from..from + j.w]
+}
+
+/// A band of a Bayer picture reduced by `n`; `first` is its first output row.
+priv fn bayer_reduced<T: Output>(s: pix.raw.sensor.Sensor, j: Job, f: Finish, n: u64, first: u64, mut out: [T]) {
+    let w = j.w / n
+    let line = T.stride(w)
+    let light = Light.new(w)
+    let stride = whole8(w) + 32
+    let sums = Sums { weighted: Vec.filled<u32>(stride * 4, 0), green: Vec.filled<u32>(stride, 0), stride }
+    let cells = if n > 2 { w * n / 2 } else { 0 }
+    let columns = Columns { e0: Vec.filled<u32>(cells, 0), o0: Vec.filled<u32>(cells, 0), e1: Vec.filled<u32>(cells, 0), o1: Vec.filled<u32>(cells, 0) }
+    let samples = s.samples.view_of()
+    for i in 0..out.len / line {
+        if n == 2 { halve(j, samples, first + i, mut sums) } else { sum_blocks(j, samples, n, first + i, mut columns, mut sums) }
+        balance(j, sums, n, mut light)
+        T.put_light(mut light, f, first + i, w, mut out[i * line..(i + 1) * line])
+    }
+}
+
+/// The four rows that blocks of row `at` take besides plain sums: the one before, first, last, and the one after.
+priv fn edges(j: Job, n: u64, at: u64) -> [u64; 4] {
+    let top = at * n
+    let after = top + n
+    [if top == 0 { 1 } else { top - 1 }, top, after - 1, if after < j.h { after } else { after - 2 }]
+}
+
+/// Sums for `n` = 2, eight blocks at a time.
+@overflow(wrap)
+priv fn halve(j: Job, samples: [u16], at: u64, mut sums: Sums) {
+    let e = edges(j, 2, at)
+    let w = j.w / 2
+    let stride = sums.stride
+    // First along the columns: places 8.. of a quarter of `weighted` hold one row of cells.
+    let green_right = j.tile[1] == 1
+    halve_down(
+        j.row(samples, e[0])[0..w * 2], j.row(samples, e[1])[0..w * 2], j.row(samples, e[2])[0..w * 2], j.row(samples, e[3])[0..w * 2],
+        ceilings(j), green_right, stride, mut sums.weighted, mut sums.green,
+    )
+    for k in 0..4u64 {
+        let from = k * stride + 8
+        // The cell beyond each end mirrors the outermost samples of the same colour.
+        if k % 2 == 0 {
+            sums.weighted[from + w] = sums.weighted[from + w - 1]
+            shift_even(mut sums.weighted[from - 8..from - 8 + stride])
+        } else {
+            sums.weighted[from - 1] = sums.weighted[from]
+            shift_odd(mut sums.weighted[from - 8..from - 8 + stride])
+        }
+    }
+}
+
+/// Weighted sums of four rows for each place of the cells, and plain sums of the greens.
+@inline(never) @overflow(wrap)
+priv fn halve_down(
+    before: [u16], top: [u16], low: [u16], after: [u16], most: [[u16; 2]; 2], green_right: bool, stride: u64, mut out: Vec<u32>, mut green: Vec<u32>,
+)
+    requires before.len >= 16 && top.len == before.len && low.len == before.len && after.len == before.len && stride >= before.len / 2 + 24
+        && out.len() == stride * 4 && green.len() == stride
+{
+    let cells = before.len / 2
+    let (even, odd) = (pairs16(most[0]), pairs16(most[1]))
+    let i: u64 = 0
+    while i < cells {
+        // The last run may be short: it repeats columns that are already done.
+        let from = std.num.min(i, cells - 8)
+        let (b, t, l, a) = (cells16(before, from, odd), cells16(top, from, even), cells16(low, from, odd), cells16(after, from, even))
+        let three = std.simd.u32x8.splat(3)
+        let half = std.simd.u32x8.splat(16)
+        let mask = std.simd.u32x8.splat(0xFFFF)
+        std.simd.u32x8.store_slice((t & mask) * three + (a & mask), mut out, 8 + from)
+        std.simd.u32x8.store_slice((t >> half) * three + (a >> half), mut out, stride + 8 + from)
+        std.simd.u32x8.store_slice((b & mask) + (l & mask) * three, mut out, stride * 2 + 8 + from)
+        std.simd.u32x8.store_slice((b >> half) + (l >> half) * three, mut out, stride * 3 + 8 + from)
+        std.simd.u32x8.store_slice(if green_right { (t >> half) + (l & mask) } else { (t & mask) + (l >> half) }, mut green, from)
+        i += 8
+    }
+}
+
+/// `Job.ceiling` in the even and odd columns of the even rows, then of the odd ones.
+priv fn ceilings(j: Job) -> [[u16; 2]; 2] { [[j.ceiling(0, 0), j.ceiling(0, 1)], [j.ceiling(1, 0), j.ceiling(1, 1)]] }
+
+/// The two values in turn.
+@inline(always)
+priv fn pairs16(pair: [u16; 2]) -> simd<u16, 16> {
+    let t: [u16; 16] = [0; 16]
+    for i in 0..16u64 { t[i] = pair[i & 1] }
+    std.simd.u16x16.from_array(t)
+}
+
+/// Eight pairs of samples from pair `at` on, held to `most`.
+@inline(always) @overflow(wrap)
+priv fn cells16(row: [u16], at: u64, most: simd<u16, 16>) -> simd<u32, 8> {
+    let t: [u8; 32] = [0; 32]
+    let v = std.simd.u16x16.load_slice(row, at * 2)
+    // The smaller of both.
+    std.simd.u16x16.store(v - std.simd.u16x16.sat_sub(v, most), mut t, 0)
+    std.simd.u32x8.load(t, 0)
+}
+
+/// `3 x[i] + x[i + 1]`, moved eight places to the front.
+@inline(never) @overflow(wrap)
+priv fn shift_even(mut x: [u32]) {
+    let i: u64 = 0
+    while i + 17 <= x.len {
+        std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(x, i + 8) * std.simd.u32x8.splat(3) + std.simd.u32x8.load_slice(x, i + 9), mut x, i)
+        i += 8
+    }
+}
+
+/// `x[i - 1] + 3 x[i]`, moved eight places to the front.
+@inline(never) @overflow(wrap)
+priv fn shift_odd(mut x: [u32]) {
+    let i: u64 = 0
+    while i + 16 <= x.len {
+        std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(x, i + 8) * std.simd.u32x8.splat(3) + std.simd.u32x8.load_slice(x, i + 7), mut x, i)
+        i += 8
+    }
+}
+
+/// Adds a row's even and odd columns to their sums.
+@inline(never) @overflow(wrap)
+priv fn add_cells(row: [u16], most: [u16; 2], mut even: [u32], mut odd: [u32]) requires odd.len == even.len && row.len == even.len * 2 {
+    let tops = pairs16(most)
+    let i: u64 = 0
+    while i + 8 <= even.len {
+        let v = cells16(row, i, tops)
+        std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(even, i) + (v & std.simd.u32x8.splat(0xFFFF)), mut even, i)
+        std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(odd, i) + (v >> std.simd.u32x8.splat(16)), mut odd, i)
+        i += 8
+    }
+    while i < even.len {
+        even[i] = even[i] + std.num.min(row[i * 2], most[0]).to_u32()
+        odd[i] = odd[i] + std.num.min(row[i * 2 + 1], most[1]).to_u32()
+        i += 1
+    }
+}
+
+/// Plain column sums to weighted ones: four times as much, plus the row that comes in, less the one that
+/// goes out at a quarter.
+@inline(never) @overflow(wrap)
+priv fn weight_cells(more: [u16], less: [u16], most: [u16; 2], mut even: [u32], mut odd: [u32])
+    requires odd.len == even.len && more.len == even.len * 2 && less.len == more.len
+{
+    let tops = pairs16(most)
+    let i: u64 = 0
+    while i + 8 <= even.len {
+        let (m, l) = (cells16(more, i, tops), cells16(less, i, tops))
+        let mask = std.simd.u32x8.splat(0xFFFF)
+        let two = std.simd.u32x8.splat(2)
+        let half = std.simd.u32x8.splat(16)
+        std.simd.u32x8.store_slice((std.simd.u32x8.load_slice(even, i) << two) + (m & mask) - (l & mask), mut even, i)
+        std.simd.u32x8.store_slice((std.simd.u32x8.load_slice(odd, i) << two) + (m >> half) - (l >> half), mut odd, i)
+        i += 8
+    }
+    while i < even.len {
+        even[i] = even[i] * 4 + std.num.min(more[i * 2], most[0]).to_u32() - std.num.min(less[i * 2], most[0]).to_u32()
+        odd[i] = odd[i] * 4 + std.num.min(more[i * 2 + 1], most[1]).to_u32() - std.num.min(less[i * 2 + 1], most[1]).to_u32()
+        i += 1
+    }
+}
+
+/// Sums of `m` neighbours each, divided by `2 m`; `add` adds them to what is there.
+@inline(never) @overflow(wrap)
+priv fn sum_cells(x: [u32], m: u64, add: bool, mut out: [u32]) requires x.len == out.len * m {
+    let i: u64 = 0
+    if m == 2 {
+        while i + 8 <= out.len {
+            let v = pairs8(x, i * 2) >> std.simd.u32x8.splat(2)
+            std.simd.u32x8.store_slice(if add { std.simd.u32x8.load_slice(out, i) + v } else { v }, mut out, i)
+            i += 8
+        }
+    }
+    for i in i..out.len {
+        let sum: u64 = 0
+        for v in x[i * m..i * m + m] { sum += v.to_u64() }
+        let mean = (sum / (m * 2)).to_u32()
+        out[i] = if add { out[i] + mean } else { mean }
+    }
+}
+
+/// The same weighted: four times the sums, plus the cell that comes in at the far side, less the outermost
+/// on the near side. `ahead` says that the far side is the right one.
+@inline(never) @overflow(wrap)
+priv fn sum_weighted(x: [u32], m: u64, ahead: bool, mut out: [u32]) requires x.len == out.len * m && x.len > 0 {
+    let start: u64 = 0
+    if m == 2 && out.len > 16 {
+        out[0] = weighted_at(x, m, ahead, 0)
+        start = 1
+        while start + 9 <= out.len {
+            let i = start * 2
+            let (more, less) = if ahead { (evens8(x, i + 2), evens8(x, i)) } else { (evens8(x, i - 1), evens8(x, i + 1)) }
+            std.simd.u32x8.store_slice(((pairs8(x, i) << std.simd.u32x8.splat(2)) + more - less) >> std.simd.u32x8.splat(2), mut out, start)
+            start += 8
+        }
+    }
+    for i in start..out.len { out[i] = weighted_at(x, m, ahead, i) }
+}
+
+/// The weighted sum of block `i`.
+@inline(always) @overflow(wrap)
+priv fn weighted_at(x: [u32], m: u64, ahead: bool, i: u64) -> u32 {
+    let from = i * m
+    let sum: u64 = 0
+    for v in x[from..from + m] { sum += v.to_u64() }
+    // Beyond the ends the outermost cell stands for its reflection.
+    let (more, less) = if ahead { (x[std.num.min(from + m, x.len - 1)], x[from]) } else { (x[if from > 0 { from - 1 } else { 0 }], x[from + m - 1]) }
+    ((sum * 4 + more.to_u64() - less.to_u64()) / (m * 2)).to_u32()
+}
+
+/// Every other of the sixteen values from place `at` on.
+@inline(always) @overflow(wrap)
+priv fn evens8(x: [u32], at: u64) -> simd<u32, 8> {
+    let (a, b) = (std.simd.u32x8.load_slice(x, at).to_array(), std.simd.u32x8.load_slice(x, at + 7).to_array())
+    std.simd.u32x8.from_array([a[0], a[2], a[4], a[6], b[1], b[3], b[5], b[7]])
+}
+
+/// Sums of the eight pairs from place `at` on.
+@inline(always) @overflow(wrap)
+priv fn pairs8(x: [u32], at: u64) -> simd<u32, 8> {
+    let (a, b) = (std.simd.u32x8.load_slice(x, at).to_array(), std.simd.u32x8.load_slice(x, at + 8).to_array())
+    let even = std.simd.u32x8.from_array([a[0], a[2], a[4], a[6], b[0], b[2], b[4], b[6]])
+    even + std.simd.u32x8.from_array([a[1], a[3], a[5], a[7], b[1], b[3], b[5], b[7]])
+}
+
+/// Column sums of one output row: even and odd columns of the even rows, then of the odd ones.
+priv struct Columns { e0: Vec<u32>, o0: Vec<u32>, e1: Vec<u32>, o1: Vec<u32> }
+
+/// Sums for larger blocks: along the columns first, then block by block, divided by `n`, which keeps
+/// them below 2^32.
+@overflow(wrap)
+priv fn sum_blocks(j: Job, samples: [u16], n: u64, at: u64, mut c: Columns, mut sums: Sums) {
+    let e = edges(j, n, at)
+    let w = j.w / n
+    let wide = w * n
+    let stride = sums.stride
+    let most = ceilings(j)
+    for i in 0..wide / 2 {
+        c.e0[i] = 0
+        c.o0[i] = 0
+        c.e1[i] = 0
+        c.o1[i] = 0
+    }
+    for k in 0..n / 2 {
+        add_cells(j.row(samples, at * n + k * 2)[0..wide], most[0], mut c.e0[0..], mut c.o0[0..])
+        add_cells(j.row(samples, at * n + k * 2 + 1)[0..wide], most[1], mut c.e1[0..], mut c.o1[0..])
+    }
+    let green_right = j.tile[1] == 1
+    sum_cells(if green_right { c.o0 } else { c.e0 }, n / 2, false, mut sums.green[0..w])
+    sum_cells(if green_right { c.e1 } else { c.o1 }, n / 2, true, mut sums.green[0..w])
+    weight_cells(j.row(samples, e[3])[0..wide], j.row(samples, e[1])[0..wide], most[0], mut c.e0[0..], mut c.o0[0..])
+    weight_cells(j.row(samples, e[0])[0..wide], j.row(samples, e[2])[0..wide], most[1], mut c.e1[0..], mut c.o1[0..])
+    sum_weighted(c.e0, n / 2, true, mut sums.weighted[0..w])
+    sum_weighted(c.o0, n / 2, false, mut sums.weighted[stride..stride + w])
+    sum_weighted(c.e1, n / 2, true, mut sums.weighted[stride * 2..stride * 2 + w])
+    sum_weighted(c.o1, n / 2, false, mut sums.weighted[stride * 3..stride * 3 + w])
+}
+
+/// Means above black, balanced and with red and blue corrected by the greens.
+@inline(never) @overflow(wrap)
+priv fn balance(j: Job, sums: Sums, n: u64, mut light: Light) {
+    let red = place(j, 0)
+    let blue = place(j, 2)
+    let (ga, gb) = if j.tile[1] == 1 { (1u64, 2u64) } else { (0u64, 3u64) }
+    // Weighted sums hold 4 n^2 samples' worth, divided by n for blocks above 2.
+    let total = if n == 2 { 16.0f32 } else { 4.0 * n.to_f32() }
+    let count = if n == 2 { 2.0f32 } else { n.to_f32() * 0.5 }
+    let black = [j.black[0].to_f32(), j.black[1].to_f32(), j.black[2].to_f32(), j.black[3].to_f32()]
+    let width = light.r.len()
+    let (wr, wb) = (sums.weighted.view_of()[red * sums.stride..red * sums.stride + width], sums.weighted.view_of()[blue * sums.stride..blue * sums.stride + width])
+    let (w1, w2) = (sums.weighted.view_of()[ga * sums.stride..ga * sums.stride + width], sums.weighted.view_of()[gb * sums.stride..gb * sums.stride + width])
+    let plain = sums.green.view_of()[0..width]
+    let (kr, kg, kb) = (all8(j.scale[0] / total), all8(j.scale[1] / total * 0.5), all8(j.scale[2] / total))
+    let kp = all8(j.scale[1] / count)
+    let (br, bb) = (all8(-black[red] * j.scale[0]), all8(-black[blue] * j.scale[2]))
+    let bg = all8(-(black[ga] + black[gb]) * 0.5 * j.scale[1])
+    let zero = all8(0.0)
+    let tiny = all8(0.001)
+    let i: u64 = 0
+    while i + 8 <= width {
+        let r = std.simd.f32x8.max(pix.simd.mla(count8(wr, i), kr, br), zero)
+        let b = std.simd.f32x8.max(pix.simd.mla(count8(wb, i), kb, bb), zero)
+        let soft = std.simd.f32x8.max(pix.simd.mla(count8(w1, i) + count8(w2, i), kg, bg), zero)
+        let g = std.simd.f32x8.max(pix.simd.mla(count8(plain, i), kp, bg), zero)
+        let ratio = std.simd.f32x8.min(std.simd.f32x8.max((g + tiny) / (soft + tiny), all8(0.5)), all8(2.0))
+        savef(r * ratio, mut light.r, i)
+        savef(g, mut light.g, i)
+        savef(b * ratio, mut light.b, i)
+        i += 8
+    }
+}
+
+@inline(always)
+priv fn count8(xs: [u32], at: u64) -> simd<f32, 8> { std.simd.u32x8.to_f32(std.simd.u32x8.load_slice(xs, at)) }
+
+/// Position of a colour in the 2x2 cell.
+priv fn place(j: Job, color: u8) -> u64 {
+    for k in 0..4u64 { if j.tile[k] == color { return k } }
+    0
+}

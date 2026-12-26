@@ -1,0 +1,142 @@
+// Kernel: a row of light times the factors of a tone map, eight pixels at a time but for the reads from its tables.
+// Reference: pix/raw/develop/tones_tests.blood#plain_factor
+// Test: pix/raw/develop/tones_tests.blood#factors are those of the specification
+/// Applies a local tone map: one factor for the three colours of a pixel, after clipped highlights are given their colour
+/// back and before the camera matrix.
+namespace pix.raw.develop
+
+/// Linear sRGB to linear RIMM: the primaries of ProPhoto RGB, D65 adapted to D50 after Bradford.
+priv const SRGB_TO_RIMM: [f32; 9] = [0.5293458, 0.3300728, 0.1405814, 0.0983744, 0.8734610, 0.0281646, 0.0168832, 0.1176725, 0.8654443]
+
+/// Steps in which the power of a brightness is written down, even in its fourth root.
+priv const ROOTS: u64 = 1024
+
+/// A map and the grid of pixels that it is meant for.
+pub struct Tones {
+    map: view pix.raw.sensor.ToneMap,
+    /// Value of a full photosite of each colour.
+    full: [f32; 3],
+    /// Stops to add before the map, as a factor, and balanced camera RGB to RIMM with that light.
+    gain: f32,
+    rimm: [f32; 9],
+    /// For the fourth root of a brightness its place in a table; empty when that is just a multiple of the brightness.
+    places: Vec<f32>,
+    /// Column and row of the map at the first pixel, and the way to the next ones.
+    from: (f64, f64),
+    step: (f64, f64),
+    /// From `display_table`, empty for a map without a curve.
+    display: Vec<u8>,
+}
+
+/// The map of a sensor for a picture that begins at photosite `corner` and has pixels of `size` photosites; `m` is
+/// `camera_to_srgb`. `.None` without a map.
+pub fn Tones.of(s: pix.raw.sensor.Sensor, m: [f32; 9], corner: (u64, u64), size: (f64, f64)) -> Option<Tones> fails { pix.Error } {
+    let map = map_of(s) ?? { return .None }
+    if !map.is_sound() { fail .Malformed }
+    let gain = stops(map.exposure)
+    let rimm: [f32; 9] = [0.0; 9]
+    for i in 0..9u64 { for k in 0..3u64 { rimm[i] += SRGB_TO_RIMM[i / 3 * 3 + k] * m[k * 3 + i % 3] * gain } }
+    let places: Vec<f32> = []
+    if map.gamma != 1.0 {
+        // With one more to interpolate up to the last.
+        places = Vec.from_fn(ROOTS + 2) { i => (std.f64.pow(i.to_f64() / ROOTS.to_f64(), 4.0 * map.gamma.to_f64()) * map.points.to_f64()).to_f32() }
+    }
+    // Places in the map count from the middle of the first photosite.
+    let (x, y) = (corner.0.to_f64() + size.0 * 0.5 - 0.5, corner.1.to_f64() + size.1 * 0.5 - 0.5)
+    .Some(Tones {
+        map, full: s.gains, gain, rimm, places,
+        from: ((x - map.x) / map.step_x, (y - map.y) / map.step_y), step: (size.0 / map.step_x, size.1 / map.step_y),
+        display: if map.curve.is_empty() { [] } else { display_table(map.curve) },
+    })
+}
+
+priv fn map_of(s: pix.raw.sensor.Sensor) -> Option<view pix.raw.sensor.ToneMap> from { s } {
+    if s.tones is .Some(t) { return .Some(t) }
+    .None
+}
+
+/// Applies the map to the light of a row from column `x` on, in which `one` stands for a full green photosite. The result
+/// has the light that the map asks for, 1 being white.
+pub fn Tones.apply(t: Tones, one: f32, x: u64, y: u64, mut l: Light) {
+    let map = t.map
+    if map.weights[3] == 0.0 && map.weights[4] == 0.0 { map_row(t, false, one, x, y, mut l) } else { map_row(t, true, one, x, y, mut l) }
+}
+
+@inline(never) @overflow(wrap)
+priv fn map_row(t: Tones, extremes: bool, one: f32, x: u64, y: u64, mut l: Light) {
+    let map = t.map
+    let line = map.cols * map.points
+    // The rows of tables above and below, and the share of the latter.
+    let row = std.num.clamp(t.from.1 + y.to_f64() * t.step.1, 0.0, (map.rows - 1).to_f64())
+    let first = std.num.min(row.to_u64(), std.num.max(map.rows, 2) - 2)
+    let down = all8((row - first.to_f64()).to_f32())
+    let above = map.factors.view_of()[first * line..(first + 1) * line]
+    let second = std.num.min(first + 1, map.rows - 1)
+    let below = map.factors.view_of()[second * line..(second + 1) * line]
+    let beside = if map.cols > 1 { map.points } else { 0 }
+    let last = (std.num.max(map.cols, 2) - 2).to_i32()
+
+    let m: [f32; 9] = [0.0; 9]
+    for i in 0..9u64 { m[i] = t.rimm[i] / one }
+    let sum: [f32; 3] = [0.0; 3]
+    for k in 0..3u64 { sum[k] = map.weights[0] * m[k] + map.weights[1] * m[3 + k] + map.weights[2] * m[6 + k] }
+    let full: [f32; 3] = [t.full[0] * one, t.full[1] * one, t.full[2] * one]
+    let (nr, ng, nb) = (all8(full[0] * NEARLY_FULL), all8(full[1] * NEARLY_FULL), all8(full[2] * NEARLY_FULL))
+    let ramp = std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]) * all8(t.step.0.to_f32())
+    let top = std.simd.i32x8.splat((map.points - 2).to_i32())
+    for i in 0..l.r.len() / 8 {
+        let at = i * 8
+        let c = [loadf(l.r, at), loadf(l.g, at), loadf(l.b, at)]
+        if ((c[0] > nr) | (c[1] > ng) | (c[2] > nb)).any() { c = unclip(c, full) }
+        for k in 0..3u64 { c[k] = std.simd.f32x8.min(c[k], all8(one)) }
+
+        let v = pix.simd.mla(c[2], all8(sum[2]), pix.simd.mla(c[1], all8(sum[1]), c[0] * all8(sum[0])))
+        if extremes {
+            let red = pix.simd.mla(c[2], all8(m[2]), pix.simd.mla(c[1], all8(m[1]), c[0] * all8(m[0])))
+            let green = pix.simd.mla(c[2], all8(m[5]), pix.simd.mla(c[1], all8(m[4]), c[0] * all8(m[3])))
+            let blue = pix.simd.mla(c[2], all8(m[8]), pix.simd.mla(c[1], all8(m[7]), c[0] * all8(m[6])))
+            v = pix.simd.mla(std.simd.f32x8.min(red, std.simd.f32x8.min(green, blue)), all8(map.weights[3]), v)
+            v = pix.simd.mla(std.simd.f32x8.max(red, std.simd.f32x8.max(green, blue)), all8(map.weights[4]), v)
+        }
+        v = std.simd.f32x8.clamp(v, 0.0, 1.0)
+        let place = std.simd.f32x8.min(if t.places.is_empty() { v * all8(map.points.to_f32()) } else { t.power(v) }, all8((map.points - 1).to_f32()))
+        let point = std.simd.i32x8.min(pix.simd.whole(place), top)
+        let part = place - std.simd.i32x8.to_f32(point)
+
+        let along = std.simd.f32x8.clamp(all8((t.from.0 + (x + at).to_f64() * t.step.0).to_f32()) + ramp, 0.0, (map.cols - 1).to_f32())
+        let col = std.simd.i32x8.min(pix.simd.whole(along), std.simd.i32x8.splat(last))
+        let across = along - std.simd.i32x8.to_f32(col)
+
+        let tables = (col * std.simd.i32x8.splat(map.points.to_i32()) + point).to_array()
+        let upper = between8(pairs_of(above, tables, 0, part), pairs_of(above, tables, beside, part), across)
+        let lower = between8(pairs_of(below, tables, 0, part), pairs_of(below, tables, beside, part), across)
+        let factor = between8(upper, lower, down) * all8(t.gain)
+        savef(c[0] * factor, mut l.r, at)
+        savef(c[1] * factor, mut l.g, at)
+        savef(c[2] * factor, mut l.b, at)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn between8(a: simd<f32, 8>, b: simd<f32, 8>, share: simd<f32, 8>) -> simd<f32, 8> { pix.simd.mla(b - a, share, a) }
+
+/// Interpolates between the factors at these places, `shift` further on, and the ones that follow them.
+@inline(always) @overflow(wrap)
+priv fn pairs_of(table: [f32], at: [i32; 8], shift: u64, share: simd<f32, 8>) -> simd<f32, 8> {
+    let (a, b): ([f32; 8], [f32; 8]) = ([0.0; 8], [0.0; 8])
+    for k in 0..8u64 {
+        let from = at[k].to_u64() + shift
+        let two = table[from..from + 2]
+        a[k] = two[0]
+        b[k] = two[1]
+    }
+    between8(std.simd.f32x8.from_array(a), std.simd.f32x8.from_array(b), share)
+}
+
+/// Places in a table for a power of the brightness.
+@inline(always) @overflow(wrap)
+priv fn Tones.power(t: Tones, v: simd<f32, 8>) -> simd<f32, 8> {
+    let root = std.simd.f32x8.sqrt(std.simd.f32x8.sqrt(v)) * all8(ROOTS.to_f32())
+    let whole = pix.simd.whole(root)
+    pairs_of(t.places, whole.to_array(), 0, root - std.simd.i32x8.to_f32(whole))
+}

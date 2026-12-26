@@ -1,0 +1,50 @@
+/// LSB-first bit writer for VP8L streams.
+namespace pix.webp.encode
+
+pub struct Bits {
+    pub out: Vec<u8>,
+    pub acc: u64,
+    pub used: u32,
+}
+
+pub fn Bits.new(capacity: u64) -> Bits {
+    Bits { out: Vec.with_capacity<u8>(capacity), acc: 0, used: 0 }
+}
+
+/// Appends the low `n` bits of `value` (n <= 32), least significant bit first.
+pub fn Bits.put(mut b: Bits, value: u32, n: u32) {
+    let mask = (1u64 << n.to_u64()) - 1
+    b.acc = b.acc | ((value.to_u64() & mask) << b.used.to_u64())
+    b.used += n
+    while b.used >= 8 {
+        b.out.push((b.acc & 255).to_u8())
+        b.acc >>= 8
+        b.used -= 8
+    }
+}
+
+/// Pads the last byte with zeros and returns the stream.
+pub fn Bits.finish(move b: Bits) -> Vec<u8> {
+    let out = b.out
+    if b.used > 0 { out.push((b.acc & 255).to_u8()) }
+    out
+}
+
+/// Appends the first `bits` bits of `from`, which has at least 8 bytes behind them.
+@overflow(wrap)
+pub fn Bits.append(mut b: Bits, from: [u8], bits: u64) {
+    let (at, to) = (0u64, b.out.len())
+    b.out.resize_u8(to + bits / 8 + 8, 0)
+    while 8 * at + 64 <= bits {
+        let word = std.bytes.load_u64_le(from, at)
+        std.bytes.store_u64_le_slice(mut b.out, to, b.acc | (word << b.used))
+        b.acc = (word >> 1) >> (63 - b.used)
+        at += 8
+        to += 8
+    }
+    b.out.truncate(to)
+    let rest = (bits - 8 * at).to_u32()
+    let word = std.bytes.load_u64_le(from, at)
+    b.put(word.to_u32(), std.num.min(rest, 32))
+    if rest > 32 { b.put((word >> 32).to_u32(), rest - 32) }
+}

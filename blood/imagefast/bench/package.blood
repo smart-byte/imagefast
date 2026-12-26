@@ -1,0 +1,13 @@
+/// Every operation of the library behind the command line of the reference tools.
+Package {
+    name: "imagefast.bench"
+    entry: "imagefast.bench.main"
+    caps: [.Env, .Fs, .Stdio, .Scheduler]
+    deps: [
+        Dep { name: "imagefast" }
+        Dep { name: "pix" }
+        Dep { name: "pix.color" }
+        Dep { name: "pix.harness", caps: [.Fs, .Stdio, .Scheduler] }
+        Dep { name: "pix.resize" }
+    ]
+}

@@ -1,0 +1,109 @@
+namespace pix.flate
+
+/// Decodes a raw stream with the careful loop only.
+priv fn inflate_carefully(input: [u8], mut out: [u8]) -> u64 fails { pix.Error } {
+    let t = new_tables()
+    let s = State { at: 0, buf: 0, left: 0, pos: 0 }
+    loop {
+        let (last, kind) = block_header(input, mut s)
+        if kind == 0 {
+            stored_block(input, mut out, mut s)?
+        } else {
+            block_tables(input, mut s, mut t, kind, false)?
+            if !(decode_careful(input, mut out, mut s, t, std.u64.MAX) is .BlockEnd) { fail .Malformed }
+        }
+        if last { return s.pos }
+    }
+}
+
+test "the fast and the careful loop agree" {
+    let x: u64 = 5
+    for round in 0..300u64 {
+        let data = sample(3000 + round * 61, round)
+        let packed = deflate_rest(data, 0, (round % 10).to_u8(), 3, true)
+        // Half of the streams get a damaged byte.
+        if round % 2 == 1 {
+            x = (x * 1103515245 + 12345) % 2147483648
+            let at = (x >> 4) % packed.len()
+            packed[at] = packed[at] ^ (1 << ((x >> 20) % 8).to_u8())
+        }
+        let a = Vec.filled<u8>(data.len(), 0)
+        let b = Vec.filled<u8>(data.len(), 0)
+        let slow = try inflate_carefully(packed, mut a.view_of_mut())
+        let fast = (try inflate_blocks(packed, mut b.view_of_mut())).map { move r => r.0 }
+        assert slow == fast
+        if fast.is_ok() { assert a == b }
+        if round % 2 == 0 { assert b == data }
+    }
+}
+
+test "damage behind the goal of a step counts only for the next one" {
+    // Fixed codes: 2000 times the letter `a`, then a length with a distance that does not exist.
+    let s = sink_for(2010)
+    put(mut s, 3, 3)
+    for _ in 0..2000 {
+        put(mut s, FIXED.lits['a'].to_u64() >> 8, 8)
+        flush(mut s)
+    }
+    put(mut s, FIXED.lits[257].to_u64() >> 8, 7)
+    put(mut s, FIXED.dists[30].to_u64() >> 8, 5)
+    align(mut s)
+    let packed: Vec<u8> = [0x78, 0x9c]
+    packed.push_bytes(finish(move s))
+    packed.push_bytes(Vec.zeroed_u8(100))
+    let out = Vec.zeroed_u8(2001 + ROOM)
+    for goal in [1000u64, 1500, 1700, 1990, 2000] {
+        let z = Unzlib.new(packed)?
+        let end = z.run(packed, mut out.view_of_mut(), 0, goal)?
+        assert end >= goal
+        assert (try z.run(packed, mut out.view_of_mut(), end, 2001)).is_err()
+    }
+}
+
+test "distances reach back to the first byte and not further" {
+    // Fixed codes: the literal `a`, length 3 at distance 1 or 2, end of block.
+    let near: [u8; 4] = [0x4b, 0x04, 0x02, 0x00]
+    let far: [u8; 4] = [0x4b, 0x04, 0x42, 0x00]
+    let out = Vec.filled<u8>(4, 0)
+    assert inflate_blocks(near, mut out.view_of_mut())?.0 == 4
+    assert out == b"aaaa"
+    assert (try inflate_blocks(far, mut out.view_of_mut())).is_err()
+}
+
+test "bytes after the trailer are ignored and a wrong checksum is not" {
+    let data = sample(500, 3)
+    let packed = zlib(data, 6)
+    let out = Vec.filled<u8>(500, 0)
+    let longer = cat(packed, [1, 2, 3])
+    assert unzlib_into(longer, mut out.view_of_mut())? == 500
+    longer[packed.len() - 1] = longer[packed.len() - 1] ^ 1
+    assert (try unzlib_into(longer, mut out.view_of_mut())).is_err()
+}
+
+test "a stream inflated in steps gives the same bytes" {
+    for round in 0..20u64 {
+        // Steps of one byte first, with just enough text to fill the history.
+        let data = sample(if round == 0 { 34000 } else { 150000 + round * 617 }, round)
+        let packed = zlib(data, ((round + 6) % 10).to_u8())
+        let z = Unzlib.new(packed)?
+        let step = 1 + round * 1823
+        let buffer = Vec.filled<u8>(HISTORY + step + 2 * ROOM, 0)
+        let got = Vec.new<u8>()
+        let kept: u64 = 0
+        while !z.is_done() {
+            let end = z.run(packed, mut buffer.view_of_mut(), kept, kept + step)?
+            got.push_bytes(buffer[kept..end])
+            let from = if end > HISTORY { end - HISTORY } else { 0 }
+            std.slice.copy_within(mut buffer, 0, from, end - from)
+            kept = end - from
+        }
+        assert got == data
+        assert (try unzlib_steps(packed[0..packed.len() - 40])).is_err()
+    }
+}
+
+priv fn unzlib_steps(packed: [u8]) fails { pix.Error } {
+    let z = Unzlib.new(packed)?
+    let buffer = Vec.filled<u8>(400000 + ROOM, 0)
+    let _end = z.run(packed, mut buffer.view_of_mut(), 0, 400000)?
+}

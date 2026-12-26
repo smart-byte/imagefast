@@ -1,0 +1,25 @@
+namespace pix.av1.encode
+
+/// Whether the decoder reads the headers back as they are.
+priv fn returns(w: u64, h: u64, qidx: u64, mono: bool) -> bool fails { pix.Error } {
+    let color = pix.av1.Color { mono, primaries: 1, transfer: 13, matrix: 6, full_range: true }
+    let sequence = sequence_of(w, h, color)
+    let header = frame_header(w, h, qidx, mono)
+    let tiles: Vec<Vec<u8>> = [[7, 7, 7] for _ in 0..header.tiles.cols * header.tiles.rows]
+    let (data, level) = write_stream(pix.av1.Frame.new(sequence.clone(), header.clone()), tiles)
+    let (first, rest) = pix.av1.Obu.next(data)?
+    let (second, end) = pix.av1.Obu.next(rest)?
+    let read = pix.av1.Sequence.parse(first.payload)?
+    let bits = pix.av1.Bits { data: second.payload, pos: 0 }
+    let slots: pix.av1.Slots<pix.av1.FrameHeader> = pix.av1.Slots {}
+    end.len() == 0 && level <= 31 && read == sequence && pix.av1.FrameHeader.parse(mut bits, read, second, slots)? == header
+}
+
+test "the decoder reads the headers that were written" {
+    for size in [(1u64, 1u64), (640, 640), (641, 1500), (6000, 4000), (16384, 64), (64, 65536), (7629, 5086), (40000, 30000), (65536, 65536)] {
+        for qidx in [1u64, 20, 130, 255] {
+            assert returns(size.0, size.1, qidx, false)?
+            assert returns(size.0, size.1, qidx, true)?
+        }
+    }
+}

@@ -1,0 +1,14 @@
+/// Turns a pix.raw.sensor.Sensor into 8-bit sRGB: levels, white balance, demosaic or photosite
+/// averaging, colour matrix and tone curve.
+Package {
+    name: "pix.raw.develop"
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.icc" }
+        Dep { name: "pix.simd" }
+        Dep { name: "pix.raw.sensor" }
+        Dep { name: "pix.raw.matrix" }
+    ]
+}

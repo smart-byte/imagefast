@@ -1,0 +1,133 @@
+/// The light that a lens loses towards the edges, differently in each layer, as gains at the points of coarse grids.
+namespace pix.raw.sigma
+
+/// `rows` by `cols` points that span the picture.
+priv struct Grid { pub rows: u64, pub cols: u64, pub gains: Vec<f32> }
+
+/// The gains for one aperture and one distance of the lens from the sensor.
+priv struct Node { name: str, x: f64, y: f64 }
+
+/// Closest focus in mm of the cameras with a fixed lens, by the number that the settings give the lens.
+priv const CLOSEST: [(f64, f64); 3] = [(1003.0, 200.0), (1004.0, 280.0), (1005.0, 226.0)]
+priv const CLOSEST_ELSE: f64 = 280.0
+priv const FOCAL_ELSE: f64 = 30.0
+
+/// The largest gain that is believed.
+priv const MOST_GAIN: f32 = 16.0
+/// More rows or columns of points than any grid of the cameras has. Every few rows of the picture go through all points of
+/// a line, so a small file could ask for a lot of work with a long one.
+priv const MOST_POINTS: u64 = 1024
+
+/// The gains of each layer that the file has for this picture, empty if it needs none.
+pub fn File.shading(f: File, s: Settings, balance: str) -> Vec<Grid> {
+    let grids = of_nodes(f, s) ?? { of_table(s, balance) ?? { return [] } }
+    for g in grids { if g.rows > MOST_POINTS || g.cols > MOST_POINTS { return [] } }
+    if s.of_balance("WhiteBalanceColorShadingFactor", balance) is .Some(t) && t.values.len() == 4 {
+        tinted(mut grids[0], t.values[0], t.values[1])
+        tinted(mut grids[2], t.values[2], t.values[3])
+    }
+    for g in mut grids { for v in mut g.gains { v = if v > 0.0 && v < MOST_GAIN { v } else { 1.0 } } }
+    grids
+}
+
+/// Adds a change of colour that grows with the distance `r` from the centre, 1 in the corners: `far`·r⁴ + `near`·r². The
+/// files do not say what the two numbers mean, but the pictures that the cameras made of them show it.
+priv fn tinted(mut g: Grid, far: f64, near: f64) {
+    let (mx, my) = ((g.cols - 1).to_f64() / 2.0, (g.rows - 1).to_f64() / 2.0)
+    for y in 0..g.rows {
+        for x in 0..g.cols {
+            let (dx, dy) = (x.to_f64() - mx, y.to_f64() - my)
+            let r = (dx * dx + dy * dy) / (mx * mx + my * my)
+            g.gains[y * g.cols + x] *= (1.0 + r * (near + r * far)).to_f32()
+        }
+    }
+}
+
+/// A single table, which the older cameras have.
+priv fn of_table(s: Settings, balance: str) -> Option<Vec<Grid>> {
+    let t = s.of_balance("SpatialGainTables", balance) ?? { s.table("SpatialGain")? }
+    if t.sizes[2] != 3 { return .None }
+    let count = t.sizes[0] * t.sizes[1]
+    .Some([Grid { rows: t.sizes[0], cols: t.sizes[1], gains: [t.values[i * 3 + c].to_f32() for i in 0..count] } for c in 0..3u64])
+}
+
+/// Where the lens stands if it is focused at `distance`, both in mm.
+priv fn position(focal: f64, distance: f64) -> f64 { 1.0 / (1.0 / focal - 1.0 / distance) }
+
+/// The gains between those of the nearest apertures and distances that were measured.
+priv fn of_nodes(f: File, s: Settings) -> Option<Vec<Grid>> {
+    let x = 1.0 / s.number("CaptureAperture")?
+    let focal = std.num.parse_f64(f.note("FLENGTH")) ?? FOCAL_ELSE
+    let distance = if s.number("ObjectDistance") is .Some(cm) { cm * 10.0 } else { 1e12 }
+    let nodes = nodes_of(s, focal)
+    // The nearest node of each quarter around the picture's own aperture and distance: wider and further, narrower and
+    // further, narrower and nearer, wider and nearer.
+    let near: [Option<u64>; 4] = [.None; 4]
+    let off: [(f64, f64); 4] = [(0.0, 0.0); 4]
+    let y = position(focal, distance)
+    for i in 0..nodes.len() {
+        let (dx, dy) = (nodes[i].x - x, nodes[i].y - y)
+        let q: u64 = if dx > 0.0 { if dy > 0.0 { 0 } else { 3 } } else if dy > 0.0 { 1 } else { 2 }
+        if near[q].is_none() || dx * dx + dy * dy < off[q].0 * off[q].0 + off[q].1 * off[q].1 { near[q] = .Some(i); off[q] = (dx, dy) }
+    }
+    let weights: [f64; 4] = [0.0; 4]
+    let all = 0.0
+    for q in 0..4u64 {
+        if near[q].is_none() { continue }
+        // The quarters beside this one, along the apertures and along the distances. Without one there is nothing to mix.
+        let (beside, above) = (q ^ 1, 3 - q)
+        let wx = if near[beside].is_some() { off[beside].0 / (off[beside].0 - off[q].0) } else { 1.0 }
+        let wy = if near[above].is_some() { off[above].1 / (off[above].1 - off[q].1) } else { 1.0 }
+        weights[q] = wx * wy
+        all += weights[q]
+    }
+    let sum: Vec<Grid> = []
+    for q in 0..4u64 {
+        let i = near[q] ?? { continue }
+        // Without the node of one quarter, or of two that lie across, the weights add up to more than 1.
+        let g = s.grid_of(nodes[i].name, (weights[q] / all).to_f32())?
+        if sum.is_empty() { sum = move g; continue }
+        for c in 0..3u64 {
+            if g[c].rows != sum[c].rows || g[c].cols != sum[c].cols { return .None }
+            for k in 0..g[c].gains.len() { sum[c].gains[k] += g[c].gains[k] }
+        }
+    }
+    if sum.is_empty() { .None } else { .Some(move sum) }
+}
+
+/// All that was measured. The name of a node says for what: the number of an aperture in a list and INF or MOD for the
+/// distance, or the aperture itself and the position of the lens.
+priv fn nodes_of(s: Settings, focal: f64) -> Vec<Node> {
+    let out: Vec<Node> = []
+    let stops = s.table("SpatialGain_Fstop")
+    let lens = s.number("LensInformation") ?? 0.0
+    let closest = CLOSEST_ELSE
+    for (number, mm) in CLOSEST { if number == lens { closest = mm } }
+    for (name, _) in s.list("IncludeBlocks") {
+        if !name.starts_with("SpatialGainsProps_") { continue }
+        let parts = name.split("_")
+        if parts.len() != 3 { continue }
+        let first = std.num.parse_f64(parts[1]) ?? { continue }
+        if stops is .Some(t) {
+            if !(first >= 0.0 && first < t.values.len().to_f64()) { continue }
+            let y = if parts[2] == "INF" { focal } else if parts[2] == "MOD" { position(focal, closest) } else { continue }
+            out.push(Node { name: name.clone(), x: 1.0 / t.values[first.to_u64()], y })
+        } else {
+            out.push(Node { name: name.clone(), x: 1.0 / first, y: std.num.parse_f64(parts[2]) ?? { continue } })
+        }
+    }
+    out
+}
+
+/// The table of each layer for a node, multiplied by its weight.
+priv fn Settings.grid_of(s: Settings, name: str, weight: f32) -> Option<Vec<Grid>> {
+    let out: Vec<Grid> = []
+    for letter in ["R", "G", "B"] {
+        let t = s.table(s.entry(name, "GainsTable$letter")?)?
+        let least = std.num.parse_f64(s.entry(name, "MinGains$letter")?) ?? { return .None }
+        let step = std.num.parse_f64(s.entry(name, "Delta$letter")?) ?? { return .None }
+        if t.sizes[2] != 1 { return .None }
+        out.push(Grid { rows: t.sizes[0], cols: t.sizes[1], gains: [weight * (least + step * v).to_f32() for v in t.values] })
+    }
+    .Some(move out)
+}

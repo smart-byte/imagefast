@@ -1,0 +1,17 @@
+/// WebAssembly module that reads HEIC files and nothing else. `imagefast.abi` describes the functions.
+namespace imagefast.web.heic
+
+@export("imagefast_probe")
+pub fn c_probe(bytes: [u8], mut info: [u32]) -> i32 { imagefast.abi.probe(try pix.heic.probe(bytes), .Heic, mut info) }
+
+@export("imagefast_thumbnail")
+pub fn c_thumbnail(bytes: [u8], width: u32, height: u32, cover: bool, mut rgba: [u8], mut info: [u32]) -> i32 {
+    provide { std.tasks.Tasks.Deterministic } {
+        let made = try {
+            imagefast.thumbnail_with(bytes, imagefast.abi.box_of(width, height, cover), pix.heic.probe(bytes)?) { data, options =>
+                try pix.heic.decode(data, options)
+            }?
+        }
+        imagefast.abi.thumbnail(move made, .Heic, mut rgba, mut info)
+    }
+}

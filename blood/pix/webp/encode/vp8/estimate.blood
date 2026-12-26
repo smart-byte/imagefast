@@ -1,0 +1,96 @@
+/// The rate model for eight blocks at once, to compare candidates: costs in 1/16 bit from byte tables. What the tables
+/// round away evens out; levels above 19 cost what is typical for their group.
+namespace pix.webp.encode
+
+/// By kind of block and position in writing order.
+pub struct Estimates {
+    /// By 5 * size class of the level before (0, 1, more; for the first level: neighbours with levels) + level, where 4
+    /// stands for all larger ones. Entry 15 is free.
+    level: [[[u8; 16]; 16]; 4],
+    /// By level - 4: what larger levels cost on top.
+    more: [[[u8; 16]; 16]; 4],
+    /// By size class: ending the block behind the level.
+    end: [[[u8; 16]; 16]; 4],
+    /// By size class of the first level's surroundings: a block without levels, then what the beginning costs.
+    empty: [[u8; 16]; 4],
+    start: [[u8; 16]; 4],
+}
+
+/// The largest level of each group that `more` tells apart, and the extra cost of the next two groups in 1/16 bit.
+priv const LAST_TOLD: i16 = 34
+priv const GROUP_5: i16 = 24
+priv const GROUP_6: i16 = 96
+
+priv fn sixteenths(cost: u32) -> u8 { std.num.min((cost + 8) >> 4, 255).to_u8() }
+
+pub fn Estimates.of(r: Rates) -> Estimates {
+    let none: [[[u8; 16]; 16]; 4] = [[[0; 16]; 16]; 4]
+    let e = Estimates { level: none, more: none, end: none, empty: [[0; 16]; 4], start: [[0; 16]; 4] }
+    for kind in 0..4 {
+        for c in 0..3 {
+            e.empty[kind][c] = sixteenths(r.empty[kind * 3 + c])
+            e.start[kind][c] = sixteenths(r.start[kind * 3 + c])
+        }
+        let first: u64 = if kind == LUMA_AC { 1 } else { 0 }
+        for n in first..16 {
+            for c in 0..3 { for v in 0..5 { e.level[kind][n][5 * c + v] = sixteenths(position_rate(r, kind, n, c, v.to_i32(), false)) } }
+            for k in 1..16 {
+                let v = 4 + k.to_i32()
+                let (a, b) = (position_rate(r, kind, n, 1, v, false), position_rate(r, kind, n, 2, v, false))
+                let (p, q) = (position_rate(r, kind, n, 1, 4, false), position_rate(r, kind, n, 2, 4, false))
+                e.more[kind][n][k] = sixteenths((std.num.max(a, p) - p + std.num.max(b, q) - q) / 2)
+            }
+            if n < 15 { for c in 1..3 { e.end[kind][n][c] = sixteenths(bit_cost(r.probs[node_index(kind, BANDS[n + 1], c)], false)) } }
+        }
+    }
+    e
+}
+
+/// Looks lanes 0 to 15 up in a table.
+@inline(always)
+priv fn pick(table: [u8; 16], at: simd<i16, 8>) -> simd<i16, 8> {
+    let t: [u8; 16] = [0; 16]
+    std.simd.i16x8.store(at | splat16(-256), mut t, 0)
+    let found = std.simd.u8x16.swizzle(std.simd.u8x16.load(table, 0), std.simd.u8x16.load(t, 0))
+    std.simd.u8x16.store(found, mut t, 0)
+    std.simd.i16x8.load(t, 0)
+}
+
+/// Costs of eight blocks of one kind, whose levels begin at `first`. `ctx` is each block's number of neighbours (above,
+/// left) with levels.
+@inline(never) @overflow(wrap)
+priv fn estimate(e: Estimates, levels: [simd<i16, 8>; 16], kind: u64, first: u64, ctx: simd<i16, 8>) -> simd<i16, 8> {
+    let k = kind & 3
+    let (zero, two, four, five, most) = (splat16(0), splat16(2), splat16(4), splat16(5), splat16(15))
+    let (sum, seen, peak) = (zero, zero, zero)
+    let size = magnitude(levels[ZIGZAG[15]])
+    let n: u64 = 15
+    while true {
+        let before = if n > first { magnitude(levels[ZIGZAG[(n - 1) & 15]]) } else { ctx }
+        let here = std.simd.i16x8.select(size == zero, zero, splat16(-1))
+        let last = here & (seen ^ splat16(-1))
+        seen = seen | here
+        peak = std.simd.i16x8.max(peak, size)
+        let at = std.simd.i16x8.min(size, four) + std.simd.i16x8.min(before, two) * five
+        sum = sum + (pick(e.level[k][n & 15], at) & seen)
+        sum = sum + (pick(e.end[k][n & 15], std.simd.i16x8.min(size, two)) & last)
+        sum = sum + pick(e.more[k][n & 15], std.simd.i16x8.min(std.simd.i16x8.max(size - four, zero), most))
+        if n == first { break }
+        n -= 1
+        size = before
+    }
+    if std.simd.boolx8.any(peak > splat16(LAST_TOLD)) { sum = sum + large_levels(levels, first) }
+    let edge = std.simd.i16x8.select(seen == zero, pick(e.empty[k], ctx), pick(e.start[k], ctx))
+    sum + edge
+}
+
+@cold @overflow(wrap)
+priv fn large_levels(levels: [simd<i16, 8>; 16], first: u64) -> simd<i16, 8> {
+    let sum = splat16(0)
+    for n in first..16 {
+        let size = magnitude(levels[ZIGZAG[n]])
+        sum = sum + std.simd.i16x8.select(size > splat16(LAST_TOLD), splat16(GROUP_5), splat16(0))
+        sum = sum + std.simd.i16x8.select(size > splat16(66), splat16(GROUP_6 - GROUP_5), splat16(0))
+    }
+    sum
+}

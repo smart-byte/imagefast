@@ -1,0 +1,152 @@
+/// Parsing of modes and tokens. Both are chains that no two threads can share, so the thread that needs a row
+/// and finds nobody at work on its chain parses everything up to that row. Threads that find the chain taken
+/// wait for their row, or for the chain to become free. No particular thread has to run for things to go on.
+namespace pix.webp
+
+/// Where a token partition's reader stands, and the next row to read from it.
+@derive(Copy)
+priv struct Vp8TokenState {
+    reader: BoolReader,
+    next: u64,
+}
+
+priv fn vp8_failed(job: Vp8Job) -> bool { job.failed.load(.Relaxed) != 0 }
+
+/// Marks the frame as broken and every row as finished, so that nobody waits any longer.
+priv fn vp8_give_up(f: Vp8Frame, job: Vp8Job) {
+    job.failed.store(1, .SeqCst)
+    for row in 0..f.mbh {
+        vp8_publish(job.modes_track, row, 1)
+        vp8_publish(job.token_track, row, f.mbw)
+        vp8_publish(job.pixel_track, row, f.mbw + 1)
+    }
+}
+
+/// Takes a chain to parse up to `row`. `holder` is 0 while the chain is free, else one more than the row its
+/// holder goes up to. If somebody has it, waits a while and returns false: the thread whose row comes after the
+/// holder's is there when the holder is done, the others look in now and then.
+priv fn vp8_take_chain(holder: std.sync.Atomic<u64>, t: Vp8Track, row: u64, step: u64) -> bool {
+    let now = holder.load(.Relaxed)
+    if now == 0 { return holder.compare_exchange(0, row + 1, .Acquire, .Relaxed).1 }
+    if row < now {
+        vp8_wait(t, row, t.total)
+    } else if row + 1 == now + step {
+        vp8_wait(t, now - 1, t.total)
+    } else {
+        vp8_doze(t, row)
+    }
+    false
+}
+
+/// Returns when the modes of `row` are parsed, or the frame has turned out broken.
+priv fn vp8_need_modes(f: Vp8Frame, chunk: [u8], job: Vp8Job, row: u64) {
+    while vp8_reached(job.modes_track, row) == 0 {
+        if vp8_take_chain(job.modes_holder, job.modes_track, row, 1) {
+            job.modes.with { mut state => vp8_modes_up_to(f, chunk[f.first.0..f.first.1], job, row, mut state) }
+            job.modes_holder.store(0, .Release)
+        }
+    }
+}
+
+priv fn vp8_modes_up_to(f: Vp8Frame, data: [u8], job: Vp8Job, row: u64, mut state: Vp8ModeState) {
+    while state.next <= row && !vp8_failed(job) {
+        let s = vp8_take_scratch(f, job)
+        vp8_mode_row(f, data, mut state, mut s.mbs.view_of_mut())
+        vp8_put_row(job, state.next, move s)
+        vp8_publish(job.modes_track, state.next, 1)
+        if state.reader.eof { vp8_give_up(f, job) }
+        state.next += 1
+    }
+}
+
+/// The same for tokens, which need the modes.
+priv fn vp8_need_tokens(f: Vp8Frame, chunk: [u8], job: Vp8Job, row: u64) {
+    let count = f.parts.len()
+    let range = f.parts[row % count]
+    let holders = job.part_holders.view_of()
+    let parts = job.parts.view_of()
+    while vp8_reached(job.token_track, row) < f.mbw {
+        if vp8_take_chain(holders[row % count], job.token_track, row, count) {
+            parts[row % count].with { mut state => vp8_tokens_up_to(f, chunk, range, job, row, mut state) }
+            holders[row % count].store(0, .Release)
+        }
+    }
+}
+
+priv fn vp8_tokens_up_to(f: Vp8Frame, chunk: [u8], range: (u64, u64), job: Vp8Job, row: u64, mut state: Vp8TokenState) {
+    while state.next <= row {
+        let next = state.next
+        vp8_need_modes(f, chunk, job, next)
+        // The row that had this one's place in the ring must be done.
+        if next >= job.slots { vp8_wait(job.token_track, next + 1 - job.slots, f.mbw) }
+        if vp8_failed(job) { return }
+        let s = vp8_take_row(f, job, next)
+        vp8_token_row(f, chunk[range.0..range.1], mut state.reader, job, next, mut s)
+        vp8_put_row(job, next, move s)
+        // Only now may another thread take the row.
+        vp8_publish(job.token_track, next, f.mbw)
+        if state.reader.eof { vp8_give_up(f, job) }
+        state.next += f.parts.len()
+    }
+}
+
+/// The modes and coefficients of `row`, or nothing when the frame is broken.
+priv fn vp8_parse_row(f: Vp8Frame, chunk: [u8], job: Vp8Job, row: u64) -> Option<Vp8Scratch> {
+    // Asking for the modes first lets them run ahead of the tokens.
+    vp8_need_modes(f, chunk, job, row)
+    vp8_need_tokens(f, chunk, job, row)
+    if vp8_failed(job) { Option<Vp8Scratch>.None } else { Option.Some(vp8_take_row(f, job, row)) }
+}
+
+/// Reads the tokens of one row, except that its last step is not published.
+@inline(never) @overflow(wrap)
+priv fn vp8_token_row(f: Vp8Frame, data: [u8], mut reader: BoolReader, job: Vp8Job, row: u64, mut s: Vp8Scratch) {
+    let r = reader
+    let mbw = f.mbw
+    let above = job.nz.view_of()[(row + job.slots - 1) % job.slots * mbw..][0..mbw]
+    let below = job.nz.view_of()[row % job.slots * mbw..][0..mbw]
+    let alone = f.parts.len() == 1
+    let left: u64 = 0
+    let used: u64 = 0
+    let seen = if row == 0 || alone { std.u64.MAX } else { 0 }
+    for x in 0..mbw {
+        if seen <= x { seen = vp8_wait(job.token_track, row - 1, x + 1) }
+        let top = if row > 0 { above[x].load(.Relaxed) } else { 0 }
+        let mb = s.mbs[x]
+        if mb.skip {
+            // Without the block of averages, its context stays what it was.
+            let keep = if mb.i4 { VP8_NZ_AVERAGES } else { 0 }
+            left &= keep
+            top &= keep
+        } else {
+            top = vp8_residuals(mut r, data, f.token_prob, f.quant[mb.seg.to_u64()], mut mb, top, mut left, mut s.coefs.view_of_mut(), mut used)
+            s.mbs[x] = mb
+        }
+        below[x].store(top, .Relaxed)
+        if (!alone || (x + 1) % VP8_TRACK_STEP == 0) && x + 1 < mbw { vp8_publish(job.token_track, row, x + 1) }
+    }
+    reader = r
+}
+
+/// A free set of buffers, or a new one.
+priv fn vp8_take_scratch(f: Vp8Frame, job: Vp8Job) -> Vp8Scratch { job.spare.with { mut v => vp8_pop(f, mut v) } }
+
+priv fn vp8_return_scratch(job: Vp8Job, move s: Vp8Scratch) { job.spare.with { mut v => v.push(move s) } }
+
+priv fn vp8_put_row(job: Vp8Job, row: u64, move s: Vp8Scratch) {
+    let parsed = job.parsed.view_of()
+    parsed[row].with { mut v => v.push(move s) }
+}
+
+priv fn vp8_take_row(f: Vp8Frame, job: Vp8Job, row: u64) -> Vp8Scratch {
+    let parsed = job.parsed.view_of()
+    parsed[row].with { mut v => vp8_pop(f, mut v) }
+}
+
+priv fn vp8_pop(f: Vp8Frame, mut v: Vec<Vp8Scratch>) -> Vp8Scratch {
+    let last = try { Option.Some(v.pop()?) } catch { std.NotFound { .. } => Option<Vp8Scratch>.None }
+    match move last {
+        .Some(s) => move s,
+        .None => Vp8Scratch { mbs: Vec.filled(f.mbw, Vp8Mb {}), coefs: Vec.filled<i16>(f.mbw * VP8_MB_COEFS + 16, 0), y: [], cb: [], cr: [] },
+    }
+}

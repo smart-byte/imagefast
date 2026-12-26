@@ -1,0 +1,159 @@
+/// Pages whose blocks are JPEG pictures.
+namespace pix.tiff
+
+/// Where a block with JPEG data goes: planes of the whole picture, full size or reduced by a power of two.
+pub struct Canvas {
+    planes: Vec<pix.Plane>,
+    reduction: u64,
+    /// Luma samples per chroma sample along both sides, as the first picture has them. Later ones may be too small to tell.
+    sub: (u64, u64),
+}
+
+pub fn Canvas.new(reduction: u64) -> Canvas { Canvas { planes: [], reduction, sub: (1, 1) } }
+
+/// Whether `pix.jpeg` gives what the page needs. It knows gray and three colours with 8 bits.
+pub fn Page.is_common_jpeg(p: view Page) -> bool {
+    if p.compression == OLD_JPEG { return true }
+    if p.compression != JPEG || p.bits != 8 || p.planar { return false }
+    match p.space { .White | .Black => p.samples == 1, .Rgb | .Ycc => p.samples == 3, _ => false }
+}
+
+/// Decodes a page of JPEG blocks, all together if possible.
+pub fn Page.jpeg_pixels(p: view Page, data: [u8], options: pix.Options) -> pix.Pixels
+    needs { std.tasks.Tasks } fails { pix.Error }
+{
+    let (count, rgb) = (p.across * p.down, p.space == .Rgb)
+    let k = p.jpeg_reduction(options)
+    if !p.tiled && p.h <= 65535 {
+        if count == 1 {
+            if p.whole_jpeg(p.stored(data, 0), k, options) is .Some(pixels) { return pixels }
+        } else if p.glued(data, 0, count, p.h) is .Some(stream) {
+            if p.whole_jpeg(stream, k, options) is .Some(pixels) { return pixels }
+        }
+    }
+    // Stacks of blocks, as high as a JPEG picture can be.
+    let stack = std.num.clamp(65535 / p.block_h, 1, count)
+    let canvas = Canvas.new(k)
+    let good = false
+    let at: u64 = 0
+    // Blocks without an entry in the list stay empty; there can be millions of them.
+    while at < std.num.min(count, p.offsets.len()) {
+        let end = std.num.min(at + stack, count)
+        if stack > 1 && p.glued(data, at, end, (end - at) * p.block_h) is .Some(g) {
+            let h = (end - at) * p.block_h
+            if (try pix.jpeg.decode_with_tables(g, p.jpeg_tables, rgb, block_options(p.block_w, h, k, options))) is .Ok(image) {
+                if canvas.place(p, image, at, end) { good = true }
+                at = end
+                continue
+            }
+        }
+        let images = std.tasks.run_workers<Option<pix.Image>>(end - at) { i =>
+            let rows = if p.tiled { p.block_h } else { p.band_rows((at + i) / p.across) }
+            (try pix.jpeg.decode_with_tables(p.stored(data, at + i), p.jpeg_tables, rgb, block_options(p.block_w, rows, k, options))).ok()
+        }
+        for i in 0..images.len() {
+            if images[i] is .Some(image) { if canvas.place(p, image, at + i, at + i + 1) { good = true } }
+        }
+        at = end
+    }
+    if !good { fail .Malformed }
+    canvas.pixels(p, rgb)?
+}
+
+/// The picture of a stream that holds all of the page, or `None` if its size is another.
+pub fn Page.whole_jpeg(p: view Page, stream: [u8], k: u64, options: pix.Options) -> Option<pix.Pixels> needs { std.tasks.Tasks } {
+    let result = try pix.jpeg.decode_with_tables(stream, p.jpeg_tables, p.space == .Rgb, block_options(p.w, p.h, k, options))
+    let .Ok(image) = result else { return .None }
+    if image.full_w.to_u64() != p.w || image.full_h.to_u64() != p.h { return .None }
+    // The planes must match what the directory says.
+    let fits = match image.pixels { .Packed(r) => p.samples == 1 && r.layout == .Gray, .Planar(_) => p.samples == 3 }
+    if fits { .Some(image.pixels) } else { .None }
+}
+
+/// Options that make `pix.jpeg` reduce a block of `w` by `h` by `k`. The stream names its own size: it may be padded beyond
+/// the block, but far more than that, or than the caller admits, is refused before anything is allocated for it.
+priv fn block_options(w: u64, h: u64, k: u64, options: pix.Options) -> pix.Options {
+    let padded = (w + 64).saturating_mul(h + 64)
+    // Tiles may be much larger than a small picture.
+    let most = std.num.max(options.max_pixels.saturating_mul(2), 1 << 22)
+    pix.Options { long_edge: if k == 1 { 0 } else { (std.num.max(w, h) / k).to_u32() }, max_pixels: std.num.min(padded, most) }
+}
+
+/// 1, 2, 4 or 8: a reduction after which blocks still start at whole pixels.
+pub fn Page.jpeg_reduction(p: view Page, options: pix.Options) -> u64 {
+    let wanted = options.reduction(p.w.to_u32(), p.h.to_u32()).to_u64()
+    let k: u64 = if wanted >= 8 { 8 } else if wanted >= 4 { 4 } else if wanted >= 2 { 2 } else { 1 }
+    if p.across * p.down == 1 { return k }
+    // Chroma may have a quarter of the size, and blocks below 32 pixels leave too little to work with.
+    while k > 1 && (p.block_h % (k * 8) != 0 || (p.across > 1 && p.block_w % (k * 8) != 0) || p.block_h < 32) { k /= 2 }
+    k
+}
+
+/// How many samples of luma one of chroma stands for along a side of `luma` samples.
+priv fn ratio(luma: u32, chroma: u32) -> Option<u64> {
+    for n in [1u32, 2, 4] { if (luma - 1) / n + 1 == chroma { return .Some(n.to_u64()) } }
+    .None
+}
+
+/// Copies the planes of a picture that holds the blocks from `first` to `end` one above the other. False if it does not fit
+/// to what is there.
+pub fn Canvas.place(mut c: Canvas, p: view Page, image: pix.Image, first: u64, end: u64) -> bool {
+    match image.pixels {
+        .Packed(r) => {
+            if r.layout != .Gray || p.samples != 1 { return false }
+            c.place_plane(p, r.data, r.stride(), r.w.to_u64(), r.h.to_u64(), 0, 1, (1, 1), first, end)
+        },
+        .Planar(yuv) => {
+            if p.samples != 3 { return false }
+            if c.planes.is_empty() {
+                let (.Some(x), .Some(y)) = (ratio(yuv.w, yuv.cb.w), ratio(yuv.h, yuv.cb.h)) else { return false }
+                c.sub = (x, y)
+            }
+            let sub = c.sub
+            if yuv.cb.w.to_u64() != (yuv.w.to_u64() + sub.0 - 1) / sub.0 { return false }
+            if yuv.cb.h.to_u64() != (yuv.h.to_u64() + sub.1 - 1) / sub.1 { return false }
+            if yuv.cb.w != yuv.cr.w || yuv.cb.h != yuv.cr.h { return false }
+            let ok = c.place_plane(p, yuv.y.data, yuv.y.stride, yuv.y.w.to_u64(), yuv.y.h.to_u64(), 0, 3, (1, 1), first, end)
+            ok && c.place_plane(p, yuv.cb.data, yuv.cb.stride, yuv.cb.w.to_u64(), yuv.cb.h.to_u64(), 1, 3, sub, first, end)
+                && c.place_plane(p, yuv.cr.data, yuv.cr.stride, yuv.cr.w.to_u64(), yuv.cr.h.to_u64(), 2, 3, sub, first, end)
+        },
+    }
+}
+
+/// Copies one plane. `sub` counts the pixels per sample along both sides.
+priv fn Canvas.place_plane(mut c: Canvas, p: view Page, src: [u8], stride: u64, w: u64, h: u64, index: u64, planes: u64, sub: (u64, u64), first: u64, end: u64) -> bool {
+    let (sx, sy) = (sub.0 * c.reduction, sub.1 * c.reduction)
+    let (full_w, full_h) = ((p.w + sx - 1) / sx, (p.h + sy - 1) / sy)
+    if c.planes.len() == index {
+        let data = Vec.filled<u8>(full_w * full_h, if index > 0 && planes == 3 { 128 } else { 0 })
+        c.planes.push(pix.Plane { w: full_w.to_u32(), h: full_h.to_u32(), stride: full_w, data })
+    }
+    if c.planes[index].stride != full_w || c.planes[index].h.to_u64() != full_h { return false }
+    if (p.across > 1 && p.block_w % sx != 0) || (p.across * p.down > 1 && p.block_h % sy != 0) { return false }
+    let step = p.block_h / sy
+    for i in first..end {
+        let (left, top) = (i % p.across * (p.block_w / sx), i / p.across * step)
+        let from = (i - first) * step
+        let room = if left >= full_w || top >= full_h { 0 } else { std.num.min(w, full_w - left) }
+        if room == 0 { continue }
+        let rows = std.num.min(full_h - top, if end - first > 1 { step } else { h })
+        for y in 0..rows {
+            if from + y >= h { break }
+            let (a, b) = ((top + y) * full_w + left, (from + y) * stride)
+            std.slice.copy_bytes(mut c.planes[index].data[a..a + room], src[b..b + room])
+        }
+    }
+    true
+}
+
+pub fn Canvas.pixels(move c: Canvas, p: view Page, rgb: bool) -> pix.Pixels fails { pix.Error } {
+    let (w, h) = (c.planes[0].w, c.planes[0].h)
+    if c.planes.len() == 1 {
+        let y = c.planes.pop() catch { _ => fail .Malformed }
+        return .Packed(pix.Raster { w, h, layout: .Gray, data: move y.data })
+    }
+    let cr = c.planes.pop() catch { _ => fail .Malformed }
+    let cb = c.planes.pop() catch { _ => fail .Malformed }
+    let y = c.planes.pop() catch { _ => fail .Malformed }
+    .Planar(pix.Yuv { w, h, y, cb, cr, matrix: if rgb { .Identity } else { .Bt601 } })
+}

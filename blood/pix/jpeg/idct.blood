@@ -1,0 +1,123 @@
+// Kernel: libjpeg's accurate inverse DCT in 16-bit lanes with 32-bit products, and its shorter forms for reduced sizes.
+// Reference: pix/jpeg/idct_tests.blood#exact
+// Test: pix/jpeg/idct_tests.blood#every size is within one level of the exact transform
+
+/// Inverse DCTs: blocks of coefficients to blocks of pixels, at full size and at 1/2, 1/4 and 1/8.
+namespace pix.jpeg
+
+/// One dimension of libjpeg's accurate integer transform for eight columns at once, with 13 fractional bits.
+/// The products of the original are multiplied out, so that each one takes a 16-bit factor.
+@inline(always) @overflow(wrap)
+priv fn columns(v: [simd<i16, 8>; 8], round: i32) -> [simd<i32, 8>; 8] {
+    let bias = std.simd.i32x8.splat(round)
+    let sum = pix.simd.products(v[0], 8192, v[4], 8192) + bias
+    let difference = pix.simd.products(v[0], 8192, v[4], -8192) + bias
+    let low = pix.simd.products(v[2], 4433, v[6], -10704)
+    let high = pix.simd.products(v[2], 10703, v[6], 4433)
+    let (e0, e1, e2, e3) = (sum + high, difference + low, difference - low, sum - high)
+    let o0 = pix.simd.products(v[1], 11363, v[3], 9633) + pix.simd.products(v[5], 6437, v[7], 2260)
+    let o1 = pix.simd.products(v[1], 9633, v[3], -2259) + pix.simd.products(v[5], -11362, v[7], -6436)
+    let o2 = pix.simd.products(v[1], 6437, v[3], -11362) + pix.simd.products(v[5], 2261, v[7], 9633)
+    let o3 = pix.simd.products(v[1], 2260, v[3], -6436) + pix.simd.products(v[5], 9633, v[7], -11363)
+    [e0 + o0, e1 + o1, e2 + o2, e3 + o3, e3 - o3, e2 - o2, e1 - o1, e0 - o0]
+}
+
+@inline(always) @overflow(wrap)
+priv fn shifted(v: simd<i32, 8>, bits: i32) -> simd<i16, 8> { pix.simd.narrow_i16(v >> std.simd.i32x8.splat(bits)) }
+
+/// 8x8 coefficients to 8x8 pixels, exactly like libjpeg's default transform.
+@inline(always) @overflow(wrap)
+priv fn idct8(block: [i16], quant: [i16; 64], mut out: [u8], stride: u64) requires block.len == 64 {
+    let v: [simd<i16, 8>; 8] = [std.simd.i16x8.splat(0); 8]
+    for i in 0..8u64 { v[i] = std.simd.i16x8.load_slice(block, i * 8) * std.simd.i16x8.load_slice(quant, i * 8) }
+    let a = columns(v, 1 << 10)
+    for i in 0..8u64 { v[i] = shifted(a[i], 11) }
+    let b = columns(pix.simd.transpose8(v), 0)
+    for i in 0..8u64 { v[i] = shifted(b[i], 16) }
+    let rows = pix.simd.transpose8(v)
+    // Two bits are left to round off; 128 is the middle gray.
+    let bias = std.simd.i16x16.splat(128 * 4 + 2)
+    let two = std.simd.i16x16.splat(2)
+    let pixels: [u8; 64] = [0; 64]
+    for i in 0..4u64 {
+        let pair = (pix.simd.join(rows[i * 2], rows[i * 2 + 1]) + bias) >> two
+        std.simd.u8x16.store(pix.simd.narrow_u8(pair), mut pixels, i * 16)
+    }
+    for y in 0..8u64 { std.bytes.store_u64_le_slice(mut out, y * stride, std.bytes.load_u64_le(pixels, y * 8)) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn level(v: i32) -> u8 {
+    let x = ((v + 4) >> 3) + 128
+    if x < 0 { 0 } else if x > 255 { 255 } else { x.to_u8() }
+}
+
+/// Whether all AC coefficients are zero.
+@inline(always)
+priv fn only_dc(block: [i16]) -> bool requires block.len == 64 || block.len == 16 {
+    let ac = std.simd.i16x16.from_array([0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1])
+    let any = std.simd.i16x16.load_slice(block, 0) & ac
+    if block.len() == 64 { for i in 1..4u64 { any = any | std.simd.i16x16.load_slice(block, i * 16) } }
+    !(any != std.simd.i16x16.splat(0)).any()
+}
+
+/// A block without AC coefficients. `value` is its dequantised DC.
+@inline(always) @overflow(wrap)
+priv fn flat(value: i32, side: u64, mut out: [u8], stride: u64) {
+    let word = level(value).to_u64() * 0x0101010101010101
+    for y in 0..side {
+        if side == 8 { std.bytes.store_u64_le_slice(mut out, y * stride, word) } else { std.bytes.store_u32_le_slice(mut out, y * stride, word.to_u32()) }
+    }
+}
+
+/// The four-point transform with 13 fractional bits, for four columns at once.
+@inline(always) @overflow(wrap)
+priv fn quarter(v: [simd<i32, 4>; 4], round: i32, bits: i32) -> [simd<i32, 4>; 4] {
+    let n = std.simd.i32x4.splat(bits)
+    let half = std.simd.i32x4.splat(8192)
+    let bias = std.simd.i32x4.splat(round)
+    let (sum, difference) = ((v[0] + v[2]) * half + bias, (v[0] - v[2]) * half + bias)
+    let (large, small) = (std.simd.i32x4.splat(10703), std.simd.i32x4.splat(4433))
+    let o0 = v[1] * large + v[3] * small
+    let o1 = v[1] * small - v[3] * std.simd.i32x4.splat(10704)
+    [(sum + o0) >> n, (difference + o1) >> n, (difference - o1) >> n, (sum - o0) >> n]
+}
+
+/// The lowest 4x4 coefficients to 4x4 pixels.
+@inline(always) @overflow(wrap)
+priv fn idct4(block: [i16], quant: [i16; 64], mut out: [u8], stride: u64) requires block.len == 16 {
+    let v: [simd<i32, 4>; 4] = [std.simd.i32x4.splat(0); 4]
+    for i in 0..2u64 {
+        let x = pix.simd.widen_i16(std.simd.i16x8.load_slice(block, i * 8) * std.simd.i16x8.load_slice(quant, i * 8)).to_array()
+        v[i * 2] = std.simd.i32x4.from_array([x[0], x[1], x[2], x[3]])
+        v[i * 2 + 1] = std.simd.i32x4.from_array([x[4], x[5], x[6], x[7]])
+    }
+    let a = quarter(v, 1 << 10, 11)
+    let (r0, r1, r2, r3) = (a[0].to_array(), a[1].to_array(), a[2].to_array(), a[3].to_array())
+    for i in 0..4u64 { v[i] = std.simd.i32x4.from_array([r0[i], r1[i], r2[i], r3[i]]) }
+    // Eighteen bits of scale; the bias adds the middle gray, 128.
+    let b = quarter(v, (1 << 17) + (128 << 18), 18)
+    let (c0, c1, c2, c3) = (b[0].to_array(), b[1].to_array(), b[2].to_array(), b[3].to_array())
+    let pixels: [u8; 16] = [0; 16]
+    std.simd.u8x16.store(std.simd.u8x16.from_array([
+        clip(c0[0]), clip(c1[0]), clip(c2[0]), clip(c3[0]), clip(c0[1]), clip(c1[1]), clip(c2[1]), clip(c3[1]),
+        clip(c0[2]), clip(c1[2]), clip(c2[2]), clip(c3[2]), clip(c0[3]), clip(c1[3]), clip(c2[3]), clip(c3[3]),
+    ]), mut pixels, 0)
+    for y in 0..4u64 { std.bytes.store_u32_le_slice(mut out, y * stride, std.bytes.load_u32_le(pixels, y * 4)) }
+}
+
+@inline(always)
+priv fn clip(v: i32) -> u8 { if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u8() } }
+
+/// The lowest 2x2 coefficients to 2x2 pixels.
+@inline(always) @overflow(wrap)
+priv fn idct2(block: [i16], quant: [i16; 64], mut out: [u8], stride: u64) requires block.len == 4 {
+    let a = block[0].to_i32() * quant[0].to_i32()
+    let b = block[1].to_i32() * quant[1].to_i32()
+    let c = block[2].to_i32() * quant[2].to_i32()
+    let d = block[3].to_i32() * quant[3].to_i32()
+    out[0] = level(a + b + c + d)
+    out[1] = level(a - b + c - d)
+    out[stride] = level(a + b - c - d)
+    out[stride + 1] = level(a - b - c + d)
+}

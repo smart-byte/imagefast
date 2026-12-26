@@ -1,0 +1,61 @@
+/// Walks ISO base media boxes: the container of HEIC, AVIF, Canon CR3 and JPEG XL.
+namespace pix.bmff
+
+/// One box: its type and the byte range of its content.
+@derive(Eq, Show, Copy)
+pub struct Section {
+    pub kind: u32,
+    pub from: u64,
+    pub to: u64,
+}
+
+/// A four-character code as the number a box header stores.
+pub fn code(name: [u8; 4]) -> u32 { std.bytes.load_u32_be(name, 0) }
+
+/// Reads the box that starts at `at` and must end by `end`, `.None` when there is none.
+pub fn read(data: [u8], at: u64, end: u64) -> Option<Section> {
+    let (s, whole) = read_start(data, at, end)?
+    if whole { .Some(s) } else { .None }
+}
+
+/// The same for a box that may go on behind `end`: then it ends there, and the second value is false.
+pub fn read_start(data: [u8], at: u64, end: u64) -> Option<(Section, bool)> {
+    let last = std.num.min(end, data.len())
+    if at > last || last - at < 8 { return .None }
+    let size = std.bytes.load_u32_be(data, at).to_u64()
+    let kind = std.bytes.load_u32_be(data, at + 4)
+    let head: u64 = if size == 1 { 16 } else { 8 }
+    if last - at < head { return .None }
+    // 0 means "to the end", 1 means that a 64-bit size follows the type.
+    if size == 0 { size = last - at } else if size == 1 { size = std.bytes.load_u64_be(data, at + 8) }
+    if size < head { return .None }
+    .Some((Section { kind, from: at + head, to: at + std.num.min(size, last - at) }, size <= last - at))
+}
+
+/// Every box between `from` and `to`, stopping at the first broken one.
+pub fn list(data: [u8], from: u64, to: u64) -> Vec<Section> {
+    let out: Vec<Section> = []
+    let at = from
+    while read(data, at, to) is .Some(s) {
+        out.push(s)
+        at = s.to
+    }
+    out
+}
+
+/// The first box of `kind` between `from` and `to`.
+pub fn find(data: [u8], from: u64, to: u64, kind: u32) -> Option<Section> {
+    let at = from
+    while read(data, at, to) is .Some(s) {
+        if s.kind == kind { return .Some(s) }
+        at = s.to
+    }
+    .None
+}
+
+/// The first box of a chain of nested kinds, which starts in `s`.
+pub fn inside(data: [u8], s: Section, names: [[u8; 4]]) -> Option<Section> {
+    let at = s
+    for name in names { at = find(data, at.from, at.to, code(name))? }
+    .Some(at)
+}

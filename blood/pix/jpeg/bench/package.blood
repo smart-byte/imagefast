@@ -1,0 +1,11 @@
+/// Times the JPEG decoder.
+Package {
+    name: "pix.jpeg.bench"
+    entry: "pix.jpeg.bench.main"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.jpeg" }
+        Dep { name: "pix.harness", caps: [.Fs, .Stdio, .Scheduler] }
+    ]
+}

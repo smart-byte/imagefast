@@ -1,0 +1,137 @@
+/// The picture as whole numbers of 16 bits, on the scale of the file.
+namespace pix.jxl
+
+/// What a sample of 1 becomes, and the largest number there is.
+@derive(Copy)
+priv struct Numbers { one: f32 = 0.0, top: i32 = 0 }
+
+/// The depth decides: whole numbers keep their range, `scale` is for the others.
+priv fn numbers_of(d: Depth, scale: f32) -> Numbers fails { pix.Error } {
+    if d.exponent > 0 { return Numbers { one: scale, top: 65535 } }
+    if d.bits > 16 { fail .Unsupported }
+    let top = (1i32 << d.bits.to_i32()) - 1
+    Numbers { one: top.to_f32(), top }
+}
+
+/// How many samples may be computed for a small picture. A raw file may have thousands, so it is less than for `decode`, but
+/// enough for some strokes and hidden frames.
+priv const TILE_SPENT: u64 = 1 << 24
+
+priv fn samples_of(stream: [u8], scale: f32, options: pix.Options) -> Samples needs { std.tasks.Tasks } fails { pix.Error } {
+    let r = Bits { data: stream }
+    let head = Header.read(mut r)?
+    options.admit(head.w, head.h)?
+    if head.output() != head.color { fail .Unsupported }
+    let all = packing_of(head)
+    let p = Packing { n: all.colors, alpha: .None, inks: false, numbers: numbers_of(head.depth, scale)?, ..all }
+    let Shown { f, s, opened, saved, low, count, budget } = find_shown(mut r, head, options, TILE_SPENT)?
+    let data = if is_plain(f, head) {
+        plain_picture<u16>(stream, s, f, move opened, p)?
+    } else if is_direct(f, head) {
+        direct_picture<u16>(stream, s, f, f, head, mut opened, low, p, saved)?
+    } else {
+        let layer = decode_layer(stream, s, f, head, move opened, saved, low, count)?
+        pack_layer(compose(move layer, f, head, mut saved, mut budget)?, p)
+    }
+    Samples { w: head.w, h: head.h, channels: p.n, data }
+}
+
+impl Sample for u16 {
+    fn zero() -> u16 { 0 }
+
+    fn pack_rows(m: Modular, p: Packing, _x0: u64, _y0: u64, from: u64, rows: u64, mut out: [u16]) { pack_numbers(m, p, from, rows, mut out) }
+    fn rows_of_tile(shelf: Shelf, i: u64, p: Packing, _x0: u64, _y0: u64, from: u64, rows: u64) -> Vec<u16> { tile_numbers(shelf, i, p, from, rows) }
+    fn draw_line(paint: Paint, p: Packing, mut l: Line, w: u64, _x: u64, _y: u64, mut out: [u16]) {
+        paint.apply(mut l.c[LEAD..], LINE_STRIDE, w)
+        let (second, third) = (LINE_STRIDE + LEAD, 2 * LINE_STRIDE + LEAD)
+        put_numbers([l.c[LEAD..LEAD + w], l.c[second..second + w], l.c[third..third + w]], p, mut out)
+    }
+}
+
+priv fn tile_numbers(shelf: Shelf, i: u64, p: Packing, from: u64, rows: u64) -> Vec<u16> {
+    let out: Vec<u16> = []
+    shelf.tiles[i].with { mut t =>
+        if t.image is .Some(m) {
+            out = Vec.filled(m.planes[0].w * rows * p.n, 0)
+            pack_numbers(m, p, from, rows, mut out[0..])
+        }
+    }
+    out
+}
+
+priv fn pack_numbers(m: Modular, p: Packing, from: u64, rows: u64, mut out: [u16]) {
+    let w = m.planes[0].w
+    let line = w * p.n
+    let floats: [Vec<f32>; 3] = [[], [], []]
+    if p.depth.exponent > 0 { for c in 0..p.n { floats[c] = Vec.filled(w, 0.0) } }
+    for y in 0..rows {
+        let at = (from + y) * w
+        if p.depth.exponent > 0 {
+            for c in 0..p.n { to_floats(m.planes[c].data[at..at + w], p.depth, m.bits >= 23, mut floats[c][0..]) }
+            put_numbers([floats[0][0..], floats[1][0..], floats[2][0..]], p, mut out[y * line..(y + 1) * line])
+        } else if p.n == 3 {
+            copy_colors(m.planes[0].data[at..at + w], m.planes[1].data[at..at + w], m.planes[2].data[at..at + w], p.numbers.top, mut out[y * line..(y + 1) * line])
+        } else {
+            copy_gray(m.planes[0].data[at..at + w], p.numbers.top, mut out[y * line..(y + 1) * line])
+        }
+    }
+}
+
+/// Packs a layer of the picture's size or a larger one.
+priv fn pack_layer(l: Layer, p: Packing) -> Vec<u16> needs { std.tasks.Tasks } {
+    let line = p.w * p.n
+    let out: Vec<u16> = Vec.filled(line * p.h, 0)
+    let each = band_rows(p.w)
+    std.tasks.par_for_chunks_mut<u16>(mut out.view_of_mut(), line * each) { band, mut rows =>
+        for y in 0..rows.len() / line {
+            let at = (band * each + y) * l.w
+            put_numbers([l.planes[0][at..at + p.w], l.planes[1][at..at + p.w], l.planes[2][at..at + p.w]], p, mut rows[y * line..(y + 1) * line])
+        }
+    }
+    out
+}
+
+/// Packs a row of floats, of which gray pictures only have the first plane.
+priv fn put_numbers(rows: [[f32]; 3], p: Packing, mut out: [u16]) {
+    let (one, top) = (p.numbers.one, p.numbers.top.to_f32())
+    if p.n == 1 { round_gray(rows[0], one, top, mut out) } else { round_colors(rows[0], rows[1], rows[2], one, top, mut out) }
+}
+
+/// The number that is nearest to a sample. What is not a number becomes 0.
+@inline(always) @overflow(wrap)
+priv fn rounded(v: f32, one: f32, top: f32) -> u16 {
+    let wide = v * one
+    let low = if wide > 0.0 { wide } else { 0.0 }
+    ((if low < top { low } else { top }) + ROUNDER).to_bits().to_u16()
+}
+
+@inline(never) @overflow(wrap)
+priv fn round_gray(src: [f32], one: f32, top: f32, mut out: [u16]) requires out.len == src.len {
+    for i in 0..src.len() { out[i] = rounded(src[i], one, top) }
+}
+
+@inline(never) @overflow(wrap)
+priv fn round_colors(r: [f32], g: [f32], b: [f32], one: f32, top: f32, mut out: [u16]) requires g.len == r.len && b.len == r.len && out.len == 3 * r.len {
+    for i in 0..r.len() {
+        out[3 * i] = rounded(r[i], one, top)
+        out[3 * i + 1] = rounded(g[i], one, top)
+        out[3 * i + 2] = rounded(b[i], one, top)
+    }
+}
+
+@inline(always)
+priv fn held(v: i32, top: i32) -> u16 { std.num.max(std.num.min(v, top), 0).to_u16() }
+
+@inline(never) @overflow(wrap)
+priv fn copy_gray(src: [i32], top: i32, mut out: [u16]) requires out.len == src.len {
+    for i in 0..src.len() { out[i] = held(src[i], top) }
+}
+
+@inline(never) @overflow(wrap)
+priv fn copy_colors(r: [i32], g: [i32], b: [i32], top: i32, mut out: [u16]) requires g.len == r.len && b.len == r.len && out.len == 3 * r.len {
+    for i in 0..r.len() {
+        out[3 * i] = held(r[i], top)
+        out[3 * i + 1] = held(g[i], top)
+        out[3 * i + 2] = held(b[i], top)
+    }
+}

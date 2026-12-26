@@ -1,0 +1,116 @@
+/// Symbols and value bits kept as tokens until the counts of a whole scan have chosen its Huffman tables.
+namespace pix.jpeg.encode
+
+/// The four Huffman tables a scan can use: DC and AC for luma, then for chroma.
+priv const DC_SLOT: u64 = 0
+priv const AC_SLOT: u64 = 1
+priv const CHROMA_SLOTS: u64 = 2
+
+/// Part of a scan. A token is `table << 29 | symbol << 21 | count << 16 | bits`; table 4 has no codes, for bits alone.
+pub struct Tokens {
+    pub list: Vec<u32>,
+    /// How often each table has each symbol, 256 for each table.
+    pub counts: Vec<u32>,
+    /// Places in the list where a restart interval ends.
+    pub cuts: Vec<u64>,
+}
+
+pub fn Tokens.new(capacity: u64) -> Tokens {
+    Tokens { list: Vec.with_capacity<u32>(capacity), counts: Vec.filled(1024, 0), cuts: [] }
+}
+
+/// A symbol of table `slot` and `size` bits, at most 16, after it.
+@inline(always) @overflow(wrap)
+pub fn Tokens.symbol(mut t: Tokens, slot: u64, symbol: u64, size: u32, bits: u32) {
+    let place = ((slot << 8) | symbol) & 1023
+    t.counts[place] += 1
+    t.list.push((place.to_u32() << 21) | (size << 16) | bits)
+}
+
+/// Bits without a symbol, at most 16.
+@inline(always)
+pub fn Tokens.bits(mut t: Tokens, size: u32, bits: u32) { t.list.push((4u32 << 29) | (size << 16) | bits) }
+
+/// A coefficient or a DC difference with the zeros before it.
+@inline(always)
+pub fn Tokens.value(mut t: Tokens, slot: u64, run: u64, v: i32) {
+    let size = value_size(v)
+    t.symbol(slot, (run << 4) | size.to_u64(), size, value_bits(v, size))
+}
+
+/// The blocks of whole MCUs as a sequential scan has them. `last` holds the DC value of the last block of each component.
+pub fn Tokens.blocks(mut t: Tokens, coefs: [i16], masks: [u64], l: Layout, mut last: [i32; 3]) {
+    let (per, lumas) = (l.blocks(), l.hs * l.vs)
+    for i in 0..masks.len() {
+        let b = i % per
+        let c = if b < lumas { 0 } else { b - lumas + 1 }
+        let tables = if c == 0 { 0 } else { CHROMA_SLOTS }
+        let block = coefs[i * 64..i * 64 + 64]
+        let dc = block[0].to_i32()
+        t.value(tables + DC_SLOT, 0, dc - last[c])
+        last[c] = dc
+        let left = masks[i] >> 1
+        let k: u64 = 0
+        while left != 0 {
+            let run = left.trailing_zeros()
+            left = (left >> run) >> 1
+            k += run + 1
+            while run > 15 {
+                t.symbol(tables + AC_SLOT, 0xF0, 0, 0)
+                run -= 16
+            }
+            t.value(tables + AC_SLOT, run, block[ZIGZAG[k]].to_i32())
+        }
+        if k < 63 { t.symbol(tables + AC_SLOT, 0, 0, 0) }
+    }
+}
+
+/// Optimal tables for the counts of all parts of a scan, in the order of the slots. Slots without symbols get an empty one.
+priv fn optimal_tables(parts: [Tokens]) -> Vec<Huffman> {
+    let out = Vec.with_capacity<Huffman>(4)
+    for slot in 0u64..4 {
+        let counts = [0u64; 257]
+        let total: u64 = 0
+        for part in parts {
+            for s in 0u64..256 {
+                counts[s] += part.counts[slot * 256 + s].to_u64()
+                total += part.counts[slot * 256 + s].to_u64()
+            }
+        }
+        out.push(if total > 0 { Huffman.optimal(counts) } else { Huffman { counts: [0; 17], symbols: [] } })
+    }
+    out
+}
+
+/// Writes tokens with the tables of `optimal_tables`.
+@overflow(wrap)
+pub fn Tokens.coded(t: Tokens, tables: [Huffman], ends: bool) -> Bits {
+    // `code << 8 | length` for every table and symbol; the second half stays zero for tokens of bits alone.
+    let codes = [0u32; 2048]
+    for slot in 0..4 {
+        let table = Huffman.codes(tables[slot])
+        for s in 0..256 { codes[slot * 256 + s] = (table.code[s] << 8) | table.len[s].to_u32() }
+    }
+    let out = Bits { bytes: Vec.with_capacity<u8>(t.list.len() + 64), len: 0, cuts: [], ends }
+    let stage = [0u8; 1024]
+    let p = Pending { acc: 0, n: 0, at: 0 }
+    let from: u64 = 0
+    for c in 0..t.cuts.len() + 1 {
+        let to = if c < t.cuts.len() { t.cuts[c] } else { t.list.len() }
+        for token in t.list[from..to] {
+            p.add(codes[(token >> 21) & 2047])
+            p.add(((token & 0xFFFF) << 8) | ((token >> 16) & 31))
+            p.flush(mut stage)
+            if p.at > 1000 {
+                out.bytes.push_bytes(stage[..p.at])
+                p.at = 0
+            }
+        }
+        if c < t.cuts.len() { out.cuts.push((out.bytes.len() + p.at) * 8 + p.n) }
+        from = to
+    }
+    out.bytes.push_bytes(stage[..p.at])
+    out.len = out.bytes.len() * 8 + p.n
+    if p.n > 0 { out.bytes.push(((p.acc << (8 - p.n)) & 255).to_u8()) }
+    out
+}

@@ -1,0 +1,51 @@
+/// Uncompressed samples, in rows or upright strips.
+namespace pix.raw.fuji
+
+/// Rows per parallel band.
+priv const BAND: u64 = 16
+
+/// How the runs of samples lie. A run is a row, or, in files of bodies that cut the frame into upright strips, the part of
+/// a row in one of them; the rows of one strip follow those of another.
+@derive(Copy)
+priv struct Runs {
+    /// Runs in a row, and the bytes of one.
+    across: u64,
+    bytes: u64,
+    /// From one row to the next, and from one strip to the next.
+    down: u64,
+    over: u64,
+}
+
+priv fn runs_of(h: Header, packing: pix.raw.packed.Packing) -> Runs fails { pix.Error } {
+    let (w, rows) = (h.w.to_u64(), h.h.to_u64())
+    let words = packing is .Little(_) | .Big(_)
+    // Packed rows end with a whole word of 32 bits.
+    let used = match packing { .Low(bits) | .HighWords(bits) => (w * bits + 31) / 32 * 4, _ => w * 2 }
+    if h.run_bytes == 0 || h.run_pitch < h.run_bytes { fail .Malformed }
+    if h.run_bytes >= used { return Runs { across: 1, bytes: used, down: h.run_pitch, over: 0 } }
+    let across = used / h.run_bytes
+    if h.run_bytes * across != used { fail .Malformed }
+    if !words || h.run_bytes % 2 != 0 { fail .Unsupported }
+    // Strips that overlap would let a small file claim a large frame.
+    if h.run_pitch < h.run_bytes * rows { fail .Malformed }
+    Runs { across, bytes: h.run_bytes, down: h.run_bytes, over: h.run_pitch }
+}
+
+/// Reads an uncompressed frame.
+priv fn unpack(data: [u8], h: Header, packing: pix.raw.packed.Packing) -> Vec<u16> needs { std.tasks.Tasks } fails { pix.Error } {
+    let (w, rows) = (h.w.to_u64(), h.h.to_u64())
+    let count = pix.raw.sensor.admit(w, rows)?
+    let runs = runs_of(h, packing)?
+    if (runs.across - 1) * runs.over + (rows - 1) * runs.down + runs.bytes > data.len() { fail .Malformed }
+    let samples: Vec<u16> = Vec.filled<u16>(count, 0)
+    let wide = w / runs.across
+    std.tasks.par_for_chunks_mut<u16>(mut samples.view_of_mut(), w * BAND) { band, mut chunk =>
+        for r in 0..chunk.len() / w {
+            for s in 0..runs.across {
+                let at = s * runs.over + (band * BAND + r) * runs.down
+                pix.raw.packed.unpack_row(packing, data[at..at + runs.bytes], mut chunk[r * w + s * wide..r * w + (s + 1) * wide])
+            }
+        }
+    }
+    samples
+}

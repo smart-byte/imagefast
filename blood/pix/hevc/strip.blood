@@ -1,0 +1,93 @@
+/// What the parser leaves for the later stages: the blocks of a row of tree blocks, and their coefficients.
+namespace pix.hevc
+
+/// The samples come from the residual alone, or this is a job of raw samples.
+priv const NOT_PREDICTED: u8 = 0xff
+
+/// How the residual of a block is made.
+@derive(Copy, Eq, Show)
+priv enum Residual { None, Cosine, Sine, Skipped, Lossless, Raw }
+
+/// `Job.sides`: reference samples that exist, and that the block's first row and column stay as predicted.
+priv const SIDE_LEFT: u8 = 1
+priv const SIDE_CORNER: u8 = 2
+priv const SIDE_TOP: u8 = 4
+priv const SIDE_PLAIN: u8 = 8
+
+/// One square block of one plane: how to predict it, and what to add.
+@derive(Copy)
+priv struct Job {
+    /// Column in the plane and row in the band.
+    x: u32,
+    y: u16,
+    /// Coefficients of the block in `Strip.coefs`, which follow those of the job before.
+    count: u16,
+    plane: u8,
+    log2: u8,
+    mode: u8,
+    sides: u8,
+    /// Reference samples past the left side's end and past the top side's.
+    below: u8,
+    right: u8,
+    residual: Residual,
+    run: Run,
+    /// Columns and rows that can hold coefficients, multiples of 4.
+    cols: u8,
+    rows: u8,
+    /// Eighths of the luma residual to add.
+    follow: i8,
+}
+
+/// The tree blocks of one row that lie in the same tile.
+pub struct Strip {
+    /// Luma position of its first sample.
+    left: u64,
+    top: u64,
+    /// 8x8 cells per row.
+    cells: u64,
+    qp: Vec<i8>,
+    marks: Vec<u8>,
+    jobs: Vec<Job>,
+    /// For each tree block, the number of jobs up to its end.
+    ends: Vec<u32>,
+    /// Value in the upper half, position in the block in the lower one. Room for more than the `used` ones.
+    coefs: Vec<i32>,
+    used: u64,
+    /// Samples of uncompressed units.
+    raw: Vec<i16>,
+}
+
+pub fn Strip.empty() -> Strip {
+    Strip { left: 0, top: 0, cells: 0, qp: [], marks: [], jobs: [], ends: [], coefs: [], used: 0, raw: [] }
+}
+
+/// Makes the buffers ready for `width` by `height` luma samples at `left`, `top`.
+pub fn Strip.reset(mut o: Strip, left: u64, top: u64, width: u64, height: u64) {
+    o.left = left
+    o.top = top
+    o.cells = (width + 7) >> 3
+    let count = o.cells * ((height + 7) >> 3)
+    if o.marks.len() == count { std.slice.fill(mut o.marks, 0) } else { o.marks = Vec.filled(count, 0) }
+    if o.qp.len() != count { o.qp = Vec.filled(count, 0) }
+    o.jobs.clear()
+    o.ends.clear()
+    o.used = 0
+    o.raw.clear()
+}
+
+/// Makes room for the coefficients of one more block.
+@inline(always)
+pub fn Strip.reserve(mut o: Strip) {
+    if o.coefs.len() < o.used + 1024 { o.grow() }
+}
+
+@cold
+priv fn Strip.grow(mut o: Strip) {
+    let more: Vec<i32> = Vec.filled((o.used + 1024) * 2, 0)
+    std.slice.copy_from(mut more[0..o.coefs.len()], o.coefs)
+    o.coefs = move more
+}
+
+/// The index of the 8x8 cell at a luma position of the picture.
+@inline(always)
+pub fn Strip.cell(o: Strip, x: u64, y: u64) -> u64 { ((y - o.top) >> 3) * o.cells + ((x - o.left) >> 3) }

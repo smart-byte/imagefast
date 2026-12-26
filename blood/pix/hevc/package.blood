@@ -1,0 +1,11 @@
+/// HEVC still pictures (ITU-T H.265): coded items and access units to planes.
+Package {
+    name: "pix.hevc"
+    caps: []
+    test_caps: [.Scheduler, .Fs]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.resize" }
+        Dep { name: "pix.simd" }
+    ]
+}

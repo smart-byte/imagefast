@@ -1,0 +1,44 @@
+/// EXIF orientation: what to do to the stored pixels so that the picture stands upright.
+namespace pix
+
+@derive(Eq, Show, Copy)
+pub enum Orientation { Up, FlipX, Rotate180, FlipY, Transpose, Rotate90, Transverse, Rotate270 }
+
+/// EXIF tag 274. Values outside 1..=8 mean upright.
+pub fn Orientation.from_exif(value: u64) -> Orientation {
+    match value {
+        2 => .FlipX,
+        3 => .Rotate180,
+        4 => .FlipY,
+        5 => .Transpose,
+        6 => .Rotate90,
+        7 => .Transverse,
+        8 => .Rotate270,
+        _ => .Up,
+    }
+}
+
+/// The value of EXIF tag 274, from 1 to 8.
+pub fn Orientation.to_exif(o: Orientation) -> u8 {
+    match o {
+        .Up => 1,
+        .FlipX => 2,
+        .Rotate180 => 3,
+        .FlipY => 4,
+        .Transpose => 5,
+        .Rotate90 => 6,
+        .Transverse => 7,
+        .Rotate270 => 8,
+    }
+}
+
+/// Whether applying it exchanges width and height.
+pub fn Orientation.swaps_axes(o: Orientation) -> bool {
+    match o {
+        .Transpose | .Rotate90 | .Transverse | .Rotate270 => true,
+        .Up | .FlipX | .Rotate180 | .FlipY => false,
+    }
+}
+
+/// Reads the orientation from an EXIF block that starts at its TIFF header.
+pub fn Orientation.from_tiff(exif: [u8]) -> Orientation { if ifd.Directory.first(exif) is .Some(d) { d.orientation() } else { .Up } }

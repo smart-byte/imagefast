@@ -1,0 +1,11 @@
+/// AVIF files: the HEIF container with AV1 pictures.
+Package {
+    name: "pix.avif"
+    caps: []
+    test_caps: [.Scheduler, .Fs]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.av1" }
+        Dep { name: "pix.heif" }
+    ]
+}

@@ -1,0 +1,206 @@
+namespace pix.av1.encode
+
+/// Samples with smooth areas, edges and texture, or with nothing but noise, one colour, a checkerboard of extremes or soft waves.
+@derive(Copy)
+priv enum Look { Mixed, Noise, Flat, Checks, Waves }
+
+priv fn samples(w: u64, h: u64, channels: u64, look: Look) -> Vec<u8> {
+    let data: Vec<u8> = []
+    let state: u64 = 11
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0..channels {
+                data.push(match look {
+                    .Noise => random(mut state, 256),
+                    .Flat => 90 + 30 * c,
+                    .Checks => 255 * ((x + y) % 2),
+                    .Waves => {
+                        // Slopes that bend, next to soft stripes at an angle.
+                        if (x / 64 + y / 64) % 2 == 0 { (x % 64 * (y % 64) + (64 - x % 64) * 40) / 24 }
+                            else { let v = (x * 5 + y * 125) % 128; 60 + if v < 64 { v } else { 128 - v } }
+                    },
+                    .Mixed => {
+                        if (x / 24 + y / 40) % 3 == 1 { if (x + y) % 16 < 8 { 230 } else { 20 + c * 40 } }
+                            else if (x / 50 + y / 30) % 4 == 2 { 100 + random(mut state, 60) }
+                            else { (x * 3 + y * (c + 1)) % 256 }
+                    },
+                }.to_u8())
+            }
+        }
+    }
+    data
+}
+
+/// A plane whose rows are longer than its width.
+priv fn padded(w: u64, h: u64, look: Look) -> pix.Plane {
+    let stride = w + 5
+    pix.Plane { w: w.to_u32(), h: h.to_u32(), stride, data: samples(stride, h, 1, look) }
+}
+
+/// Packed pixels of 1 to 4 channels, then planes with chroma of any size, the second half of them with alpha.
+priv fn picture(kind: u64, w: u64, h: u64, look: Look) -> pix.Pixels {
+    let (width, height) = (w.to_u32(), h.to_u32())
+    if kind < 4 {
+        let layout = [pix.Layout.Gray, .GrayAlpha, .Rgb, .Rgba][kind]
+        return .Packed(pix.Raster { w: width, h: height, layout, data: samples(w, h, kind + 1, look) })
+    }
+    let cw = if kind % 2 == 0 { (w + 1) / 2 } else { w }
+    let ch = if kind / 2 % 2 == 0 { (h + 1) / 2 } else { h }
+    let alpha: Option<pix.Plane> = if kind >= 8 { .Some(padded(w, h, look)) } else { .None }
+    .Planar(pix.Yuv {
+        w: width, h: height, y: padded(w, h, look), cb: padded(cw, ch, look), cr: padded(cw, ch, look), alpha,
+        matrix: .Bt709, full_range: kind % 3 != 0,
+    })
+}
+
+priv fn same_plane(a: pix.av1.Plane, b: pix.av1.Plane) -> bool {
+    if a.width != b.width || a.height != b.height { return false }
+    for y in 0..a.height { for x in 0..a.width { if a.data[a.at(x, y)] != b.data[b.at(x, y)] { return false } } }
+    true
+}
+
+/// Whether the decoder without its filters has the encoder's planes, in the size of the picture.
+priv fn agrees(c: Coded, w: u64, h: u64) -> bool needs { std.tasks.Tasks } fails { pix.Error } {
+    let d = pix.av1.Decoder { stages: pix.av1.Stages { deblock: false, cdef: false, restoration: false, grain: false } }
+    let shown = d.decode(c.data)?
+    if shown.len() != 1 || shown[0].planes.len() != c.planes.len() || shown[0].color != c.color { return false }
+    if shown[0].planes[0].width != w || shown[0].planes[0].height != h { return false }
+    for i in 0..c.planes.len() { if !same_plane(shown[0].planes[i], c.planes[i]) { return false } }
+    true
+}
+
+priv fn comes_back(pixels: pix.Pixels, w: u64, h: u64, quality: u32) -> bool needs { std.tasks.Tasks } fails { pix.Error } {
+    let (color, alpha) = encode_with(pixels, Options { quality }, true)?
+    agrees(color, w, h)? && match alpha { .Some(a) => agrees(a, w, h)?, .None => true }
+}
+
+test "every quality comes back as the encoder expects it" {
+    provide { std.tasks.PoolTasks } {
+        for quality in [0u32, 30, 60, 90, 100] { assert comes_back(picture(3, 200, 131, .Mixed), 200, 131, quality)? }
+    }
+}
+
+test "the best quality stays close to the source" {
+    provide { std.tasks.PoolTasks } {
+        let source = samples(200, 131, 1, .Mixed)
+        let (color, _) = encode_with(picture(0, 200, 131, .Mixed), Options { quality: 100 }, true)?
+        let plane = color.planes[0]
+        for y in 0..131u64 { for x in 0..200u64 { assert (plane.data[plane.at(x, y)].to_i64() - source[y * 200 + x].to_i64()).abs() <= 2 } }
+    }
+}
+
+test "every layout and size comes back" {
+    provide { std.tasks.PoolTasks } {
+        for size in [(1u64, 1u64), (17, 9), (1, 150), (150, 1)] {
+            for kind in 0..12u64 { assert comes_back(picture(kind, size.0, size.1, .Mixed), size.0, size.1, 70)? }
+        }
+    }
+}
+
+test "extreme content comes back" {
+    provide { std.tasks.PoolTasks } {
+        for look in [Look.Noise, .Flat, .Checks] {
+            for quality in [0u32, 50, 100] { assert comes_back(picture(9, 66, 65, look), 66, 65, quality)? }
+        }
+    }
+}
+
+test "soft pictures come back" {
+    provide { std.tasks.PoolTasks } {
+        for quality in [40u32, 75] { assert comes_back(picture(2, 400, 200, .Waves), 400, 200, quality)? }
+    }
+}
+
+test "several tiles come back" {
+    provide { std.tasks.PoolTasks } { assert comes_back(picture(2, 1300, 700, .Mixed), 1300, 700, 40)? }
+}
+
+test "an opaque alpha channel is left out" {
+    provide { std.tasks.PoolTasks } {
+        let r = pix.Raster { w: 9, h: 5, layout: .GrayAlpha, data: Vec.filled(90, 255) }
+        assert encode(.Packed(r.clone()), Options {})?.1.is_none()
+        r.data[89] = 254
+        assert encode(.Packed(r), Options {})?.1.is_some()
+    }
+}
+
+test "colours follow BT.601" {
+    let raster = pix.Raster { w: 64, h: 64, layout: .Rgb, data: samples(64, 64, 3, .Noise) }
+    // Pure colours reach the ends of the range.
+    for i in 0..48u64 { raster.data[i] = if i / 6 >> (i % 3) & 1 == 1 { 255 } else { 0 } }
+    for i in 0..48u64 { raster.data[192 + i] = raster.data[i] }
+    let rgb = raster.data.clone()
+    let pixels = pix.Pixels.Packed(move raster)
+    let planes: Vec<pix.av1.Plane> = [pix.av1.Plane.part(64, 66, 0, 66), pix.av1.Plane.part(32, 33, 0, 33), pix.av1.Plane.part(32, 33, 0, 33)]
+    Source.of(pixels, .Color).load(pixels, 0, 0, mut planes)
+    let luma = [0.299f64, 0.587, 0.114]
+    let rows = [[-0.168736f64, -0.331264, 0.5], [0.5, -0.418688, -0.081312]]
+    for y in 0..64u64 {
+        for x in 0..64u64 {
+            let sum = 0.0f64
+            for c in 0..3u64 { sum += luma[c] * rgb[(y * 64 + x) * 3 + c].to_f64() }
+            assert (planes[0].data[planes[0].at(x, y + 2)].to_f64() - sum).abs() < 0.51
+        }
+    }
+    for y in 0..32u64 {
+        for x in 0..32u64 {
+            for p in 0..2u64 {
+                let sum = 128.0f64
+                for c in 0..3u64 {
+                    for at in [y * 128 + x * 2, y * 128 + x * 2 + 1, y * 128 + x * 2 + 64, y * 128 + x * 2 + 65] {
+                        sum += rows[p][c] * rgb[at * 3 + c].to_f64() / 4.0
+                    }
+                }
+                assert (planes[p + 1].data[planes[p + 1].at(x, y + 1)].to_f64() - std.num.min(sum, 255.0)).abs() < 0.52
+            }
+        }
+    }
+}
+
+test "chroma of any size is halved, wherever a row of superblocks starts" {
+    let (w, h) = (201u64, 141u64)
+    for kind in 0..4u64 {
+        let (kx, ky) = (1 + kind % 2, 1 + kind / 2)
+        let (cw, ch) = ((w * kx + 1) / 2, (h * ky + 1) / 2)
+        let chroma = [padded(cw, ch, .Mixed), padded(cw, ch, .Noise)]
+        let pixels = pix.Pixels.Planar(pix.Yuv {
+            w: w.to_u32(), h: h.to_u32(), y: padded(w, h, .Mixed), cb: chroma[0].clone(), cr: chroma[1].clone(),
+        })
+        let planes: Vec<pix.av1.Plane> = [pix.av1.Plane.part(128, 66, 0, 66), pix.av1.Plane.part(64, 33, 0, 33), pix.av1.Plane.part(64, 33, 0, 33)]
+        Source.of(pixels, .Color).load(pixels, 128, 64, mut planes)
+        for p in 0..2u64 {
+            let from = chroma[p]
+            // The first row is the last one above the superblocks.
+            for y in 0..33u64 {
+                for x in 0..(w + 1) / 2 - 64 {
+                    let sum: u64 = 0
+                    for k in 0..kx * ky {
+                        let (at_x, at_y) = (std.num.min((64 + x) * kx + k % kx, cw - 1), std.num.min((31 + y) * ky + k / kx, ch - 1))
+                        sum += from.data[at_y * from.stride + at_x].to_u64()
+                    }
+                    let mean = (sum + kx * ky / 2) / (kx * ky)
+                    assert planes[p + 1].data[planes[p + 1].at(x, y)].to_u64() == mean
+                }
+            }
+        }
+    }
+}
+
+test "pixels that do not fill their size, and sides that the format cannot hold, fail" {
+    provide { std.tasks.PoolTasks } {
+        let short = pix.Raster { w: 4, h: 4, layout: .Rgba, data: Vec.filled(63, 0) }
+        assert (try encode(.Packed(short), Options {})) is .Err(.Malformed)
+        let empty = pix.Raster { w: 0, h: 4, layout: .Gray, data: [] }
+        assert (try encode(.Packed(empty), Options {})) is .Err(.Malformed)
+        let planes = pix.Yuv { w: 9, h: 9, y: padded(9, 9, .Flat), cb: padded(5, 5, .Flat), cr: padded(5, 4, .Flat) }
+        assert (try encode(.Planar(planes), Options {})) is .Err(.Malformed)
+        let long = pix.Raster { w: 65537, h: 1, layout: .Gray, data: Vec.filled(65537, 0) }
+        assert (try encode(.Packed(long), Options {})) is .Err(.TooLarge)
+        // Sizes and strides whose products do not fit in 64 bits.
+        let huge = pix.Raster { w: std.u32.MAX, h: std.u32.MAX, layout: .Rgba, data: [] }
+        assert (try encode(.Packed(huge), Options {})) is .Err(.Malformed)
+        let wide = pix.Plane { w: 9, h: 9, stride: std.u64.MAX, data: Vec.filled(81, 0) }
+        let strided = pix.Yuv { w: 9, h: 9, y: wide, cb: padded(5, 5, .Flat), cr: padded(5, 5, .Flat) }
+        assert (try encode(.Planar(strided), Options {})) is .Err(.Malformed)
+    }
+}

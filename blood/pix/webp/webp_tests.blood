@@ -1,0 +1,96 @@
+namespace pix.webp
+
+/// Sums every byte of a buffer; the reference values below come from libwebp 1.6 output.
+priv fn byte_sum(data: [u8]) -> u64 {
+    let total: u64 = 0
+    for i in 0..data.len() {
+        total += data[i].to_u64()
+    }
+    total
+}
+
+test "lossy 1x1: planes equal libwebp's YUV" {
+    provide { std.tasks.PoolTasks } {
+        let data: [u8] = [
+            82, 73, 70, 70, 86, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 32, 58, 0, 0, 0, 240, 2, 0, 157, 1, 42, 1, 0, 1, 0, 0, 71, 8, 133, 133, 136, 133,
+            132, 136, 2, 2, 2, 117, 170, 3, 248, 3, 250, 2, 13, 77, 24, 0, 254, 254, 243, 88, 127, 254, 96, 102, 221, 138, 59, 255, 230, 6, 255, 252,
+            208, 94, 18, 91, 175, 255, 204, 188, 0, 73, 67, 77, 84, 8, 0, 0, 0, 116, 101, 115, 116, 49, 120, 49, 0,
+        ]
+        let image = decode(data, pix.Options {})?
+        assert image.full_w == 1
+        assert image.full_h == 1
+        match image.pixels {
+            pix.Pixels.Planar(yuv) => {
+                assert yuv.y.data[0] == 52
+                assert yuv.cb.data[0] == 51
+                assert yuv.cr.data[0] == 50
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "lossless 16x16: RGBA equals libwebp's output" {
+    provide { std.tasks.PoolTasks } {
+        let data: [u8] = [
+            82, 73, 70, 70, 42, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 76, 30, 0, 0, 0, 47, 15, 192, 3, 16, 18, 33, 1, 225, 255, 113, 209, 2, 125, 254,
+            231, 255, 128, 255, 4, 147, 52, 213, 118, 12, 38, 246, 186, 251, 14,
+        ]
+        let rgba = pix.color.into_rgba(move decode(data, pix.Options {})?.pixels)
+        assert rgba.w == 16
+        assert rgba.h == 16
+        assert rgba.data.len() == 1024
+        assert byte_sum(rgba.data.view_of()) == 114304
+        assert rgba.data[0] == 0
+        assert rgba.data[2] == 255
+        assert rgba.data[3] == 255
+    }
+}
+
+test "truncated and foreign input fail with Malformed" {
+    provide { std.tasks.PoolTasks } {
+        let cut: [u8] = [82, 73, 70, 70, 86, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 32, 58, 0, 0, 0, 240, 2, 0, 157, 1, 42, 1, 0]
+        assert (try decode(cut, pix.Options {})).err() == .Some(pix.Error.Malformed)
+        assert (try decode([1, 2, 3], pix.Options {})).err() == .Some(pix.Error.Malformed)
+    }
+    assert sniff([82, 73, 70, 70, 0, 0, 0, 0, 87, 69, 66, 80]) == true
+    assert sniff([82, 73, 70, 70, 0, 0, 0, 0, 87, 65, 86, 69]) == false
+}
+
+test "what follows the picture does not matter" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs } {
+        for name in ["simple", "alpha", "pal4"] {
+            let whole = load(name)?
+            // Too short for a chunk, and a chunk that is longer than the file.
+            let tails: [Vec<u8>; 2] = [[1, 2, 3], [74, 85, 78, 75, 255, 0, 0, 0, 1, 2]]
+            for tail in tails {
+                let data = whole.clone()
+                data.append_copy(tail)
+                let size = data.len() - 8
+                std.bytes.store_u32_le_slice(mut data, 4, size.to_u32())
+                assert probe(data)? == probe(whole)?
+                assert pix.color.into_rgba(move decode(data, pix.Options {})?.pixels).data == pix.color.into_rgba(move decode(whole, pix.Options {})?.pixels).data
+            }
+        }
+    }
+}
+
+test "the beginning of a file is enough to know its size" {
+    for name in ["simple", "alpha", "pal4", "normal", "film"] {
+        let file = provide { std.sys.SystemFs } { load(name)? }
+        let whole = probe(file)?
+        for n in 30..file.len() { assert probe(file[0..n])? == whole }
+        assert (try probe(file[0..20])) is .Err(.Malformed)
+    }
+}
+
+test "the reserved bits of the alpha header are ignored" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs } {
+        let data = load("alpha")?
+        let plain = pix.color.into_rgba(move decode(data, pix.Options {})?.pixels)
+        // The chunk follows RIFF header and extended header.
+        assert le32(data, 30) == CHUNK_ALPH
+        data[38] |= 0xc0
+        assert pix.color.into_rgba(move decode(data, pix.Options {})?.pixels).data == plain.data
+    }
+}

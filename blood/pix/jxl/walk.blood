@@ -1,0 +1,350 @@
+/// The coefficients of groups whose codes have no copies. Each value depends on the one before, so one stream alone
+/// leaves most of a core idle; two groups with a single pass are read in turns, or two passes of one, see `passes`.
+namespace pix.jxl
+
+/// What two streams share.
+@derive(Copy)
+priv struct Road { data: [u8], codes: CodeView, roots: [[u16; 512]] }
+
+/// A stream in the middle of a block. Places in the scan and counts are kept in units that make 64 * `FULL` of any block.
+@derive(Copy)
+priv struct Walk {
+    /// The next bit.
+    at: u64,
+    state: u64,
+    /// Place in the scan.
+    place: u64 = 0,
+    /// How many values other than zero are to come, rounded up to whole 8x8 blocks.
+    left: u64 = 0,
+    /// What one value counts in `place` and `left`.
+    unit: u64 = 0,
+    /// Where the next value goes.
+    n: u64,
+    /// Which row of `PassCodes.roots` the block uses, and the one of its entries that the next value needs.
+    row: u64 = 0,
+    root: u64 = 0,
+    /// Set if the next value needs care: a rare token, or the data end soon.
+    stuck: bool = false,
+}
+
+priv const FULL_BITS: u64 = 10
+priv const FULL: u64 = 1 << FULL_BITS
+
+/// Begins a block of `area` 8x8 blocks that has `count` values other than zero.
+@inline(always) @overflow(wrap)
+pub fn Walk.begin(mut w: Walk, roots: [[u16; 512]], row: u64, area: u64, count: u64) {
+    w.unit = FULL / area
+    w.place = FULL
+    w.left = (count + area - 1) * w.unit
+    w.row = row
+    w.root = roots[row][context_of(w.left, w.place, if count > 4 * area { 0 } else { 1 })].to_u64()
+}
+
+@inline(always) @overflow(wrap)
+priv fn context_of(left: u64, place: u64, last: u64) -> u64 {
+    (STILL_TO_COME[(left >> FULL_BITS) & 63].to_u64() + PASSED[(place >> FULL_BITS) & 63].to_u64() + last) & 511
+}
+
+/// Notes a value and returns whether there are more. What comes next depends on whether the value is zero; both cases are
+/// looked up before that is known.
+@inline(always) @overflow(wrap)
+priv fn Walk.note(mut w: Walk, row: [u16; 512], v: u64, mut found: [u64]) -> bool {
+    found[w.n] = (v << 32) | w.place
+    let place = w.place + w.unit
+    let fewer = w.left - w.unit
+    let after_zero = row[context_of(w.left, place, 0)].to_u64()
+    let after_other = row[context_of(fewer, place, 1)].to_u64()
+    let is_zero = v == 0
+    // Written with a mask, because the compiler would make one look-up of the two again.
+    let zero = ((v - 1).to_i64() >> 63).to_u64()
+    w.root = after_other ^ ((after_zero ^ after_other) & zero)
+    w.left = if is_zero { w.left } else { fewer }
+    w.n += if is_zero { 0 } else { 1 }
+    w.place = place
+    w.left >= FULL && place < 64 * FULL
+}
+
+/// Reads one value and returns whether the next one can be read the same way.
+@inline(always) @overflow(wrap)
+priv fn step(r: Road, prefix: bool, row: [u16; 512], mut w: Walk, mut found: [u64]) -> bool {
+    if r.data.len() < 8 || (w.at >> 3) > r.data.len() - 8 {
+        w.stuck = true
+        return false
+    }
+    let word = std.bytes.load_u64_le(r.data, w.at >> 3) >> (w.at & 7)
+    let root = w.root
+    let (state, used) = (w.state, 0u64)
+    let e: u64 = 0
+    if prefix {
+        e = r.codes.table[root + (word & (ROOT_SIZE - 1))]
+        if e & LINK != 0 {
+            used = ROOT_BITS
+            e = r.codes.table[(e >> VALUE_AT) + ((word >> ROOT_BITS) & ((1u64 << (e & 15)) - 1))]
+        }
+        used += e & 15
+    } else {
+        let (found_entry, taken) = next_state(r.codes.slots, r.codes.log_alpha, root, mut state, word)
+        e = found_entry
+        used = taken
+    }
+    let value = token_of(e, prefix)
+    if e & UNFINISHED != 0 {
+        if is_special(e) {
+            w.stuck = true
+            return false
+        }
+        let n = (e >> EXTRAS_AT) & 31
+        value += ((word >> used) & ((1u64 << n) - 1)) << ((e >> SHIFT_AT) & 7)
+        used += n
+    }
+    w.at += used
+    w.state = state
+    w.note(row, value, mut found)
+}
+
+@inline(always)
+priv fn run_with(r: Road, prefix: bool, row: [u16; 512], mut one: Walk, mut found: [u64]) {
+    let w = one
+    while step(r, prefix, row, mut w, mut found) {}
+    one = w
+}
+
+@inline(always)
+priv fn run_two_with(ra: Road, rb: Road, prefix: bool, row_a: [u16; 512], row_b: [u16; 512], mut one: Walk, mut two: Walk, mut found: [u64]) {
+    let (a, b) = (one, two)
+    while true {
+        let more = step(ra, prefix, row_a, mut a, mut found)
+        if !step(rb, prefix, row_b, mut b, mut found) || !more { break }
+    }
+    one = a
+    two = b
+}
+
+// The kinds of codes have loops of their own so that neither has to ask.
+@inline(never)
+priv fn run_ans(r: Road, mut w: Walk, mut found: [u64]) { run_with(r, false, r.roots[w.row], mut w, mut found) }
+
+@inline(never)
+priv fn run_prefix(r: Road, mut w: Walk, mut found: [u64]) { run_with(r, true, r.roots[w.row], mut w, mut found) }
+
+@inline(never)
+priv fn run_two_ans(r: Road, mut a: Walk, mut b: Walk, mut found: [u64]) { run_two_with(r, r, false, r.roots[a.row], r.roots[b.row], mut a, mut b, mut found) }
+
+@inline(never)
+priv fn run_two_prefix(r: Road, mut a: Walk, mut b: Walk, mut found: [u64]) { run_two_with(r, r, true, r.roots[a.row], r.roots[b.row], mut a, mut b, mut found) }
+
+/// Goes on with a stream until it needs attention.
+priv fn run(r: Road, prefix: bool, mut w: Walk, mut found: [u64]) {
+    if prefix { run_prefix(r, mut w, mut found) } else { run_ans(r, mut w, mut found) }
+}
+
+/// Goes on with both streams until one of them needs attention.
+priv fn run_two(r: Road, prefix: bool, mut a: Walk, mut b: Walk, mut found: [u64]) {
+    if prefix { run_two_prefix(r, mut a, mut b, mut found) } else { run_two_ans(r, mut a, mut b, mut found) }
+}
+
+/// A reader that begins at bit `at`.
+@overflow(wrap)
+priv fn bits_from(data: [u8], at: u64) -> Bits {
+    let r = Bits { data, pos: at >> 3 }
+    r.refill()
+    r.drop(at & 7)
+    r
+}
+
+/// The position of a reader at bit `at`, for `Source.keep_position`.
+@inline(always)
+priv fn position_at(data: [u8], at: u64) -> (u64, u64, u64) {
+    let r = bits_from(data, at)
+    (r.pos, r.buf, r.cnt)
+}
+
+/// Reads one value in the way that always works.
+@inline(never)
+pub fn Walk.next(mut w: Walk, data: [u8], codes: Codes, cluster: u64) -> u32 {
+    let bits = bits_from(data, w.at)
+    let v = read_plain(codes, cluster, mut w.state, mut bits)
+    w.at = bits.at()
+    v
+}
+
+/// A group while its values are read.
+pub struct Strand {
+    site: Site,
+    walk: Walk,
+    set: u64,
+    counts: Vec<u8>,
+    /// The block and which of its planes is being read.
+    spot: u64 = 0,
+    turn: u64 = 0,
+    /// Blocks before this one have become samples already.
+    drawn: u64 = 0,
+    /// Where the values of each plane of the blocks after that end.
+    ends: Vec<u64> = [],
+    /// Its part of the values.
+    from: u64,
+    to: u64,
+    done: bool = false,
+    /// Its pass, and for frames with several where the sums of the blocks from `drawn` on begin.
+    pass: u64,
+    before: u64 = 0,
+}
+
+/// Blocks are drawn when they have more values than this, so that these stay in the nearest cache.
+priv const STRAND_ROOM: u64 = 1536
+
+/// Begins to read a pass of the blocks of `site`. Its values go to `found` from `from` on.
+priv fn open_strand(k: Blocks, r: Bits, move site: Site, pass: u64, from: u64) -> Strand fails { pix.Error } {
+    let bits = r
+    let set = bits.take(bit_width(k.fine.sets - 1))?
+    if set >= k.fine.sets { fail .Malformed }
+    let state = if k.fine.passes[pass].codes.prefix { ANS_FINAL_STATE } else { bits.take(32)? }
+    let to = from + site.size * 3 + STRAND_ROOM
+    Strand { site: move site, walk: Walk { at: bits.at(), state, n: from }, set, counts: Vec.filled(3 * GRID, 0), from, to, pass }
+}
+
+priv const TURNS: [u64; 3] = [1, 0, 2]
+
+/// Ends the plane of a block that has been read, if any, and begins the next one that has values. Blocks become
+/// samples when the room for values runs out, and at the end.
+@overflow(wrap)
+pub fn Strand.go_on(mut l: Strand, k: Blocks, f: Frame, data: [u8], found: [u64], mut sums: [i32]) fails { pix.Error } {
+    let pass = k.fine.passes[l.pass]
+    if l.walk.unit != 0 {
+        if l.walk.left >= FULL { fail .Malformed }
+        l.end_plane(f)
+        l.walk.unit = 0
+    }
+    while true {
+        if l.turn == 3 {
+            l.turn = 0
+            l.spot += 1
+            if l.walk.n - l.from > STRAND_ROOM { l.finish(k, f, found, mut sums) }
+        }
+        if l.spot == l.site.spots.len() {
+            l.finish(k, f, found, mut sums)
+            l.done = true
+            return
+        }
+        let spot = l.site.spots[l.spot]
+        let c = TURNS[l.turn]
+        if !begins_here(f, c, spot) {
+            l.ends.push(l.walk.n)
+            l.turn += 1
+            continue
+        }
+        let shape = Shape.of(spot.id)
+        let (x, y) = (spot.x >> f.subsampling[c].0, spot.y >> f.subsampling[c].1)
+        let expected = expected_count(l.counts.view_of(), c * GRID + y * 32 + x, x, y)
+        let at = contexts_of(k.scales.kinds, l.set, c, shape.order, k.coarse.steps[spot.at].to_u64(), k.coarse.classes[spot.at].to_u64(), expected)
+        let announced = l.walk.next(data, pass.codes, pass.map[at.count].to_u64()).to_u64()
+        let area = shape.area()
+        if announced > 63 * area { fail .Malformed }
+        if announced == 0 {
+            l.end_plane(f)
+            continue
+        }
+        l.walk.begin(pass.roots.view_of(), at.row, area, announced)
+        return
+    }
+}
+
+/// Notes how many values the plane had.
+@overflow(wrap)
+priv fn Strand.end_plane(mut l: Strand, f: Frame) {
+    let spot = l.site.spots[l.spot]
+    let shape = Shape.of(spot.id)
+    let c = TURNS[l.turn]
+    let n = l.walk.n - (if l.ends.len() > 0 { l.ends[l.ends.len() - 1] } else { l.from })
+    note_count(mut l.counts, c * GRID + (spot.y >> f.subsampling[c].1) * 32 + (spot.x >> f.subsampling[c].0), shape, n)
+    l.ends.push(l.walk.n)
+    l.turn += 1
+}
+
+/// Uses the values of the blocks that are complete, to make room for others.
+pub fn Strand.finish(mut l: Strand, k: Blocks, f: Frame, found: [u64], mut sums: [i32]) {
+    if sums.len() > 0 { l.add(k, f, found, mut sums) } else { l.draw(k, f, found) }
+    l.drawn = l.spot
+    l.ends.clear()
+    l.walk.n = l.from
+}
+
+/// Turns the blocks that are complete into samples.
+pub fn Strand.draw(mut l: Strand, k: Blocks, f: Frame, found: [u64]) {
+    let from = l.from
+    for i in l.drawn..l.spot {
+        let spot = l.site.spots[i]
+        let shape = Shape.of(spot.id)
+        let reach: [u64; 3] = [0; 3]
+        for turn in 0..3 {
+            let to = l.ends[(i - l.drawn) * 3 + turn]
+            place_values(k, f, spot, TURNS[turn], shape, found[from..to], FULL_BITS + 1 - bit_width(shape.area()), mut l.site.planes, mut reach)
+            from = to
+        }
+        draw_block(k, f, spot, shape, reach, mut l.site)
+    }
+}
+
+/// Brings the strand to where `run` can go on.
+pub fn Strand.attend(mut l: Strand, k: Blocks, f: Frame, r: Road, mut found: [u64], mut sums: [i32]) fails { pix.Error } {
+    let more = l.walk.unit != 0
+    if l.walk.stuck {
+        l.walk.stuck = false
+        let codes = k.fine.passes[l.pass].codes
+        let v = l.walk.next(r.data, codes, l.walk.root >> (if codes.prefix { ROOT_BITS } else { codes.log_alpha }))
+        more = l.walk.note(r.roots[l.walk.row], v.to_u64(), mut found)
+    } else {
+        more = more && l.walk.left >= FULL && l.walk.place < 64 * FULL
+    }
+    if !more { l.go_on(k, f, r.data, found, mut sums)? }
+}
+
+/// Returns where the coefficients end in `data`, which is all up to the end of the section.
+pub fn Strand.end(l: Strand, data: [u8]) -> u64 fails { pix.Error } {
+    if l.walk.at > data.len() * 8 || l.walk.state != ANS_FINAL_STATE { fail .Malformed }
+    l.walk.at
+}
+
+/// The same, and gives the samples of the group away.
+pub fn Strand.close(mut l: Strand, data: [u8], mut to: Patchwork) -> u64 fails { pix.Error } {
+    let end = l.end(data)?
+    to = std.mem.replace(mut l.site.out, Patchwork {})
+    end
+}
+
+/// Whether the coefficients of a frame can be read this way.
+pub fn Fine.simple(f: Fine) -> bool { f.passes.len() == 1 && !f.shifted && f.passes[0].codes.copies.is_none() }
+
+/// Decodes group `g`, or this one and the next, whose sections begin at `readers`. Returns where the coefficients end.
+priv fn decode_strands(k: Blocks, f: Frame, readers: [Bits], g: u64, mut rooms: [Room]) -> Vec<u64> fails { pix.Error } {
+    let codes = k.fine.passes[0].codes
+    // The second section lies behind the first in the same data.
+    let data = if readers.len() > 1 && readers[1].data.len() > readers[0].data.len() { readers[1].data } else { readers[0].data }
+    let road = Road { data, codes: view_codes(codes), roots: k.fine.passes[0].roots.view_of() }
+    let a = open_strand(k, readers[0], open_site(k, f, g, mut rooms[0].tile), 0, 0)?
+    let none: Vec<i32> = []
+    if readers.len() == 1 {
+        let found: Vec<u64> = Vec.filled(a.to, 0)
+        while !a.done {
+            a.attend(k, f, road, mut found[0..], mut none[0..])?
+            if !a.done { run(road, codes.prefix, mut a.walk, mut found[0..]) }
+        }
+        return [a.close(data, mut rooms[0].tile)?]
+    }
+    let b = open_strand(k, readers[1], open_site(k, f, g + 1, mut rooms[1].tile), 0, a.to)?
+    let found: Vec<u64> = Vec.filled(b.to, 0)
+    a.attend(k, f, road, mut found[0..], mut none[0..])?
+    b.attend(k, f, road, mut found[0..], mut none[0..])?
+    while !a.done || !b.done {
+        if a.done {
+            run(road, codes.prefix, mut b.walk, mut found[0..])
+        } else if b.done {
+            run(road, codes.prefix, mut a.walk, mut found[0..])
+        } else {
+            run_two(road, codes.prefix, mut a.walk, mut b.walk, mut found[0..])
+        }
+        if !a.done { a.attend(k, f, road, mut found[0..], mut none[0..])? }
+        if !b.done { b.attend(k, f, road, mut found[0..], mut none[0..])? }
+    }
+    [a.close(readers[0].data, mut rooms[0].tile)?, b.close(readers[1].data, mut rooms[1].tile)?]
+}

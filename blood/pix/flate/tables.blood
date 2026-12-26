@@ -1,0 +1,343 @@
+/// Decoding tables for the three prefix codes of a deflate block. One lookup in the literal table gives up to
+/// two literals, or a literal and a length with its extra bits. The entry layout and the way the table grows by
+/// doubling follow libdeflate.
+namespace pix.flate
+
+/// Entries of the literal and length table:
+///   literals      `LITERAL | second << 23 | first << 15 | DOUBLE? | code bits`
+///   length        `base << 16 | code bits << 8 | code bits + extra bits`
+///   literal, len  `literal << 23 | base << 16 | FUSED | code bits << 8 | code bits + extra bits`
+///   end of block  `EXCEPTIONAL | END | code bits`, with `INVALID` set for a code that must not occur
+///   longer codes  `start << 16 | EXCEPTIONAL | SUBTABLE | subtable bits << 8 | table bits`
+/// The distance table has the `length` form without literals, and the last two.
+priv const LITERAL: u32 = 0x8000_0000
+priv const EXCEPTIONAL: u32 = 0x8000
+priv const SUBTABLE: u32 = 0x4000
+priv const END: u32 = 0x2000
+priv const FUSED: u32 = 0x2000
+priv const DOUBLE: u32 = 0x1000
+priv const INVALID: u32 = 0x1_0000
+priv const BAD: u32 = 0x1_a000
+
+/// Index bits of the literal table with and without two-symbol entries, and of the distance table.
+priv const LIT_BITS: u64 = 12
+priv const LIT_BITS_SINGLE: u64 = 11
+priv const DIST_BITS: u64 = 8
+/// Most entries that a table and its subtables can take.
+priv const LIT_ENTRIES: u64 = 4382
+priv const DIST_ENTRIES: u64 = 402
+
+priv const LEN_BASE: [u32; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+priv const LEN_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+priv const DIST_BASE: [u32; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+priv const DIST_EXTRA: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+priv const CLEN_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// What each symbol contributes to its entries; the code length is added twice, at bits 0 and 8.
+priv const LIT_RESULTS: [u32; 288] = lit_results()
+priv const DIST_RESULTS: [u32; 32] = dist_results()
+priv const CLEN_RESULTS: [u32; 19] = clen_results()
+
+priv fn lit_results() -> [u32; 288] {
+    let out: [u32; 288] = [BAD; 288]
+    for s in 0..256u64 { out[s] = LITERAL | (s.to_u32() << 15) }
+    out[256] = EXCEPTIONAL | END
+    for c in 0..29u64 { out[257 + c] = (LEN_BASE[c] << 16) | LEN_EXTRA[c].to_u32() }
+    out
+}
+
+priv fn dist_results() -> [u32; 32] {
+    let out: [u32; 32] = [BAD; 32]
+    for c in 0..30u64 { out[c] = (DIST_BASE[c] << 16) | DIST_EXTRA[c].to_u32() }
+    out
+}
+
+priv fn clen_results() -> [u32; 19] {
+    let out: [u32; 19] = [0; 19]
+    for s in 0..19u64 { out[s] = s.to_u32() << 16 }
+    out
+}
+
+/// The tables of one block and the memory it takes to build them.
+priv struct Tables {
+    /// On the heap, because the threads of a host program can have little stack.
+    lit: Box<[u32; 4382]>,
+    dist: [u32; 402],
+    /// Index bits of `lit`.
+    lit_bits: u64,
+    /// Whether the tables are those of the fixed codes.
+    fixed: bool,
+    /// Code lengths, literals first; the last run may write 137 bytes too many.
+    lens: [u8; 464],
+    sorted: [u16; 288],
+}
+
+priv fn new_tables() -> Tables {
+    Tables { lit: Box.new([0; 4382]), dist: [0; 402], lit_bits: 0, fixed: false, lens: [0; 464], sorted: [0; 288] }
+}
+
+/// Literals and length symbols that are short enough to share an entry, grouped by code length.
+priv struct Pairs {
+    /// `literal << 15 | code`, by code length.
+    lits: [u32; 256],
+    lit_from: [u64; 16],
+    lit_to: [u64; 16],
+    len_result: [u32; 24],
+    len_code: [u32; 24],
+    len_from: [u64; 16],
+    len_to: [u64; 16],
+    min_lit: u64,
+    min_len: u64,
+}
+
+/// The symbols of a code in order of code length, then value, and the number of codes per length.
+priv struct Census { counts: [u64; 16], longest: u64, complete: bool }
+
+/// Counts and sorts `lens`. Fails for a code that is over-subscribed.
+@overflow(wrap)
+priv fn census(lens: [u8], mut sorted: [u16; 288]) -> Census fails { pix.Error } {
+    let counts: [u64; 16] = [0; 16]
+    for l in lens { counts[(l & 15).to_u64()] += 1 }
+    let next: [u64; 16] = [0; 16]
+    let at: u64 = 0
+    let longest: u64 = 0
+    let used: u64 = 0
+    counts[0] = 0
+    for len in 1..16u64 {
+        next[len] = at
+        at += counts[len]
+        if counts[len] > 0 { longest = len }
+        used += counts[len] << (15 - len)
+    }
+    if used > 0x8000 { fail .Malformed }
+    let s: u64 = 0
+    while s < lens.len() {
+        let l = (lens[s] & 15).to_u64()
+        if l != 0 {
+            sorted[next[l] % 288] = s.to_u16()
+            next[l] += 1
+        }
+        s += 1
+    }
+    Census { counts, longest, complete: used == 0x8000 }
+}
+
+/// Fills a table for a code with at most one symbol: its code is `0`, and `1` is invalid, as in zlib.
+@overflow(wrap)
+priv fn fill_single(mut table: [u32], c: Census, symbol: u64, results: [u32], bits: u64) fails { pix.Error } {
+    if c.longest > 1 { fail .Malformed }
+    let good = if c.longest == 1 { results[symbol] + 0x101 } else { BAD + 1 }
+    let i: u64 = 0
+    while i < 1 << bits {
+        table[i] = good
+        table[i + 1] = BAD + 1
+        i += 2
+    }
+}
+
+/// Copies the first `n` entries behind themselves; `n` is a power of two.
+@inline(always) @overflow(wrap)
+priv fn double_table(mut table: [u32], n: u64) {
+    let i: u64 = 0
+    if n >= 8 {
+        while i < n {
+            std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(table, i), mut table, n + i)
+            i += 8
+        }
+    } else {
+        while i < n {
+            table[n + i] = table[i]
+            i += 1
+        }
+    }
+}
+
+/// The code after `code` in canonical order, both written with their first bit lowest: the highest
+/// zero bit becomes one and the ones above it become zero.
+@inline(always) @overflow(wrap)
+priv fn next_code(code: u64, len: u64) -> u64 {
+    let bit = 0x8000_0000_0000_0000 >> (code ^ ((1 << len) - 1)).leading_zeros()
+    (code & (bit - 1)) | bit
+}
+
+/// Builds the table for the code lengths in `lens`. `pairs` asks for two-symbol entries.
+/// Returns the number of index bits: `bits` unless `shrink` allows fewer.
+@overflow(wrap)
+priv fn build_table(
+    mut table: [u32], lens: [u8], results: [u32], bits: u64, shrink: bool, pairs: bool, mut sorted: [u16; 288],
+) -> u64 fails { pix.Error } {
+    let c = census(lens, mut sorted)?
+    if !c.complete {
+        fill_single(mut table, c, sorted[0].to_u64(), results, bits)?
+        return bits
+    }
+    let main = bits
+    let p = Pairs {
+        lits: [0; 256], lit_from: [0; 16], lit_to: [0; 16],
+        len_result: [0; 24], len_code: [0; 24], len_from: [0; 16], len_to: [0; 16], min_lit: 99, min_len: 99,
+    }
+    let max_lit: u64 = 0
+    if pairs { main = plan_pairs(c, sorted, mut p, mut max_lit) }
+    else if shrink { main = std.num.min(bits, c.longest) }
+    let lit_count: u64 = 0
+    let len_count: u64 = 0
+    let first_pair = p.min_lit + std.num.min(p.min_lit, p.min_len)
+    let code: u64 = 0
+    let at: u64 = 0
+    let size: u64 = 1
+    let len: u64 = 1
+    while len <= main {
+        double_table(mut table, size)
+        size <<= 1
+        let end = at + c.counts[len & 15]
+        if len <= max_lit {
+            p.lit_from[len & 15] = lit_count
+            p.len_from[len & 15] = len_count
+        }
+        while at < end {
+            let s = sorted[at % 288].to_u64()
+            table[code] = results[s] + (len * 0x101).to_u32()
+            if len <= max_lit {
+                if s < 256 {
+                    p.lits[lit_count & 255] = (s << 15 | code).to_u32()
+                    lit_count += 1
+                } else if s > 256 && s <= 280 {
+                    p.len_result[len_count % 24] = results[s]
+                    p.len_code[len_count % 24] = code.to_u32()
+                    len_count += 1
+                }
+            }
+            code = next_code(code, len)
+            at += 1
+        }
+        if len <= max_lit {
+            p.lit_to[len & 15] = lit_count
+            p.len_to[len & 15] = len_count
+        }
+        if max_lit > 0 && len >= first_pair { fill_pairs(mut table, p, len) }
+        len += 1
+    }
+    if c.longest > main { fill_subtables(mut table, c, sorted, results, main, at, code) }
+    main
+}
+
+/// Chooses the index bits of a table with two-symbol entries, and the longest literal code that can be part of one
+/// (0 if no two codes fit together).
+@overflow(wrap)
+priv fn plan_pairs(c: Census, sorted: [u16; 288], mut p: Pairs, mut max_lit: u64) -> u64 {
+    let lits: u64 = 0
+    let lens: u64 = 0
+    let at: u64 = 0
+    for len in 1..LIT_BITS {
+        let end = at + c.counts[len]
+        if end > at {
+            if sorted[at % 288] < 256 { lits |= 1 << len }
+            let e = end
+            while e > at && sorted[(e - 1) % 288] > 280 { e -= 1 }
+            if e > at && sorted[(e - 1) % 288] > 256 { lens |= 1 << len }
+        }
+        at = end
+    }
+    let single = std.num.min(LIT_BITS_SINGLE, c.longest)
+    if lits == 0 { return single }
+    p.min_lit = lits.trailing_zeros()
+    if lens != 0 { p.min_len = lens.trailing_zeros() }
+    let second = std.num.min(p.min_lit, p.min_len)
+    if p.min_lit + second > LIT_BITS { return single }
+    let main = LIT_BITS
+    if c.longest < LIT_BITS {
+        main = c.longest
+        for first in 1..LIT_BITS {
+            let partners = (lits | lens) & ((2 << (LIT_BITS - first)) - 1)
+            if (lits >> first) & 1 != 0 && partners != 0 { main = std.num.max(main, first + 63 - partners.leading_zeros()) }
+        }
+    }
+    max_lit = main - second
+    main
+}
+
+/// Writes the entries of all pairs of codes that take `total` bits together over those of their first literal.
+@inline(never) @overflow(wrap)
+priv fn fill_pairs(mut table: [u32], p: Pairs, total: u64) {
+    if total > LIT_BITS || table.len() < LIT_ENTRIES { return }
+    let first = p.min_lit
+    while first + 1 <= total {
+        let from = p.lit_from[first & 15]
+        let to = std.num.min(p.lit_to[first & 15], 256)
+        let second = total - first
+        if from < to {
+            let i = p.lit_from[second & 15]
+            let stop = std.num.min(p.lit_to[second & 15], 256)
+            while i < stop {
+                let lit = p.lits[i & 255]
+                let base = LITERAL | DOUBLE | ((lit & 0xffff_f800) << 8) | total.to_u32()
+                place_pairs(mut table[0..4096], (lit & 2047) << first.to_u32(), base, p.lits, from, to, 0)
+                i += 1
+            }
+            let k = p.len_from[second & 15]
+            let stop = std.num.min(p.len_to[second & 15], 24)
+            while k < stop {
+                let base = FUSED | (p.len_result[k] + (total * 0x101).to_u32())
+                place_pairs(mut table[0..4096], p.len_code[k] << first.to_u32(), base, p.lits, from, to, 8)
+                k += 1
+            }
+        }
+        first += 1
+    }
+}
+
+/// Writes `base` with each of the literals `lits[from..to]` in front of the code `code`.
+@inline(always) @overflow(wrap)
+priv fn place_pairs(mut table: [u32], code: u32, base: u32, lits: [u32; 256], from: u64, to: u64, shift: u32) requires table.len == 4096 {
+    let i = from
+    while i < to {
+        let lit = lits[i & 255]
+        table[((code | (lit & 2047)) & 4095).to_u64()] = base | ((lit & 0xffff_f800) << shift)
+        i += 1
+    }
+}
+
+/// Places the codes longer than `main` bits in tables of their own behind the main one. `at` and `code` are the first
+/// such symbol and its code.
+@overflow(wrap)
+priv fn fill_subtables(
+    mut table: [u32], c: Census, sorted: [u16; 288], results: [u32], main: u64, at: u64, code: u64,
+) {
+    let mask = (1 << main) - 1
+    let prefix = std.u64.MAX
+    let start: u64 = 0
+    let end = mask + 1
+    let len = main + 1
+    let left = c.counts[len & 15]
+    let k = at
+    let word = code
+    loop {
+        while left == 0 {
+            len += 1
+            if len > c.longest { return }
+            left = c.counts[len & 15]
+        }
+        if word & mask != prefix {
+            prefix = word & mask
+            start = end
+            // The subtable grows until the codes that are left fill it.
+            let bits = len - main
+            let used = left
+            while used < 1 << bits {
+                bits += 1
+                used = (used << 1) + c.counts[(main + bits) & 15]
+            }
+            end = start + (1 << bits)
+            table[prefix] = (start << 16 | bits << 8 | main).to_u32() | EXCEPTIONAL | SUBTABLE
+        }
+        let entry = results[sorted[k % 288].to_u64()] + ((len - main) * 0x101).to_u32()
+        let i = start + (word >> main)
+        while i < end {
+            table[i] = entry
+            i += 1 << (len - main)
+        }
+        word = next_code(word, len)
+        k += 1
+        left -= 1
+    }
+}

@@ -1,0 +1,306 @@
+/// The tables of a `meta` box: `pitm`, `iinf`, `iloc`, `iref`, `iprp`, `grpl` and `idat`.
+namespace pix.heif
+
+/// A range of the file's bytes.
+@derive(Eq, Show, Copy)
+pub struct ByteRange { pub from: u64, pub to: u64 }
+
+pub fn ByteRange.of(s: pix.bmff.Section) -> ByteRange { ByteRange { from: s.from, to: s.to } }
+
+/// The bytes of a range, which must lie inside the file.
+pub fn ByteRange.view(r: ByteRange, file: [u8]) -> [u8] from { file } fails { pix.Error } {
+    if r.from > r.to || r.to > file.len() { fail .Malformed }
+    file[r.from..r.to]
+}
+
+/// Where a piece of an item's data lies, counted from what the item's construction method names.
+@derive(Copy)
+priv struct Extent {
+    at: u64,
+    /// 0 means everything up to the end.
+    len: u64,
+    /// Which `iloc` reference the piece comes from, counted from 1. Only for method 2.
+    source: u64,
+}
+
+/// What the tables say about one item.
+priv struct ItemInfo {
+    id: u32,
+    kind: u32 = 0,
+    /// 0 for file offsets, 1 for offsets into `idat`, 2 for offsets into other items.
+    method: u32 = 0,
+    /// The data lies in another file.
+    elsewhere: bool = false,
+    extents: Vec<Extent> = [],
+    /// Associated properties, counted from 1, in the order they apply.
+    links: Vec<u32> = [],
+    /// Inputs of a derived picture.
+    inputs: Vec<u32> = [],
+    /// Items that method 2 takes its data from.
+    sources: Vec<u32> = [],
+    /// Auxiliary pictures and thumbnails that refer to this item.
+    auxiliary: Vec<u32> = [],
+    thumbnails: Vec<u32> = [],
+    /// The colours are already multiplied by alpha.
+    premultiplied: bool = false,
+}
+
+/// The tables of one file, joined by item.
+pub struct Tables {
+    infos: Vec<ItemInfo> = [],
+    /// Position in `infos` of each item id. The file picks the ids, and could pick some that collide in a hash map.
+    index: std.BTreeMap<u32, u64> = std.BTreeMap.new(),
+    props: Vec<Prop> = [],
+    idat: Option<ByteRange> = .None,
+    primary: Option<u32> = .None,
+    /// Item ids of each group that holds the same picture at several sizes.
+    pyramids: Vec<Vec<u32>> = [],
+}
+
+pub fn Tables.find(t: Tables, id: u32) -> view ItemInfo from { t } fails { pix.Error } {
+    let .Some(i) = t.index.get_cloned(id) else { fail .Malformed }
+    t.infos[i]
+}
+
+/// Position of item `id`, which is added when nothing mentioned it before.
+pub fn Tables.place(mut t: Tables, id: u32) -> u64 {
+    if t.index.get_cloned(id) is .Some(i) { return i }
+    t.infos.push(ItemInfo { id })
+    t.index.insert(id, t.infos.len() - 1)
+    t.infos.len() - 1
+}
+
+/// Whether the item is an auxiliary alpha picture.
+pub fn Tables.is_alpha(t: Tables, info: ItemInfo) -> bool {
+    for link in info.links {
+        if link > 0 && link <= t.props.len() && t.props[link - 1] == Prop.Alpha { return true }
+    }
+    false
+}
+
+/// The properties of an item, in the order they apply.
+pub fn Tables.props_of(t: Tables, info: ItemInfo) -> Vec<Prop> fails { pix.Error } {
+    let out: Vec<Prop> = []
+    for link in info.links {
+        if link == 0 { continue }
+        if link > t.props.len() { fail .Malformed }
+        out.push(t.props[link - 1])
+    }
+    out
+}
+
+/// Reads every table of the `meta` box.
+pub fn Tables.read(file: [u8], meta: pix.bmff.Section) -> Tables fails { pix.Error } {
+    let t = Tables {}
+    let located = false
+    for b in pix.bmff.list(file, meta.from + 4, meta.to) {
+        if b.kind == pix.bmff.code(b"pitm") { t.primary = .Some(read_pitm(file, b)?) }
+        if b.kind == pix.bmff.code(b"iinf") { read_iinf(mut t, file, b)? }
+        if b.kind == pix.bmff.code(b"iloc") {
+            // There is one location table. Its limit on extents would not hold across several.
+            if located { fail .Malformed }
+            located = true
+            read_iloc(mut t, file, b)?
+        }
+        if b.kind == pix.bmff.code(b"iref") { read_iref(mut t, file, b)? }
+        if b.kind == pix.bmff.code(b"idat") { t.idat = .Some(ByteRange.of(b)) }
+        if b.kind == pix.bmff.code(b"grpl") { read_groups(mut t, file, b)? }
+        if b.kind == pix.bmff.code(b"iprp") {
+            for c in pix.bmff.list(file, b.from, b.to) {
+                if c.kind == pix.bmff.code(b"ipco") {
+                    for p in pix.bmff.list(file, c.from, c.to) { t.props.push(read_prop(file, p)?) }
+                }
+                if c.kind == pix.bmff.code(b"ipma") { read_ipma(mut t, file, c)? }
+            }
+        }
+    }
+    t
+}
+
+priv fn read_pitm(file: [u8], s: pix.bmff.Section) -> u32 fails { pix.Error } {
+    let width: u64 = if rd(file, s.from, 1)? == 0 { 2 } else { 4 }
+    rd(file, s.from + 4, width)?.to_u32()
+}
+
+/// Item types. Entries before version 2 have none and are skipped; the first entry of an id counts.
+priv fn read_iinf(mut t: Tables, file: [u8], s: pix.bmff.Section) fails { pix.Error } {
+    let width: u64 = if rd(file, s.from, 1)? == 0 { 2 } else { 4 }
+    for b in pix.bmff.list(file, s.from + 4 + width, s.to) {
+        if b.kind != pix.bmff.code(b"infe") { continue }
+        let version = rd(file, b.from, 1)?
+        if version < 2 { continue }
+        let id_w: u64 = if version == 2 { 2 } else { 4 }
+        let i = t.place(rd(file, b.from + 4, id_w)?.to_u32())
+        if t.infos[i].kind == 0 { t.infos[i].kind = rd(file, b.from + 4 + id_w + 2, 4)?.to_u32() }
+    }
+}
+
+priv fn read_iloc(mut t: Tables, file: [u8], s: pix.bmff.Section) fails { pix.Error } {
+    // Counts that claim more than the box holds must not reach into the rest of the file.
+    let own = file[0..s.to]
+    let version = rd(file, s.from, 1)?
+    let sizes = rd(file, s.from + 4, 1)?
+    let more = rd(file, s.from + 5, 1)?
+    let offset_w = sizes >> 4
+    let length_w = sizes & 15
+    let base_w = more >> 4
+    let index_w = if version == 1 || version == 2 { more & 15 } else { 0 }
+    for w in [offset_w, length_w, base_w, index_w] {
+        if w != 0 && w != 4 && w != 8 { fail .Malformed }
+    }
+    let id_w: u64 = if version < 2 { 2 } else { 4 }
+    let at = s.from + 6
+    let count = rd(own, at, id_w)?
+    at += id_w
+    // Extents without fields take no bytes, so their number needs a limit of its own.
+    let extents_left = file.len()
+    for _ in 0..count {
+        let i = t.place(rd(own, at, id_w)?.to_u32())
+        at += id_w
+        if version == 1 || version == 2 {
+            t.infos[i].method = (rd(own, at, 2)? & 15).to_u32()
+            at += 2
+        }
+        t.infos[i].elsewhere = rd(own, at, 2)? != 0
+        let base = rd(own, at + 2, base_w)?
+        let extents = rd(own, at + 2 + base_w, 2)?
+        at += 4 + base_w
+        if extents > extents_left { fail .Malformed }
+        extents_left -= extents
+        t.infos[i].extents = []
+        for _ in 0..extents {
+            let source = rd(own, at, index_w)?
+            let offset = rd(own, at + index_w, offset_w)?
+            let len = rd(own, at + index_w + offset_w, length_w)?
+            at += index_w + offset_w + length_w
+            // Whether the file goes that far matters only to those who want the data.
+            t.infos[i].extents.push(Extent { at: base.saturating_add(offset), len, source })
+        }
+    }
+}
+
+priv fn read_iref(mut t: Tables, file: [u8], s: pix.bmff.Section) fails { pix.Error } {
+    let w: u64 = if rd(file, s.from, 1)? == 0 { 2 } else { 4 }
+    for b in pix.bmff.list(file, s.from + 4, s.to) {
+        // A count that claims more than its box holds must not reach into the rest of the file.
+        let own = file[0..b.to]
+        let from = rd(own, b.from, w)?.to_u32()
+        let count = rd(own, b.from + w, 2)?
+        for k in 0..count {
+            let to = rd(own, b.from + w + 2 + k * w, w)?.to_u32()
+            if b.kind == pix.bmff.code(b"dimg") { t.infos[t.place(from)].inputs.push(to) }
+            if b.kind == pix.bmff.code(b"iloc") { t.infos[t.place(from)].sources.push(to) }
+            if b.kind == pix.bmff.code(b"auxl") {
+                let i = t.place(to)
+                // Every use of a picture looks through this list.
+                if t.infos[i].auxiliary.len() == MAX_AUXILIARY { fail .Malformed }
+                t.infos[i].auxiliary.push(from)
+            }
+            if b.kind == pix.bmff.code(b"thmb") { t.infos[t.place(to)].thumbnails.push(from) }
+            if b.kind == pix.bmff.code(b"prem") { t.infos[t.place(from)].premultiplied = true }
+        }
+    }
+}
+
+priv fn read_ipma(mut t: Tables, file: [u8], s: pix.bmff.Section) fails { pix.Error } {
+    let own = file[0..s.to]
+    let id_w: u64 = if rd(file, s.from, 1)? < 1 { 2 } else { 4 }
+    let wide = rd(file, s.from + 3, 1)? & 1 == 1
+    let count = rd(file, s.from + 4, 4)?
+    let at = s.from + 8
+    for _ in 0..count {
+        let i = t.place(rd(own, at, id_w)?.to_u32())
+        let links = rd(own, at + id_w, 1)?
+        at += id_w + 1
+        // Every use of an item copies its properties.
+        if t.infos[i].links.len() + links > MAX_LINKS { fail .Malformed }
+        for _ in 0..links {
+            // The top bit marks properties that a reader must understand.
+            let link = if wide { rd(own, at, 2)? & 0x7fff } else { rd(own, at, 1)? & 0x7f }
+            at += if wide { 2 } else { 1 }
+            t.infos[i].links.push(link.to_u32())
+        }
+    }
+}
+
+priv fn read_groups(mut t: Tables, file: [u8], s: pix.bmff.Section) fails { pix.Error } {
+    for b in pix.bmff.list(file, s.from, s.to) {
+        if b.kind != pix.bmff.code(b"pymd") { continue }
+        let own = file[0..b.to]
+        let count = rd(own, b.from + 8, 4)?
+        let ids: Vec<u32> = []
+        for k in 0..count { ids.push(rd(own, b.from + 12 + k * 4, 4)?.to_u32()) }
+        t.pyramids.push(ids)
+    }
+}
+
+/// Properties and auxiliary pictures that one item may have.
+priv const MAX_LINKS: u64 = 255
+priv const MAX_AUXILIARY: u64 = 32
+
+/// How many items may take their data from one another.
+priv const MAX_SOURCES: u32 = 4
+
+/// The file ranges that hold an item's data. Together they are no longer than the file. Looking them up is paid for
+/// from `work`, because many short extents, asked for many times, take long.
+pub fn Tables.ranges(t: Tables, file: [u8], info: ItemInfo, depth: u32, mut work: u64) -> Vec<ByteRange> fails { pix.Error } {
+    if info.elsewhere || info.method > 2 || depth > MAX_SOURCES { fail .Unsupported }
+    let out: Vec<ByteRange> = []
+    let total: u64 = 0
+    for e in info.extents {
+        let piece: Vec<ByteRange> = []
+        if info.method == 2 {
+            let k = if e.source == 0 { 0 } else { e.source - 1 }
+            if k >= info.sources.len() { fail .Malformed }
+            let whole = t.ranges(file, t.find(info.sources[k])?, depth + 1, mut work)?
+            spend(mut work, whole.len())?
+            piece = part_of(whole, e)?
+        } else {
+            let base = if info.method == 1 { t.idat ?? fail .Malformed } else { ByteRange { from: 0, to: file.len() } }
+            spend(mut work, 1)?
+            piece = part_of([base], e)?
+        }
+        for r in piece {
+            total += r.to - r.from
+            out.push(r)
+        }
+        if total > file.len() { fail .Malformed }
+    }
+    out
+}
+
+/// Pays for looking at `ranges` ranges, weighted so that what is kept of them stays small.
+priv fn spend(mut work: u64, ranges: u64) fails { pix.Error } {
+    let cost = 16 * (ranges + 1)
+    if cost > work { fail .Malformed }
+    work -= cost
+}
+
+/// The part of joined ranges that an extent names.
+priv fn part_of(whole: [ByteRange], e: Extent) -> Vec<ByteRange> fails { pix.Error } {
+    let skip = e.at
+    let left = if e.len == 0 { 0xffff_ffff_ffffu64 } else { e.len }
+    let out: Vec<ByteRange> = []
+    for r in whole {
+        let size = r.to - r.from
+        if skip >= size {
+            skip -= size
+            continue
+        }
+        let n = std.num.min(size - skip, left)
+        out.push(ByteRange { from: r.from + skip, to: r.from + skip + n })
+        left -= n
+        skip = 0
+        if left == 0 { break }
+    }
+    if e.len != 0 && left != 0 { fail .Malformed }
+    out
+}
+
+/// The bytes of joined ranges.
+priv fn joined(file: [u8], ranges: [ByteRange]) -> Vec<u8> fails { pix.Error } {
+    if ranges.len() == 1 { return ranges[0].view(file)?.to_vec() }
+    let out: Vec<u8> = []
+    for r in ranges { out.push_bytes(r.view(file)?) }
+    out
+}

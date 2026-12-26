@@ -1,0 +1,183 @@
+/// Cosine transforms of 8 and 16 points, eight lines at a time. The one for 8 points is that of Arai, Agui and Nakajima,
+/// the one for 16 halves the problem as libjxl's dct-inl.h (BSD-3) does.
+///
+/// The results are too large by known factors, `gain8` and `gain16` for each direction, which go into the steps by which
+/// coefficients are divided anyway.
+namespace pix.jxl.encode
+
+priv const ROOT_2: f64 = 1.41421356237309505
+priv const PI: f64 = 3.14159265358979323846
+
+/// How much too large coefficient `k` of a transform comes out: of 8 points, and of 16.
+priv fn gain8(k: u64) -> f64 { if k == 0 { 8.0 } else { 8.0 * ROOT_2 * std.f64.cos(k.to_f64() * PI / 16.0) } }
+priv fn gain16(k: u64) -> f64 { if k % 2 == 0 { 2.0 * gain8(k / 2) } else { 16.0 } }
+
+@inline(always)
+priv fn dct8(x: [simd<f32, 8>; 8]) -> [simd<f32, 8>; 8] {
+    let (s0, s1, s2, s3) = (x[0] + x[7], x[1] + x[6], x[2] + x[5], x[3] + x[4])
+    let (d0, d1, d2, d3) = (x[0] - x[7], x[1] - x[6], x[2] - x[5], x[3] - x[4])
+    let (a, b, c, d) = (s0 + s3, s1 + s2, s1 - s2, s0 - s3)
+    let turn = (c + d) * std.simd.f32x8.splat(0.707106781)
+    let (e, f, g) = (d3 + d2, d2 + d1, d1 + d0)
+    let common = (e - g) * std.simd.f32x8.splat(0.382683433)
+    let low = pix.simd.mla(e, std.simd.f32x8.splat(0.541196100), common)
+    let high = pix.simd.mla(g, std.simd.f32x8.splat(1.306562965), common)
+    let middle = f * std.simd.f32x8.splat(0.707106781)
+    let (p, m) = (d0 + middle, d0 - middle)
+    [a + b, p + high, d + turn, m - low, a - b, m + low, d - turn, p - high]
+}
+
+/// `1 / (2 cos((i + 1/2) pi / 16))`.
+priv const HALVES: [f32; 8] = [
+    0.5024192861881557, 0.5224986149396889, 0.5669440348163577, 0.6468217833599901, 0.7881546234512502, 1.060677685990347,
+    1.7224470982383342, 5.101148618689155,
+]
+/// What the 8 points of the odd half are too large by, inverted.
+priv const EVEN_OUT: [f32; 8] = [1.0, 0.7209598220069479, 0.7653668647301796, 0.8504300947672564, 1.0, 1.2727585805728336, 1.8477590650225735, 3.6245097854115502]
+
+@inline(always)
+priv fn dct16(x: [simd<f32, 8>; 16]) -> [simd<f32, 8>; 16] {
+    let zero = std.simd.f32x8.splat(0.0)
+    let (sums, gaps): ([simd<f32, 8>; 8], [simd<f32, 8>; 8]) = ([zero; 8], [zero; 8])
+    for i in 0..8 {
+        sums[i] = x[i] + x[15 - i]
+        gaps[i] = (x[i] - x[15 - i]) * std.simd.f32x8.splat(HALVES[i])
+    }
+    let (e, o) = (dct8(sums), dct8(gaps))
+    for i in 0..8 { o[i] = o[i] * std.simd.f32x8.splat(EVEN_OUT[i]) }
+    let first = pix.simd.mla(o[0], std.simd.f32x8.splat(1.41421356), o[1])
+    [e[0], first, e[1], o[1] + o[2], e[2], o[2] + o[3], e[3], o[3] + o[4], e[4], o[4] + o[5], e[5], o[5] + o[6], e[6], o[6] + o[7], e[7], o[7]]
+}
+
+/// The kinds of blocks that this encoder uses, by the number that the format gives them.
+priv const SQUARE_8: u8 = 0
+priv const SQUARE_16: u8 = 4
+/// 16 rows by 8 columns.
+priv const TALL: u8 = 6
+priv const WIDE: u8 = 7
+
+/// Transforms 8 by 8 samples, whose rows are `stride` apart. Vertical frequencies grow along the rows of the result.
+@inline(never) @overflow(wrap)
+priv fn dct_square_8(from: [f32], stride: u64, mut out: [f32]) requires out.len == 64 {
+    let v = dct8(pix.simd.turn8(dct8(pix.simd.rows8(from, 0, stride))))
+    for i in 0..8 { std.simd.f32x8.store_slice(v[i], mut out, 8 * i) }
+}
+
+@inline(always)
+priv fn sixteen(a: [simd<f32, 8>; 8], b: [simd<f32, 8>; 8]) -> [simd<f32, 8>; 16] {
+    [a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]
+}
+
+@inline(always)
+priv fn halves_of(v: [simd<f32, 8>; 16]) -> ([simd<f32, 8>; 8], [simd<f32, 8>; 8]) {
+    ([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]], [v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]])
+}
+
+/// 16 by 16 samples, the same way.
+@inline(never) @overflow(wrap)
+priv fn dct_square_16(from: [f32], stride: u64, mut out: [f32]) requires out.len == 256 {
+    let (left, right) = (
+        halves_of(dct16(sixteen(pix.simd.rows8(from, 0, stride), pix.simd.rows8(from, 8 * stride, stride)))),
+        halves_of(dct16(sixteen(pix.simd.rows8(from, 8, stride), pix.simd.rows8(from, 8 * stride + 8, stride)))),
+    )
+    let v = dct16(sixteen(pix.simd.turn8(left.0), pix.simd.turn8(right.0)))
+    for i in 0..16 { std.simd.f32x8.store_slice(v[i], mut out, 16 * i) }
+    let w = dct16(sixteen(pix.simd.turn8(left.1), pix.simd.turn8(right.1)))
+    for i in 0..16 { std.simd.f32x8.store_slice(w[i], mut out, 16 * i + 8) }
+}
+
+/// 16 rows of 8 samples. Vertical frequencies grow along the 8 rows of 16 coefficients.
+@inline(never) @overflow(wrap)
+priv fn dct_tall(from: [f32], stride: u64, mut out: [f32]) requires out.len == 128 {
+    let (low, high) = halves_of(dct16(sixteen(pix.simd.rows8(from, 0, stride), pix.simd.rows8(from, 8 * stride, stride))))
+    let (v, w) = (dct8(pix.simd.turn8(low)), dct8(pix.simd.turn8(high)))
+    for i in 0..8 {
+        std.simd.f32x8.store_slice(v[i], mut out, 16 * i)
+        std.simd.f32x8.store_slice(w[i], mut out, 16 * i + 8)
+    }
+}
+
+/// 8 rows of 16 samples. Horizontal frequencies grow along the 8 rows of 16 coefficients.
+@inline(never) @overflow(wrap)
+priv fn dct_wide(from: [f32], stride: u64, mut out: [f32]) requires out.len == 128 {
+    let (low, high) = halves_of(dct16(sixteen(pix.simd.turn8(pix.simd.rows8(from, 0, stride)), pix.simd.turn8(pix.simd.rows8(from, 8, stride)))))
+    let (v, w) = (dct8(pix.simd.turn8(low)), dct8(pix.simd.turn8(high)))
+    for i in 0..8 {
+        std.simd.f32x8.store_slice(v[i], mut out, 16 * i)
+        std.simd.f32x8.store_slice(w[i], mut out, 16 * i + 8)
+    }
+}
+
+/// A square of 16 by 16 samples in all shapes: one block, two tall ones, two wide ones with rows and columns swapped.
+priv struct Trial { whole: [f32; 256], tall: [f32; 256], wide: [f32; 256] }
+
+@inline(always) @overflow(wrap)
+priv fn store8(v: [simd<f32, 8>; 8], mut out: [f32], at: u64, stride: u64) { for i in 0..8 { std.simd.f32x8.store_slice(v[i], mut out, at + stride * i) } }
+
+/// Transforms a square in all shapes. Those that begin with the same columns share the work on them. The four small blocks
+/// go to `small`.
+@inline(never) @overflow(wrap)
+priv fn dct_trial(from: [f32], stride: u64, mut small: [f32], mut t: Trial) requires small.len == 256 {
+    let (a, b, c, d) = (
+        pix.simd.rows8(from, 0, stride), pix.simd.rows8(from, 8, stride), pix.simd.rows8(from, 8 * stride, stride),
+        pix.simd.rows8(from, 8 * stride + 8, stride),
+    )
+    dct_halves(pix.simd.turn8(dct8(a)), pix.simd.turn8(dct8(b)), mut small, 0, mut t.wide)
+    dct_halves(pix.simd.turn8(dct8(c)), pix.simd.turn8(dct8(d)), mut small, 128, mut t.wide)
+    let (left, right) = (halves_of(dct16(sixteen(a, c))), halves_of(dct16(sixteen(b, d))))
+    for i in 0..2u64 {
+        let (l, r) = if i == 0 { (pix.simd.turn8(left.0), pix.simd.turn8(right.0)) } else { (pix.simd.turn8(left.1), pix.simd.turn8(right.1)) }
+        store8(dct8(l), mut t.tall, 8 * i, 16)
+        store8(dct8(r), mut t.tall, 8 * i + 128, 16)
+        let v = dct16(sixteen(l, r))
+        for k in 0..16 { std.simd.f32x8.store_slice(v[k], mut t.whole, 16 * k + 8 * i) }
+    }
+}
+
+/// The second pass of two blocks next to each other, on their own and as a wide one.
+@inline(always) @overflow(wrap)
+priv fn dct_halves(l: [simd<f32, 8>; 8], r: [simd<f32, 8>; 8], mut small: [f32], at: u64, mut wide: [f32; 256]) {
+    store8(dct8(l), mut small, at, 8)
+    store8(dct8(r), mut small, at + 64, 8)
+    let v = dct16(sixteen(l, r))
+    for k in 0..16 { std.simd.f32x8.store_slice(v[k], mut wide, at + 8 * k) }
+}
+
+/// Puts wide block `i` of a trial the right way round.
+@inline(always) @overflow(wrap)
+priv fn put_wide(wide: [f32; 256], i: u64, mut out: [f32]) requires out.len == 128 {
+    store8(pix.simd.turn8(pix.simd.rows8(wide, 128 * i, 8)), mut out, 0, 16)
+    store8(pix.simd.turn8(pix.simd.rows8(wide, 128 * i + 64, 8)), mut out, 8, 16)
+}
+
+/// Coefficient (`down`, `across`) of `rows` by `cols` samples by the definition of the transform.
+priv fn reference_dct(from: [f32], rows: u64, cols: u64, down: u64, across: u64) -> f64 {
+    let sum: f64 = 0.0
+    for y in 0..rows {
+        for x in 0..cols {
+            let (a, b) = (((2 * y + 1) * down).to_f64() * PI / (2 * rows).to_f64(), ((2 * x + 1) * across).to_f64() * PI / (2 * cols).to_f64())
+            sum += from[32 * y + x].to_f64() * std.f64.cos(a) * std.f64.cos(b)
+        }
+    }
+    sum * (if down > 0 { ROOT_2 } else { 1.0 }) * (if across > 0 { ROOT_2 } else { 1.0 }) / (rows * cols).to_f64()
+}
+
+test "the transforms follow their definition" {
+    let from: Vec<f32> = Vec.from_fn(512) { i => ((i * i * 31 + 7 * i) % 255).to_f32() / 255.0 }
+    let (a, b, c, d): ([f32; 64], [f32; 256], [f32; 128], [f32; 128]) = ([0.0; 64], [0.0; 256], [0.0; 128], [0.0; 128])
+    dct_square_8(from, 32, mut a)
+    dct_square_16(from, 32, mut b)
+    dct_tall(from, 32, mut c)
+    dct_wide(from, 32, mut d)
+    let (small, t): ([f32; 256], Trial) = ([0.0; 256], Trial { whole: [0.0; 256], tall: [0.0; 256], wide: [0.0; 256] })
+    dct_trial(from, 32, mut small[0..256], mut t)
+    let wide: [f32; 128] = [0.0; 128]
+    put_wide(t.wide, 0, mut wide[0..128])
+    for i in 0..256 { assert (t.whole[i] - b[i]).abs() < 0.0001 }
+    for i in 0..128 { assert (t.tall[i] - c[i]).abs() < 0.0001 && (wide[i] - d[i]).abs() < 0.0001 }
+    for i in 0..64 { assert (small[i] - a[i]).abs() < 0.0001 }
+    for i in 0..64 { assert (a[i].to_f64() / gain8(i / 8) / gain8(i % 8) - reference_dct(from, 8, 8, i % 8, i / 8)).abs() < 0.000002 }
+    for i in 0..256 { assert (b[i].to_f64() / gain16(i / 16) / gain16(i % 16) - reference_dct(from, 16, 16, i % 16, i / 16)).abs() < 0.000002 }
+    for i in 0..128 { assert (c[i].to_f64() / gain8(i / 16) / gain16(i % 16) - reference_dct(from, 16, 8, i % 16, i / 16)).abs() < 0.000002 }
+    for i in 0..128 { assert (d[i].to_f64() / gain8(i / 16) / gain16(i % 16) - reference_dct(from, 8, 16, i / 16, i % 16)).abs() < 0.000002 }
+}

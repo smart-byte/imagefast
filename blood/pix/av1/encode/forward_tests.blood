@@ -1,0 +1,51 @@
+namespace pix.av1.encode
+
+test "the forward transforms undo the inverse ones" {
+    let made = Bench.zero()
+    let b = made.view_of_mut()
+    let inverse = pix.av1.Residue.new()
+    let residue = inverse.view_of_mut()
+    let state: u64 = 3
+    let flat = [10000i16; 4104]
+    for tx in 0..5u64 {
+        let coded = std.num.min(4u64 << tx, 32)
+        let shift = tx.saturating_sub(2)
+        for kind in 0..(if tx > 2 { 1u64 } else { 4 }) {
+            for _ in 0..20 {
+                // Some coefficients, in units of the quantiser table.
+                let coefs: Vec<i32> = Vec.filled(1024, 0)
+                let list: Vec<i32> = []
+                for _ in 0..6 {
+                    let at = random(mut state, coded * coded)
+                    if coefs[at] != 0 { continue }
+                    let v = (random(mut state, 1200).to_i32() - 600) * 8
+                    coefs[at] = v
+                    list.push((v >> shift.to_i32()) * 1024 + at.to_i32())
+                }
+                let pixels = [10000i16; 4104]
+                let t = pix.av1.Transform.pack(tx, kind, 5, list.len())
+                residue[0].add(t, list, mut pixels, 64, 15)
+                let out = [0.0f32; 1040]
+                b[0].forward(pixels, 0, flat, tx + 2, kind.to_u8(), mut out)
+                for i in 0..coded * coded {
+                    // The inverse rounds to whole samples, which adds up in the largest transforms.
+                    assert (out[i] - coefs[i].to_f32()).abs() <= 40.0
+                }
+            }
+        }
+    }
+}
+
+test "four transforms at once are those of the quarters" {
+    let made = Bench.zero()
+    let b = made.view_of_mut()
+    let state: u64 = 9
+    let (pixels, flat) = ([0i16; 4104], [90i16; 4104])
+    for i in 0..4104u64 { pixels[i] = random(mut state, 256).to_i16() }
+    let (one, four) = ([0.0f32; 1040], [0.0f32; 1040])
+    b[0].forward_quarters(pixels, 200, flat, mut four)
+    for q in 0..4u64 {
+        b[0].forward(pixels, 200 + q % 2 * 4 + q / 2 * 256, flat, 2, 0, mut one)
+        for i in 0..16u64 { assert (one[i] - four[q / 2 * 32 + i / 4 * 8 + q % 2 * 4 + i % 4]).abs() < 0.01 }
+    }
+}

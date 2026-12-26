@@ -1,0 +1,283 @@
+/// Modular images: a header with transforms, then the channels. A frame spreads one image over its
+/// sections: small channels come in the global one, the others in tiles. Follows libjxl's encoding.cc and
+/// dec_modular.cc (BSD-3).
+namespace pix.jxl
+
+/// More transforms or palette entries than this are taken for an attack.
+priv const MAX_STEPS: u64 = 32
+
+/// What the header of an image tells about its samples: channels before `end` are coded, the widest of them has
+/// rows of `row` samples. If all are empty, nothing is coded for them. `cut` is set if the channels after `end` are not wanted.
+priv struct Outline { end: u64, empty: bool, row: u64, mixer: Mixer, cut: bool = false }
+
+/// Reads what comes before the samples of `m` and leaves its transforms in place. The channels up to the first
+/// one that is larger than `limit` are coded here, of which only the first `most` are wanted. Also returns the image's own tree, if it has one.
+priv fn open_image(mut m: Modular, mut r: Bits, shared: Option<Tree>, group_dim: u64, limit: u64, most: u64) -> (Outline, Option<Tree>) fails { pix.Error } {
+    if m.planes.len() == 0 { return (Outline { end: 0, empty: true, row: 0, mixer: Mixer.new(m.weights) }, .None) }
+    let use_shared = r.flag()?
+    m.weights = read_weights(mut r)?
+    let steps = read_steps(mut r)?
+    if steps.len() > MAX_STEPS { fail .Unsupported }
+    m.reshape(move steps)?
+    check_tiles(m, group_dim)?
+    let end = m.small(limit)
+    let (samples, row): (u64, u64) = (0, 0)
+    for p in m.planes[0..end] {
+        samples += p.w * p.h
+        if p.h > 0 { row = std.num.max(row, p.w) }
+    }
+    let own: Option<Tree> = .None
+    if samples > 0 {
+        if !use_shared { own = .Some(read_tree(mut r, std.num.min(1 << 20, 1024 + samples))?) } else if shared.is_none() { fail .Malformed }
+    }
+    let cut = m.steps.is_empty() && most < end
+    (Outline { end: if cut { most } else { end }, empty: samples == 0, row, mixer: Mixer.new(m.weights), cut }, own)
+}
+
+priv fn tree_for(own: Option<Tree>, shared: Option<Tree>) -> Option<view Tree> from { own, shared } {
+    if own is .Some(t) { return .Some(t) }
+    if shared is .Some(t) { return .Some(t) }
+    .None
+}
+
+/// Decodes the channels of `m` from `from` on and makes sure that the section ends where they do.
+priv fn fill_image(mut m: Modular, o: Outline, tree: Tree, stream: u64, from: u64, mut s: Source) fails { pix.Error } {
+    fill_planes(mut m, from, o.end, tree, stream, o.mixer, mut s)?
+    if !o.cut { s.close()? }
+}
+
+priv fn fill_planes(mut m: Modular, from: u64, to: u64, tree: Tree, stream: u64, k: Mixer, mut s: Source) fails { pix.Error } {
+    for i in from..to {
+        if m.planes[i].w == 0 || m.planes[i].h == 0 { continue }
+        decode_plane(mut m.planes, i, tree, stream, k, mut s)
+        if s.bits.overrun() { fail .Malformed }
+    }
+}
+
+/// Decodes all coded channels of `m`.
+priv fn fill_alone(mut m: Modular, mut r: Bits, o: Outline, own: Option<Tree>, shared: Option<Tree>, stream: u64) fails { pix.Error } {
+    if o.empty { return }
+    if tree_for(own, shared) is .Some(tree) {
+        let s = Source.open(tree.codes, r, o.row)?
+        fill_image(mut m, o, tree, stream, 0, mut s)?
+        r.skip(s.bits.at() - r.at())?
+    }
+}
+
+/// Reads an image. `shared` is the tree of the frame. Returns how many channels were passed.
+priv fn decode_channels(mut m: Modular, mut r: Bits, shared: Option<Tree>, stream: u64, group_dim: u64, limit: u64, most: u64) -> u64 fails { pix.Error } {
+    let (o, own) = open_image(mut m, mut r, shared, group_dim, limit, most)?
+    fill_alone(mut m, mut r, o, own, shared, stream)?
+    o.end
+}
+
+/// Decodes the images of two tiles, those channels side by side that have the same size. The first ones may be palettes
+/// that only one of the tiles has.
+priv fn decode_two_images(
+    mut a: Modular, mut ra: Bits, stream_a: u64, mut b: Modular, mut rb: Bits, stream_b: u64, shared: Option<Tree>, group_dim: u64, most: (u64, u64),
+) fails { pix.Error } {
+    let (oa, own_a) = open_image(mut a, mut ra, shared, group_dim, ANY_SIZE, most.0)?
+    let (ob, own_b) = open_image(mut b, mut rb, shared, group_dim, ANY_SIZE, most.1)?
+    if oa.empty || ob.empty {
+        fill_alone(mut a, mut ra, oa, own_a, shared, stream_a)?
+        return fill_alone(mut b, mut rb, ob, own_b, shared, stream_b)?
+    }
+    if tree_for(own_a, shared) is .Some(ta) {
+        if tree_for(own_b, shared) is .Some(tb) {
+            let sa = Source.open(ta.codes, ra, oa.row)?
+            let sb = Source.open(tb.codes, rb, ob.row)?
+            let (i, k) = (std.num.min(a.metas, oa.end), std.num.min(b.metas, ob.end))
+            fill_planes(mut a, 0, i, ta, stream_a, oa.mixer, mut sa)?
+            fill_planes(mut b, 0, k, tb, stream_b, ob.mixer, mut sb)?
+            while i < oa.end && k < ob.end {
+                if a.planes[i].w != b.planes[k].w || a.planes[i].h != b.planes[k].h {
+                    fill_planes(mut a, i, i + 1, ta, stream_a, oa.mixer, mut sa)?
+                    fill_planes(mut b, k, k + 1, tb, stream_b, ob.mixer, mut sb)?
+                } else if a.planes[i].w > 0 && a.planes[i].h > 0 {
+                    decode_two_planes(mut a.planes, i, ta, stream_a, oa.mixer, mut sa, mut b.planes, k, tb, stream_b, ob.mixer, mut sb)
+                    if sa.bits.overrun() || sb.bits.overrun() { fail .Malformed }
+                }
+                i += 1
+                k += 1
+            }
+            fill_image(mut a, oa, ta, stream_a, i, mut sa)?
+            fill_image(mut b, ob, tb, stream_b, k, mut sb)?
+            ra.skip(sa.bits.at() - ra.at())?
+            rb.skip(sb.bits.at() - rb.at())?
+        }
+    }
+}
+
+/// How many channels come before the first one with image samples that is larger than `limit`.
+pub fn Modular.small(m: Modular, limit: u64) -> u64 {
+    for i in m.metas..m.planes.len() {
+        if m.planes[i].w > limit || m.planes[i].h > limit { return i }
+    }
+    m.planes.len()
+}
+
+/// Fails if a channel is so much smaller than the image that its share of a group would be empty.
+priv fn check_tiles(m: Modular, group_dim: u64) fails { pix.Error } {
+    for p in m.planes[m.small(group_dim)..] {
+        if p.w == 0 || p.h == 0 { continue }
+        let dim = if std.num.min(p.shift_x, p.shift_y) >= 3 { group_dim * 8 } else { group_dim }
+        if dim >> std.num.max(std.num.max(p.shift_x, p.shift_y), 0).to_u64() == 0 { fail .Malformed }
+    }
+}
+
+/// The image of a frame as its global section leaves it.
+pub struct Spread {
+    image: Modular,
+    tree: Option<Tree>,
+    group_dim: u64,
+    /// Channels before this one are complete.
+    done: u64,
+    /// The channels that have to be decoded, if not all.
+    needed: Vec<bool> = [],
+}
+
+/// A tile of channel `channel`, to be put at `(x, y)`.
+priv struct Piece { channel: u64, x: u64, y: u64, plane: Plane }
+
+/// A square of the image: the shifts of the channels it has samples of are in `low..=high`.
+@derive(Copy)
+priv struct Tile { x: u64, y: u64, size: u64, low: i64, high: i64, stream: u64 }
+
+/// Reads the tree of a frame and the global part of its image.
+priv fn read_spread(mut r: Bits, f: Frame, head: Header) -> Spread fails { pix.Error } {
+    let colors: u64 = if head.gray() && !f.ycbcr && !head.xyb { 1 } else { 3 }
+    let stored = if f.modular { colors } else { 0 }
+    let tree: Option<Tree> = .None
+    if r.flag()? {
+        let limit = 1024 + f.w * f.h * (colors + head.extras.len()) / 16
+        tree = .Some(read_tree(mut r, std.num.min(1 << 22, limit))?)
+    }
+    let m = Modular { bits: head.depth.bits }
+    for c in 0..stored {
+        let (sx, sy) = f.subsampling[c]
+        m.planes.push(Plane { w: div_up(f.w, 1 << sx), h: div_up(f.h, 1 << sy), shift_x: sx.to_i64(), shift_y: sy.to_i64() })
+    }
+    for factor in f.extra_upsampling {
+        let shift = bit_width(factor).to_i64() - bit_width(f.upsampling).to_i64()
+        m.planes.push(Plane { w: div_up(f.full_w, factor), h: div_up(f.full_h, factor), shift_x: shift, shift_y: shift })
+    }
+    let done = decode_channels(mut m, mut r, tree, 0, f.group_dim(), f.group_dim(), ANY_SIZE)?
+    Spread { image: m, tree, group_dim: f.group_dim(), done }
+}
+
+/// Channel `channel` of the image from `(x, y)` on.
+@derive(Copy)
+priv struct Corner { channel: u64, x: u64, y: u64 }
+
+/// The parts of the image's channels that a tile holds, still without samples.
+priv fn outline_of(s: Spread, t: Tile) -> (Modular, Vec<Corner>) {
+    let own = Modular { bits: s.image.bits }
+    let places: Vec<Corner> = []
+    for c in s.done..s.image.planes.len() {
+        let p = s.image.planes[c]
+        let shift = std.num.min(p.shift_x, p.shift_y)
+        if shift < t.low || shift > t.high || p.shift_x < 0 || p.shift_y < 0 { continue }
+        let (sx, sy) = (p.shift_x.to_u64(), p.shift_y.to_u64())
+        let (x, y) = (t.x >> sx, t.y >> sy)
+        if x >= p.w || y >= p.h { continue }
+        let (w, h) = (std.num.min(t.size >> sx, p.w - x), std.num.min(t.size >> sy, p.h - y))
+        if w == 0 || h == 0 { continue }
+        own.planes.push(Plane { w, h, shift_x: p.shift_x, shift_y: p.shift_y })
+        places.push(Corner { channel: c, x, y })
+    }
+    (own, places)
+}
+
+/// Undoes the transforms that a tile has of its own.
+priv fn into_pieces(move own: Modular, places: Vec<Corner>) -> Vec<Piece> fails { pix.Error } {
+    own.restore()?
+    if own.planes.len() != places.len() { fail .Malformed }
+    let out: Vec<Piece> = []
+    own.planes.reverse()
+    for p in places {
+        if (try own.planes.pop()).ok() is .Some(plane) { out.push(Piece { channel: p.channel, x: p.x, y: p.y, plane: move plane }) }
+    }
+    out
+}
+
+/// How many of a tile's channels come before the last one that has to be decoded.
+priv fn Spread.wanted(s: Spread, places: Vec<Corner>) -> u64 {
+    if s.needed.is_empty() { return places.len() }
+    let n: u64 = 0
+    for i in 0..places.len() { if s.needed[places[i].channel] { n = i + 1 } }
+    n
+}
+
+/// Decodes the samples of one tile.
+pub fn Spread.read_tile(s: Spread, mut r: Bits, t: Tile) -> Vec<Piece> fails { pix.Error } {
+    let (own, places) = outline_of(s, t)
+    let most = s.wanted(places)
+    if most == 0 { return [] }
+    decode_channels(mut own, mut r, s.tree, t.stream, s.group_dim, ANY_SIZE, most)?
+    into_pieces(move own, places)?
+}
+
+/// Decodes two tiles, which takes less time than one after the other.
+pub fn Spread.read_two_tiles(s: Spread, mut ra: Bits, a: Tile, mut rb: Bits, b: Tile) -> (Vec<Piece>, Vec<Piece>) fails { pix.Error } {
+    let (own_a, places_a) = outline_of(s, a)
+    let (own_b, places_b) = outline_of(s, b)
+    let most = (s.wanted(places_a), s.wanted(places_b))
+    if most.0 == 0 || most.1 == 0 { return (s.read_tile(mut ra, a)?, s.read_tile(mut rb, b)?) }
+    decode_two_images(mut own_a, mut ra, a.stream, mut own_b, mut rb, b.stream, s.tree, s.group_dim, most)?
+    (into_pieces(move own_a, places_a)?, into_pieces(move own_b, places_b)?)
+}
+
+priv const ANY_SIZE: u64 = 0xFFFFFFFF
+
+/// Whether the transforms left to undo can be undone tile by tile.
+pub fn Spread.local(s: Spread) -> bool {
+    if s.done != s.image.metas { return false }
+    for step in s.image.steps {
+        match step {
+            .Colors { from: _, kind: _ } => {}
+            .Palette { from: _, count: _, colors: _, deltas, predictor } => { if deltas > 0 || predictor != PREDICT_ZERO { return false } }
+            .Squeeze(_) => return false,
+        }
+    }
+    let first = s.image.planes[s.done..]
+    for p in first { if p.shift_x != 0 || p.shift_y != 0 { return false } }
+    true
+}
+
+/// Undoes the transforms of the frame for one tile, which must have a piece of every channel.
+pub fn Spread.finish_tile(s: Spread, move pieces: Vec<Piece>) -> Modular fails { pix.Error } {
+    let m = Modular { metas: s.image.metas, bits: s.image.bits, steps: s.image.steps.clone(), weights: s.image.weights.clone() }
+    for p in s.image.planes[0..s.image.metas] { m.planes.push(p.clone()) }
+    if pieces.len() + m.metas != s.image.planes.len() { fail .Malformed }
+    pieces.reverse()
+    while (try pieces.pop()).ok() is .Some(p) { m.planes.push(p.plane) }
+    m.restore()?
+    m
+}
+
+/// Puts the tiles into the whole image and undoes the transforms.
+pub fn Spread.assemble(mut s: Spread, tiles: Vec<Vec<Piece>>) needs { std.tasks.Tasks } fails { pix.Error } {
+    let from = s.done
+    if from < s.image.planes.len() {
+        let needed = s.needed
+        // For each channel its pieces: the tile and the place in it.
+        let places: Vec<Vec<(u64, u64)>> = Vec.filled(s.image.planes.len() - from, [])
+        for t in 0..tiles.len() { for i in 0..tiles[t].len() { places[tiles[t][i].channel - from].push((t, i)) } }
+        std.tasks.par_for_chunks_mut<Plane>(mut s.image.planes[from..], 1) { i, mut one =>
+            if needed.is_empty() || needed[from + i] { gather(mut one[0], places[i], tiles.view_of()) }
+        }
+    }
+    s.image.restore()?
+}
+
+priv fn gather(mut p: Plane, places: Vec<(u64, u64)>, tiles: [Vec<Piece>]) {
+    p.data = Vec.filled(p.w * p.h, 0)
+    for (t, i) in places {
+        let piece = tiles[t][i]
+        let from = piece.plane
+        for y in 0..from.h {
+            let at = (piece.y + y) * p.w + piece.x
+            std.slice.copy_from(mut p.data[at..at + from.w], from.data[y * from.w..(y + 1) * from.w])
+        }
+    }
+}

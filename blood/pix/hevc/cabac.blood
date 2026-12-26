@@ -1,0 +1,164 @@
+/// The arithmetic decoder (H.265 section 9.3.4.3).
+namespace pix.hevc
+
+/// Range of the less likely bin, for each probability index and quarter of the current range.
+priv const LPS_RANGE: [u8; 256] = [
+    128, 176, 208, 240, 128, 167, 197, 227, 128, 158, 187, 216, 123, 150, 178, 205,
+    116, 142, 169, 195, 111, 135, 160, 185, 105, 128, 152, 175, 100, 122, 144, 166,
+    95, 116, 137, 158, 90, 110, 130, 150, 85, 104, 123, 142, 81, 99, 117, 135,
+    77, 94, 111, 128, 73, 89, 105, 122, 69, 85, 100, 116, 66, 80, 95, 110,
+    62, 76, 90, 104, 59, 72, 86, 99, 56, 69, 81, 94, 53, 65, 77, 89,
+    51, 62, 73, 85, 48, 59, 69, 80, 46, 56, 66, 76, 43, 53, 63, 72,
+    41, 50, 59, 69, 39, 48, 56, 65, 37, 45, 54, 62, 35, 43, 51, 59,
+    33, 41, 48, 56, 32, 39, 46, 53, 30, 37, 43, 50, 29, 35, 41, 48,
+    27, 33, 39, 45, 26, 31, 37, 43, 24, 30, 35, 41, 23, 28, 33, 39,
+    22, 27, 32, 37, 21, 26, 30, 35, 20, 24, 29, 33, 19, 23, 27, 31,
+    18, 22, 26, 30, 17, 21, 25, 28, 16, 20, 23, 27, 15, 19, 22, 25,
+    14, 18, 21, 24, 14, 17, 20, 23, 13, 16, 19, 22, 12, 15, 18, 21,
+    12, 14, 17, 20, 11, 14, 16, 19, 11, 13, 15, 18, 10, 12, 15, 17,
+    10, 12, 14, 16, 9, 11, 13, 15, 9, 11, 12, 14, 8, 10, 12, 14,
+    8, 9, 11, 13, 7, 9, 11, 12, 7, 9, 10, 12, 7, 8, 10, 11,
+    6, 8, 9, 11, 6, 7, 9, 10, 6, 7, 8, 9, 2, 2, 2, 2,
+]
+
+/// State after a bin: the first half for the likelier bin, the second for the other one.
+priv const NEXT_STATE: [u8; 256] = [
+    2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
+    18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33,
+    34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49,
+    50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65,
+    66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81,
+    82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97,
+    98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113,
+    114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 124, 125, 126, 127,
+    1, 0, 0, 1, 2, 3, 4, 5, 4, 5, 8, 9, 8, 9, 10, 11,
+    12, 13, 14, 15, 16, 17, 18, 19, 18, 19, 22, 23, 22, 23, 24, 25,
+    26, 27, 26, 27, 30, 31, 30, 31, 32, 33, 32, 33, 36, 37, 36, 37,
+    38, 39, 38, 39, 42, 43, 42, 43, 44, 45, 44, 45, 46, 47, 48, 49,
+    48, 49, 50, 51, 52, 53, 52, 53, 54, 55, 54, 55, 56, 57, 58, 59,
+    58, 59, 60, 61, 60, 61, 60, 61, 62, 63, 64, 65, 64, 65, 66, 67,
+    66, 67, 66, 67, 68, 69, 68, 69, 70, 71, 70, 71, 70, 71, 72, 73,
+    72, 73, 72, 73, 74, 75, 74, 75, 74, 75, 76, 77, 76, 77, 126, 127,
+]
+
+/// Everything about a context state in one number: the state itself in bits 0 to 6, the states after the likelier and the
+/// other bin in the next two groups of seven, and `LPS_RANGE` for the four quarters of the range in the bytes from bit 55 down.
+priv const ROWS: [u64; 128] = rows()
+/// Where a range sits in `Cabac.range`, and in a row shifted to its quarter.
+priv const RANGE_FIELD: u64 = 0xff << 55
+
+priv fn rows() -> [u64; 128] {
+    let t: [u64; 128] = [0; 128]
+    for s in 0..128u64 {
+        let row = s | (NEXT_STATE[s].to_u64() << 7) | (NEXT_STATE[128 + s].to_u64() << 14)
+        for q in 0..4u64 { row |= LPS_RANGE[(s >> 1) * 4 + q].to_u64() << (55 - 8 * q) }
+        t[s] = row
+    }
+    t
+}
+
+/// Decoder state. Range and offset have nine bits in the format; here both sit at the top of their word, and the offset is
+/// followed by `spare` bits of the stream that have been read ahead, at most 55.
+@derive(Copy)
+pub struct Cabac {
+    value: u64,
+    range: u64,
+    spare: u64,
+    /// Position in bits of the next one to load. It runs past the end of the data, where zeros are read.
+    at: u64,
+}
+
+/// The next eight bytes, with zeros past the end.
+@inline(always) @overflow(wrap)
+priv fn load_window(data: [u8], at: u64) -> u64 {
+    if at + 8 <= data.len() { std.bytes.load_u64_be(data, at) } else { load_last(data, at) }
+}
+
+@cold
+priv fn load_last(data: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..8u64 {
+        v = (v << 8) | if at + i < data.len() { data[at + i].to_u64() } else { 0 }
+    }
+    v
+}
+
+pub fn Cabac.start(data: [u8], at: u64) -> Cabac {
+    Cabac { value: load_window(data, at), range: 510 << 55, spare: 55, at: at * 8 + 64 }
+}
+
+/// Reads ahead until 55 bits are spare.
+@inline(always) @overflow(wrap)
+pub fn Cabac.refill(mut c: Cabac, data: [u8]) {
+    let next = load_window(data, c.at >> 3) << (c.at & 7)
+    c.value |= (next >> 1) >> (c.spare + 8)
+    c.at += 55 - c.spare
+    c.spare = 55
+}
+
+/// Decodes one bin whose context has the given row, and gives back the row for its next one. Bit 0 of the row, flipped if
+/// the bin was the unlikely one, is the bin. It takes at most 6 spare bits, so 9 calls can
+/// follow a `refill`.
+@inline(always) @overflow(wrap)
+pub fn Cabac.step(mut c: Cabac, row: u64) -> (u64, u64) {
+    let less = (row << ((c.range >> 58) & 24)) & RANGE_FIELD
+    let more = c.range - less
+    let odd = c.value >= more
+    let likely = ROWS[(row >> 7) & 127]
+    let unlikely = ROWS[(row >> 14) & 127]
+    let range = if odd { less } else { more }
+    let value = if odd { c.value - more } else { c.value }
+    let n = range.leading_zeros()
+    c.range = range << n
+    c.value = value << n
+    c.spare -= n
+    (if odd { unlikely } else { likely }, (row ^ if odd { 1 } else { 0 }) & 1)
+}
+
+/// Decodes one bin with context `i`. At least 6 bits must be spare, and are so again afterwards.
+@inline(always) @overflow(wrap)
+pub fn Cabac.bin(mut c: Cabac, data: [u8], mut x: Contexts, i: u64) -> u64 {
+    let (next, bin) = c.step(ROWS[x.state[i & 255].to_u64() & 127])
+    x.state[i & 255] = (next & 127).to_u8()
+    if c.spare < 6 { c.refill(data) }
+    bin
+}
+
+/// Decodes `n` equally likely bins at once, at most 32: the offset divided by the range gives them all.
+@inline(always) @overflow(wrap)
+pub fn Cabac.bypass(mut c: Cabac, data: [u8], n: u64) -> u64 {
+    if c.spare < n { c.refill(data) }
+    let bins = c.peek() >> (55 - n)
+    c.drop(bins, n)
+    if c.spare < 6 { c.refill(data) }
+    bins
+}
+
+/// The equally likely bins that follow, the first one in bit 54. After `refill` all 55 are right.
+@inline(always) @overflow(wrap)
+pub fn Cabac.peek(c: Cabac) -> u64 { c.value / (c.range >> 55) }
+
+/// Consumes `n` equally likely bins, whose value `peek` gave.
+@inline(always) @overflow(wrap)
+pub fn Cabac.drop(mut c: Cabac, bins: u64, n: u64) {
+    c.value = (c.value - ((bins * (c.range >> 55)) << (55 - n))) << n
+    c.spare -= n
+}
+
+/// Decodes a bin that ends something when it is 1.
+@overflow(wrap)
+pub fn Cabac.stop(mut c: Cabac, data: [u8]) -> bool {
+    c.range -= 2 << 55
+    if c.value >= c.range { return true }
+    if c.range >> 63 == 0 {
+        c.range <<= 1
+        c.value <<= 1
+        c.spare -= 1
+        if c.spare < 6 { c.refill(data) }
+    }
+    false
+}
+
+/// After a stop bin: the first byte that the arithmetic decoder did not use.
+@overflow(wrap)
+pub fn Cabac.next_byte(c: Cabac) -> u64 { (c.at - c.spare + 7) >> 3 }

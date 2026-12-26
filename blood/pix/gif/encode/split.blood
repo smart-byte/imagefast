@@ -1,0 +1,147 @@
+/// Fits a palette to a histogram. Boxes of bins are cut in two, always the one and there where the squared error falls
+/// most; then colours move to the middle of the pixels nearest to them, a few times.
+namespace pix.gif.encode
+
+/// Bins `from` up to and without `to`, and the best place to cut them: those with less than `at` on the axis go to one
+/// side, which lowers the error by `gain`.
+@derive(Copy)
+priv struct Box { from: u64, to: u64, mean: u32, axis: u64, at: u32, gain: f64 }
+
+/// For every level of the three channels the pixels, red, green and blue of the bins that have it. All zero between uses.
+/// No sum exceeds 32 bits, as `ALL` bounds the samples.
+priv struct Levels { sums: [simd<u32, 4>; 768] }
+
+/// The squared length of the sums over the number of pixels: the larger it is in total, the smaller the error.
+@inline(always) @overflow(wrap)
+priv fn weight(n: f64, r: f64, g: f64, b: f64) -> f64 { (r * r + g * g + b * b) / n }
+
+@inline @overflow(wrap)
+pub fn Bin.level(bin: Bin, axis: u64) -> u32 { if axis == 0 { bin.r } else if axis == 1 { bin.g } else { bin.b } }
+
+@inline(never) @overflow(wrap)
+priv fn box_of(bins: [Bin], from: u64, to: u64, mut levels: Levels) -> Box {
+    let least: [u32; 3] = [255; 3]
+    let most: [u32; 3] = [0; 3]
+    let all = std.simd.u32x4.splat(0)
+    for bin in bins[from..to] {
+        let sums = std.simd.u32x4.from_array([1, bin.r, bin.g, bin.b]) * std.simd.u32x4.splat(bin.count)
+        all = all + sums
+        for axis in 0..3u64 {
+            let v = bin.level(axis)
+            least[axis] = std.num.min(least[axis], v)
+            most[axis] = std.num.max(most[axis], v)
+            let at = axis * 256 + (v & 255).to_u64()
+            levels.sums[at] = levels.sums[at] + sums
+        }
+    }
+    let total = std.simd.u32x4.to_array(all)
+    let (n, r, g, b) = (total[0].to_f64(), total[1].to_f64(), total[2].to_f64(), total[3].to_f64())
+    let half = total[0] / 2
+    let mean = 0xff00_0000 | ((total[1] + half) / total[0]) | (((total[2] + half) / total[0]) << 8) | (((total[3] + half) / total[0]) << 16)
+    let best = Box { from, to, mean, axis: 0, at: 0, gain: 0.0 }
+    let whole = weight(n, r, g, b)
+    for axis in 0..3u64 {
+        let low = std.simd.u32x4.splat(0)
+        for v in least[axis]..most[axis] {
+            let here = levels.sums[axis * 256 + (v & 255).to_u64()]
+            levels.sums[axis * 256 + (v & 255).to_u64()] = std.simd.u32x4.splat(0)
+            low = low + here
+            let part = std.simd.u32x4.to_array(low)
+            let (n1, r1, g1, b1) = (part[0].to_f64(), part[1].to_f64(), part[2].to_f64(), part[3].to_f64())
+            let gain = weight(n1, r1, g1, b1) + weight(n - n1, r - r1, g - g1, b - b1) - whole
+            if gain > best.gain { best = Box { from, to, mean, axis, at: v + 1, gain } }
+        }
+        levels.sums[axis * 256 + (most[axis] & 255).to_u64()] = std.simd.u32x4.splat(0)
+    }
+    best
+}
+
+/// Brings the bins of a box that belong to the lower side to its front, and returns where the others start.
+@overflow(wrap)
+priv fn part(mut bins: [Bin], cut: Box) -> u64 {
+    let (i, j) = (cut.from, cut.to)
+    loop {
+        while i < j && bins[i].level(cut.axis) < cut.at { i += 1 }
+        while i < j && bins[j - 1].level(cut.axis) >= cut.at { j -= 1 }
+        if i >= j { return i }
+        let other = bins[i]
+        bins[i] = bins[j - 1]
+        bins[j - 1] = other
+    }
+}
+
+/// Up to `most` boxes, whose means are the palette. Changes the order of the bins.
+priv fn split(mut bins: Vec<Bin>, most: u64) -> Vec<Box> {
+    if bins.is_empty() { return [] }
+    let levels = Levels { sums: [std.simd.u32x4.splat(0); 768] }
+    let boxes: Vec<Box> = [box_of(bins, 0, bins.len(), mut levels)]
+    while boxes.len() < most {
+        let pick: u64 = 0
+        for i in 1..boxes.len() { if boxes[i].gain > boxes[pick].gain { pick = i } }
+        let cut = boxes[pick]
+        // Rounding makes tiny gains out of nothing.
+        if cut.gain < 0.001 { break }
+        let middle = part(mut bins.view_of_mut(), cut)
+        boxes[pick] = box_of(bins, cut.from, middle, mut levels)
+        boxes.push(box_of(bins, middle, cut.to, mut levels))
+    }
+    boxes
+}
+
+priv const ROUNDS: u64 = 6
+/// Boxes that one task looks at.
+priv const RUN: u64 = 32
+
+/// Pixels and channel sums of what is nearest to each colour, and the squared error of doubled colours.
+priv struct Pull { sums: Vec<[u64; 4]>, error: u64 }
+
+/// A palette, and the squared error of the samples with it, about.
+priv struct Fit { colors: Vec<u32>, error: f64 }
+
+/// Starts with the means of the boxes and moves each colour to the mean of the bins that are nearest to it.
+priv fn refine(bins: [Bin], boxes: [Box]) -> Fit needs { std.tasks.Tasks } {
+    let fit = Fit { colors: [b.mean for b in boxes], error: 0.0 }
+    if boxes.is_empty() { fit.colors.push(0xff00_0000) }
+    let runs: Vec<u64> = [r for r in 0..(boxes.len() + RUN - 1) / RUN]
+    for _ in 0..ROUNDS {
+        let all = all_of(near_of(fit.colors))
+        let pulls = std.tasks.par_map_dynamic(runs, 1) { r => pull(bins, boxes, r * RUN, std.num.min(boxes.len(), (r + 1) * RUN), all) }
+        let error: u64 = 0
+        for p in pulls { error += p.error }
+        fit.error = error.to_f64() / 4.0
+        for i in 0..fit.colors.len() {
+            let v: [u64; 4] = [0; 4]
+            for p in pulls { for c in 0..4u64 { v[c] += p.sums[i][c] } }
+            if v[0] == 0 { continue }
+            let half = v[0] / 2
+            fit.colors[i] = 0xff00_0000 | ((v[1] + half) / v[0]).to_u32() | (((v[2] + half) / v[0]).to_u32() << 8) | (((v[3] + half) / v[0]).to_u32() << 16)
+        }
+    }
+    fit
+}
+
+/// What the bins of some boxes do. Colour `i` started as the mean of box `i`, so it is close to the bins in it: whatever
+/// is closer to one of them is at most twice as far from it as the farthest bin.
+@overflow(wrap)
+priv fn pull(bins: [Bin], boxes: [Box], from: u64, to: u64, all: Choice) -> Pull {
+    let p = Pull { sums: Vec.filled<[u64; 4]>(256, [0; 4]), error: 0 }
+    for i in from..to {
+        let own = bins[boxes[i].from..boxes[i].to]
+        let point: [u32; 3] = [all.near.rg[2 * i].to_u32(), all.near.rg[2 * i + 1].to_u32(), all.near.b[2 * i].to_u32()]
+        let far: u32 = 0
+        for bin in own {
+            let (r, g, b) = (2 * bin.r - point[0], 2 * bin.g - point[1], 2 * bin.b - point[2])
+            far = std.num.max(far, r * r + g * g + b * b)
+        }
+        let some = all.close_to(point, 4 * far)
+        for bin in own {
+            let found = some.near.find(2 * bin.r, 2 * bin.g, 2 * bin.b)
+            let at = some.places[(found & 255).to_u64()].to_u64()
+            let n = bin.count.to_u64()
+            p.error += n * (found >> 8).to_u64()
+            let sum = p.sums[at]
+            p.sums[at] = [sum[0] + n, sum[1] + n * bin.r.to_u64(), sum[2] + n * bin.g.to_u64(), sum[3] + n * bin.b.to_u64()]
+        }
+    }
+    p
+}

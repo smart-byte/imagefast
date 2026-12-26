@@ -1,0 +1,312 @@
+/// From pixels to rows of numbers: a channel for each of the colours, which take part of each other away first, for gray
+/// and for alpha; or a single one with places in a list of colours.
+namespace pix.jxl.encode
+
+/// The pixels to code, `step` bytes each. Only `channels` samples of these count.
+pub struct Source {
+    pub w: u64, pub h: u64, pub channels: u64, data: [u8], step: u64,
+    pub colors: Colors = Colors { order: 0, kind: 0 },
+    pub list: Option<List> = .None,
+}
+
+/// A row of up to 256 samples of each channel. A sample's place is one more than its column, and there is room behind the
+/// last one for vectors that run over the end.
+pub struct Rows { pub of: [[i16; 288]; 4] }
+
+pub fn Rows.new() -> Rows { Rows { of: [[0; 288]; 4] } }
+
+/// The channels that go into the file.
+pub fn Source.coded(s: Source) -> u64 { if s.list is .Some(_) { 1 } else { s.channels } }
+
+/// How the colours a, b and c, which are red, green and blue in one of six orders, become three channels. Kind 0 leaves
+/// them, 3 takes a away from b and c, 5 takes a away from c and the mean of a and c from b, and 6 is YCoCg.
+@derive(Copy, Eq, Show)
+priv struct Colors { pub order: u64, pub kind: u64 }
+
+priv const ORDERS: [[u64; 3]; 6] = [[0, 1, 2], [1, 2, 0], [2, 0, 1], [0, 2, 1], [1, 0, 2], [2, 1, 0]]
+
+/// Which bytes of three vectors belong to a colour of 16 RGB pixels.
+priv const PICK: [[[u8; 16]; 3]; 3] = [
+    [
+        [0, 3, 6, 9, 12, 15, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255],
+        [255, 255, 255, 255, 255, 255, 2, 5, 8, 11, 14, 255, 255, 255, 255, 255],
+        [255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 1, 4, 7, 10, 13],
+    ],
+    [
+        [1, 4, 7, 10, 13, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255],
+        [255, 255, 255, 255, 255, 0, 3, 6, 9, 12, 15, 255, 255, 255, 255, 255],
+        [255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 2, 5, 8, 11, 14],
+    ],
+    [
+        [2, 5, 8, 11, 14, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255],
+        [255, 255, 255, 255, 255, 1, 4, 7, 10, 13, 255, 255, 255, 255, 255, 255],
+        [255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 3, 6, 9, 12, 15],
+    ],
+]
+
+/// Loads `n` pixels from column `x` of row `y` on.
+pub fn Source.load(s: Source, x: u64, y: u64, n: u64, mut rows: Rows) {
+    let from = s.data[(y * s.w + x) * s.step..]
+    if s.list is .Some(list) { return list.find(from, s.step, s.channels, n, mut rows.of[0]) }
+    match (s.step, s.colors.kind) {
+        (1, _) => load_row(from, n, 1, [0; 3], 0, mut rows),
+        (2, _) => load_row(from, n, 2, [0; 3], 0, mut rows),
+        (3, 0) => load_row(from, n, 3, ORDERS[0], 0, mut rows),
+        (3, 3) => load_row(from, n, 3, ORDERS[s.colors.order], 3, mut rows),
+        (3, 5) => load_row(from, n, 3, ORDERS[s.colors.order], 5, mut rows),
+        (3, _) => load_row(from, n, 3, ORDERS[s.colors.order], 6, mut rows),
+        (_, 0) => load_row(from, n, 4, ORDERS[0], 0, mut rows),
+        (_, 3) => load_row(from, n, 4, ORDERS[s.colors.order], 3, mut rows),
+        (_, 5) => load_row(from, n, 4, ORDERS[s.colors.order], 5, mut rows),
+        _ => load_row(from, n, 4, ORDERS[s.colors.order], 6, mut rows),
+    }
+}
+
+/// `step` and `kind` are constants at every call.
+@inline(always) @overflow(wrap)
+priv fn load_row(from: [u8], n: u64, step: u64, order: [u64; 3], kind: u64, mut rows: Rows) {
+    let x: u64 = 0
+    while x < n {
+        if (x + 16) * step <= from.len() {
+            load_16(from[x * step..(x + 16) * step], x, step, order, kind, mut rows)
+        } else {
+            let last: [u8; 64] = [0; 64]
+            for i in x * step..from.len() { last[i - x * step] = from[i] }
+            load_16(last[0..16 * step], x, step, order, kind, mut rows)
+        }
+        x += 16
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn load_16(from: [u8], x: u64, step: u64, order: [u64; 3], kind: u64, mut rows: Rows) {
+    let v = std.simd.u8x16.load(from, 0)
+    if step == 1 { return put(v, x, mut rows.of[0]) }
+    let v1 = std.simd.u8x16.load(from, 16)
+    if step == 2 {
+        let (gray, alpha) = pix.simd.unzip(v, v1)
+        put(gray, x, mut rows.of[0])
+        return put(alpha, x, mut rows.of[1])
+    }
+    let v2 = std.simd.u8x16.load(from, 32)
+    let c = [v, v1, v2]
+    if step == 3 {
+        for i in 0..3 { c[i] = pick(v, PICK[i][0]) | pick(v1, PICK[i][1]) | pick(v2, PICK[i][2]) }
+    } else {
+        let (even, odd) = pix.simd.unzip(v, v1)
+        let (even2, odd2) = pix.simd.unzip(v2, std.simd.u8x16.load(from, 48))
+        let (red, blue) = pix.simd.unzip(even, even2)
+        let (green, alpha) = pix.simd.unzip(odd, odd2)
+        c = [red, green, blue]
+        put(alpha, x, mut rows.of[3])
+    }
+    let (a, b, d) = (std.simd.i16x16.widen_u8(c[order[0]]), std.simd.i16x16.widen_u8(c[order[1]]), std.simd.i16x16.widen_u8(c[order[2]]))
+    let one = std.simd.i16x16.splat(1)
+    let (first, second, third) = if kind == 6 {
+        let orange = a - d
+        let mean = d + (orange >> one)
+        let green = b - mean
+        (mean + (green >> one), orange, green)
+    } else {
+        (a, if kind == 3 { b - a } else if kind == 5 { b - ((a + d) >> one) } else { b }, if kind > 0 { d - a } else { d })
+    }
+    std.simd.i16x16.store_slice(first, mut rows.of[0], x + 1)
+    std.simd.i16x16.store_slice(second, mut rows.of[1], x + 1)
+    std.simd.i16x16.store_slice(third, mut rows.of[2], x + 1)
+}
+
+@inline(always)
+priv fn pick(v: simd<u8, 16>, places: [u8; 16]) -> simd<u8, 16> { std.simd.u8x16.swizzle(v, std.simd.u8x16.from_array(places)) }
+
+@inline(always) @overflow(wrap)
+priv fn put(v: simd<u8, 16>, x: u64, mut row: [i16]) { std.simd.i16x16.store_slice(std.simd.i16x16.widen_u8(v), mut row, x + 1) }
+
+/// A list of up to 256 colours, with a hash table to find them: `places` has one more than the place of the key next to
+/// it, or 0. `factor` decides which slot a key belongs to.
+pub struct List { pub colors: Vec<u32>, keys: Vec<u32>, places: Vec<u16>, factor: u32 }
+
+priv const MOST_COLORS: u64 = 256
+priv const SLOTS: u64 = 1024
+priv const FACTOR: u32 = 0x9E3779B1
+
+/// A picture can be made of colours that all belong to one slot. If a key ends up further from its slot than this, the
+/// list takes another factor, so that no picture makes the search slow.
+priv const MOST_STEPS: u64 = 16
+
+@inline(always) @overflow(wrap)
+priv fn slot_of(key: u32, factor: u32) -> u64 { ((key * factor) >> 22).to_u64() }
+
+/// The samples of a pixel that count, as one number.
+@inline(always) @overflow(wrap)
+priv fn key_at(from: [u8], at: u64, mask: u32) -> u32 {
+    if at + 4 <= from.len() { return std.bytes.load_u32_le(from, at) & mask }
+    let v: u32 = 0
+    for i in at..from.len() { v = v | (from[i].to_u32() << (8 * (i - at)).to_u32()) }
+    v & mask
+}
+
+priv fn mask_of(channels: u64) -> u32 { 0xFFFFFFFF >> (32 - 8 * channels).to_u32() }
+
+priv fn List.new() -> List { List { colors: [], keys: Vec.filled(SLOTS, 0), places: Vec.filled(SLOTS, 0), factor: FACTOR } }
+
+/// Adds a colour that may be there already. Returns false if there is no room.
+priv fn List.add(mut l: List, key: u32) -> bool {
+    let at = slot_of(key, l.factor)
+    while l.places[at] != 0 {
+        if l.keys[at] == key { return true }
+        at = (at + 1) % SLOTS
+    }
+    l.append(key)
+}
+
+/// Adds a colour that is not there. Apart from `add`, which is called for nearly every pixel and rarely gets here.
+@inline(never)
+priv fn List.append(mut l: List, key: u32) -> bool {
+    if l.colors.len() == MOST_COLORS { return false }
+    l.colors.push(key)
+    let steps = l.settle(l.colors.len() - 1)
+    for _i in 0..8 {
+        if steps <= MOST_STEPS { break }
+        steps = l.change_factor()
+    }
+    true
+}
+
+/// Puts colour `i` into the first free slot from its own on. Returns how far that is.
+priv fn List.settle(mut l: List, i: u64) -> u64 {
+    let (at, steps) = (slot_of(l.colors[i], l.factor), 0u64)
+    while l.places[at] != 0 {
+        at = (at + 1) % SLOTS
+        steps += 1
+    }
+    l.keys[at] = l.colors[i]
+    l.places[at] = (i + 1).to_u16()
+    steps
+}
+
+/// Gives all colours new slots. Returns how far the furthest one is from its own.
+priv fn List.change_factor(mut l: List) -> u64 {
+    l.factor = l.factor.wrapping_mul(FACTOR)
+    l.places = Vec.filled(SLOTS, 0)
+    let most: u64 = 0
+    for i in 0..l.colors.len() { most = std.num.max(most, l.settle(i)) }
+    most
+}
+
+/// The colours of some pixels, unless there are too many.
+priv fn list_of(from: [u8], step: u64, mask: u32) -> Option<List> {
+    let l = List.new()
+    let (at, last) = (0u64, 0u32)
+    while at < from.len() {
+        let key = key_at(from, at, mask)
+        if key != last || at == 0 { if !l.add(key) { return .None } }
+        last = key
+        at += step
+    }
+    .Some(move l)
+}
+
+/// The list of all colours from dark to bright, transparent ones first, unless there are too many.
+priv fn Source.list_colors(s: Source) -> Option<List> needs { std.tasks.Tasks } {
+    let mask = mask_of(s.channels)
+    let each = pix.rows_per_task(s.w) * s.w * s.step
+    let parts = std.tasks.par_map<u64, Option<List>>([i for i in 0..ceil_div(s.data.len(), each)]) { i =>
+        list_of(s.data[i * each..std.num.min((i + 1) * each, s.data.len())], s.step, mask)
+    }
+    let all = List.new()
+    for p in parts {
+        if p is .Some(own) { for c in own.colors { if !all.add(c) { return .None } } } else { return .None }
+    }
+    let sorted: Vec<u64> = [brightness(c, s.channels) << 32 | c.to_u64() for c in all.colors]
+    sorted.sort()
+    let l = List.new()
+    for c in sorted { let _ = l.add(c.to_u32()) }
+    .Some(move l)
+}
+
+priv fn brightness(color: u32, channels: u64) -> u64 {
+    let c = [color & 255, (color >> 8) & 255, (color >> 16) & 255, color >> 24]
+    if channels == 2 { return c[1].to_u64() * 1000 + c[0].to_u64() }
+    let alpha: u64 = if channels == 4 { c[3].to_u64() } else { 0 }
+    alpha * 10000 + c[0].to_u64() * 3 + c[1].to_u64() * 6 + c[2].to_u64()
+}
+
+/// Puts the places of `n` pixels into a row.
+@overflow(wrap)
+priv fn List.find(l: List, from: [u8], step: u64, channels: u64, n: u64, mut row: [i16]) {
+    let mask = mask_of(channels)
+    let (keys, places, factor) = (l.keys.view_of(), l.places.view_of(), l.factor)
+    let (last, place) = (0u32, 0i16)
+    for x in 0..n {
+        let key = key_at(from, x * step, mask)
+        if key != last || x == 0 {
+            let at = slot_of(key, factor)
+            while keys[at] != key || places[at] == 0 { at = (at + 1) % SLOTS }
+            place = (places[at] - 1).to_i16()
+            last = key
+        }
+        row[x + 1] = place
+    }
+}
+
+/// The list as a picture that has a row for each channel.
+pub fn List.samples(l: List, channels: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in 0..channels { for color in l.colors { out.push((color >> (8 * c).to_u32()).to_u8()) } }
+    out
+}
+
+/// The pixels of a raster, less an alpha channel that is opaque, with the way to code them that suits them best.
+pub fn Source.of(r: pix.Raster) -> Source from { r } needs { std.tasks.Tasks } {
+    let step = r.layout.channels()
+    let s = Source { w: r.w.to_u64(), h: r.h.to_u64(), channels: step, data: r.data.view_of(), step }
+    if step % 2 == 0 && is_opaque(r) { s.channels -= 1 }
+    if s.channels > 1 { s.list = s.list_colors() }
+    // A list that is long for the picture costs more than it saves.
+    if s.list is .Some(l) { if 2 * l.colors.len() > s.w * s.h { s.list = .None } }
+    if s.list is .None { s.choose_colors() }
+    s
+}
+
+/// Whether the last sample of all pixels is 255.
+priv fn is_opaque(r: pix.Raster) -> bool needs { std.tasks.Tasks } {
+    let each = pix.rows_per_task(r.w.to_u64()) * r.stride()
+    let parts = std.tasks.par_map<u64, bool>([i for i in 0..ceil_div(r.data.len(), each)]) { i =>
+        ends_opaque(r.data[i * each..std.num.min((i + 1) * each, r.data.len())], r.layout.channels())
+    }
+    for p in parts { if !p { return false } }
+    true
+}
+
+/// The same for pixels of `step` bytes.
+priv fn ends_opaque(from: [u8], step: u64) -> bool {
+    let (at, all) = (0u64, std.simd.u8x16.splat(255))
+    while at + 16 <= from.len() {
+        all = all & std.simd.u8x16.load(from, at)
+        at += 16
+    }
+    let bytes = all.to_array()
+    for i in at..from.len() { bytes[i - at] = bytes[i - at] & from[i] }
+    let least: u8 = 255
+    for i in 0..16 { if i % step == step - 1 { least = least & bytes[i] } }
+    least == 255
+}
+
+pub fn Source.of_list(samples: [u8], channels: u64) -> Source from { samples } {
+    Source { w: samples.len() / channels, h: channels, channels: 1, data: samples, step: 1 }
+}
+
+test "colours that belong to one slot are spread over others" {
+    let l = List.new()
+    let key: u32 = 0
+    while l.colors.len() < MOST_COLORS {
+        if slot_of(key, FACTOR) == 5 { assert l.add(key) }
+        key += 1
+    }
+    for at in 0..SLOTS { if l.places[at] > 0 { assert (at + SLOTS - slot_of(l.keys[at], l.factor)) % SLOTS <= MOST_STEPS } }
+    let from: Vec<u8> = []
+    for c in l.colors { for i in 0..4u32 { from.push((c >> (8 * i)).to_u8()) } }
+    let row: Vec<i16> = Vec.filled(MOST_COLORS + 1, 0)
+    l.find(from, 4, 4, MOST_COLORS, mut row)
+    for i in 0..MOST_COLORS { assert row[i + 1].to_u64() == i }
+}

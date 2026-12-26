@@ -1,0 +1,74 @@
+/// Coded motion vectors, and where intra block copies may point (AV1 sections 5.11.26, 5.11.32 and 7.10.2.12).
+namespace pix.av1
+
+/// read_mv_component(). Vectors go in whole pixels, quarters or eighths, given by `precision` 0 to 2.
+priv fn Tile.mv_difference(mut t: Tile, data: [u8], component: u64, precision: u64) -> i64 {
+    let at = component * MV_COMP_LEN
+    let negative = t.m.flag(data, mut t.cdf, at + AT_MV_SIGN)
+    let class = t.m.symbol(data, mut t.cdf, at + AT_MV_CLASSES, 10)
+    let whole: u64 = 0
+    if class == 0 {
+        if t.m.flag(data, mut t.cdf, at + AT_MV_CLASS0) { whole = 1 }
+    } else {
+        whole = 1 << class
+        for n in 0..class { if t.m.flag(data, mut t.cdf, at + AT_MV_CLASSN + n * 2) { whole |= 1 << n } }
+    }
+    let quarter: u64 = 3
+    if precision > 0 { quarter = t.m.symbol(data, mut t.cdf, at + (if class == 0 { AT_MV_CLASS0_FP + whole * 4 } else { AT_MV_CLASSN_FP }), 3) }
+    let eighth = precision < 2 || t.m.flag(data, mut t.cdf, at + (if class == 0 { AT_MV_CLASS0_HP } else { AT_MV_CLASSN_HP }))
+    let v = (whole * 8 + quarter * 2 + (if eighth { 1u64 } else { 0 })).to_i64() + 1
+    if negative { -v } else { v }
+}
+
+/// read_mv(): the prediction `v` plus the coded difference.
+pub fn Tile.new_mv(mut t: Tile, i: InterHeader, data: [u8], v: u32) -> u32 {
+    let precision: u64 = if i.integer_mv { 0 } else if i.high_precision { 2 } else { 1 }
+    let joint = t.m.symbol(data, mut t.cdf, AT_MV_JOINT, 3)
+    let (y, x) = (mv_y(v), mv_x(v))
+    if joint & 2 != 0 { y += t.mv_difference(data, 0, precision) }
+    if joint & 1 != 0 { x += t.mv_difference(data, 1, precision) }
+    pack_mv(y, x)
+}
+
+/// assign_mv() of an intra block copy: the predicted displacement plus the coded difference, moved to where the frame is
+/// already decoded. Returns `(y, x)` in pixels.
+pub fn Tile.copy_vector(mut t: Tile, f: Frame, data: [u8], b: Block) -> (i64, i64) fails { pix.Error } {
+    let sb_log2: u64 = if f.seq.use_128x128_superblock { 5 } else { 4 }
+    let d = b.size.to_u64() * 4
+    let (w, h) = (BLOCK_DIM[d].to_i64(), BLOCK_DIM[d + 1].to_i64())
+    let (x, y) = (t.x.to_i64(), t.y.to_i64())
+    let found = t.candidates(f, b.size, b.edges, [0, -1])
+    let v = (if found.mv[0] == 0 { found.mv[1] } else { found.mv[0] }).to_u32()
+    let (mv_y, mv_x) = (mv_y(v), mv_x(v))
+    if mv_y == 0 && mv_x == 0 {
+        let sb = (32u64 << sb_log2).to_i64()
+        if t.y < t.out.y0 + (1u64 << sb_log2) { mv_x = -sb - 2048 } else { mv_y = -sb }
+    }
+    let joint = t.m.symbol(data, mut t.cdf, AT_MV_JOINT, 3)
+    if joint & 2 != 0 { mv_y += t.mv_difference(data, 0, 0) }
+    if joint & 1 != 0 { mv_x += t.mv_difference(data, 1, 0) }
+
+    let left_edge = t.out.x0.to_i64() * 4
+    let top_edge = t.out.y0.to_i64() * 4
+    if b.has_chroma && w < 2 && f.ss_x == 1 { left_edge += 4 }
+    if b.has_chroma && h < 2 && f.ss_y == 1 { top_edge += 4 }
+    let right_edge = (t.out.x1.to_i64() + w - 1) / w * w * 4
+    let left = x * 4 + (mv_x >> 3)
+    let top = y * 4 + (mv_y >> 3)
+    if left < left_edge { left = left_edge } else if left + w * 4 > right_edge { left = right_edge - w * 4 }
+    top = std.num.max(top, top_edge)
+    let sb_x = ((t.x >> sb_log2) << (sb_log2 + 2)).to_i64()
+    let sb_y = ((t.y >> sb_log2) << (sb_log2 + 2)).to_i64()
+    let over_y = top + h * 4 - sb_y
+    let over_x = left + w * 4 - sb_x
+    // Out of the current superblock, upwards if there is room.
+    if over_y > 0 && over_x > 0 {
+        if top - top_edge >= over_y { top -= over_y } else if left - left_edge >= over_x { left -= over_x }
+    }
+    let below = top + h * 4 - (sb_y + (4u64 << sb_log2).to_i64())
+    if below > 0 { top -= below }
+    if top + h * 4 > sb_y && left + w * 4 > sb_x { fail .Malformed }
+    let (dy, dx) = (top - y * 4, left - x * 4)
+    if dy < -4096 || dy > 4095 || dx < -4096 || dx > 4095 { fail .Malformed }
+    (dy, dx)
+}

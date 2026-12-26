@@ -1,0 +1,133 @@
+/// Moving samples between rows of a picture and the lanes of `lanes.blood`. A macroblock's luma is two groups of eight
+/// blocks (the upper and the lower half), its chroma one: four blocks of Cb, then four of Cr.
+namespace pix.webp.encode
+
+/// 16 bytes per row: four neighbouring blocks. `COLUMNS` collects their first samples, then their second ones, ...
+priv const COLUMNS: [u8; 16] = [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15]
+
+/// `a0 b0 a1 b1 a2 b2 a3 b3` in groups of four bytes, widened to 16 bits.
+@inline(always)
+priv fn zip_words(a: simd<u8, 16>, b: simd<u8, 16>) -> (simd<i16, 16>, simd<i16, 16>) {
+    let t: [u8; 32] = [0; 32]
+    std.simd.u8x16.store(a, mut t, 0)
+    std.simd.u8x16.store(b, mut t, 16)
+    let z = std.simd.u32x8.load(t, 0).to_array()
+    let y = std.simd.u32x8.from_array([z[0], z[4], z[1], z[5], z[2], z[6], z[3], z[7]])
+    std.simd.u32x8.store(y, mut t, 0)
+    (std.simd.i16x16.widen_u8(std.simd.u8x16.load(t, 0)), std.simd.i16x16.widen_u8(std.simd.u8x16.load(t, 16)))
+}
+
+/// Four rows of samples in the upper blocks and the four rows of the blocks below them.
+@inline(always)
+priv fn rows_to_lanes(upper: [simd<u8, 16>; 4], lower: [simd<u8, 16>; 4]) -> [simd<i16, 8>; 16] {
+    let out: [simd<i16, 8>; 16] = [splat16(0); 16]
+    let columns = std.simd.u8x16.from_array(COLUMNS)
+    for y in 0..4 {
+        let (v01, v23) = zip_words(std.simd.u8x16.swizzle(upper[y], columns), std.simd.u8x16.swizzle(lower[y], columns))
+        let (v0, v1) = pix.simd.split(v01)
+        let (v2, v3) = pix.simd.split(v23)
+        out[4 * y] = v0
+        out[4 * y + 1] = v1
+        out[4 * y + 2] = v2
+        out[4 * y + 3] = v3
+    }
+    out
+}
+
+/// Half of a macroblock's luma: eight rows of 16 samples from `at` on.
+@inline(always)
+priv fn load_luma(plane: [u8], at: u64, stride: u64) -> [simd<i16, 8>; 16] {
+    let (upper, lower) = ([std.simd.u8x16.splat(0); 4], [std.simd.u8x16.splat(0); 4])
+    for y in 0..4 {
+        upper[y] = std.simd.u8x16.load(plane, at + y * stride)
+        lower[y] = std.simd.u8x16.load(plane, at + (4 + y) * stride)
+    }
+    rows_to_lanes(upper, lower)
+}
+
+/// The first eight samples of two rows in one vector.
+@inline(always)
+priv fn load_pair(a: [u8], b: [u8]) -> simd<u8, 16> {
+    let t: [u8; 16] = [0; 16]
+    let (p, q) = (std.bytes.load_u64_le(a, 0), std.bytes.load_u64_le(b, 0))
+    let words = std.simd.u32x4.from_array([p.to_u32(), (p >> 32).to_u32(), q.to_u32(), (q >> 32).to_u32()])
+    std.simd.u32x4.store(words, mut t, 0)
+    std.simd.u8x16.load(t, 0)
+}
+
+/// 8x8 samples of both chroma planes.
+@inline(always)
+priv fn load_chroma(plane: [u8], cb: u64, cr: u64, stride: u64) -> [simd<i16, 8>; 16] {
+    let (first, second) = ([std.simd.u8x16.splat(0); 4], [std.simd.u8x16.splat(0); 4])
+    for y in 0..4 {
+        first[y] = load_pair(plane[cb + y * stride..], plane[cb + (4 + y) * stride..])
+        second[y] = load_pair(plane[cr + y * stride..], plane[cr + (4 + y) * stride..])
+    }
+    rows_to_lanes(first, second)
+}
+
+/// Eight 4x4 blocks in raster order, one per lane.
+@inline(never)
+priv fn blocks_to_lanes(b: [simd<u8, 16>; 8]) -> [simd<i16, 8>; 16] {
+    let out: [simd<i16, 8>; 16] = [splat16(0); 16]
+    let (a0, a1) = pix.simd.zip(b[0], b[1])
+    let (b0, b1) = pix.simd.zip(b[2], b[3])
+    let (c0, c1) = pix.simd.zip(b[4], b[5])
+    let (d0, d1) = pix.simd.zip(b[6], b[7])
+    let (t, u): ([u8; 32], [u8; 32]) = ([0; 32], [0; 32])
+    for half in 0..2 {
+        if half == 0 {
+            std.simd.i16x16.store(pix.simd.zip_pairs(a0, b0), mut t, 0)
+            std.simd.i16x16.store(pix.simd.zip_pairs(c0, d0), mut u, 0)
+        } else {
+            std.simd.i16x16.store(pix.simd.zip_pairs(a1, b1), mut t, 0)
+            std.simd.i16x16.store(pix.simd.zip_pairs(c1, d1), mut u, 0)
+        }
+        let (v0, v1) = zip_words(std.simd.u8x16.load(t, 0), std.simd.u8x16.load(u, 0))
+        let (v2, v3) = zip_words(std.simd.u8x16.load(t, 16), std.simd.u8x16.load(u, 16))
+        let at = half * 8
+        let (w0, w1) = pix.simd.split(v0)
+        let (w2, w3) = pix.simd.split(v1)
+        let (w4, w5) = pix.simd.split(v2)
+        let (w6, w7) = pix.simd.split(v3)
+        out[at] = w0
+        out[at + 1] = w1
+        out[at + 2] = w2
+        out[at + 3] = w3
+        out[at + 4] = w4
+        out[at + 5] = w5
+        out[at + 6] = w6
+        out[at + 7] = w7
+    }
+    out
+}
+
+/// A macroblock's luma as 16 blocks of 16 bytes.
+@inline(always)
+priv fn load_blocks(plane: [u8], at: u64, stride: u64) -> [u8; 256] {
+    let out: [u8; 256] = [0; 256]
+    for row in 0..4 {
+        let from = at + 4 * row * stride
+        let r = [
+            std.simd.u32x4.load(plane, from).to_array(), std.simd.u32x4.load(plane, from + stride).to_array(),
+            std.simd.u32x4.load(plane, from + 2 * stride).to_array(), std.simd.u32x4.load(plane, from + 3 * stride).to_array(),
+        ]
+        for b in 0..4 {
+            std.simd.u32x4.store(std.simd.u32x4.from_array([r[0][b], r[1][b], r[2][b], r[3][b]]), mut out, 64 * row + 16 * b)
+        }
+    }
+    out
+}
+
+/// Block `lane` as bytes in raster order.
+@inline(always)
+priv fn lane_samples(v: [simd<i16, 8>; 16], lane: u64) -> simd<u8, 16> {
+    let all: [i16; 128] = [0; 128]
+    for i in 0..16 { std.simd.i16x8.store_slice(v[i], mut all, 8 * i) }
+    let k = lane & 7
+    std.simd.u8x16.from_array([
+        all[k].to_u8(), all[8 + k].to_u8(), all[16 + k].to_u8(), all[24 + k].to_u8(), all[32 + k].to_u8(), all[40 + k].to_u8(),
+        all[48 + k].to_u8(), all[56 + k].to_u8(), all[64 + k].to_u8(), all[72 + k].to_u8(), all[80 + k].to_u8(), all[88 + k].to_u8(),
+        all[96 + k].to_u8(), all[104 + k].to_u8(), all[112 + k].to_u8(), all[120 + k].to_u8(),
+    ])
+}

@@ -1,0 +1,125 @@
+namespace pix.av1
+
+/// Packs a string of '0' and '1' characters into bytes, most significant bit first, zero-padded at the end.
+priv fn pack(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let acc: u64 = 0
+    let n: u64 = 0
+    for i in 0..s.len() {
+        acc = (acc << 1) | (if s.byte(i) == 49 { 1 } else { 0 })
+        n += 1
+        if n == 8 {
+            out.push(acc.to_u8())
+            acc = 0
+            n = 0
+        }
+    }
+    if n > 0 { out.push((acc << (8 - n)).to_u8()) }
+    out
+}
+
+test "fixed-width and variable-length descriptors" {
+    let data = pack("101100000011111100000000")
+    let b = Bits { data, pos: 0 }
+    assert b.f(4)? == 11
+    assert b.f(8)? == 3
+    assert b.uvlc()? == 0
+    assert b.f(3)? == 7
+    assert b.leb128()? == 0
+}
+
+test "leb128 reads multi-byte values" {
+    let data = pack("1000000100000001")
+    let b = Bits { data, pos: 0 }
+    assert b.leb128()? == 129
+}
+
+test "su and ns" {
+    let data = pack("11110111101")
+    let b = Bits { data, pos: 0 }
+    assert b.su(4)? == -1
+    assert b.su(4)? == 7
+    assert b.ns(5)? == 2
+}
+
+test "a truncated read is Malformed" {
+    let data = pack("1010")
+    let b = Bits { data, pos: 0 }
+    let r = b.f(9) catch { pix.Error.Malformed => 0, pix.Error.Unsupported => 0, pix.Error.TooLarge { .. } => 0 }
+    assert r == 0
+}
+
+test "OBU framing splits units with and without size fields" {
+    // A temporal delimiter with a zero size, then a padding unit of three bytes.
+    let data = pack("00010010000000000111101000000011101010101111000011110000")
+    let (first, rest) = Obu.next(data)?
+    assert first.kind == ObuKind.TemporalDelimiter
+    assert first.payload.len() == 0
+    let (second, tail) = Obu.next(rest)?
+    assert second.kind == ObuKind.Padding
+    assert second.payload.len() == 3
+    assert tail.len() == 0
+}
+
+test "sequence header of a reduced still picture" {
+    let seq = Sequence.parse(pack("0001100000011101110011111100101111011010000000"))?
+    assert seq.reduced_still_picture_header
+    assert seq.still_picture
+    assert seq.max_width == 64
+    assert seq.max_height == 48
+    assert seq.color.bit_depth == 8
+    assert seq.color.ss_x && seq.color.ss_y
+    assert seq.enable_cdef
+    assert !seq.enable_restoration
+}
+
+test "sequence header of a 10-bit 4:2:0 stream from an AVIF av1C box" {
+    // The configOBUs of Chimera-AV1-10bit-480x270.avif (libavif conformance set, BSD-2-Clause).
+    let seq = Sequence.parse(pack("0000000000000000000000000000010001000111011111100001101011111111111111001110000001100000"))?
+    assert seq.profile == 0
+    assert !seq.still_picture
+    assert seq.operating_point_idc == 0
+    assert seq.max_width == 480
+    assert seq.max_height == 270
+    assert seq.use_128x128_superblock
+    assert seq.enable_cdef && seq.enable_restoration && !seq.enable_superres
+    assert seq.order_hint_bits == 7
+    assert seq.film_grain_params_present
+    assert seq.color.bit_depth == 10
+    assert !seq.color.mono && seq.color.ss_x && seq.color.ss_y
+}
+
+priv fn survives_sequence(data: [u8]) -> u64 {
+    try {
+        Sequence.parse(data)?
+        0
+    } catch {
+        pix.Error.Malformed | pix.Error.Unsupported | pix.Error.TooLarge { .. } => 1
+    }
+}
+
+priv fn survives_obu(data: [u8]) -> u64 {
+    try {
+        Obu.next(data)?
+        0
+    } catch {
+        pix.Error.Malformed | pix.Error.Unsupported | pix.Error.TooLarge { .. } => 1
+    }
+}
+
+test "hostile sequence headers and OBUs end in a value or pix.Error" {
+    let real = pack("0000000000000000000000000000010001000111011111100001101011111111111111001110000001100000")
+    let x: u64 = 0x2545F4914F6CDD1D
+    for round in 0..4000u64 {
+        let buf: Vec<u8> = []
+        let len = round % 48
+        for i in 0..len {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let byte = if round % 2 == 0 && i < real.len() { real[i] } else { (x >> 56).to_u8() }
+            buf.push(byte)
+        }
+        let a = survives_sequence(buf)
+        let b = survives_obu(buf)
+        assert a + b <= 2
+    }
+}

@@ -1,0 +1,65 @@
+/// Open Bitstream Units: the framing around every AV1 header, tile group and metadata block.
+namespace pix.av1
+
+@derive(Eq, Show, Copy)
+pub enum ObuKind {
+    SequenceHeader,
+    TemporalDelimiter,
+    FrameHeader,
+    TileGroup,
+    Metadata,
+    Frame,
+    RedundantFrameHeader,
+    TileList,
+    Padding,
+    Reserved,
+}
+
+/// One unit: its kind and payload, after the header and size field.
+@derive(Copy)
+pub struct Obu {
+    pub kind: ObuKind,
+    pub has_extension: bool,
+    pub temporal_id: u64 = 0,
+    pub spatial_id: u64 = 0,
+    pub payload: [u8],
+}
+
+priv fn ObuKind.from_code(code: u64) -> ObuKind {
+    match code {
+        1 => .SequenceHeader,
+        2 => .TemporalDelimiter,
+        3 => .FrameHeader,
+        4 => .TileGroup,
+        5 => .Metadata,
+        6 => .Frame,
+        7 => .RedundantFrameHeader,
+        8 => .TileList,
+        15 => .Padding,
+        _ => .Reserved,
+    }
+}
+
+/// Reads the unit at the start of `data`. A unit without a size field runs to the end of `data`.
+/// Returns the unit and the bytes after it.
+pub fn Obu.next(data: [u8]) -> (Obu, [u8]) fails { pix.Error } {
+    let b = Bits { data, pos: 0 }
+    if b.f(1)? != 0 { fail .Malformed }
+    let kind = ObuKind.from_code(b.f(4)?)
+    let has_extension = b.flag()?
+    let has_size = b.flag()?
+    b.f(1)?
+    let temporal_id: u64 = 0
+    let spatial_id: u64 = 0
+    if has_extension {
+        temporal_id = b.f(3)?
+        spatial_id = b.f(2)?
+        b.f(3)?
+    }
+    let size = if has_size { b.leb128()? } else { b.left() / 8 }
+    b.byte_align()
+    let start = b.pos / 8
+    if size > data.len() - start { fail .Malformed }
+    let end = start + size
+    (Obu { kind, has_extension, temporal_id, spatial_id, payload: data[start..end] }, data[end..])
+}

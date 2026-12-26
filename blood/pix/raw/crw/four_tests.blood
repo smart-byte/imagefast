@@ -1,0 +1,63 @@
+namespace pix.raw.crw
+
+priv fn four_of(samples: [u16], w: u64, model: str, more: [Item]) -> FourColors {
+    let none = FourColors { scale: [0.0; 4], black: [0; 4], to_rgb: [[0.0; 4]; 3] }
+    four_colors_of(records_of(crw(samples, w, 0, false, model, more)) ?? [], [31, 32, 33, 34], 1023) ?? none
+}
+
+/// One photosite, straight from what `convert_four` promises.
+priv fn plain_four(samples: [u16], w: u64, h: u64, c: FourColors, x: u64, y: u64) -> [f64; 3] {
+    // Shares of the rows or columns two before to two behind, for the colour in the middle and for that beside it.
+    let shares: [[f64; 5]; 2] = [[0.125, 0.0, 0.75, 0.0, 0.125], [0.0, 0.5, 0.0, 0.5, 0.0]]
+    let smooth: [f64; 4] = [0.0; 4]
+    let own = (y & 1) * 2 + (x & 1)
+    let site = 0.0f64
+    for i in 0..5u64 {
+        for j in 0..5u64 {
+            let (sy, sx) = (mirrored(y + i, h), mirrored(x + j, w))
+            let k = (sy & 1) * 2 + (sx & 1)
+            let v = std.num.min((samples[sy * w + sx].to_f64() - c.black[k].to_f64()) * c.scale[k].to_f64(), 1.0)
+            smooth[k] += v * shares[i & 1][i] * shares[j & 1][j]
+            if i == 2 && j == 2 { site = v }
+        }
+    }
+    let out: [f64; 3] = [0.0; 3]
+    for k in 0..3u64 {
+        out[k] = site - smooth[own]
+        for i in 0..4u64 { out[k] += c.to_rgb[k][i].to_f64() * smooth[i] }
+    }
+    out
+}
+
+test "four colours become red, green and blue" {
+    let w = 64u64
+    // Two rows are the least that a picture can have.
+    for (model, h) in [("Canon PowerShot G1", 23u64), ("Canon PowerShot Pro90 IS", 23), ("Canon PowerShot G1", 2), ("Canon PowerShot G1", 3)] {
+        let samples = picture(w, h, 1023, 4)
+        let c = four_of(picture(w, 23, 1023, 4), w, model, [])
+        let out = provide { std.tasks.PoolTasks } { convert_four(samples, w, h, c) }
+        for y in 0..h {
+            for x in 0..w {
+                let want = plain_four(samples, w, h, c, x, y)
+                for k in 0..3u64 { assert (out[(y * w + x) * 3 + k].to_f64() - (4096.0 + std.num.max(want[k], -0.25) * 16384.0)).abs() < 1.5 }
+            }
+        }
+    }
+}
+
+test "white of four colours is white, and so is what is too bright" {
+    let (w, h) = (64u64, 16u64)
+    // Cyan, yellow, green and magenta.
+    let balance = shorts(BALANCE_OLD, 70, [(0, 600), (60, 800), (61, 1000), (62, 500), (63, 400)])
+    let grey: Vec<u16> = [[31u16 + 400, 32 + 500, 33 + 200, 34 + 250][(i / w & 1) * 2 + (i & 1)] for i in 0..w * h]
+    let c = four_of(grey, w, "Canon PowerShot G1", [item(balance.kind, balance.data)])
+    provide { std.tasks.PoolTasks } {
+        let out = convert_four(grey, w, h, c)
+        for v in out { assert (v.to_i32() - out[0].to_i32()).abs() <= 1 }
+        assert out[0] > FLOOR && out[0] < FULL
+        for v in convert_four(Vec.filled<u16>(w * h, 1023), w, h, c) { assert (v.to_i32() - FULL.to_i32()).abs() <= 1 }
+    }
+    let file = crw(picture(512, 128, 1023, 8), 512, 0, false, "Canon PowerShot G1", [balance])
+    let s = provide { std.tasks.PoolTasks } { read(file)? }
+    assert s.mosaic == .Full && s.samples.len() == 512 * 128 * 3 && s.white == FULL && s.gains == [1.0; 3]
+}

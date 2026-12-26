@@ -1,0 +1,10 @@
+/// WebAssembly module that reads RAW files and nothing else.
+Package {
+    name: "imagefast.web.raw"
+    caps: []
+    deps: [
+        Dep { name: "imagefast" }
+        Dep { name: "pix.raw" }
+    ]
+    ffi: Ffi { symbols: ["imagefast_*"] }
+}

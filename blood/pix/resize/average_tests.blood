@@ -1,0 +1,35 @@
+namespace pix.resize
+
+/// The average of one square, pixel by pixel.
+priv fn plain_average(src: [u8], stride: u64, from: u64, width: u64, rows: u64, ch: u64) -> Vec<u8> {
+    let sums = [0u64; 4]
+    for y in 0..rows {
+        for x in from..from + width {
+            let p = src[y * stride + x * ch..y * stride + (x + 1) * ch]
+            let weight = if ch % 2 == 0 { p[ch - 1].to_u64() } else { 1 }
+            for c in 0..ch { sums[c] += if ch % 2 == 0 && c == ch - 1 { weight } else { p[c].to_u64() * weight } }
+        }
+    }
+    let n = width * rows
+    let by = if ch % 2 == 0 { std.num.max(sums[ch - 1], 1) } else { n }
+    [(if ch % 2 == 0 && c == ch - 1 { (sums[c] + n / 2) / n } else { (sums[c] + by / 2) / by }).to_u8() for c in 0..ch]
+}
+
+test "a row of averages is what adding up gives" {
+    for (w, k, rows) in [(1u64, 2u64, 1u64), (70, 2, 2), (33, 3, 3), (90, 7, 5), (300, 128, 128), (300, 129, 3), (600, 256, 256)] {
+        for layout in [pix.Layout.Gray, pix.Layout.GrayAlpha, pix.Layout.Rgb, pix.Layout.Rgba] {
+            let ch = layout.channels()
+            let stride = w * ch
+            for solid in [w, w / 2, 0] {
+                let src = noise(stride * rows + 16, w + k)
+                // Left of `solid` every pixel is opaque.
+                if ch % 2 == 0 { for y in 0..rows { for x in 0..solid { src[y * stride + x * ch + ch - 1] = 255 } } }
+                let out = Vec.filled<u8>((w + k - 1) / k * ch, 0)
+                average_rows(layout, src, stride, w, rows, k, mut out.view_of_mut())
+                for x in 0..(w + k - 1) / k {
+                    assert out.view_of()[x * ch..(x + 1) * ch] == plain_average(src, stride, x * k, std.num.min(k, w - x * k), rows, ch)
+                }
+            }
+        }
+    }
+}

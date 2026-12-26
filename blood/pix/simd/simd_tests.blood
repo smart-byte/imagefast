@@ -1,0 +1,129 @@
+namespace pix.simd
+
+priv fn ramp(from: u32) -> simd<u8, 16> {
+    let a: [u8; 16] = [0; 16]
+    for i in 0..16 { a[i] = (from + i.to_u32() * 7).to_u8() }
+    std.simd.u8x16.from_array(a)
+}
+
+test "interleaving four planes gives pixels" {
+    let planes = [ramp(1), ramp(60), ramp(130), ramp(200)]
+    let (p, q) = interleave4(planes[0], planes[1], planes[2], planes[3])
+    let out: [u8; 64] = [0; 64]
+    std.simd.i16x16.store(p, mut out, 0)
+    std.simd.i16x16.store(q, mut out, 32)
+    for i in 0..64 { assert out[i] == planes[i % 4].to_array()[i / 4] }
+}
+
+test "narrowing saturates" {
+    let v = std.simd.i16x16.from_array([-32768, -1, 0, 1, 127, 128, 254, 255, 256, 300, 32767, 77, -300, 200, 9, 255])
+    let want: [u8; 16] = [0, 0, 0, 1, 127, 128, 254, 255, 255, 255, 255, 77, 0, 200, 9, 255]
+    assert narrow_u8(v).to_array() == want
+    let w = std.simd.i32x8.from_array([-40000, -32768, -1, 0, 1, 32767, 32768, 70000])
+    let want16: [i16; 8] = [-32768, -32768, -1, 0, 1, 32767, 32767, 32767]
+    assert saturate_i16(w).to_array() == want16
+}
+
+test "bytes and words are two views of the same bits" {
+    let v = ramp(3)
+    assert words(v).lane(1) == 0x1811
+    assert bytes(words(v)).to_array() == v.to_array()
+}
+
+test "widening and pairing" {
+    let a = std.simd.i16x8.from_array([-32768, -1, 0, 1, 77, 255, 256, 32767])
+    let b = std.simd.i16x8.from_array([1, 2, 3, 4, 5, 6, 7, 8])
+    assert widen_i16(a).to_array() == [-32768i32, -1, 0, 1, 77, 255, 256, 32767]
+    assert pairs(a, b).to_array() == [-32768i16, 1, -1, 2, 0, 3, 1, 4, 77, 5, 255, 6, 256, 7, 32767, 8]
+    for (x, y) in [(-300i16, 32767i16), (32767, -1), (-1, -32768)] {
+        let (sums, same) = (products(a, x, b, y).to_array(), products_by_pairs(a, x, b, y).to_array())
+        assert sums == same
+        for i in 0..8 { assert sums[i] == a.to_array()[i].to_i32() * x.to_i32() + b.to_array()[i].to_i32() * y.to_i32() }
+    }
+}
+
+test "transposing swaps rows and columns" {
+    let m: [i16; 64] = [0; 64]
+    for i in 0..64 { m[i] = (i * 257).to_i16() }
+    let rows: [simd<i16, 8>; 8] = [std.simd.i16x8.splat(0); 8]
+    for y in 0..8 { rows[y] = std.simd.i16x8.load_slice(m, y * 8) }
+    let t = transpose8(rows)
+    for y in 0..8 { for x in 0..8 { assert t[y].to_array()[x] == m[x * 8 + y] } }
+}
+
+test "turning floats swaps rows and columns" {
+    let x: [f32; 80] = [0.0; 80]
+    for i in 0..80 { x[i] = i.to_f32() }
+    let turned = turn8(rows8(x, 1, 10))
+    for i in 0..8 { for k in 0..8 { assert turned[i].lane(k) == (1 + 10 * k + i).to_f32() } }
+}
+
+test "means of all pairs of bytes" {
+    let bytes = [i.to_u8() for i in 0..256]
+    for a in 0..256 { for b in 0..16 {
+        let v = std.simd.u8x16.splat(a.to_u8())
+        let w = std.simd.u8x16.load(bytes, b * 16)
+        let (down, up) = (mean_down(v, w).to_array(), mean_up(v, w).to_array())
+        for i in 0..16 {
+            assert down[i].to_u64() == (a + b * 16 + i) / 2
+            assert up[i].to_u64() == (a + b * 16 + i + 1) / 2
+        }
+    } }
+}
+
+test "the predictor of Paeth" {
+    for a in 0..256i32 { for b in 0..256i32 {
+        let above_left = [((a ^ b) % 17 + i * 15).to_u8() for i in 0..16i32]
+        let got = paeth(std.simd.u8x16.splat(a.to_u8()), std.simd.u8x16.splat(b.to_u8()), std.simd.u8x16.load(above_left, 0)).to_array()
+        for i in 0..16u64 {
+            let c = above_left[i].to_i32()
+            let (to_a, to_b, to_c) = ((b - c).abs(), (a - c).abs(), (a + b - c * 2).abs())
+            assert got[i].to_i32() == (if to_a <= to_b && to_a <= to_c { a } else if to_b <= to_c { b } else { c })
+        }
+    } }
+}
+
+test "signed bytes: products, saturation and reinterpretation" {
+    let v = std.simd.i8x16.from_array([-128, -127, -64, -3, -2, -1, 0, 1, 2, 3, 5, 64, 100, 125, 126, 127])
+    for factor in [-128i8, -105, -1, 0, 1, 90, 127] {
+        let got = times(v, factor).to_array()
+        for i in 0..16 { assert got[i].to_i32() == v.to_array()[i].to_i32() * factor.to_i32() }
+    }
+    let w = std.simd.i16x16.from_array([-32768, -129, -128, -127, -1, 0, 1, 126, 127, 128, 129, 255, 256, 300, 32767, 5])
+    let want: [i8; 16] = [-128, -128, -128, -127, -1, 0, 1, 126, 127, 127, 127, 127, 127, 127, 127, 5]
+    assert saturate_i8(w).to_array() == want
+    assert narrow_u8(w).to_array() == [0u8, 0, 0, 0, 0, 0, 1, 126, 127, 128, 129, 255, 255, 255, 255, 5]
+    assert low_bytes(w).to_array() == [0u8, 127, 128, 129, 255, 0, 1, 126, 127, 128, 129, 255, 0, 44, 255, 5]
+    assert unsigned(v).to_array()[0] == 128 && unsigned(v).to_array()[5] == 255
+    assert signed(unsigned(v)).to_array() == v.to_array()
+}
+
+test "taking even and odd lanes apart, and turning groups over" {
+    let bytes = [i.to_u8() for i in 0..64]
+    let v: [simd<u8, 16>; 4] = [std.simd.u8x16.splat(0); 4]
+    for i in 0..4 { v[i] = std.simd.u8x16.load(bytes, i * 16) }
+    let (even, odd) = unzip(v[0], v[1])
+    let (left, right) = unzip_groups(v[0], v[1])
+    let t = transpose4(v)
+    for i in 0..16 {
+        assert even.to_array()[i].to_u64() == i * 2 && odd.to_array()[i].to_u64() == i * 2 + 1
+        assert left.to_array()[i].to_u64() == i / 4 * 8 + i % 4 && right.to_array()[i].to_u64() == i / 4 * 8 + 4 + i % 4
+        for y in 0..4 { assert t[y].to_array()[i].to_u64() == i / 4 * 16 + y * 4 + i % 4 }
+    }
+}
+
+test "a product and a sum" {
+    let v = std.simd.f32x8.from_array([0.0, 1.0, -2.5, 3.0, 1e6, -1e-3, 0.5, 7.0])
+    let got = mla(v, std.simd.f32x8.splat(3.0), std.simd.f32x8.splat(-1.0)).to_array()
+    for i in 0..8 {
+        let x = v.to_array()[i]
+        assert (got[i] - (x * 3.0 - 1.0)).abs() <= 1e-6 * std.num.max(1.0, (x * 3.0).abs())
+        assert got[i] == mla1(x, 3.0, -1.0)
+    }
+}
+
+test "whole numbers and magnitudes" {
+    let v = std.simd.f32x8.from_array([0.0, 0.49, 0.5, 0.99999994, 1.0, 254.5, 255.0, 8388607.0])
+    assert whole(v).to_array() == [0i32, 0, 0, 0, 1, 254, 255, 8388607] && whole_by_sum(v).to_array() == whole(v).to_array()
+    assert abs(std.simd.f32x8.splat(0.0) - v).to_array() == v.to_array()
+}

@@ -1,0 +1,241 @@
+// Kernel: step looks up a string and its next pixel with one multiplication and goes on without a branch.
+// Reference: pix/gif/strings_tests.blood#spell_plainly
+// Test: pix/gif/encode/encode_tests.blood#any indices come back through the decoder, in stretches of any length
+namespace pix.gif.encode
+
+/// The codes of some pixels, which start with an empty table.
+priv struct Stretch { bytes: Vec<u8>, bits: u64 }
+
+priv struct Pair { first: Stretch, second: Option<Stretch> }
+
+/// The last code stays unused: with the pixel 255 it would look like an empty slot.
+priv const FULL: u64 = 4095
+priv const SLOTS: u64 = 16384
+priv const CODES: u64 = 4096
+priv const EMPTY: u32 = 0xffff_ffff
+/// Bytes behind the codes that may be read.
+priv const PAD: u64 = 16
+
+/// One part of a frame on its way: the code of the pixels that wait for a longer string, and the next free code.
+@derive(Copy)
+priv struct Lane { string: u32, next: u64 }
+
+/// The bits written so far, of which the last `fill` do not make a byte yet.
+priv struct Bits { bytes: Vec<u8>, at: u64, held: u64, fill: u64 }
+
+/// Compresses the parts of a frame that are `band` pixels long, all but the last. The first part starts with a clear
+/// code; every part closes with one, but the last with the end code. Two parts at a time go through the kernel, since
+/// each step waits only for the one before it in the same part.
+priv fn squeeze(pixels: [u8], min_code: u64, starts: bool, ends: bool, band: u64) -> Pair {
+    let cut = std.num.min(band, pixels.len())
+    let (first, second) = (pixels[0..cut], pixels[cut..pixels.len()])
+    let (a, b) = (bits_for(first.len()), bits_for(second.len()))
+    if starts { a.put(1u64 << min_code, min_code + 1) }
+    let empty = (1u64 << min_code) + 2
+    let (l, m) = (Lane { string: first[0].to_u32(), next: empty }, Lane { string: 0, next: empty })
+    if !second.is_empty() { m.string = second[0].to_u32() }
+    // On the heap, because the threads of a host program may have little stack.
+    let slots: std.Box<[u32; 16384]> = std.Box.new([EMPTY; 16384])
+    let more: Vec<std.Box<[u32; 16384]>> = if second.is_empty() { [] } else { [std.Box.new([EMPTY; 16384])] }
+    // The code written before string `n` was new stands at place `n`.
+    let codes: std.Box<[[u16; 4096]; 2]> = std.Box.new([[0; 4096]; 2])
+    let (s, c) = (slots.view_of_mut(), codes.view_of_mut())
+    let i: u64 = 1
+    while i < first.len() {
+        // A pixel adds at most one string, so neither table fills up in between.
+        let run = std.num.min(first.len() - i, FULL - l.next)
+        if i < second.len() {
+            run = std.num.min(run, std.num.min(second.len() - i, FULL - m.next))
+            let t = more[0].view_of_mut()
+            climb_both(first[i..i + run], second[i..i + run], mut l, mut m, mut s[0], mut t[0], mut c[0])
+            if m.next == FULL {
+                b.put_codes(c[0][1], empty, FULL)
+                b.put(1u64 << min_code, 12)
+                t[0] = [EMPTY; 16384]
+                m.next = empty
+            }
+        } else {
+            climb(first[i..i + run], mut l, mut s[0], mut c[0][0])
+        }
+        i += run
+        if l.next == FULL {
+            a.put_codes(c[0][0], empty, FULL)
+            a.put(1u64 << min_code, 12)
+            s[0] = [EMPTY; 16384]
+            l.next = empty
+        }
+    }
+    let last = second.is_empty()
+    Pair {
+        first: closed(move a, l, mut c[0][0], min_code, ends && last),
+        second: if last { .None } else { .Some(closed(move b, m, mut c[0][1], min_code, ends)) },
+    }
+}
+
+@inline(never) @overflow(wrap)
+priv fn climb_both(first: [u8], second: [u8], mut l: Lane, mut m: Lane, mut s: [u32; 16384], mut t: [u32; 16384], mut codes: [[u16; 4096]; 2]) {
+    let (x, y) = (l, m)
+    for i in 0..std.num.min(first.len(), second.len()) {
+        step(first[i].to_u32(), mut x, mut s, mut codes[0])
+        step(second[i].to_u32(), mut y, mut t, mut codes[1])
+    }
+    l = x
+    m = y
+}
+
+@inline(never) @overflow(wrap)
+priv fn climb(pixels: [u8], mut l: Lane, mut slots: [u32; 16384], mut codes: [u16; 4096]) {
+    let x = l
+    for p in pixels { step(p.to_u32(), mut x, mut slots, mut codes) }
+    l = x
+}
+
+/// Takes one more pixel. Whether a string is known is a coin toss, so both ways are taken without a branch.
+@inline(always) @overflow(wrap)
+priv fn step(pixel: u32, mut l: Lane, mut slots: [u32; 16384], mut codes: [u16; 4096]) {
+    let key = (l.string << 8) | pixel
+    let slot = ((key * FIB) >> 18).to_u64()
+    let there = slots[slot & (SLOTS - 1)]
+    if there >> 12 != key && there != EMPTY {
+        slot = probe(slots, key, slot)
+        there = slots[slot & (SLOTS - 1)]
+    }
+    let known = there >> 12 == key
+    codes[l.next & (CODES - 1)] = l.string.to_u16()
+    slots[slot & (SLOTS - 1)] = if known { there } else { (key << 12) | l.next.to_u32() }
+    l.string = if known { there & 0xfff } else { pixel }
+    l.next += if known { 0 } else { 1 }
+}
+
+/// The slot of a key whose first slot holds another one.
+@inline(never) @overflow(wrap)
+priv fn probe(slots: [u32; 16384], key: u32, from: u64) -> u64 {
+    let slot = from
+    loop {
+        slot = (slot + 1) & (SLOTS - 1)
+        if slots[slot] >> 12 == key || slots[slot] == EMPTY { return slot }
+    }
+}
+
+/// No code is longer than 12 bits, and none stands for less than one pixel; clear codes come once in 3,800 codes.
+priv fn bits_for(pixels: u64) -> Bits {
+    Bits { bytes: Vec.filled<u8>(pixels * 3 / 2 + pixels / 512 + 64, 0), at: 0, held: 0, fill: 0 }
+}
+
+/// Writes up to 57 bits.
+@inline @overflow(wrap)
+priv fn Bits.put(mut b: Bits, value: u64, count: u64) {
+    b.held |= value << b.fill
+    b.fill += count
+    std.bytes.store_u64_le_slice(mut b.bytes, b.at, b.held)
+    b.at += b.fill >> 3
+    b.held >>= b.fill & 56
+    b.fill &= 7
+}
+
+/// Writes the codes in the places `from..to`. Code `n` has the width of the number `n - 1`, since a decoder knows a
+/// string one code later than the encoder.
+@inline(never) @overflow(wrap)
+priv fn Bits.put_codes(mut b: Bits, codes: [u16; 4096], from: u64, to: u64) {
+    let (held, fill, at) = (b.held, b.fill, b.at)
+    let n = from
+    while n < to {
+        let width = 64 - (n - 1).leading_zeros()
+        let end = std.num.min(to, (1u64 << width) + 1)
+        while n < end {
+            let two = codes[n & (CODES - 1)].to_u64()
+            let count = width
+            if n + 1 < end {
+                two |= codes[(n + 1) & (CODES - 1)].to_u64() << width
+                count += width
+            }
+            held |= two << fill
+            fill += count
+            std.bytes.store_u64_le_slice(mut b.bytes, at, held)
+            at += fill >> 3
+            held >>= fill & 56
+            fill &= 7
+            n += 2
+        }
+        n = end
+    }
+    b.held = held
+    b.fill = fill
+    b.at = at
+}
+
+/// Writes the codes that are left, the last string, and the clear or end code.
+priv fn closed(move b: Bits, l: Lane, mut codes: [u16; 4096], min_code: u64, ends: bool) -> Stretch {
+    let clear = 1u64 << min_code
+    codes[l.next] = l.string.to_u16()
+    b.put_codes(codes, clear + 2, l.next + 1)
+    b.put(if ends { clear + 1 } else { clear }, 64 - l.next.leading_zeros())
+    let bits = b.at * 8 + b.fill
+    let Bits { bytes, at, .. } = move b
+    bytes.truncate(at + 8)
+    bytes.resize_u8(at + 8 + PAD, 0)
+    Stretch { bytes: move bytes, bits }
+}
+
+/// Blocks that one task fills.
+priv const BLOCKS: u64 = 1024
+
+/// Appends the codes of all stretches as one string of bits, cut into blocks of 255 bytes, and an empty block. Leaves
+/// room for `spare` more bytes.
+priv fn pack(mut out: Vec<u8>, stretches: [Stretch], spare: u64) needs { std.tasks.Tasks } {
+    let starts: Vec<u64> = [0]
+    for s in stretches { starts.push(starts[starts.len() - 1] + s.bits) }
+    let len = (starts[stretches.len()] + 7) / 8
+    let from = out.len()
+    let size = from + len + (len + 254) / 255 + 1
+    out.reserve_u8(size + spare - from)
+    out.resize_u8(size, 0)
+    std.tasks.par_for_chunks_mut<u8>(mut out.slice_mut(from, size - 1), BLOCKS * 256) { task, mut part =>
+        let at: u64 = 0
+        while at < part.len() {
+            let n = std.num.min(255, part.len() - at - 1)
+            part[at] = n.to_u8()
+            copy_bits(stretches, starts, (task * BLOCKS * 255 + at / 256 * 255) * 8, mut part[at + 1..at + 1 + n])
+            at += 256
+        }
+    }
+}
+
+/// Fills `out` with the string of all bits from bit `from` on.
+@overflow(wrap)
+priv fn copy_bits(stretches: [Stretch], starts: [u64], from: u64, mut out: [u8]) {
+    let lo: u64 = 0
+    let hi = stretches.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if starts[mid] <= from { lo = mid } else { hi = mid }
+    }
+    let done: u64 = 0
+    while done < out.len() {
+        let bit = from + done * 8 - starts[lo]
+        let bytes = stretches[lo].bytes.view_of()
+        while done + 8 <= out.len() && bit + 64 <= stretches[lo].bits {
+            // The top byte would be short of up to seven bits, so only seven bytes count.
+            std.bytes.store_u64_le_slice(mut out, done, std.bytes.load_u64_le(bytes, bit >> 3) >> (bit & 7))
+            done += 7
+            bit += 56
+        }
+        // One byte, whose bits may come from several stretches.
+        let value: u64 = 0
+        let got: u64 = 0
+        while got < 8 && lo < stretches.len() {
+            let left = stretches[lo].bits - bit
+            let n = std.num.min(8 - got, left)
+            value |= ((std.bytes.load_u64_le(stretches[lo].bytes, bit >> 3) >> (bit & 7)) & ((1 << n) - 1)) << got
+            got += n
+            bit += n
+            if n == left {
+                lo += 1
+                bit = 0
+            }
+        }
+        out[done] = value.to_u8()
+        done += 1
+        if lo == stretches.len() { lo -= 1 }
+    }
+}

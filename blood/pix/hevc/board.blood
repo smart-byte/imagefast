@@ -1,0 +1,424 @@
+/// A picture on its way through the stages, shared by all workers: what its headers say, which parts can be parsed on
+/// their own, and what the rows of tree blocks leave for each other.
+namespace pix.hevc
+
+/// A slice segment.
+priv struct Segment {
+    h: Header,
+    /// Its unit in `Board.units`.
+    unit: u64,
+    /// Coding position of its first tree block.
+    first: u64,
+}
+
+/// The tree blocks of one row that lie in the same tile.
+@derive(Copy)
+priv struct Place {
+    /// Column and row of the first one, and how many there are.
+    x: u64,
+    y: u64,
+    n: u64,
+    /// Coding position of the first one, and the segment that holds it.
+    first: u64,
+    segment: u64,
+    /// The chain that parses the strip.
+    chain: u64,
+    /// Where the entropy decoder starts in the segment's data, if it starts here within a segment.
+    entry: Option<u64>,
+}
+
+/// Strips that have to be parsed one after the other.
+priv struct Chain {
+    walk: Option<Walk>,
+    /// Its next strip, as an index into `Board.order`.
+    next: u64,
+}
+
+/// What a row emits: its visible samples, as bytes or as 16-bit numbers.
+priv struct Piece {
+    planes: [Vec<u8>; 3],
+    deep: [Vec<u16>; 3],
+}
+
+/// Words that a tree block leaves for the one below: coding depths, and its offsets.
+priv const NOTE_WORDS: u64 = 5
+/// Words of all contexts and the rice parameters.
+priv const SYNC_WORDS: u64 = 23
+
+pub struct Board {
+    setup: Setup,
+    shape: Shape,
+    units: Vec<Unit>,
+    segments: Vec<Segment>,
+    /// Per tree block: the slice it belongs to, as an index into `filters`.
+    slice: Vec<u16>,
+    filters: Vec<Filters>,
+    /// Strips from left to right and top to bottom, `across` of them in a row, and their order in the stream.
+    places: Vec<Place>,
+    across: u64,
+    order: Vec<u32>,
+    /// More than one chain runs through a slice segment. This trusts the entry points that its header names.
+    split: bool,
+    aim: Aim,
+
+    chains: Vec<std.sync.Mutex<Chain>>,
+    parsed: Vec<std.sync.Mutex<Option<Strip>>>,
+    /// Tree blocks parsed per strip, and predicted per row.
+    parsing: pix.track.Track,
+    building: pix.track.Track,
+    /// `NOTE_WORDS` per tree block, and `SYNC_WORDS` per strip.
+    notes: Vec<std.sync.Atomic<u64>>,
+    sync: Vec<std.sync.Atomic<u64>>,
+    /// The last sample row of each row of tree blocks before the filters, all planes, four samples to a word.
+    edges: Vec<std.sync.Atomic<u64>>,
+    /// The band of each row while it is filtered, or nothing.
+    bands: Vec<std.sync.Mutex<Vec<Band>>>,
+    /// How many of the two bands at each seam are ready, and how many of the two seams at each band.
+    ready: Vec<std.sync.Atomic<u64>>,
+    settled: Vec<std.sync.Atomic<u64>>,
+    pieces: Vec<std.sync.Mutex<Piece>>,
+    next_row: std.sync.Atomic<u64>,
+    failed: std.sync.Atomic<u64>,
+    /// 8x8 cells above `ROUGH_QP` in a picture that is reduced without the loop filters.
+    coarse: std.sync.Atomic<u64>,
+}
+
+/// What the headers say about a picture, before anybody works on it. The fields are those of `Board`.
+pub struct Draft {
+    setup: Setup,
+    units: Vec<Unit>,
+    segments: Vec<Segment>,
+    slice: Vec<u16>,
+    filters: Vec<Filters>,
+    places: Vec<Place>,
+    across: u64,
+    order: Vec<u32>,
+    split: bool,
+    aim: Aim,
+}
+
+/// What the picture is decoded for.
+@derive(Copy)
+priv struct Aim {
+    /// Only the syntax is read.
+    parse_only: bool = false,
+    /// Samples leave with their own depth.
+    deep: bool = false,
+    /// Squares of `1 << shrink` samples become one. The visible part must start at the left and top of the coded picture.
+    shrink: u64 = 0,
+    /// The loop filters are left out when it shrinks.
+    unfiltered: bool = false,
+    /// Luma samples beyond these do not count when it shrinks.
+    most_w: u64 = 0xffff_ffff,
+    most_h: u64 = 0xffff_ffff,
+}
+
+/// Parameter sets seen so far, by id.
+priv struct Library {
+    sps: Vec<Sps>,
+    pps: Vec<Pps>,
+}
+
+priv fn learn(mut l: Library, u: Unit) fails { pix.Error } {
+    if u.layer != 0 || u.kind < NAL_VPS || u.kind > NAL_PPS { return }
+    let bits = Bits { data: u.data.clone() }
+    if u.kind == NAL_VPS { check_vps(mut bits)? }
+    if u.kind == NAL_SPS {
+        let s = read_sps(mut bits)?
+        l.sps.retain { old => old.id != s.id }
+        l.sps.push(s)
+    }
+    if u.kind == NAL_PPS {
+        let p = read_pps(mut bits)?
+        l.pps.retain { old => old.id != p.id }
+        l.pps.push(p)
+    }
+}
+
+/// The parameter sets that `pps_id` names. The size is checked first, because even the tile layout grows with it.
+priv fn setup_for(l: Library, pps_id: u32, options: pix.Options) -> Setup fails { pix.Error } {
+    for p in l.pps {
+        if p.id != pps_id { continue }
+        for s in l.sps {
+            if s.id != p.sps_id { continue }
+            options.admit(s.w, s.h)?
+            return Setup.of(s, p)?
+        }
+    }
+    fail .Malformed
+}
+
+/// Whether the picture needs tools that are not implemented.
+priv fn check_tools(s: Setup, parse_only: bool) fails { pix.Error } {
+    if s.sps.range.extended_precision { fail .Unsupported }
+    if !parse_only && (s.sps.depth_y > 12 || s.sps.depth_c > 12) { fail .Unsupported }
+    if s.pps.cross_component && s.sps.chroma != 3 { fail .Malformed }
+}
+
+/// Fails before anything grows with the picture if the slices are too short for it: an intra tree block takes at least
+/// one bit, which names its prediction mode.
+priv fn check_length(s: Setup, units: [Unit]) fails { pix.Error } {
+    // Predicted tree blocks can take less than a bit, but those are not decoded.
+    if read_header(units[0], s.sps, s.pps, .None)?.kind != SliceKind.I { fail .Unsupported }
+    let bytes: u64 = 0
+    for u in units { if u.is_slice() && u.layer == 0 { bytes += u.data.len() } }
+    if s.tiles.cols * s.tiles.rows > bytes * 8 { fail .Malformed }
+}
+
+/// Reads the headers of the first picture in `units`. With `trusting`, parts that the entropy decoder can start on are parsed
+/// side by side if the headers allow it.
+pub fn Draft.read(move units: Vec<Unit>, options: pix.Options, aim: Aim, trusting: bool) -> Draft fails { pix.Error } {
+    let l = Library { sps: [], pps: [] }
+    let at: u64 = 0
+    while at < units.len() && !(units[at].is_slice() && units[at].layer == 0) {
+        learn(mut l, units[at])?
+        at += 1
+    }
+    if at == units.len() { fail .Malformed }
+    let setup = setup_for(l, peek_pps_id(units[at])?, options)?
+    check_tools(setup, aim.parse_only)?
+    if !aim.parse_only { check_length(setup, units[at..])? }
+    let segments: Vec<Segment> = []
+    let filters: Vec<Filters> = []
+    let t = setup.tiles
+    let blocks = t.cols * t.rows
+    for i in at..units.len() {
+        let u = units[i]
+        if u.layer != 0 || !u.is_slice() { continue }
+        // The first slice of the next picture.
+        if segments.len() > 0 && u.data.len() > 0 && u.data[0] >> 7 == 1 { break }
+        let last: Option<Header> = if segments.len() == 0 { .None } else { .Some(segments[segments.len() - 1].h.clone()) }
+        let h = read_header(u, setup.sps, setup.pps, last)?
+        if h.first != (segments.len() == 0) { fail .Malformed }
+        if h.pps_id != setup.pps.id { fail .Unsupported }
+        if h.kind != SliceKind.I && !aim.parse_only { fail .Unsupported }
+        let first = t.order[h.address].to_u64()
+        if segments.len() > 0 && first <= segments[segments.len() - 1].first { fail .Malformed }
+        if !h.dependent {
+            if filters.len() >= 0xfff0 { fail .Malformed }
+            filters.push(Filters { beta_offset: h.beta_offset, tc_offset: h.tc_offset, across: h.filter_across })
+        }
+        segments.push(Segment { h: move h, unit: i, first })
+    }
+    let slice: Vec<u16> = Vec.filled(blocks, 0)
+    let own: u64 = 0
+    for i in 0..segments.len() {
+        if i > 0 && !segments[i].h.dependent { own += 1 }
+        let end = if i + 1 < segments.len() { segments[i + 1].first } else { blocks }
+        for k in segments[i].first..end { slice[t.raster[k].to_u64()] = own.to_u16() }
+    }
+    let (places, across, order, split) = layout(setup, segments, units, trusting)
+    Draft { setup: move setup, units: move units, segments, slice, filters, places, across, order, split, aim }
+}
+
+/// Whether an entropy decoder starts at coding position `at`, apart from the start of a segment.
+priv fn starts_part(s: Setup, at: u64) -> bool {
+    let t = s.tiles
+    let raster = t.raster[at].to_u64()
+    if at == 0 || t.tile[t.raster[at - 1].to_u64()] != t.tile[raster] { return true }
+    s.pps.wavefront && raster % t.cols == t.left[raster % t.cols].to_u64()
+}
+
+/// Goes through the segments in step with the tree blocks and finds the parts of each.
+@derive(Copy)
+priv struct Cutter {
+    segment: u64,
+    /// Parts of the segment found so far, not counting the one that it starts with.
+    parts: u64 = 0,
+    /// Where the last one starts in the unit before bytes were taken out, and how many of those lie before it.
+    raw: u64,
+    gaps: u64,
+    /// The segments passed so far have as many parts as their headers say.
+    exact: bool = true,
+}
+
+priv fn Cutter.of(segments: [Segment], units: [Unit], k: u64) -> Cutter {
+    let at = segments[k].h.data_at
+    let taken = units[segments[k].unit].gaps.view_of()
+    let gaps: u64 = 0
+    while gaps < taken.len() && taken[gaps] < at + gaps + 1 { gaps += 1 }
+    Cutter { segment: k, raw: at + gaps, gaps }
+}
+
+/// Goes on to the segment that holds coding position `at`.
+priv fn Cutter.advance(mut c: Cutter, segments: [Segment], units: [Unit], at: u64) {
+    while c.segment + 1 < segments.len() && segments[c.segment + 1].first <= at {
+        let exact = c.is_exact(segments)
+        c = Cutter.of(segments, units, c.segment + 1)
+        c.exact = exact
+    }
+}
+
+priv fn Cutter.is_exact(c: Cutter, segments: [Segment]) -> bool { c.exact && c.parts == segments[c.segment].h.entries.len() }
+
+/// Where the next part starts in the segment's data. The header counts the bytes that were taken out of it.
+priv fn Cutter.next_part(mut c: Cutter, segments: [Segment], units: [Unit]) -> Option<u64> {
+    let g = segments[c.segment]
+    c.parts += 1
+    if c.parts > g.h.entries.len() { return .None }
+    c.raw += g.h.entries[c.parts - 1].to_u64()
+    let unit = units[g.unit]
+    while c.gaps < unit.gaps.len() && unit.gaps[c.gaps] < c.raw { c.gaps += 1 }
+    let at = c.raw - c.gaps
+    if at < unit.data.len() { .Some(at - g.h.data_at) } else { .None }
+}
+
+/// Cuts the picture into strips and says which chain parses each. Falls back to one chain if the headers do not name
+/// the parts they should.
+priv fn layout(s: Setup, segments: [Segment], units: [Unit], trusting: bool) -> (Vec<Place>, u64, Vec<u32>, bool) {
+    let t = s.tiles
+    let across: u64 = 0
+    let nth: Vec<u64> = []
+    for x in 0..t.cols {
+        if t.left[x].to_u64() == x { across += 1 }
+        nth.push(across - 1)
+    }
+    let count = across * t.rows
+    let places: Vec<Place> = Vec.filled(count, Place { x: 0, y: 0, n: 0, first: 0, segment: 0, chain: 0, entry: .None })
+    let order: Vec<u32> = Vec.with_capacity(count)
+    let split = trusting
+    for g in segments { split = split && !g.h.chroma_offsets }
+    let at: u64 = 0
+    let chain: u64 = 0
+    let c = Cutter.of(segments, units, 0)
+    while at < t.raster.len() {
+        let raster = t.raster[at].to_u64()
+        let (x, y) = (raster % t.cols, raster / t.cols)
+        let n: u64 = 1
+        while x + n < t.cols && t.left[x + n] == t.left[x] { n += 1 }
+        c.advance(segments, units, at)
+        let g = segments[c.segment]
+        let restarts = starts_part(s, at)
+        if at > 0 && (restarts || g.first == at && !g.h.dependent) { chain += 1 }
+        let entry: Option<u64> = .None
+        if restarts && g.first < at {
+            entry = c.next_part(segments, units)
+            split = split && entry is .Some(_)
+        }
+        let i = y * across + nth[x]
+        places[i] = Place { x, y, n, first: at, segment: c.segment, chain, entry }
+        order.push(i.to_u32())
+        at += n
+    }
+    // The last segments may start within the last strip.
+    c.advance(segments, units, at - 1)
+    if !(split && chain > 0 && c.is_exact(segments)) {
+        for p in mut places { p.chain = 0 }
+        split = false
+    }
+    (places, across, order, split)
+}
+
+/// Sets up everything that the workers share.
+pub fn Board.of(move d: Draft) -> Board {
+    let Draft { setup, units, segments, slice, filters, places, across, order, split, aim } = move d
+    let shape = Shape.of(setup.sps)
+    let rows = setup.tiles.rows
+    let blocks = setup.tiles.cols * rows
+    let chains: Vec<std.sync.Mutex<Chain>> = []
+    for i in 0..order.len() {
+        if places[order[i].to_u64()].chain == chains.len() { chains.push(std.sync.Mutex.new(Chain { walk: .None, next: i })) }
+    }
+    let parsed: Vec<std.sync.Mutex<Option<Strip>>> = []
+    for _ in places { parsed.push(std.sync.Mutex.new<Option<Strip>>(.None)) }
+    let bands: Vec<std.sync.Mutex<Vec<Band>>> = []
+    let pieces: Vec<std.sync.Mutex<Piece>> = []
+    for _ in 0..rows {
+        bands.push(std.sync.Mutex.new<Vec<Band>>([]))
+        pieces.push(std.sync.Mutex.new(Piece { planes: [[], [], []], deep: [[], [], []] }))
+    }
+    let words = if aim.parse_only { 0 } else { (shape.w + 2 * shape.cw) / 4 * rows }
+    let strips = places.len()
+    Board {
+        setup: move setup,
+        shape,
+        units: move units,
+        segments: move segments,
+        slice: move slice,
+        filters: move filters,
+        places: move places,
+        across,
+        order: move order,
+        split,
+        aim,
+        chains: move chains,
+        parsed: move parsed,
+        parsing: pix.track.Track.of(strips),
+        building: pix.track.Track.of(rows),
+        notes: Vec.zeroed_atomic_u64(blocks * NOTE_WORDS),
+        sync: Vec.zeroed_atomic_u64(strips * SYNC_WORDS),
+        edges: Vec.zeroed_atomic_u64(words),
+        bands: move bands,
+        ready: Vec.zeroed_atomic_u64(rows + 1),
+        settled: Vec.zeroed_atomic_u64(rows),
+        pieces: move pieces,
+        next_row: std.sync.Atomic.new<u64>(0),
+        failed: std.sync.Atomic.new<u64>(0),
+        coarse: std.sync.Atomic.new<u64>(0),
+    }
+}
+
+/// What is left of a board: its picture, and what it takes to start again.
+priv struct Finished {
+    setup: Setup,
+    units: Vec<Unit>,
+    pieces: Vec<Piece>,
+    split: bool,
+    aim: Aim,
+    failed: bool,
+    /// So much of it is coarse that leaving out the loop filters would show.
+    rough: bool,
+}
+
+/// The share of coarse cells, one in this many, from which on the loop filters are needed.
+priv const COARSE_SHARE: u64 = 8
+
+pub fn Board.close(move b: Board) -> Finished {
+    let Board {
+        setup, units, segments: _, slice: _, filters: _, places: _, order: _, chains, parsed, parsing: _, building: _, notes: _, sync: _,
+        edges: _, bands, ready: _, settled: _, pieces, next_row: _, failed, split, shape, across: _, aim, coarse,
+    } = move b
+    for c in move chains { std.sync.Mutex.into_inner(move c) }
+    for p in move parsed { std.sync.Mutex.into_inner(move p) }
+    for x in move bands { std.sync.Mutex.into_inner(move x) }
+    let out: Vec<Piece> = []
+    for p in move pieces { out.push(std.sync.Mutex.into_inner(move p)) }
+    let rough = std.sync.Atomic.into_inner(move coarse) * COARSE_SHARE > shape.cells * ((shape.h + 7) / 8)
+    Finished { setup: move setup, units: move units, pieces: move out, split, aim, failed: std.sync.Atomic.into_inner(move failed) != 0, rough }
+}
+
+pub fn Board.give_up(b: Board) { b.failed.store(1, .SeqCst) }
+
+pub fn Board.has_failed(b: Board) -> bool { b.failed.load(.Relaxed) != 0 }
+
+/// The filter settings of the slice at 8x8 cell `cell` of row `y`.
+@inline(always)
+pub fn Board.filters_at(b: Board, y: u64, cell: u64) -> Filters {
+    b.filters[b.slice[y * b.setup.tiles.cols + (cell >> (b.shape.block - 3))].to_u64()]
+}
+
+/// Leaves the offsets of a tree block.
+pub fn Board.put_offsets(b: Board, raster: u64, o: [Offsets; 3]) {
+    let notes = b.notes.view_of()
+    let e = notes[raster * NOTE_WORDS..][0..NOTE_WORDS]
+    let kinds: u64 = 0
+    for c in 0..3u64 {
+        let v = o[c].values
+        kinds |= (o[c].kind.to_u64() | (o[c].place.to_u64() << 8)) << (16 * c)
+        e[1 + c].store(pix.track.pack(v[0], v[1], v[2], v[3]), .Relaxed)
+    }
+    e[4].store(kinds, .Relaxed)
+}
+
+pub fn Board.offsets(b: Board, raster: u64) -> [Offsets; 3] {
+    let notes = b.notes.view_of()
+    let e = notes[raster * NOTE_WORDS..][0..NOTE_WORDS]
+    let kinds = e[4].load(.Relaxed)
+    let out = [Offsets {}; 3]
+    if kinds == 0 { return out }
+    for c in 0..3u64 {
+        let k = kinds >> (16 * c)
+        out[c] = Offsets { kind: (k & 255).to_u8(), place: ((k >> 8) & 255).to_u8(), values: pix.track.unpack(e[1 + c].load(.Relaxed)) }
+    }
+    out
+}

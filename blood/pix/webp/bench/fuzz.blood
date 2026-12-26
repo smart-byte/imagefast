@@ -1,0 +1,109 @@
+/// `fuzz FROM TO MAX_PIXELS FILE...`: decodes damaged copies of the files with `decode` and `frames` and reports what came
+/// out. Case `n` always makes the same damage. `cut 0 0 MAX_PIXELS FILE` decodes every prefix of the file instead, and
+/// `asis` the files.
+namespace pix.webp.bench
+
+/// Makes the sizes of the file and of a first chunk that reached to its end true again, so that the damage gets
+/// past the container.
+priv fn repair(mut data: Vec<u8>, before: u64) {
+    let n = data.len()
+    if n < 20 { return }
+    let end = std.bytes.load_u32_le(data, 16).to_u64() + 20
+    if end == before || end + 1 == before { std.bytes.store_u32_le_slice(mut data[..], 16, (n - 20).to_u32()) }
+    std.bytes.store_u32_le_slice(mut data[..], 4, (n - 8).to_u32())
+}
+
+@derive(Copy)
+priv struct Random { state: u64 }
+
+priv fn below(mut r: Random, n: u64) -> u64 {
+    r.state ^= r.state << 13
+    r.state ^= r.state >> 7
+    r.state ^= r.state << 17
+    if n == 0 { 0 } else { (r.state >> 11) % n }
+}
+
+/// Flips bits, or edits a chunk header, or cuts, repeats, clears or shortens a stretch.
+priv fn damage(file: [u8], mut r: Random) -> Vec<u8> {
+    let data = file.to_vec()
+    let n = data.len()
+    match below(mut r, 8) {
+        0 => {
+            // The size or name of a chunk near the start.
+            let at = 4 + 4 * below(mut r, 9)
+            for i in 0..4 { if at + i < n { data[at + i] = below(mut r, 256).to_u8() } }
+            data
+        },
+        1 => {
+            let from = below(mut r, n)
+            let to = std.num.min(from + 1 + below(mut r, 64), n)
+            let out = data[0..from].to_vec()
+            for b in data[to..] { out.push(b) }
+            out
+        },
+        2 => {
+            let from = below(mut r, n)
+            let to = std.num.min(from + 1 + below(mut r, 64), n)
+            let out = data[0..to].to_vec()
+            for b in data[from..] { out.push(b) }
+            out
+        },
+        3 => {
+            let from = below(mut r, n)
+            for i in from..std.num.min(from + 1 + below(mut r, 256), n) { data[i] = 0 }
+            data
+        },
+        4 => data[0..below(mut r, n)].to_vec(),
+        _ => {
+            // Half of the flips hit the headers.
+            let reach = if below(mut r, 2) == 0 { std.num.min(n, 120) } else { n }
+            for _ in 0..1 + below(mut r, 12) {
+                let at = below(mut r, reach)
+                data[at] = data[at] ^ (1u32 << below(mut r, 8).to_u32()).to_u8()
+            }
+            data
+        },
+    }
+}
+
+/// `args` starts with the operation.
+priv fn fuzz(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, pix.harness.Error } {
+    if args.len() < 5 { fail .Usage }
+    let from = std.num.parse_u64(args[1]) catch { _ => fail .Usage }
+    let to = std.num.parse_u64(args[2]) catch { _ => fail .Usage }
+    let max_pixels = std.num.parse_u64(args[3]) catch { _ => fail .Usage }
+    let files: Vec<Vec<u8>> = []
+    for i in 4..args.len() { files.push(std.sys.Fs.read(args[i])?) }
+    let cases = match args[0] {
+        "cut" => files[0].len(),
+        "asis" => files.len(),
+        _ => to,
+    }
+    let (good, bad, slowest, worst) = (0u64, 0u64, 0u64, 0u64)
+    let (films, pictures, missed) = (0u64, 0u64, 0u64)
+    for n in from..cases {
+        let r = Random { state: (n + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) }
+        let data = match args[0] {
+            "cut" => files[0][0..n].to_vec(),
+            "asis" => files[n].clone(),
+            _ => damage(files[n % files.len()], mut r),
+        }
+        if below(mut r, 2) == 0 { repair(mut data, if args[0] == "cut" { files[0].len() } else { files[n % files.len()].len() }) }
+        let options = pix.Options { long_edge: if below(mut r, 2) == 0 { 0 } else { below(mut r, 60).to_u32() + 1 }, max_pixels }
+        let start = std.perf.now_ns()
+        let known = (try pix.webp.probe(data)).err() is .None
+        match try pix.webp.decode(data, options) {
+            .Ok(_) => { good += 1; if !known { missed += 1 } },
+            .Err(_) => bad += 1,
+        }
+        if (try pix.webp.frames(data, options)) is .Ok(film) {
+            films += 1
+            pictures += film.frames.len()
+        }
+        let took = std.perf.now_ns() - start
+        if took > slowest { slowest = took; worst = n }
+    }
+    let found = "decoded $good ($missed that probe() refuses) refused $bad by frames() $films with $pictures pictures"
+    std.sys.Stdio.write_out("cases ${cases - from} $found slowest_ms ${slowest / 1_000_000} (case $worst)\n")?
+    0
+}

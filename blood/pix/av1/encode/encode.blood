@@ -1,0 +1,132 @@
+/// AV1 encoder for still pictures.
+namespace pix.av1.encode
+
+@derive(Copy)
+pub struct Options {
+    /// From 0 to 100, on the scale of libavif. 100 is the finest quantiser, but not lossless.
+    pub quality: u32 = 60,
+    /// The file has an ICC profile, so the streams do not claim to be sRGB.
+    pub has_profile: bool = false,
+}
+
+/// A stream and what a file says about it.
+pub struct Coded {
+    pub data: Vec<u8>,
+    pub level: u64,
+    pub color: pix.av1.Color,
+    /// With `keep_planes`, the planes as the encoder expects decoders to have them before their filters.
+    pub planes: Vec<pix.av1.Plane> = [],
+}
+
+/// Encodes the colours of a picture and, unless it is opaque, its alpha channel.
+pub fn encode(pixels: pix.Pixels, options: Options) -> (Coded, Option<Coded>) needs { std.tasks.Tasks } fails { pix.Error } {
+    encode_with(pixels, options, false)?
+}
+
+/// The same, for tests: `keep_planes` fills in `Coded.planes`.
+pub fn encode_with(pixels: pix.Pixels, options: Options, keep_planes: bool) -> (Coded, Option<Coded>) needs { std.tasks.Tasks } fails { pix.Error } {
+    check(pixels)?
+    if pixels is .Planar(yuv) && !keeps_planes(yuv) { return encode_with(.Packed(pix.color.yuv_to_rgba(yuv)), options, keep_planes)? }
+    let jobs: Vec<Job> = [job_of(pixels, .Color, options)]
+    if has_alpha(pixels) { jobs.push(job_of(pixels, .Alpha, options)) }
+    let out = encode_all(jobs, pixels, keep_planes)
+    let alpha: Option<Coded> = .None
+    if out.len() > 1 { alpha = out.try_pop() }
+    let .Some(color) = out.try_pop() else { fail .Malformed }
+    (color, alpha)
+}
+
+/// The quantiser index for a quality. libavif turns it into one of 64 steps, for colours along a bent line that evens out how
+/// sizes grow, and libaom spreads those over the 256 of the format. Index 0 would switch to another kind of coding.
+priv fn quantiser_index(quality: u32, part: Part) -> u64 {
+    let q = std.num.min(quality, 100).to_u64()
+    let step = if part == .Alpha { ((100 - q) * 63 + 50) / 100 }
+        else if q < 7 { 63 - q / 3 }
+        else if q < 29 { 61 - (q - 6) / 2 }
+        else if q < 54 { 50 - ((q - 29) * 6 + 5) / 10 }
+        else if q < 100 { 35 - ((q - 54) * 3 + 2) / 4 }
+        else { 0 }
+    if step == 63 { 255 } else if step == 62 { 249 } else { std.num.max(1, step * 4) }
+}
+
+priv fn job_of(pixels: pix.Pixels, part: Part, options: Options) -> Job {
+    let source = Source.of(pixels, part)
+    let color = source.color(pixels, options.has_profile)
+    let header = frame_header(source.w, source.h, quantiser_index(options.quality, part), color.mono)
+    Job.new(source, pix.av1.Frame.new(sequence_of(source.w, source.h, color), header))
+}
+
+/// A rebuilt row of superblocks of a tile, which starts at sample `x`, `y` of the picture of a job.
+priv struct Piece { job: u64, x: u64, y: u64, planes: Vec<pix.av1.Plane> }
+
+priv fn Piece.of(w: Worker, t: Sheet, y: u64) -> Piece { Piece { job: t.job, x: t.x0 * 4, y: t.y0 * 4 + y * 64, planes: w.rebuilt.clone() } }
+
+/// The rows of all tiles of all pictures are one list of tasks: first the upper row of each tile, then the second one, and so on.
+/// Threads take them in this order, so whoever waits for the row above knows that somebody works on it.
+priv fn encode_all(jobs: [Job], pixels: pix.Pixels, keep_planes: bool) -> Vec<Coded> needs { std.tasks.Tasks } {
+    let sheets: Vec<Sheet> = []
+    let (most, across) = (0u64, 0u64)
+    for k in 0..jobs.len() {
+        for i in 0..jobs[k].f.header.tiles.cols * jobs[k].f.header.tiles.rows {
+            let t = Sheet.new(jobs, k, i)
+            most = std.num.max(most, t.down)
+            across = std.num.max(across, t.across)
+            sheets.push(move t)
+        }
+    }
+    let list: Vec<(u64, u64)> = []
+    for y in 0..most { for i in 0..sheets.len() { if y < sheets[i].down { list.push((i, y)) } } }
+    let next = std.sync.Atomic.new<u64>(0)
+    // Nothing sets this, because rows cannot fail; `Track.wait` asks for it.
+    let failed = std.sync.Atomic.new<u64>(0)
+    let never = std.sync.WaitFlag.new()
+    let threads = std.num.clamp(std.tasks.Tasks.width(), 1, std.num.min(list.len(), 64))
+    let pieces = std.tasks.run_workers<Vec<Piece>>(threads) { _ =>
+        let w = Worker.new(across, jobs[0].source.mono)
+        let kept: Vec<Piece> = []
+        while true {
+            let n = next.fetch_add(1, .AcqRel)
+            if n >= list.len() { break }
+            let (i, y) = list[n]
+            w.row(jobs, sheets[i], pixels, y, failed, never)
+            if keep_planes { kept.push(Piece.of(w, sheets[i], y)) }
+        }
+        kept
+    }
+    std.sync.WaitFlag.close(move never)
+    let streams: Vec<Vec<Vec<u8>>> = [[] for _ in 0..jobs.len()]
+    for t in move sheets { streams[t.job].push(std.sync.Mutex.into_inner(move t.desk).finish()) }
+    let out: Vec<Coded> = []
+    for k in 0..jobs.len() {
+        let f = jobs[k].f
+        let (data, level) = write_stream(f, streams[k])
+        let c = Coded { data, level, color: f.seq.color }
+        if keep_planes {
+            c.planes = blank_planes(f)
+            for kept in pieces { for p in kept { if p.job == k { put_piece(mut c.planes, p) } } }
+        }
+        out.push(move c)
+    }
+    out
+}
+
+priv fn blank_planes(f: pix.av1.Frame) -> Vec<pix.av1.Plane> {
+    let h = f.header
+    let out = [pix.av1.Plane.part(h.width, h.height, 0, h.height)]
+    if !f.seq.color.mono { for _ in 0..2 { out.push(pix.av1.Plane.part((h.width + 1) / 2, (h.height + 1) / 2, 0, (h.height + 1) / 2)) } }
+    out
+}
+
+/// Copies a piece to its place.
+priv fn put_piece(mut out: Vec<pix.av1.Plane>, piece: Piece) {
+    for p in 0..out.len() {
+        let ss: u64 = if p == 0 { 0 } else { 1 }
+        let from = piece.planes[p]
+        let (x, y) = (piece.x >> ss, piece.y >> ss)
+        let n = std.num.min(from.width, out[p].width - x)
+        for r in 0..std.num.min(64 >> ss, out[p].height - y) {
+            let (a, b) = (out[p].at(x, y + r), (r + (2 >> ss)) * from.stride)
+            std.slice.copy_from(mut out[p].data[a..a + n], from.data[b..b + n])
+        }
+    }
+}

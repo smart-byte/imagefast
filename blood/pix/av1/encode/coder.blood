@@ -1,0 +1,131 @@
+/// The symbol encoder, the inverse of `pix.av1.Msac`: an adaptive multi-symbol range encoder over the bytes of one tile.
+/// Ported from libaom's `entenc.c`.
+namespace pix.av1.encode
+
+/// The bytes go to a vector of the caller, so that loops can keep the rest in registers.
+@derive(Copy)
+pub struct Coder {
+    /// Lower end of the interval below the bytes that are out. Bit `count + 16` upwards wait to be written.
+    low: u64 = 0,
+    range: u64 = 0x8000,
+    count: i64 = -9,
+}
+
+/// Narrows the interval to the part between two bounds, which count from its upper end as in the decoder.
+@inline(always) @overflow(wrap)
+priv fn Coder.keep(mut c: Coder, mut out: Vec<u8>, below: u64, above: u64) {
+    let low = c.low + (c.range - above)
+    let range = above - below
+    let shift = range.leading_zeros() - 48
+    let count = c.count + shift.to_i64()
+    if count >= 40 {
+        let (l, n) = flush(mut out, low, c.count, shift)
+        low = l
+        count = n
+    }
+    c.low = low << (shift & 63)
+    c.range = range << (shift & 63)
+    c.count = count
+}
+
+/// Writes the bytes that are complete. Returns what stays of `low`, and the count after shifting it.
+@inline(never) @overflow(wrap)
+priv fn flush(mut out: Vec<u8>, low: u64, count: i64, shift: u64) -> (u64, i64) {
+    let ready = ((count + shift.to_i64()) >> 3) + 1
+    let rest = (count + 24 - ready * 8).to_u64()
+    let bytes = low >> (rest & 63)
+    if bytes >> ((ready * 8).to_u64() & 63) & 1 == 1 { carry(mut out) }
+    let k = ready
+    while k > 0 {
+        k -= 1
+        out.push((bytes >> ((k * 8).to_u64() & 63) & 255).to_u8())
+    }
+    (low & ((1u64 << (rest & 63)) - 1), rest.to_i64() + shift.to_i64() - 24)
+}
+
+/// Adds one to the number that the bytes form.
+priv fn carry(mut out: Vec<u8>) {
+    let i = out.len()
+    while i > 0 {
+        i -= 1
+        if out[i] != 255 {
+            out[i] += 1
+            return
+        }
+        out[i] = 0
+    }
+}
+
+/// Ends the tile: a one bit after the last symbol, then zeros.
+@overflow(wrap)
+pub fn Coder.finish(c: Coder, mut out: Vec<u8>) {
+    let count = c.count
+    let end = (c.low + 0x3fff) & ~0x3fffu64 | 0x4000
+    let left = count + 10
+    while left > 0 {
+        let v = end >> (count + 16).to_u64()
+        if v & 256 != 0 { carry(mut out) }
+        out.push((v & 255).to_u8())
+        end &= (1u64 << (count + 16).to_u64()) - 1
+        count -= 8
+        left -= 8
+    }
+}
+
+/// A bit whose value `true` has the probability `p` in 32768ths.
+@inline(always) @overflow(wrap)
+pub fn Coder.bool(mut c: Coder, mut out: Vec<u8>, p: u64, v: bool) {
+    let split = (((c.range >> 8) * (p >> 6)) >> 1) + 4
+    c.keep(mut out, if v { 0 } else { split }, if v { split } else { c.range })
+}
+
+/// literal(n)
+pub fn Coder.bits(mut c: Coder, mut out: Vec<u8>, v: u64, n: u64) {
+    for i in 0..n { c.bool(mut out, 16384, (v >> (n - 1 - i)) & 1 == 1) }
+}
+
+/// A yes-or-no symbol: one probability and its count.
+@inline(always) @overflow(wrap)
+pub fn Coder.flag(mut c: Coder, mut out: Vec<u8>, mut cdf: pix.av1.Cdfs, at: u64, v: bool) {
+    let (p, n) = (cdf.get(at), cdf.get(at + 1))
+    c.bool(mut out, p, v)
+    cdf.set(at, pix.av1.adapted(p, n, v))
+    cdf.set(at + 1, n + 1 - (n >> 5))
+}
+
+/// A symbol with up to 16 values; `top` is the largest.
+@inline(never) @overflow(wrap)
+pub fn Coder.symbol(mut c: Coder, mut out: Vec<u8>, mut cdf: pix.av1.Cdfs, at: u64, top: u64, v: u64) {
+    let r = c.range >> 8
+    let above = if v == 0 { c.range } else { ((r * (cdf.get(at + v - 1) >> 6)) >> 1) + 4 * (top - v + 1) }
+    c.keep(mut out, ((r * (cdf.get(at + v) >> 6)) >> 1) + 4 * (top - v), above)
+    cdf.adapt(at, top, v)
+}
+
+/// The same for four values.
+@inline(always) @overflow(wrap)
+pub fn Coder.symbol4(mut c: Coder, mut out: Vec<u8>, mut cdf: pix.av1.Cdfs, at: u64, v: u64) {
+    let i = (at & 8191) * 2
+    let row = std.bytes.load_u64_le(cdf.p, i)
+    let r = c.range >> 8
+    let below = ((r * ((row >> (v * 16) & 0xffff) >> 6)) >> 1) + 4 * (3 - v)
+    let above = if v == 0 { c.range } else { ((r * ((row >> (v * 16 - 16) & 0xffff) >> 6)) >> 1) + 4 * (4 - v) }
+    c.keep(mut out, below, above)
+    // Probabilities below the value move towards 32768, the others towards 0.
+    let n = row >> 48
+    let rate = 5 + (n >> 4) & 15
+    let lanes = (0xffffu64 >> rate) * 0x1_0001_0001
+    let p = row & 0xffff_ffff_ffff
+    let down = p - ((p >> rate) & lanes)
+    let up = p + (((0x8000_8000_8000 - p) >> rate) & lanes)
+    let less = (1u64 << (v * 16)) - 1
+    std.bytes.store_u64_le_slice(mut cdf.p, i, down & ~less | up & less | (n + 1 - (n >> 5)) << 48)
+}
+
+/// Exponential Golomb code of a number.
+@overflow(wrap)
+pub fn Coder.golomb(mut c: Coder, mut out: Vec<u8>, v: u64) {
+    let len = 63 - (v + 1).leading_zeros()
+    c.bits(mut out, 0, len)
+    c.bits(mut out, v + 1, len + 1)
+}

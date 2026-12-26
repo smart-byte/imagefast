@@ -1,0 +1,60 @@
+/// One benchmark run, with the format taken from the start of the file. `decode` times the decoder, `fuzz` puts damaged
+/// copies of a file through it, and `cuts` every beginning of a file. `encode FORMAT IN.rgba W H` times an encoder.
+namespace pix.basic.bench
+
+priv fn picture(data: [u8], options: pix.Options) -> pix.Image needs { std.tasks.Tasks } fails { pix.Error } {
+    if pix.basic.bmp.sniff(data) {
+        let _ = pix.basic.bmp.probe(data)?
+        return pix.basic.bmp.decode(data, options)?
+    }
+    if pix.basic.qoi.sniff(data) {
+        let _ = pix.basic.qoi.probe(data)?
+        return pix.basic.qoi.decode(data, options)?
+    }
+    if pix.basic.pnm.sniff(data) {
+        let _ = pix.basic.pnm.probe(data)?
+        return pix.basic.pnm.decode(data, options)?
+    }
+    if pix.basic.ico.sniff(data) {
+        let _ = pix.basic.ico.probe(data)?
+        if pix.basic.ico.png_payload(data) is .Some(png) { return pix.png.decode(png, options)? }
+        return pix.basic.ico.decode(data, options)?
+    }
+    let _ = pix.basic.tga.probe(data)?
+    pix.basic.tga.decode(data, options)?
+}
+
+priv fn encoded(format: str, pixels: pix.Pixels) -> Vec<u8> needs { std.tasks.Tasks } fails { pix.Error } {
+    match format {
+        "bmp" => pix.basic.bmp.encode(pixels, pix.basic.bmp.Options {})?,
+        "qoi" => pix.basic.qoi.encode(pixels, pix.basic.qoi.Options {})?,
+        "pnm" => pix.basic.pnm.encode(pixels, pix.basic.pnm.Options {})?,
+        "ascii" => pix.basic.pnm.encode(pixels, pix.basic.pnm.Options { ascii: true })?,
+        "ico" => pix.basic.ico.encode(pixels, pix.basic.ico.Options {})?,
+        "tga" => pix.basic.tga.encode(pixels, pix.basic.tga.Options {})?,
+        _ => pix.basic.tga.encode(pixels, pix.basic.tga.Options { rle: true })?,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, pix.harness.Error } {
+    provide { std.tasks.PoolTasks } {
+        let job = pix.harness.Job.parse(std.os.args())?
+        if job.args[0] == "cuts" {
+            let data = std.sys.Fs.read(job.args[1])?
+            let good: u64 = 0
+            for len in 0..data.len() { if (try picture(data[0..len], pix.Options {})) is .Ok(_) { good += 1 } }
+            std.sys.Stdio.write_out("$good of ${data.len()} beginnings gave a picture, none a trap\n")?
+        } else if job.args[0] == "encode" {
+            let pixels = pix.Pixels.Packed(pix.harness.read_rgba(job, 2)?)
+            pix.harness.run(job, "pix.basic.encode") {
+                match try encoded(job.args[1], pixels) {
+                    .Ok(bytes) => pix.harness.Output { w: 1, h: 1, bytes: move bytes },
+                    .Err(_) => pix.harness.Output { w: 0, h: 0, bytes: [] },
+                }
+            }?
+        } else {
+            pix.harness.decode(job, "pix.basic") { data, options => try picture(data, options) }?
+        }
+        0
+    }
+}

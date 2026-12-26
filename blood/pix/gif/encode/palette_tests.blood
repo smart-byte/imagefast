@@ -1,0 +1,99 @@
+namespace pix.gif.encode
+
+/// Mean squared error per channel of what a picture of opaque pixels comes back as.
+priv fn loss_of(data: [u8], w: u64, options: Options) -> f64 needs { std.tasks.Tasks } fails { pix.Error } {
+    let r = pix.Raster { w: w.to_u32(), h: (data.len() / 4 / w).to_u32(), layout: .Rgba, data: data.to_vec() }
+    let .Packed(back) = pix.gif.decode(encode(.Packed(r), options)?, pix.Options {})?.pixels else { fail .Unsupported }
+    error_of(back.data, data)
+}
+
+/// A ramp of 256 times 192 pixels whose colours lie between `base` and `base + span`.
+priv fn ramp(base: u64, span: u64) -> Vec<u8> {
+    let data: Vec<u8> = []
+    for y in 0..192u64 {
+        for x in 0..256u64 { data.push_bytes([(base + x * span / 256).to_u8(), (base + y * span / 192).to_u8(), (base + (x + y) * span / 448).to_u8(), 255]) }
+    }
+    data
+}
+
+test "the palette follows the range of the colours, however narrow it is and wherever it lies" {
+    provide { std.tasks.PoolTasks } {
+        // 256 colours for a plane through a cube: the error grows with the square of its side.
+        for span in [32u64, 64, 128, 256] {
+            let limit = (span * span).to_f64() / 1000.0
+            for base in [0u64, (256 - span) / 2, 256 - span] {
+                assert loss_of(ramp(base, span), 256, Options {})? < limit
+                assert loss_of(ramp(base, span), 256, Options { dither: true })? < 2.0 * limit
+            }
+        }
+        // A few bright pixels do not take the palette away from a dark picture.
+        let data = ramp(0, 32)
+        for i in 0..200u64 { for c in 0..3u64 { data[i * 244 * 4 + c] = (i * (71 + c * 34) % 256).to_u8() } }
+        assert loss_of(data, 256, Options {})? < 1.3
+    }
+}
+
+test "thin lines keep their colours in a picture larger than a sample" {
+    provide { std.tasks.PoolTasks } {
+        // White but for four rows, each of them a ramp of many colours.
+        let w = 1000u64
+        let data = Vec.filled<u8>(w * w * 4, 255)
+        for y in [101u64, 303, 505, 707] {
+            for x in 0..w {
+                let at = (y * w + x) * 4
+                data[at] = (x / 4).to_u8()
+                data[at + 1] = (y / 4).to_u8()
+                data[at + 2] = (255 - x / 4).to_u8()
+            }
+        }
+        // Lines that turn white cost about 80.
+        assert loss_of(data, w, Options {})? < 0.1
+    }
+}
+
+test "pairs of colours next to each other are told apart while there is room" {
+    provide { std.tasks.PoolTasks } {
+        let data: Vec<u8> = []
+        for i in 0..260 * 200u64 {
+            let n = i % 130
+            data.push_bytes([(n * 37 % 240 + i / 130 % 2).to_u8(), (n * 101 % 250).to_u8(), (n * 3).to_u8(), 255])
+        }
+        // 260 colours, so that four or five pairs have to share one.
+        assert loss_of(data, 260, Options {})? < 0.01
+    }
+}
+
+test "exact blocks give the nearest colour everywhere, and holes their own index" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let dice = Dice { state: seed }
+        let base = below(mut dice, 193).to_u32()
+        let colors: Vec<u32> = []
+        for _ in 0..2 + below(mut dice, 254) {
+            let c: u32 = 0xff00_0000
+            for shift in [0u32, 8, 16] { c |= (base + below(mut dice, 48).to_u32()) << shift }
+            colors.push(c)
+        }
+        let near = near_of(colors)
+        // Samples wherever the pixels are, and an error of nothing, so that every cell between two colours gets a block.
+        let cubes = Vec.filled<u32>(CUBES, 0)
+        let range = base.to_u64() / 8..(base.to_u64() + 63) / 8 + 1
+        for b in range { for g in range { for r in range { if r < 32 && g < 32 && b < 32 { cubes[(b * 32 + g) * 32 + r] = 1 } } } }
+        let cells = cells_of(Inks { colors: colors.clone(), hole: true, exact: false, cubes: move cubes, error: 0.0 }, false)
+        let row: Vec<u32> = []
+        for _ in 0..below(mut dice, 5000) {
+            let some = below(mut dice, 1 << 24).to_u32()
+            let c = (base + (some & 63)) | ((base + ((some >> 8) & 63)) << 8) | ((base + ((some >> 16) & 63)) << 16)
+            row.push(if some % 50 == 1 { 0 } else { 0xff00_0000 | c })
+        }
+        let out = Vec.filled<u8>(row.len(), 0)
+        cells.match_row(row, mut out.view_of_mut())
+        for i in 0..row.len() {
+            let c = row[i]
+            if c == 0 { assert out[i].to_u64() == colors.len() & 255; continue }
+            let (r, g, b) = ((c & 255) * 2, ((c >> 8) & 255) * 2, ((c >> 16) & 255) * 2)
+            let least = near.find(r, g, b)
+            let own = near_of([colors[out[i].to_u64()]]).find(r, g, b)
+            assert own >> 8 == least >> 8 && cells.index(c) == out[i] && (near.index(c) == (least & 255).to_u8())
+        }
+    }
+}

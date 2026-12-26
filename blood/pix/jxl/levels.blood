@@ -1,0 +1,106 @@
+/// Smaller pictures from images that were split into averages and differences: the finest differences are not decoded.
+namespace pix.jxl
+
+/// What a channel is made of while transforms are undone in thought: `parts` are channels of the coded image.
+priv struct Share { w: u64, h: u64, shift_x: i64, shift_y: i64, parts: Vec<u64> }
+
+/// More channels than this are not looked at.
+priv const MOST_SHARES: u64 = 1024
+
+/// Prepares the image for `1 / (1 << level)` of the size of `f`, or for the smallest size above that which it has.
+/// Returns the level reached; at 0 nothing changes.
+pub fn Spread.settle(mut s: Spread, f: Frame, level: u64) -> u64 {
+    if !f.full_planes() { return 0 }
+    for i in 0..level {
+        if parts_at(s.image, f, level - i) is .Some(needed) {
+            s.needed = needed.clone()
+            s.image.level = (level - i).to_i64()
+            return level - i
+        }
+    }
+    0
+}
+
+/// Which channels the colours at a level are made of. `.None` if the image does not have it.
+priv fn parts_at(m: Modular, f: Frame, level: u64) -> Option<Vec<bool>> {
+    if m.metas > 0 || m.planes.len() > MOST_SHARES { return .None }
+    let own: Vec<Share> = []
+    for i in 0..m.planes.len() {
+        let p = m.planes[i]
+        own.push(Share { w: p.w, h: p.h, shift_x: p.shift_x, shift_y: p.shift_y, parts: [i] })
+    }
+    let split = false
+    for i in 0..m.steps.len() {
+        match m.steps[m.steps.len() - 1 - i] {
+            .Palette { from: _, count: _, colors: _, deltas: _, predictor: _ } => return .None,
+            .Colors { from, kind: _ } => {
+                let all: Vec<u64> = []
+                for k in 0..3 {
+                    if own[from + k].w != own[from].w || own[from + k].h != own[from].h { return .None }
+                    // Channels that were mixed before have parts in common.
+                    for v in own[from + k].parts { if !all.contains(v) { all.push(v) } }
+                }
+                for k in 0..3 { own[from + k].parts = all.clone() }
+            }
+            .Squeeze(list) => {
+                split = true
+                for k in 0..list.len() { if !join_shares(mut own, list[list.len() - 1 - k], level.to_i64()) { return .None } }
+            }
+        }
+    }
+    let colors = own.len() - f.extra_upsampling.len()
+    let needed: Vec<bool> = Vec.filled(m.planes.len(), false)
+    for c in 0..colors {
+        if (own[c].w, own[c].h) != (div_up(f.w, 1 << level), div_up(f.h, 1 << level)) { return .None }
+        for i in own[c].parts { needed[i] = true }
+    }
+    if split { .Some(move needed) } else { .None }
+}
+
+priv fn join_shares(mut own: Vec<Share>, s: Halving, level: i64) -> bool {
+    let end = s.from + s.count
+    let extra = if s.follow { end } else if own.len() < s.count { return false } else { own.len() - s.count }
+    if end > extra || extra + s.count > own.len() { return false }
+    for i in s.from..end {
+        let high = std.mem.replace(mut own[extra + i - s.from], Share { w: 0, h: 0, shift_x: 0, shift_y: 0, parts: [] })
+        if stays_split(if s.horizontal { own[i].shift_x } else { own[i].shift_y }, level) { continue }
+        if s.horizontal {
+            if own[i].h != high.h || own[i].w != div_up(own[i].w + high.w, 2) { return false }
+            own[i].w += high.w
+            own[i].shift_x -= 1
+        } else {
+            if own[i].w != high.w || own[i].h != div_up(own[i].h + high.h, 2) { return false }
+            own[i].h += high.h
+            own[i].shift_y -= 1
+        }
+        own[i].parts.append_move(move high.parts)
+    }
+    for _i in 0..s.count { let _ = (try own.remove(extra)).ok() }
+    true
+}
+
+/// Whether averages that were halved `shift` times are what a picture halved `level` times is made of.
+@inline(always)
+priv fn stays_split(shift: i64, level: i64) -> bool { level > 0 && shift >= 0 && shift <= level }
+
+/// A frame that the image was prepared for, drawn as `v`.
+priv fn squeezed_picture(
+    data: [u8], s: Sections, f: Frame, v: Frame, head: Header, move opened: Opened, p: Packing,
+) -> pix.Raster needs { std.tasks.Tasks } fails { pix.Error } {
+    fill_spread(mut opened.spread, data, s, f)?
+    let m = opened.spread.image
+    let colors = m.planes.len() - head.extras.len()
+    let l = Layer { w: v.w, h: v.h }
+    for c in 0..3 {
+        let plane = m.planes[if colors == 1 { 0 } else { c }]
+        if plane.data.len() != v.w * v.h { fail .Malformed }
+        let out: Vec<f32> = Vec.filled(plane.data.len(), 0.0)
+        to_floats(plane.data.view_of(), head.depth, m.bits >= 23, mut out[0..])
+        l.planes.push(move out)
+    }
+    if head.xyb { from_whole_xyb(m, opened.features.low_steps, mut l.planes) }
+    if v.filters.gaborish { smooth(mut l.planes, v.w, v.h, v.filters, [], 0) }
+    for _e in head.extras { l.planes.push([]) }
+    paint_layer(mut l, paint_of(head, f)?)
+    finish(l, head, p)?
+}

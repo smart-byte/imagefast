@@ -1,0 +1,79 @@
+/// Tag numbers and reading single tags. Writers get field types wrong, so any numeric type is accepted.
+namespace pix.tiff
+
+priv const TAG_SUBFILE: u16 = 254
+priv const TAG_WIDTH: u16 = 256
+priv const TAG_HEIGHT: u16 = 257
+priv const TAG_BITS: u16 = 258
+priv const TAG_COMPRESSION: u16 = 259
+priv const TAG_PHOTOMETRIC: u16 = 262
+priv const TAG_FILL_ORDER: u16 = 266
+priv const TAG_STRIP_OFFSETS: u16 = 273
+priv const TAG_ORIENTATION: u16 = 274
+priv const TAG_SAMPLES: u16 = 277
+priv const TAG_ROWS_PER_STRIP: u16 = 278
+priv const TAG_STRIP_COUNTS: u16 = 279
+priv const TAG_PLANAR: u16 = 284
+priv const TAG_T4_OPTIONS: u16 = 292
+priv const TAG_PREDICTOR: u16 = 317
+priv const TAG_COLOR_MAP: u16 = 320
+priv const TAG_TILE_WIDTH: u16 = 322
+priv const TAG_TILE_HEIGHT: u16 = 323
+priv const TAG_TILE_OFFSETS: u16 = 324
+priv const TAG_TILE_COUNTS: u16 = 325
+priv const TAG_INK_SET: u16 = 332
+priv const TAG_EXTRA_SAMPLES: u16 = 338
+priv const TAG_FORMAT: u16 = 339
+priv const TAG_LOWEST: u16 = 340
+priv const TAG_HIGHEST: u16 = 341
+priv const TAG_JPEG_TABLES: u16 = 347
+priv const TAG_JPEG_STREAM: u16 = 513
+priv const TAG_JPEG_RESTART: u16 = 515
+priv const TAG_JPEG_QUANT: u16 = 519
+priv const TAG_JPEG_DC: u16 = 520
+priv const TAG_JPEG_AC: u16 = 521
+priv const TAG_YCC_WEIGHTS: u16 = 529
+priv const TAG_YCC_SUBSAMPLING: u16 = 530
+priv const TAG_REFERENCE_BLACK_WHITE: u16 = 532
+priv const TAG_ICC: u16 = 34675
+
+/// Value `i` of a field as a whole number that is not negative.
+priv fn number(t: pix.ifd.Tiff, e: pix.ifd.Entry, i: u64) -> u64 fails { pix.Error } {
+    if t.uint(e, i) is .Some(v) { return v }
+    let .Some(v) = t.real(e, i) else { fail .Malformed }
+    if !(v >= 0.0) { fail .Malformed }
+    v.to_u64()
+}
+
+/// The first value of `tag`, or `default` without the tag.
+priv fn number_of(dir: pix.ifd.Directory, tag: u16, default: u64) -> u64 fails { pix.Error } {
+    let .Some(e) = dir.find(tag) else { return default }
+    if e.count == 0 { return default }
+    number(dir.tiff, e, 0)?
+}
+
+/// The same where a broken value does no harm.
+priv fn number_or(dir: pix.ifd.Directory, tag: u16, default: u64) -> u64 {
+    number_of(dir, tag, default) catch { pix.Error.Malformed | pix.Error.Unsupported | pix.Error.TooLarge { .. } => default }
+}
+
+/// Value `i` of a tag with real numbers, or `default`.
+priv fn real_of(dir: pix.ifd.Directory, tag: u16, i: u64, default: f64) -> f64 {
+    let .Some(e) = dir.find(tag) else { return default }
+    dir.tiff.real(e, i) ?? default
+}
+
+/// The bytes of a tag, or none.
+priv fn bytes_of(dir: pix.ifd.Directory, tag: u16) -> [u8] {
+    let .Some(e) = dir.find(tag) else { return [] }
+    dir.tiff.bytes(e)
+}
+
+/// At most `most` values of a list of offsets or sizes.
+priv fn list_of(dir: pix.ifd.Directory, tag: u16, most: u64) -> Vec<u64> fails { pix.Error } {
+    let .Some(e) = dir.find(tag) else { return [] }
+    let n = std.num.min(e.count, most)
+    let out = Vec.with_capacity<u64>(n)
+    for i in 0..n { out.push(number(dir.tiff, e, i)?) }
+    out
+}

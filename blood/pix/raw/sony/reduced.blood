@@ -1,0 +1,95 @@
+/// Reduced-size files (sizes M and S): lossless tiles of brightness and two colour differences, which two or four pixels
+/// share. The camera has already balanced their colours, and the matrix is that of JPEG files.
+///
+/// The offsets, the matrix and its rounding were measured on samples of files whose RGB values were known.
+namespace pix.raw.sony
+
+/// Levels of these files: 15 bits.
+priv const REDUCED_BLACK: u16 = 1024
+priv const REDUCED_WHITE: u16 = 17536
+
+/// A row of groups of two brightnesses and a pair of colours becomes pixels.
+priv fn pairs_to_rgb(src: [u16], mut out: [u16]) {
+    let i: u64 = 0
+    while i + 16 <= src.len() {
+        let s = std.simd.u16x16.load_slice(src, i).to_array()
+        put_eight(
+            [s[0], s[1], s[4], s[5], s[8], s[9], s[12], s[13]],
+            [s[2], s[2], s[6], s[6], s[10], s[10], s[14], s[14]],
+            [s[3], s[3], s[7], s[7], s[11], s[11], s[15], s[15]],
+            mut out[i / 2 * 3..i / 2 * 3 + 24],
+        )
+        i += 16
+    }
+}
+
+/// The same for squares of four brightnesses, which become two rows that lie `stride` samples apart.
+priv fn squares_to_rgb(src: [u16], stride: u64, mut out: [u16]) {
+    let i: u64 = 0
+    while i + 24 <= src.len() {
+        let s = src[i..i + 24]
+        let cb = [s[4], s[4], s[10], s[10], s[16], s[16], s[22], s[22]]
+        let cr = [s[5], s[5], s[11], s[11], s[17], s[17], s[23], s[23]]
+        put_eight([s[0], s[1], s[6], s[7], s[12], s[13], s[18], s[19]], cb, cr, mut out[i..i + 24])
+        put_eight([s[2], s[3], s[8], s[9], s[14], s[15], s[20], s[21]], cb, cr, mut out[stride + i..stride + i + 24])
+        i += 24
+    }
+}
+
+/// Corrects the brightnesses of squares, rows of `row` samples. `pix.ljpeg` adds up the differences of a square's four
+/// brightnesses in one chain, as some cameras want it. Here each of the two lines goes on from its left neighbour. The
+/// first square of a row starts from the first sample of the square above, its second line from the first one.
+@overflow(wrap)
+priv fn split_chains(mut samples: [u16], row: u64) {
+    let (before, above): (u16, u16) = (1 << 14, 1 << 14)
+    for m in 0..samples.len() / row {
+        let first = samples[m * row]
+        let (chain, upper, lower) = (before, above, 0u16)
+        for i in 0..row / 6 {
+            let at = m * row + i * 6
+            let (a, b, c, d) = (samples[at], samples[at + 1], samples[at + 2], samples[at + 3])
+            upper += a - chain
+            samples[at] = upper
+            if i == 0 {
+                above = upper
+                lower = upper
+            }
+            upper += b - a
+            samples[at + 1] = upper
+            lower += c - b
+            samples[at + 2] = lower
+            lower += d - c
+            samples[at + 3] = lower
+            chain = d
+        }
+        before = first
+    }
+}
+
+@inline(always)
+priv fn floats(v: [u16; 8]) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([
+        v[0].to_f32(), v[1].to_f32(), v[2].to_f32(), v[3].to_f32(), v[4].to_f32(), v[5].to_f32(), v[6].to_f32(), v[7].to_f32(),
+    ])
+}
+
+/// Eight pixels, rounded down.
+@inline(always) @overflow(wrap)
+priv fn put_eight(y: [u16; 8], cb: [u16; 8], cr: [u16; 8], mut out: [u16]) requires out.len == 24 {
+    let offset = std.simd.f32x8.splat(16383.0)
+    let (level, blue, red) = (floats(y), floats(cb) - offset, floats(cr) - offset)
+    let r = whole(pix.simd.mla(red, std.simd.f32x8.splat(1.402), level))
+    let g = whole(pix.simd.mla(red, std.simd.f32x8.splat(-0.71414), pix.simd.mla(blue, std.simd.f32x8.splat(-0.34414), level)))
+    let b = whole(pix.simd.mla(blue, std.simd.f32x8.splat(1.772), level))
+    for i in 0..8u64 {
+        out[i * 3] = r[i]
+        out[i * 3 + 1] = g[i]
+        out[i * 3 + 2] = b[i]
+    }
+}
+
+@inline(always)
+priv fn whole(v: simd<f32, 8>) -> [u16; 8] {
+    let x = std.simd.f32x8.clamp(v, 0.0, 65535.0).to_i32().to_array()
+    [x[0].to_u16(), x[1].to_u16(), x[2].to_u16(), x[3].to_u16(), x[4].to_u16(), x[5].to_u16(), x[6].to_u16(), x[7].to_u16()]
+}

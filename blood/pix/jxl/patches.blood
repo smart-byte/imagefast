@@ -1,0 +1,112 @@
+/// Patches: pieces of earlier frames that are put onto a frame at many places. Follows libjxl's
+/// dec_patch_dictionary.cc (BSD-3).
+namespace pix.jxl
+
+/// A piece of the saved frame `from`, and one place it goes to, with a rule for the colours and one for
+/// every extra channel.
+priv struct Patch { pub from: u64, pub x0: u64, pub y0: u64, pub w: u64, pub h: u64, pub x: u64, pub y: u64, pub mixes: Vec<Mix> }
+
+priv const PATCH_CONTEXTS: u64 = 10
+
+/// Reads the patches of a frame of `w` x `h`. `sizes` are those of the saved frames, zero if missing.
+priv fn read_patches(mut r: Bits, w: u64, h: u64, extras: u64, sizes: [(u64, u64); 4]) -> Vec<Patch> fails { pix.Error } {
+    let codes = read_codes(mut r, PATCH_CONTEXTS)?
+    let begin = r.at()
+    let s = Source.open(codes, r, 0)?
+    let out: Vec<Patch> = []
+    let pieces = s.next(codes, 0).to_u64()
+    let max_pieces = 1024 + w * h / 4
+    if pieces > max_pieces { fail .Malformed }
+    for _i in 0..pieces {
+        let from = s.next(codes, 1).to_u64()
+        if from >= 4 { fail .Malformed }
+        let (from_w, from_h) = sizes[from]
+        let x0 = s.next(codes, 3).to_u64()
+        let y0 = s.next(codes, 3).to_u64()
+        let pw = s.next(codes, 2).to_u64() + 1
+        let ph = s.next(codes, 2).to_u64() + 1
+        if x0 + pw > from_w || y0 + ph > from_h || pw > w || ph > h { fail .Malformed }
+        let count = s.next(codes, 7).to_u64() + 1
+        if (out.len() + count) * (extras + 1) > max_pieces * 16 { fail .Malformed }
+        let (x, y): (i64, i64) = (0, 0)
+        for i in 0..count {
+            if i == 0 {
+                x = s.next(codes, 4).to_i64()
+                y = s.next(codes, 4).to_i64()
+            } else {
+                x += unpack_signed(s.next(codes, 6)).to_i64()
+                y += unpack_signed(s.next(codes, 6)).to_i64()
+            }
+            if x < 0 || y < 0 || x.to_u64() + pw > w || y.to_u64() + ph > h || s.bits.overrun() { fail .Malformed }
+            let mixes: Vec<Mix> = []
+            for _k in 0..extras + 1 { mixes.push(read_mix(mut s, codes, extras)?) }
+            s.justify(begin, (out.len() + 1) * (extras + 1))?
+            out.push(Patch { from, x0, y0, w: pw, h: ph, x: x.to_u64(), y: y.to_u64(), mixes })
+        }
+    }
+    s.close()?
+    r.skip(s.bits.at() - r.at())?
+    out
+}
+
+priv fn read_mix(mut s: Source, codes: Codes, extras: u64) -> Mix fails { pix.Error } {
+    let mode: MixMode = match s.next(codes, 5) {
+        0 => .Keep,
+        1 => .Replace,
+        2 => .Add,
+        3 => .Mul,
+        4 => .Above,
+        5 => .Below,
+        6 => .AddAbove,
+        7 => .AddBelow,
+        _ => fail .Malformed,
+    }
+    let m = Mix { mode }
+    if uses_alpha(mode) && extras > 1 {
+        m.alpha = s.next(codes, 8).to_u64()
+        if m.alpha >= extras { fail .Malformed }
+    }
+    if uses_alpha(mode) || mode == .Mul { m.clamp = s.next(codes, 9) != 0 }
+    m
+}
+
+/// The numbers of the patches that touch each cell of a picture of `w` times `h` samples which is drawn in rows of cells
+/// `tall` samples high.
+priv fn patches_by_cell(patches: Vec<Patch>, w: u64, h: u64, tall: u64) -> Vec<Vec<u64>> {
+    if patches.is_empty() { return [] }
+    let across = div_up(w, CELL_W)
+    let out: Vec<Vec<u64>> = Vec.filled(across * div_up(h, tall), [])
+    for i in 0..patches.len() {
+        let p = patches[i]
+        if p.x >= w || p.y >= h { continue }
+        for row in p.y / tall..(std.num.min(p.y + p.h, h) - 1) / tall + 1 {
+            for col in p.x / CELL_W..(std.num.min(p.x + p.w, w) - 1) / CELL_W + 1 { out[row * across + col].push(i) }
+        }
+    }
+    out
+}
+
+/// Puts what `chosen` patches have in row `y` onto a line that begins at column `x`. There are no extra channels.
+priv fn patch_line(mut l: Line, w: u64, x: u64, y: u64, patches: Vec<Patch>, chosen: Vec<u64>, saved: Vec<Saved>) {
+    for i in chosen {
+        let p = patches[i]
+        let (left, right) = (std.num.max(p.x, x), std.num.min(p.x + p.w, x + w))
+        if y < p.y || y >= p.y + p.h || left >= right { continue }
+        let from = saved[p.from].layer
+        let at = (p.y0 + y - p.y) * from.w + p.x0 + left - p.x
+        for c in 0..3 {
+            let rule = rule_for(c, p.mixes.view_of(), [])
+            let over = from.planes[c][at..at + right - left]
+            put_patch(rule, over, mut l.c[c * LINE_STRIDE + LEAD + left - x..c * LINE_STRIDE + LEAD + right - x])
+        }
+    }
+}
+
+priv fn put_patch(rule: Mix, over: [f32], mut out: [f32]) {
+    match rule.mode {
+        .Replace => { let _ = std.slice.copy_from(mut out, over) }
+        .Add => { for i in 0..out.len() { out[i] = out[i] + over[i] } }
+        .Mul => { for i in 0..out.len() { out[i] = out[i] * limit(over[i], rule.clamp) } }
+        _ => {}
+    }
+}

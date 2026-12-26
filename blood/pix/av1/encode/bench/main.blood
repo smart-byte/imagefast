@@ -1,0 +1,58 @@
+/// Runs the encoder on RGBA pixels:
+///
+/// - `encode av1 IN.rgba W H` with `--quality` times both streams, colours and alpha, and keeps them with `--dump OUT`.
+/// - `verify av1 IN.rgba W H QUALITY..` decodes both streams of each quality with the decoder's filters switched off and
+///   compares every sample with what the encoder went on with.
+namespace pix.av1.encode.bench
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, pix.harness.Error, pix.Error } {
+    provide { std.tasks.PoolTasks } {
+        let job = pix.harness.Job.parse(std.os.args())?
+        if job.args.len() < 5 { fail .Usage }
+        let raster = pix.harness.read_rgba(job, 2)?
+        let (w, h) = (raster.w, raster.h)
+        let pixels = pix.Pixels.Packed(move raster)
+        if job.args[0] == "verify" {
+            let wrong: u8 = 0
+            for i in 5..job.args.len() {
+                let options = pix.av1.encode.Options { quality: job.number(i)? }
+                let (color, alpha) = pix.av1.encode.encode_with(pixels, options, true)?
+                let same = agrees(color)?
+                let parts: u64 = 1
+                if alpha is .Some(a) {
+                    same = agrees(a)? && same
+                    parts = 2
+                }
+                if !same { wrong = 1 }
+                std.sys.Stdio.write_out("${job.args[2]} quality ${options.quality}: $parts streams, ${if same { "all samples agree" } else { "SAMPLES DIFFER" }}\n")?
+            }
+            return wrong
+        }
+        pix.harness.run(job, "pix.av1.encode") { pix.harness.Output { w, h, bytes: streams(pixels, job.quality) ?? [] } }?
+        0
+    }
+}
+
+/// The colours, then the alpha channel.
+priv fn streams(pixels: pix.Pixels, quality: u32) -> Vec<u8> needs { std.tasks.Tasks } fails { pix.Error } {
+    let (color, alpha) = pix.av1.encode.encode(pixels, pix.av1.encode.Options { quality })?
+    let out: Vec<u8> = []
+    out.push_bytes(color.data)
+    if alpha is .Some(a) { out.push_bytes(a.data) }
+    out
+}
+
+priv fn agrees(c: pix.av1.encode.Coded) -> bool needs { std.tasks.Tasks } fails { pix.Error } {
+    let d = pix.av1.Decoder { stages: pix.av1.Stages { deblock: false, cdef: false, restoration: false, grain: false } }
+    let shown = d.decode(c.data)?
+    if shown.len() != 1 || shown[0].planes.len() != c.planes.len() { return false }
+    for i in 0..c.planes.len() {
+        if shown[0].planes[i].width != c.planes[i].width || shown[0].planes[i].height != c.planes[i].height { return false }
+        for y in 0..c.planes[i].height {
+            let n = c.planes[i].width
+            let (a, b) = (shown[0].planes[i].at(0, y), c.planes[i].at(0, y))
+            if shown[0].planes[i].data[a..a + n] != c.planes[i].data[b..b + n] { return false }
+        }
+    }
+    true
+}

@@ -1,0 +1,50 @@
+/// Decoded samples of one plane, or of some rows of it.
+namespace pix.av1
+
+/// Samples of any bit depth. Rows are longer than the picture, because blocks reach over its edge.
+@derive(Eq, Show)
+pub struct Plane {
+    pub data: Vec<i16> = [],
+    pub stride: u64 = 0,
+    /// Size of the picture.
+    pub width: u64 = 0,
+    pub height: u64 = 0,
+    /// The row of the picture that `data` starts with. Rows above the picture count down from 0, wrapping around.
+    pub top: u64 = 0,
+}
+
+/// Room for whole superblocks and for stores that run over the end of a row.
+priv fn stride_for(width: u64) -> u64 { (width + 127) / 128 * 128 + 32 }
+
+/// `rows` rows of a picture from row `top` on.
+pub fn Plane.part(width: u64, height: u64, top: u64, rows: u64) -> Plane {
+    let stride = stride_for(width)
+    Plane { data: Vec.filled(stride * (rows + 1), 0), stride, width, height, top }
+}
+
+/// Index of a sample.
+@inline(always) @overflow(wrap)
+pub fn Plane.at(p: Plane, x: u64, y: u64) -> u64 { (y - p.top) * p.stride + x }
+
+/// Copies rows `from..to` of another part of the same plane, without the spare samples.
+@overflow(wrap)
+pub fn Plane.take_rows(mut p: Plane, other: Plane, from: u64, to: u64) {
+    let y = from
+    let n = std.num.min(p.stride, other.stride) - 32
+    while y != to {
+        let (at, source) = (p.at(0, y), other.at(0, y))
+        std.slice.copy_from(mut p.data[at..at + n], other.data[source..source + n])
+        y += 1
+    }
+}
+
+/// Stores eight samples, or fewer at the end of a row.
+@inline(always) @overflow(wrap)
+priv fn put_some(mut out: [i16], at: u64, v: simd<i16, 8>, left: u64) {
+    if left >= 8 {
+        std.simd.i16x8.store_slice(v, mut out, at)
+    } else {
+        let lanes = v.to_array()
+        for i in 0..left { out[at + i] = lanes[i & 7] }
+    }
+}

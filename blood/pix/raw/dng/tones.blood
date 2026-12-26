@@ -1,0 +1,101 @@
+/// DNG: the local tone maps of phones (ProfileGainTableMap and ProfileGainTableMap2). `pix.raw.develop` applies them.
+namespace pix.raw.dng
+
+/// Bytes before the factors in the two forms.
+priv const TONES_HEAD: u64 = 64
+priv const TONES_2_HEAD: u64 = 80
+/// Points that a tone curve may have, many more than any profile needs, and the even steps that it is read into.
+priv const CURVE_POINTS_MAX: u64 = 4096
+priv const CURVE_STEPS: u64 = 1024
+
+/// The map that counts: the newer form comes first, then that of the samples. Damaged ones are left out.
+priv fn tones_of(d: Dng) -> Option<pix.raw.sensor.ToneMap> {
+    for (dir, tag) in [(d.main, TAG_TONES_2), (d.raw, TAG_TONES), (d.main, TAG_TONES)] {
+        if tone_map(dir, tag, d.lit, exposure_of(d.main)) is .Some(map) {
+            map.curve = curve_of(d.main)
+            if map.is_sound() { return .Some(map) }
+        }
+    }
+    .None
+}
+
+/// The curve of the profile (ProfileToneCurve), straight between its points. A damaged one counts as none.
+priv fn curve_of(dir: pix.ifd.Directory) -> Vec<f32> {
+    let e = dir.find(TAG_TONE_CURVE) ?? { return [] }
+    let n = e.count / 2
+    if n < 2 || n > CURVE_POINTS_MAX { return [] }
+    let points: Vec<(f64, f64)> = Vec.with_capacity(n)
+    for i in 0..n {
+        let (x, y) = (dir.tiff.real(e, 2 * i) ?? -1.0, dir.tiff.real(e, 2 * i + 1) ?? -1.0)
+        if !(x >= 0.0 && x <= 1.0 && y >= 0.0 && y <= 1.0) || i > 0 && x <= points[i - 1].0 { return [] }
+        points.push((x, y))
+    }
+    if points[0].0 != 0.0 || points[n - 1].0 != 1.0 { return [] }
+    let k: u64 = 1
+    Vec.from_fn(CURVE_STEPS + 1) { i =>
+        let x = i.to_f64() / CURVE_STEPS.to_f64()
+        while points[k].0 < x { k += 1 }
+        let (a, b) = (points[k - 1], points[k])
+        (a.1 + (b.1 - a.1) * (x - a.0) / (b.0 - a.0)).to_f32()
+    }
+}
+
+priv fn tone_map(dir: pix.ifd.Directory, tag: u16, lit: Lit, exposure: f32) -> Option<pix.raw.sensor.ToneMap> {
+    let e = dir.find(tag)?
+    let p = Numbers { data: dir.tiff.bytes(e), big: dir.tiff.big_endian }
+    let head = if tag == TAG_TONES_2 { TONES_2_HEAD } else { TONES_HEAD }
+    if p.data.len < head { return .None }
+    let (rows, cols, points) = (p.u32(0).to_u64(), p.u32(4).to_u64(), p.u32(40).to_u64())
+    let (down, across) = (spacing(p.f64(8), rows)?, spacing(p.f64(16), cols)?)
+    let (top, left) = (p.f64(24), p.f64(32))
+    let weights: [f32; 5] = [0.0; 5]
+    for i in 0..5u64 { weights[i] = p.f32(44 + i * 4) }
+    let kind = Kind.Float
+    let gamma: f32 = 1.0
+    if tag == TAG_TONES_2 {
+        let (low, high) = (p.f32(72), p.f32(76))
+        kind = match p.u32(64) { 0 => .Byte(low, (high - low) / 255.0), 1 => .Word(low, (high - low) / 65535.0), 2 => .Half, 3 => .Float, _ => return .None }
+        gamma = p.f32(68)
+    }
+    let n = std.num.min((p.data.len - head) / kind.width(), TAG_VALUES_MAX)
+    if rows == 0 || cols == 0 || points == 0 || rows > n || cols > n / rows || points > n / (rows * cols) { return .None }
+    // A table of one factor becomes one of two.
+    let times: u64 = if points == 1 { 2 } else { 1 }
+    let factors: Vec<f32> = Vec.with_capacity(rows * cols * points * times)
+    for i in 0..rows * cols * points {
+        let v = p.factor(kind, head, i)
+        for _ in 0..times { factors.push(v) }
+    }
+    let (h, w) = (lit.h.to_f64(), lit.w.to_f64())
+    // Relative places count from the edge of the first photosite, not from its middle.
+    .Some(pix.raw.sensor.ToneMap {
+        rows, cols, points: points * times, factors, weights, gamma, exposure,
+        x: lit.x.to_f64() + left * w - 0.5, y: lit.y.to_f64() + top * h - 0.5, step_x: across * w, step_y: down * h,
+    })
+}
+
+/// How the factors are stored; whole numbers go from the first number up in steps of the second.
+@derive(Copy)
+priv enum Kind { Byte(f32, f32), Word(f32, f32), Half, Float }
+
+priv fn Kind.width(k: Kind) -> u64 { match k { .Byte(_, _) => 1, .Word(_, _) | .Half => 2, .Float => 4 } }
+
+/// Numbers in the byte order of the file.
+@derive(Copy)
+priv struct Numbers { data: [u8], big: bool }
+
+priv fn Numbers.u16(p: Numbers, at: u64) -> u16 { if p.big { std.bytes.load_u16_be(p.data, at) } else { std.bytes.load_u16_le(p.data, at) } }
+priv fn Numbers.u32(p: Numbers, at: u64) -> u32 { if p.big { std.bytes.load_u32_be(p.data, at) } else { std.bytes.load_u32_le(p.data, at) } }
+priv fn Numbers.f32(p: Numbers, at: u64) -> f32 { std.f32.from_bits(p.u32(at)) }
+priv fn Numbers.f64(p: Numbers, at: u64) -> f64 { std.f64.from_bits(if p.big { std.bytes.load_u64_be(p.data, at) } else { std.bytes.load_u64_le(p.data, at) }) }
+
+/// Factor `i` of those from `head` on.
+@inline
+priv fn Numbers.factor(p: Numbers, kind: Kind, head: u64, i: u64) -> f32 {
+    match kind {
+        .Byte(low, step) => low + step * p.data[head + i].to_f32(),
+        .Word(low, step) => low + step * p.u16(head + i * 2).to_f32(),
+        .Half => float_of(p.u16(head + i * 2).to_u32(), 5, 10),
+        .Float => p.f32(head + i * 4),
+    }
+}

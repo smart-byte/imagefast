@@ -1,0 +1,123 @@
+/// Prefix codes for the encoder: length-limited Huffman code lengths and the canonical codes for them. The tree is
+/// built in place over the sorted frequencies, and codes that got too long are shortened by the rule of libdeflate.
+namespace pix.flate
+
+/// Most symbols of an alphabet; a node keeps its symbol in the low bits and a frequency, parent or depth above them.
+priv const SYMBOLS: u64 = 288
+priv const NODE_SHIFT: u64 = 16
+
+/// Writes the code lengths for `freq`, none above `limit` and 0 for unused symbols. Fewer than two used symbols get
+/// company, so that the code is always complete, as some decoders demand.
+@overflow(wrap)
+priv fn make_lengths(freq: [u32], limit: u64, mut lens: [u8]) requires freq.len >= 2 && freq.len <= 288 && lens.len >= freq.len && limit < 16 {
+    let nodes: [u64; 288] = [0; 288]
+    let used = sort_symbols(freq, mut nodes)
+    for i in 0..freq.len() { lens[i] = 0 }
+    if used < 2 {
+        let symbol = if used == 1 { nodes[0] & 0xffff } else { 0u64 }
+        lens[0] = 1
+        lens[std.num.max(symbol, 1) % freq.len()] = 1
+        return
+    }
+    build_tree(mut nodes, used)
+    let counts: [u64; 17] = [0; 17]
+    count_lengths(mut nodes, used - 2, limit, mut counts)
+    let i: u64 = 0
+    let len = limit
+    while len >= 1 {
+        for _k in 0..counts[len] {
+            lens[(nodes[i % SYMBOLS] & 0xffff) % freq.len()] = len.to_u8()
+            i += 1
+        }
+        len -= 1
+    }
+}
+
+/// Puts the symbols in use into `nodes` by rising frequency; returns how many there are. Low frequencies, which most
+/// symbols have, are sorted by counting.
+@overflow(wrap)
+priv fn sort_symbols(freq: [u32], mut nodes: [u64; 288]) -> u64 requires freq.len <= 288 {
+    let top = SYMBOLS - 1
+    let counts: [u64; 288] = [0; 288]
+    for f in freq { counts[std.num.min(f.to_u64(), top)] += 1 }
+    let used: u64 = 0
+    for i in 1..SYMBOLS {
+        let n = counts[i]
+        counts[i] = used
+        used += n
+    }
+    let high = counts[top]
+    for s in 0..freq.len() {
+        let f = freq[s].to_u64()
+        if f != 0 {
+            let k = std.num.min(f, top)
+            nodes[counts[k] % SYMBOLS] = f << NODE_SHIFT | s
+            counts[k] += 1
+        }
+    }
+    if high + 1 < used && used <= SYMBOLS { std.slice.sort(mut nodes[high..used]) }
+    used
+}
+
+/// Turns sorted leaves into the inner nodes of a Huffman tree: node `i` holds the index of its parent, and node
+/// `used - 2` is the root. Leaves and inner nodes are both taken in rising order, so two cursors are enough.
+@overflow(wrap)
+priv fn build_tree(mut nodes: [u64; 288], used: u64) {
+    let leaf: u64 = 0
+    let inner: u64 = 0
+    let made: u64 = 0
+    while made + 1 < used {
+        let sum: u64 = 0
+        for _k in 0..2 {
+            let from_leaf = leaf < used && (inner == made || nodes[leaf % SYMBOLS] >> NODE_SHIFT <= nodes[inner % SYMBOLS] >> NODE_SHIFT)
+            if from_leaf {
+                sum += nodes[leaf % SYMBOLS] >> NODE_SHIFT
+                leaf += 1
+            } else {
+                let n = nodes[inner % SYMBOLS]
+                sum += n >> NODE_SHIFT
+                nodes[inner % SYMBOLS] = made << NODE_SHIFT | (n & 0xffff)
+                inner += 1
+            }
+        }
+        nodes[made % SYMBOLS] = sum << NODE_SHIFT | (nodes[made % SYMBOLS] & 0xffff)
+        made += 1
+    }
+}
+
+/// Counts the codes of each length. Walking down from the root, every inner node turns one code of its depth into two
+/// that are one longer; at the limit a shorter code is split instead.
+@overflow(wrap)
+priv fn count_lengths(mut nodes: [u64; 288], root: u64, limit: u64, mut counts: [u64; 17]) {
+    counts[1] = 2
+    nodes[root % SYMBOLS] &= 0xffff
+    let i = root
+    while i > 0 {
+        i -= 1
+        let n = nodes[i % SYMBOLS]
+        let depth = (nodes[(n >> NODE_SHIFT) % SYMBOLS] >> NODE_SHIFT) + 1
+        nodes[i % SYMBOLS] = depth << NODE_SHIFT | (n & 0xffff)
+        if depth >= limit {
+            depth = limit - 1
+            while counts[depth % 17] == 0 { depth -= 1 }
+        }
+        counts[depth % 17] -= 1
+        counts[(depth + 1) % 17] += 2
+    }
+}
+
+/// Writes `code << 8 | length` for each symbol, with the code's first bit lowest, as deflate stores it.
+@overflow(wrap)
+priv fn make_words(lens: [u8], mut words: [u32]) requires words.len >= lens.len {
+    let next: [u32; 17] = [0; 17]
+    for l in lens { next[((l & 15) + 1).to_u64()] += 1 }
+    next[1] = 0
+    for len in 2..17u64 { next[len] = (next[len] + next[len - 1]) << 1 }
+    // `next[len]` now belongs to codes of `len` bits: counts were stored one place up.
+    for s in 0..lens.len() {
+        let l = (lens[s] & 15).to_u64()
+        let code = next[l]
+        next[l] += 1
+        words[s] = if l == 0 { 0 } else { (code.reverse_bits() >> (32 - l.to_u32())) << 8 | l.to_u32() }
+    }
+}

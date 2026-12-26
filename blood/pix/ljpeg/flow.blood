@@ -1,0 +1,104 @@
+/// Lossless JPEG: one long stream, cut into units that cores decode at the same time, round by round.
+namespace pix.ljpeg
+
+/// Bytes of the stream per unit. A unit's samples should stay in the second-level cache.
+priv const UNIT_BYTES: u64 = 196608
+/// Units per core and round: more balance cores of different speed, fewer need less memory.
+priv const UNITS_PER_CORE: u64 = 4
+
+/// The decoder of one stream: a scan without restart markers.
+priv struct Flow {
+    rows: Rows,
+    units: Vec<Unit>,
+    /// Units in use this round, units taken before it, and units in all.
+    busy: u64,
+    taken: u64,
+    total: u64,
+    /// Where the next unit's first true code starts.
+    at: Place,
+    /// Differences of the row the last round could not finish.
+    carry: Vec<u16>,
+}
+
+priv fn flow_new(shape: Shape, len: u64, width: u64) -> Flow {
+    let total = std.num.max(len / UNIT_BYTES, 1)
+    let at_once = if width <= 1 { 1 } else { width * UNITS_PER_CORE }
+    let units: Vec<Unit> = Vec.from_fn(std.num.min(at_once, total)) { _ => unit_empty() }
+    Flow { rows: rows_new(shape), units, busy: 0, taken: 0, total, at: Place { bit: 0, phase: 0, ends: false }, carry: [] }
+}
+
+/// Decodes unit `i` of `total`, as if a whole MCU started at its first byte.
+priv fn flow_unit(mut u: Unit, src: [u8], i: u64, total: u64, t: Tables, c: Pattern) {
+    let from = if i == 0 { 0 } else { cut_at(src, src.len() * i / total) }
+    let to = if i + 1 >= total { src.len() } else { cut_at(src, src.len() * (i + 1) / total) }
+    unit_clear(mut u)
+    unit_reserve(mut u, std.num.max(from, to) - from, 1)
+    unit_add(mut u, src, from, std.num.max(from, to), 0)
+    unit_run(mut u, t, c)
+    settle(mut u, t, c, Place { bit: 0, phase: 0, ends: false })
+}
+
+priv fn flow_next(mut f: Flow) -> bool {
+    if f.rows.done >= f.rows.shape.down { return false }
+    f.busy = if f.at.ends { 0 } else { std.num.min(f.units.len(), f.total - f.taken) }
+    f.busy > 0
+}
+
+/// Strings the decoded units together and prepares the rows they complete.
+priv fn flow_join(mut f: Flow, t: Tables, c: Pattern) {
+    f.rows.spans.clear()
+    f.rows.count = 0
+    if f.carry.len() > 0 { rows_push(mut f.rows, CARRY, Piece { fixed: false, from: 0, len: f.carry.len() }) }
+    for i in 0..f.busy {
+        if f.at.ends { break }
+        if f.at.bit != 0 || f.at.phase != 0 { settle(mut f.units[i], t, c, f.at) }
+        for piece in f.units[i].head { rows_push(mut f.rows, i, piece) }
+        for piece in f.units[i].rest { rows_push(mut f.rows, i, piece) }
+        f.at = f.units[i].end
+        f.at.bit = f.at.bit.saturating_sub(f.units[i].bits)
+    }
+    f.taken += f.busy
+    rows_start(mut f.rows, f.units, f.carry)
+}
+
+/// Keeps the differences behind the last whole row for the next round.
+priv fn flow_close(mut f: Flow) {
+    f.rows.done += f.rows.rows
+    let from = f.rows.rows * f.rows.shape.row
+    if f.rows.done >= f.rows.shape.down || f.rows.count <= from { f.carry.clear(); return }
+    let rest: Vec<u16> = Vec.filled<u16>(f.rows.count - from, 0)
+    rows_copy(f.rows, f.units, f.carry, from, mut rest.view_of_mut())
+    f.carry = rest
+}
+
+/// Decodes a stream on the calling core.
+priv fn decode_serial(src: [u8], t: Tables, c: Pattern, shape: Shape, target: Target, mut out: [u16]) fails { pix.Error } {
+    let f = flow_new(shape, src.len(), 1)
+    while flow_next(mut f) {
+        for i in 0..f.busy { flow_unit(mut f.units[i], src, f.taken + i, f.total, t, c) }
+        flow_join(mut f, t, c)
+        rows_write(f.rows, f.units, f.carry, target, mut out)
+        flow_close(mut f)
+    }
+    if f.rows.done < shape.down { fail .Malformed }
+}
+
+/// `decode_serial` on all cores.
+priv fn decode_shared(src: [u8], t: Tables, c: Pattern, shape: Shape, target: Target, mut out: [u16])
+    needs { std.tasks.Tasks } fails { pix.Error }
+{
+    let f = flow_new(shape, src.len(), std.tasks.Tasks.width())
+    while flow_next(mut f) {
+        let taken = f.taken
+        let total = f.total
+        let busy = f.busy
+        let units = f.units.view_of_mut()
+        std.tasks.par_for_chunks_mut<Unit>(mut units[0..busy], 1) { i, mut unit =>
+            flow_unit(mut unit[0], src, taken + i, total, t, c)
+        }
+        flow_join(mut f, t, c)
+        rows_share(f.rows, f.units, f.carry, target, mut out)
+        flow_close(mut f)
+    }
+    if f.rows.done < shape.down { fail .Malformed }
+}

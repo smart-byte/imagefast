@@ -1,0 +1,201 @@
+/// The way out: sample adaptive offsets (H.265 section 8.7.3), which add small corrections by value band or by local
+/// shape, and the step to the caller's sample format.
+namespace pix.hevc
+
+/// One tree block of a plane, as the rows of its band see it.
+@derive(Copy)
+priv struct Area {
+    x: u64,
+    w: u64,
+    o: Offsets,
+    /// Which of the eight tree blocks around it may be read, for corrections by shape.
+    open: [bool; 9],
+}
+
+/// The part of plane `c` that is visible: its left and top, and its size. Odd sizes keep the chroma samples that their
+/// last column and row share with a cut-off neighbour.
+priv fn visible(s: Sps, c: u64) -> (u64, u64, u64, u64) {
+    if c > 0 && s.chroma == 0 { return (0, 0, 0, 0) }
+    let (right, down) = if c == 0 { (0u64, 0u64) } else { s.shifts() }
+    let w = (s.w - s.crop_left - s.crop_right).to_u64() + (1 << right) - 1
+    let h = (s.h - s.crop_top - s.crop_bottom).to_u64() + (1 << down) - 1
+    (s.crop_left.to_u64() >> right, s.crop_top.to_u64() >> down, w >> right, h >> down)
+}
+
+/// Finishes the deblocked row `y` of tree blocks and gives its visible samples.
+pub fn Board.emit(b: Board, y: u64, band: Band) -> Piece {
+    let p = b.shape
+    let s = b.setup
+    let out = Piece { planes: [[], [], []], deep: [[], [], []] }
+    let keeps = s.pps.lossless || (if s.sps.pcm is .Some(m) { m.unfiltered } else { false })
+    for c in 0..if p.cw > 0 { 3u64 } else { 1 } {
+        let (left, top, w, h) = visible(s.sps, c)
+        let first = y << (p.block - p.shifts(c).1)
+        let rows = p.rows_of(y, c)
+        let from = std.num.max(top, first)
+        let to = std.num.min(top + h, first + rows)
+        if to <= from { continue }
+        let depth = if c == 0 { s.sps.depth_y } else { s.sps.depth_c }
+        let stride = p.stride(c)
+        let areas = areas_of(b, y, c)
+        let line: Vec<i16> = Vec.filled(if areas.len() > 0 { stride } else { 0 }, 0)
+        let bytes: Vec<u8> = Vec.filled(if b.aim.deep || b.aim.shrink > 0 { 0 } else { (to - from) * w }, 0)
+        let words: Vec<u16> = []
+        let kept: Vec<i16> = Vec.filled(if b.aim.shrink > 0 { (to - from) * w } else { 0 }, 0)
+        for r in from..to {
+            let at = (r - first + 1) * stride
+            if areas.len() > 0 {
+                for a in areas { adapt_row(mut line, band.planes[c], at, stride, a, (r == first, r + 1 == first + rows), depth) }
+                if keeps { restore(mut line, band, p, c, r - first, at) }
+            }
+            let row = if areas.len() > 0 { line[left..left + w] } else { band.planes[c][at + left..at + left + w] }
+            if b.aim.shrink > 0 {
+                std.slice.copy_from(mut kept[(r - from) * w..(r - from + 1) * w], row)
+            } else if b.aim.deep {
+                for v in row { words.push(v.to_u16()) }
+            } else {
+                pix.resize.round_samples(row, (depth - 8).to_u64(), mut bytes[(r - from) * w..(r - from + 1) * w])
+            }
+        }
+        out.planes[c] = if b.aim.shrink > 0 { b.reduce_plane(y, c, kept, w) } else { move bytes }
+        out.deep[c] = move words
+    }
+    out
+}
+
+/// The tree blocks of a row of plane `c`, or none if no sample gets a correction.
+priv fn areas_of(b: Board, y: u64, c: u64) -> Vec<Area> {
+    let p = b.shape
+    let cols = b.setup.tiles.cols
+    let any = false
+    let out: Vec<Area> = Vec.with_capacity(cols)
+    let wide = 1u64 << (p.block - p.shifts(c).0)
+    for x in 0..cols {
+        let o = b.offsets(y * cols + x)[c]
+        any = any || o.kind != 0
+        out.push(Area { x: x * wide, w: std.num.min(wide, p.stride(c) - x * wide), o, open: if o.kind == 2 { open_around(b, x, y) } else { [false; 9] } })
+    }
+    if any { out } else { [] }
+}
+
+/// Which of the eight tree blocks around one may be read: `[row * 3 + column]`, with the block itself in the middle.
+priv fn open_around(b: Board, tx: u64, ty: u64) -> [bool; 9] {
+    let t = b.setup.tiles
+    let own = ty * t.cols + tx
+    let out = [false; 9]
+    for i in 0..9u64 {
+        let nx = tx + i % 3
+        let ny = ty + i / 3
+        if nx == 0 || ny == 0 || nx > t.cols || ny > t.rows { continue }
+        let other = (ny - 1) * t.cols + nx - 1
+        // The slice that comes later in the stream decides about the border between two slices.
+        let later = if t.order[other] > t.order[own] { b.slice[other] } else { b.slice[own] }
+        out[i] = (b.slice[other] == b.slice[own] || b.filters[later.to_u64()].across)
+            && (t.tile[other] == t.tile[own] || b.setup.pps.filter_across_tiles)
+    }
+    out
+}
+
+/// Puts back the samples of cells that no filter may change, in row `r` of the band.
+priv fn restore(mut line: [i16], band: Band, p: Shape, c: u64, r: u64, at: u64) {
+    let (right, down) = p.shifts(c)
+    let first = ((r << down) >> 3) * p.cells
+    for x in 0..p.stride(c) {
+        if band.marks[first + ((x << right) >> 3)] & MARK_KEEP != 0 { line[x] = band.planes[c][at + x] }
+    }
+}
+
+/// Writes the samples of one tree block in the row that starts at `at`. `edge` says whether it is the block's first and
+/// its last row.
+@inline(always) @overflow(wrap)
+priv fn adapt_row(mut line: [i16], src: [i16], at: u64, stride: u64, a: Area, edge: (bool, bool), depth: u32) {
+    let from = at + a.x
+    if a.o.kind == 1 {
+        bands(mut line[a.x..a.x + a.w], src[from..from + a.w], a.o, depth)
+        return
+    }
+    std.slice.copy_from(mut line[a.x..a.x + a.w], src[from..from + a.w])
+    if a.o.kind == 0 { return }
+    let top = ((1u32 << depth) - 1).to_i16()
+    // Step to the first neighbour; the second one lies opposite.
+    let (dx, dy) = [(1u64, 0u64), (0, 1), (1, 1), (1, 1)][a.o.place.to_u64() & 3]
+    let back = if a.o.place == 3 { dy * stride - dx } else { dy * stride + dx }
+    let up: u64 = if dy == 1 && edge.0 { 0 } else { 1 }
+    let low: u64 = if dy == 1 && edge.1 { 2 } else { 1 }
+    let last = a.w - 1
+    // The first and last column may have a neighbour in the block beside this one.
+    let start: u64 = 0
+    let end = a.w
+    if dx == 1 {
+        start = 1
+        end = last
+    }
+    if a.open[up * 3 + 1] && a.open[low * 3 + 1] && end > start { shape_run(mut line, a.x + start, src, from + start, end - start, back, a.o, top) }
+    if dx == 0 { return }
+    let (above, below) = if a.o.place == 3 { (1u64, 0u64) } else { (0u64, 1u64) }
+    let far: u64 = if last == 0 { 1 } else { 0 }
+    if a.open[up * 3 + if above == 1 { 1 + far } else { 0 }] && a.open[low * 3 + if below == 1 { 1 + far } else { 0 }] {
+        shape_run(mut line, a.x, src, from, 1, back, a.o, top)
+    }
+    if last > 0 && a.open[up * 3 + 1 + above] && a.open[low * 3 + 1 + below] { shape_run(mut line, a.x + last, src, from + last, 1, back, a.o, top) }
+}
+
+/// Adds an offset to the samples in four neighbouring value bands out of 32.
+@inline(always) @overflow(wrap)
+priv fn bands(mut out: [i16], src: [i16], o: Offsets, depth: u32) {
+    let shift = (depth - 5).to_i16()
+    let top = ((1u32 << depth) - 1).to_i16()
+    let zero = std.simd.i16x8.splat(0)
+    let most = std.simd.i16x8.splat(top)
+    let first = std.simd.i16x8.splat(o.place.to_i16())
+    let k: u64 = 0
+    while k + 8 <= src.len() && k + 8 <= out.len() {
+        let v = std.simd.i16x8.load_slice(src, k)
+        // Bands count on from 31 to 0.
+        let band = ((v >> std.simd.i16x8.splat(shift)) - first) & std.simd.i16x8.splat(31)
+        let add = zero
+        for i in 0..4u64 {
+            add = std.simd.i16x8.select(band == std.simd.i16x8.splat(i.to_i16()), std.simd.i16x8.splat(o.values[i]), add)
+        }
+        std.simd.i16x8.store_slice(std.simd.i16x8.min(std.simd.i16x8.max(v + add, zero), most), mut out, k)
+        k += 8
+    }
+    while k < src.len() {
+        let v = src[k]
+        let band = ((v >> shift).to_u64() - o.place.to_u64()) & 31
+        out[k] = std.num.clamp(v + if band < 4 { o.values[band & 3] } else { 0 }, 0, top)
+        k += 1
+    }
+}
+
+/// Corrects `n` samples in a row that lie below or above their two neighbours, `back` samples before and after them.
+@inline(always) @overflow(wrap)
+priv fn shape_run(mut out: [i16], to: u64, src: [i16], from: u64, n: u64, back: u64, o: Offsets, top: i16) {
+    let zero = std.simd.i16x8.splat(0)
+    let one = std.simd.i16x8.splat(1)
+    let most = std.simd.i16x8.splat(top)
+    let k: u64 = 0
+    while k + 8 <= n {
+        let v = std.simd.i16x8.load_slice(src, from + k)
+        let p = std.simd.i16x8.load_slice(src, from + k - back)
+        let q = std.simd.i16x8.load_slice(src, from + k + back)
+        let above = std.simd.i16x8.select(v > p, one, zero) + std.simd.i16x8.select(v > q, one, zero)
+        let below = std.simd.i16x8.select(v < p, one, zero) + std.simd.i16x8.select(v < q, one, zero)
+        let sum = above - below
+        let add = std.simd.i16x8.select(sum == zero - one - one, std.simd.i16x8.splat(o.values[0]), zero)
+        add = std.simd.i16x8.select(sum == zero - one, std.simd.i16x8.splat(o.values[1]), add)
+        add = std.simd.i16x8.select(sum == one, std.simd.i16x8.splat(o.values[2]), add)
+        add = std.simd.i16x8.select(sum == one + one, std.simd.i16x8.splat(o.values[3]), add)
+        std.simd.i16x8.store_slice(std.simd.i16x8.min(std.simd.i16x8.max(v + add, zero), most), mut out, to + k)
+        k += 8
+    }
+    while k < n {
+        let v = src[from + k]
+        let p = src[from + k - back]
+        let q = src[from + k + back]
+        let sum = (if v > p { 1i32 } else { 0 }) - (if v < p { 1i32 } else { 0 }) + (if v > q { 1i32 } else { 0 }) - (if v < q { 1i32 } else { 0 })
+        let add = if sum == -2 { o.values[0] } else if sum == -1 { o.values[1] } else if sum == 1 { o.values[2] } else if sum == 2 { o.values[3] } else { 0 }
+        out[to + k] = std.num.clamp(v + add, 0, top)
+        k += 1
+    }
+}

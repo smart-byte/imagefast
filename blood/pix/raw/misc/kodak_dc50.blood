@@ -1,0 +1,196 @@
+/// The lossy samples of the Kodak DC50: blocks of four rows, coded at half size from right to left as differences from
+/// their neighbours, then the other half of the samples from those beside them. After dcraw.c (kodak_radc_load_raw).
+namespace pix.raw.misc
+
+/// Length and symbol of the code words of 18 tables one after the other. Each fills 256 entries.
+priv const DC50_CODES: [(u32, i32); 130] = [
+    (1, 1), (2, 3), (3, 4), (4, 2), (5, 7), (6, 5), (7, 6), (7, 8),
+    (1, 0), (2, 1), (3, 3), (4, 4), (5, 2), (6, 7), (7, 6), (8, 5), (8, 8),
+    (2, 1), (2, 3), (3, 0), (3, 2), (3, 4), (4, 6), (5, 5), (6, 7), (6, 8),
+    (2, 0), (2, 1), (2, 3), (3, 2), (4, 4), (5, 6), (6, 7), (7, 5), (7, 8),
+    (2, 1), (2, 4), (3, 0), (3, 2), (3, 3), (4, 7), (5, 5), (6, 6), (6, 8),
+    (2, 3), (3, 1), (3, 2), (3, 4), (3, 5), (3, 6), (4, 7), (5, 0), (5, 8),
+    (2, 3), (2, 6), (3, 0), (3, 1), (4, 4), (4, 5), (4, 7), (5, 2), (5, 8),
+    (2, 4), (2, 7), (3, 3), (3, 6), (4, 1), (4, 2), (4, 5), (5, 0), (5, 8),
+    (2, 6), (3, 1), (3, 3), (3, 5), (3, 7), (3, 8), (4, 0), (5, 2), (5, 4),
+    (2, 0), (2, 1), (3, 2), (3, 3), (4, 4), (4, 5), (5, 6), (5, 7), (4, 8),
+    (1, 0), (2, 2), (2, -2),
+    (1, -3), (1, 3),
+    (2, -17), (2, -5), (2, 5), (2, 17),
+    (2, -7), (2, 2), (2, 9), (2, 18),
+    (2, -18), (2, -9), (2, -2), (2, 7),
+    (2, -28), (2, 28), (3, -49), (3, -9), (3, 9), (4, 49), (5, -79), (5, 79),
+    (2, -1), (2, 13), (2, 26), (3, 39), (4, -16), (5, 55), (6, -37), (6, 76),
+    (2, -26), (2, -13), (2, 1), (3, -39), (4, 16), (5, -55), (6, -76), (6, 37),
+]
+/// The table after them holds bytes that keep all but their lowest bits.
+priv const DC50_PLAIN: u64 = 18
+priv const DC50_W: u64 = 768
+priv const DC50_H: u64 = 512
+/// Values of a line of the half-size planes, with room at the end.
+priv const DC50_LINE: u64 = 386
+
+/// By table and the next eight bits: the length of the code word, and above eight bits its symbol.
+priv fn dc50_codes(fine: bool) -> Box<[i32; 4864]> {
+    let table = Box.new([0i32; 4864])
+    let out = table.view_of_mut()
+    let at: u64 = 0
+    for (len, v) in DC50_CODES {
+        for _ in 0..256u32 >> len {
+            out[0][at] = v << 8 | len.to_i32()
+            at += 1
+        }
+    }
+    let low: i32 = if fine { 2 } else { 3 }
+    for i in 0..256i32 { out[0][at + i.to_u64()] = (i >> low << low | 1 << (low - 1)) << 8 | (8 - low) }
+    table
+}
+
+/// What a value is predicted from: the line above it and the value right of it.
+@inline(always) @overflow(wrap)
+priv fn dc50_guess(green: bool, above: i32, right: i32, corner: i32) -> i32 {
+    if green { (corner + above * 2 + right) / 4 } else { (above + right) / 2 }
+}
+
+/// Four values of a plane, two on each of the lines below the first, from right to left: the guess and a step for each,
+/// and one for all.
+@inline(always) @overflow(wrap)
+priv fn dc50_put(mut l: [[i32; 386]; 3], green: bool, x: u64, by: [i32; 4], all: i32) requires x < 384 {
+    let a = (dc50_guess(green, l[0][x + 1], l[1][x + 2], l[0][x + 2]) + by[0]).to_i16().to_i32()
+    let b = (dc50_guess(green, l[0][x], a, l[0][x + 1]) + by[1]).to_i16().to_i32()
+    let c = (dc50_guess(green, a, l[2][x + 2], l[1][x + 2]) + by[2]).to_i16().to_i32()
+    let d = (dc50_guess(green, b, c, a) + by[3]).to_i16().to_i32()
+    l[1][x + 1] = (a + all).to_i16().to_i32()
+    l[1][x] = (b + all).to_i16().to_i32()
+    l[2][x + 1] = (c + all).to_i16().to_i32()
+    l[2][x] = (d + all).to_i16().to_i32()
+}
+
+/// Reads the two lines of a plane below the first from bit `start` on, and returns where they end.
+@inline(never) @overflow(wrap)
+priv fn dc50_read(data: [u8], codes: view [i32; 4864], start: u64, green: bool, scale: i32, mut l: [[i32; 386]; 3]) -> u64 {
+    for line in 1..3u64 { l[line][DC50_W / 2] = scale * 128 }
+    let (pos, tree, x) = (start, 1u64, DC50_W / 2)
+    while x > 0 {
+        // A symbol for what follows, and the four behind it, take 40 bits at most.
+        let v = pix.raw.stream.bits_at(data, pos)
+        let e = codes[tree << 8 | v >> 56]
+        let used = (e & 255).to_u64()
+        tree = (e >> 8 & 15).to_u64()
+        if tree != 0 {
+            x -= 2
+            let table = if tree == 8 { DC50_PLAIN } else { tree + 10 }
+            let by: [i32; 4] = [0; 4]
+            for i in 0..4u64 {
+                let f = codes[table << 8 | (v << used) >> 56]
+                by[i] = f >> 8
+                used += (f & 255).to_u64()
+            }
+            pos += used
+            if tree != 8 {
+                dc50_put(mut l, green, x, [by[0] * 16, by[1] * 16, by[2] * 16, by[3] * 16], 0)
+            } else {
+                for i in 0..4u64 { l[1 + i / 2][x + 1 - i % 2] = (by[i] & 255) * scale }
+            }
+            continue
+        }
+        // Runs of pairs that are as predicted; every second one with a step for all its values.
+        pos += used
+        loop {
+            let count: i32 = 1
+            if x > 2 {
+                let f = codes[9 << 8 | pix.raw.stream.bits_at(data, pos) >> 56]
+                pos += (f & 255).to_u64()
+                count = (f >> 8) + 1
+            }
+            for i in 0..std.num.min(count, 8) {
+                if x == 0 { break }
+                x -= 2
+                let all: i32 = 0
+                if i % 2 == 1 {
+                    let f = codes[10 << 8 | pix.raw.stream.bits_at(data, pos) >> 56]
+                    pos += (f & 255).to_u64()
+                    all = f >> 8 << 4
+                }
+                dc50_put(mut l, green, x, [0; 4], all)
+            }
+            if count != 9 { break }
+        }
+    }
+    pos
+}
+
+/// The curve that expands the values to 14 bits: straight lines between these points.
+priv fn dc50_curve() -> Vec<u16> {
+    let points: [(u64, u64); 5] = [(0, 0), (1280, 1344), (2320, 3616), (3328, 8000), (4095, 16383)]
+    let out = Vec.filled<u16>(65536, 16383)
+    for i in 0..4u64 {
+        let ((x0, y0), (x1, y1)) = (points[i], points[i + 1])
+        for x in x0..=x1 { out[x] = ((x - x0).to_f64() / (x1 - x0).to_f64() * (y1 - y0).to_f64() + y0.to_f64() + 0.5).to_u16() }
+    }
+    out
+}
+
+/// `fine` is for the better of the two qualities.
+@overflow(wrap)
+priv fn dc50_decode(data: [u8], fine: bool) -> Vec<u16> fails { pix.Error } {
+    let table = dc50_codes(fine)
+    let codes = table.view()
+    // Of each plane the last line and the two that are read next.
+    let lines = Box.new([[[0i32; 386]; 3]; 3])
+    let planes = lines.view_of_mut()
+    for c in 0..3u64 { planes[0][c] = [[2048; 386]; 3] }
+    let out = Vec.filled<i32>(DC50_W * DC50_H, 0)
+    let last: [i64; 3] = [16, 16, 16]
+    let (row, pos) = (0u64, 0u64)
+    while row < DC50_H {
+        if pos > data.len() * 8 { fail .Malformed }
+        let scale: [i32; 3] = [0, 0, 0]
+        for c in 0..3 {
+            scale[c] = (pix.raw.stream.bits_at(data, pos) >> 58).to_i32()
+            pos += 6
+            if scale[c] == 0 { fail .Malformed }
+        }
+        for c in 0..3u64 {
+            let by = ((0x100_0000 / last[c] + 0x7ff) >> 12) * scale[c].to_i64()
+            let shift: i64 = if by > 65564 { 10 } else { 12 }
+            by = by << (12 - shift)
+            for line in 0..3u64 {
+                for v in mut planes[0][c][line] { v = ((v.to_i64() * by + (1i64 << (shift - 1)) - 1) >> shift).to_i16().to_i32() }
+            }
+            last[c] = scale[c].to_i64()
+            // Green has twice as many lines.
+            for r in 0..(if c == 0 { 2u64 } else { 1 }) {
+                pos = dc50_read(data, codes, pos, c == 0, scale[c], mut planes[0][c])
+                for y in 0..2u64 {
+                    let at = if c == 0 { (row + r * 2 + y) * DC50_W + y } else { (row + y * 2 + c - 1) * DC50_W + 2 - c }
+                    dc50_spread(planes[0][c][y + 1], scale[c], mut out[at..std.num.min(at + DC50_W, out.len())])
+                }
+                let skip: u64 = if c == 0 { 1 } else { 0 }
+                for x in skip..DC50_LINE { planes[0][c][0][x] = planes[0][c][2][x - skip] }
+            }
+        }
+        for y in row..row + 4 { dc50_correct(mut out[y * DC50_W..(y + 1) * DC50_W], y % 2) }
+        row += 4
+    }
+    let curve = dc50_curve()
+    [curve[(v & 0xffff).to_u64()] for v in out]
+}
+
+/// Puts a line without its scale into every second place.
+@inline(never) @overflow(wrap)
+priv fn dc50_spread(line: view [i32; 386], scale: i32, mut out: [i32]) {
+    for x in 0..std.num.min(out.len() + 1, DC50_W) / 2 { out[x * 2] = std.num.max(line[x], 0) * 16 / scale }
+}
+
+/// The samples that were predicted from both neighbours, in a row whose first one of them is at 1 - `parity`.
+@inline(never) @overflow(wrap)
+priv fn dc50_correct(mut row: [i32], parity: u64) requires row.len == 768 {
+    let x = 1 - parity
+    while x < DC50_W {
+        let left = if x > 0 { row[x - 1] } else { row[1] }
+        let right = if x + 1 < DC50_W { row[x + 1] } else { row[x - 1] }
+        row[x] = std.num.max((row[x] - 2048) * 2 + (left + right) / 2, 0)
+        x += 2
+    }
+}

@@ -1,0 +1,95 @@
+/// The numbers behind the colour: white balanced camera RGB to linear sRGB, and the display curves.
+namespace pix.raw.develop
+
+/// How bright and in which curve a picture is shown.
+@derive(Eq, Show, Copy)
+pub struct Look {
+    /// Stops of light to add, such as the BaselineExposure of a DNG file.
+    pub exposure: f32 = 0.0,
+    pub metering: Metering = Metering.Scene,
+    pub curve: Curve = Curve.Camera,
+}
+
+@derive(Eq, Show, Copy)
+pub enum Curve {
+    /// Brighter middle tones and soft highlights: the median of what the cameras' own previews
+    /// make of the same light, over some fifty models. A file that brings a curve with its tone map is
+    /// shown with that one, and is not metered.
+    Camera,
+    /// The sRGB transfer curve and nothing else.
+    Srgb,
+}
+
+/// Linear sRGB to XYZ under D65 (IEC 61966-2-1).
+priv const SRGB_TO_XYZ: [f64; 9] = [
+    0.4124564, 0.3575761, 0.1804375,
+    0.2126729, 0.7151522, 0.0721750,
+    0.0193339, 0.1191920, 0.9503041,
+]
+
+/// White balanced camera RGB to linear sRGB, row by row; `.None` when `from_xyz` is not a colour
+/// matrix. The balance scales camera channels, so it belongs between the camera and the matrix: the
+/// rows of sRGB to camera are scaled until white gives (1, 1, 1), then the matrix is inverted.
+pub fn camera_to_srgb(from_xyz: [f32; 9]) -> Option<[f32; 9]> {
+    let given: [f64; 9] = [0.0; 9]
+    for i in 0..9u64 { given[i] = from_xyz[i].to_f64() }
+    let to_camera = pix.icc.Mat3 { m: given }.mul(pix.icc.Mat3 { m: SRGB_TO_XYZ })
+    for i in 0..3u64 {
+        let white = to_camera.m[i * 3] + to_camera.m[i * 3 + 1] + to_camera.m[i * 3 + 2]
+        if !(white > 1e-4 && white < 1e4) { return .None }
+        for j in 0..3u64 { to_camera.m[i * 3 + j] = to_camera.m[i * 3 + j] / white }
+    }
+    let to_srgb = (try to_camera.inverse()).ok()?
+    let out: [f32; 9] = [0.0; 9]
+    for i in 0..9u64 {
+        // Rows that are nearly alike have an inverse, but not one of a camera.
+        if !(to_srgb.m[i].abs() < 1e3) { return .None }
+        out[i] = to_srgb.m[i].to_f32()
+    }
+    .Some(out)
+}
+
+/// Display value of a linear one, both from 0 to 1, with `gain` times the light and without the shortcuts of
+/// the kernels.
+pub fn Curve.at(curve: Curve, linear: f64, gain: f64) -> f64 {
+    let y = match curve {
+        .Camera => {
+            let x = std.num.clamp(linear, 0.0, 1.0)
+            let (a, b, c, d) = tone(gain)
+            (a * x + b) * x / ((c * x + d) * x + 1.0)
+        },
+        .Srgb => {
+            let x = std.num.clamp(linear * gain, 0.0, 1.0)
+            if x <= 0.0031308 { 12.92 * x } else { 1.055 * std.f64.pow(x, 1.0 / 2.4) - 0.055 }
+        },
+    }
+    std.num.clamp(y, 0.0, 1.0)
+}
+
+/// The camera curve is `(a x^2 + b x) / (c x^2 + d x + 1)` of linear light, `a` being such that it takes 1 to
+/// 1: fitted to within a level to the median described at `Curve.Camera`. These are `b`, `c` and `d`.
+priv const CAMERA: [f64; 3] = [9.31, 102.6, 20.11]
+
+/// `a`, `b`, `c` and `d` for `gain` times the light. Dark and middle tones follow the gain and white stays
+/// where it is, so that a brighter picture loses no highlights and a darker one gets no grey ones. The
+/// curve rises everywhere for any gain.
+priv fn tone(gain: f64) -> (f64, f64, f64, f64) {
+    let (b, c, d) = (CAMERA[0] * gain, CAMERA[1] * gain * gain, CAMERA[2] * gain)
+    (c + d + 1.0 - b, b, c, d)
+}
+
+/// What a screen shows of linear light, in even steps from 0 to 1, for a curve given as `ToneMap.curve` is.
+priv const DISPLAY_LAST: u64 = 16383
+
+priv fn display_table(curve: [f32]) -> Vec<u8> {
+    Vec.from_fn(DISPLAY_LAST + 1) { i =>
+        let place = i.to_f64() / DISPLAY_LAST.to_f64() * (curve.len - 1).to_f64()
+        let k = std.num.min(place.to_u64(), curve.len - 2)
+        let (a, b) = (curve[k].to_f64(), curve[k + 1].to_f64())
+        (Curve.Srgb.at(a + (b - a) * (place - k.to_f64()), 1.0) * 255.0 + 0.5).to_u8()
+    }
+}
+
+/// The sRGB curve above its straight part as a polynomial in the square root of light, from the constant
+/// up: within a fifth of a level.
+priv const SRGB: [f32; 8] = [-0.055, 1.95068, -5.688098, 21.70814, -48.83418, 61.60007, -40.36283, 10.68198]

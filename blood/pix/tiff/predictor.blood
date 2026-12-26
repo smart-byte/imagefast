@@ -1,0 +1,108 @@
+/// Undoes the predictors: samples stored as differences to the pixel before.
+namespace pix.tiff
+
+/// Undoes predictor 2 or 3 in the rows of a block, or in some of them.
+priv fn undo_predictor(p: view Page, mut rows: [u8]) {
+    let stride = p.stride()
+    let scratch: Vec<u8> = []
+    let at: u64 = 0
+    while at < rows.len() {
+        let end = std.num.min(at + stride, rows.len())
+        // A row of real numbers that was cut off cannot be put together again.
+        if p.predictor != 3 || end - at == stride {
+            undo_row(mut rows[at..end], p.predictor, p.chunk_samples(), p.bits / 8, p.big_endian, mut scratch)
+        }
+        at = end
+    }
+}
+
+/// Undoes predictor 2 or 3 in one row whose pixels have `n` samples of `width` bytes.
+pub fn undo_row(mut row: [u8], predictor: u64, n: u64, width: u64, big_endian: bool, mut scratch: Vec<u8>) {
+    if predictor == 3 {
+        undo_real(mut row, n, width, big_endian, mut scratch)
+    } else if width == 1 {
+        sum_bytes(mut row, n)
+    } else {
+        sum_words(mut row, n, width, big_endian)
+    }
+}
+
+/// Every byte becomes the sum of itself and those before it at distance `n`, `2 * n` and so on.
+@overflow(wrap)
+priv fn sum_bytes(mut row: [u8], n: u64) {
+    match n {
+        1 => sum_vectors(mut row, 1),
+        2 => sum_vectors(mut row, 2),
+        3 => sum_vectors(mut row, 3),
+        4 => sum_vectors(mut row, 4),
+        _ => for i in n..row.len() { row[i] = row[i] + row[i - n] },
+    }
+}
+
+/// `v` moved up, with zeros coming in and `k` bytes staying.
+@inline(always)
+priv fn moved(v: simd<u8, 16>, k: u32) -> simd<u8, 16> { std.simd.u8x16.alignr(std.simd.u8x16.splat(0), v, k) }
+
+/// Sums inside of one vector.
+@overflow(wrap) @inline(always)
+priv fn summed(d: simd<u8, 16>, n: u64) -> simd<u8, 16> {
+    let v = d + moved(d, (16 - n).to_u32())
+    v = v + moved(v, (16 - 2 * n).to_u32())
+    if n < 4 { v = v + moved(v, (16 - 4 * n).to_u32()) }
+    if n == 1 { v + moved(v, 8) } else { v }
+}
+
+@overflow(wrap) @inline(always)
+priv fn sum_vectors(mut row: [u8], n: u64) {
+    // Whole pixels per vector.
+    let step = 16 / n * n
+    let last: [u8; 16] = [0; 16]
+    for i in 0..16u64 { last[i] = (step - n + i % n).to_u8() }
+    let spread = std.simd.u8x16.from_array(last)
+    let before = std.simd.u8x16.splat(0)
+    let at: u64 = 0
+    if row.len() >= 16 {
+        // Every vector is loaded before the one in front of it is stored, which may spill over into it.
+        let v = std.simd.u8x16.load(row, 0)
+        while at + step + 16 <= row.len() {
+            let following = std.simd.u8x16.load(row, at + step)
+            before = summed(v, n) + before
+            std.simd.u8x16.store(before, mut row, at)
+            before = std.simd.u8x16.swizzle(before, spread)
+            v = following
+            at += step
+        }
+        // The last store has spoilt the first byte behind its whole pixels.
+        if step == 15 { row[at] = v.to_array()[0] }
+    }
+    for i in std.num.max(at, n)..row.len() { row[i] = row[i] + row[i - n] }
+}
+
+@overflow(wrap)
+priv fn sum_words(mut row: [u8], n: u64, width: u64, big_endian: bool) {
+    let step = n * width
+    let at = step
+    while at + width <= row.len() {
+        let carry: u32 = 0
+        for k in 0..width {
+            let i = if big_endian { at + width - 1 - k } else { at + k }
+            let sum = row[i].to_u32() + row[i - step].to_u32() + carry
+            row[i] = sum.to_u8()
+            carry = sum >> 8
+        }
+        at += width
+    }
+}
+
+/// Real numbers are stored as all their highest bytes, then all the next ones, and the bytes as differences.
+@overflow(wrap)
+priv fn undo_real(mut row: [u8], n: u64, width: u64, big_endian: bool, mut scratch: Vec<u8>) {
+    sum_bytes(mut row, n)
+    at_least(mut scratch, row.len(), 0)
+    std.slice.copy_bytes(mut scratch[0..row.len()], row)
+    let count = row.len() / width
+    for k in 0..width {
+        let place = if big_endian { k } else { width - 1 - k }
+        for i in 0..count { row[i * width + place] = scratch[k * count + i] }
+    }
+}

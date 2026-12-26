@@ -1,0 +1,56 @@
+namespace pix.raw.matrix
+
+test "a name finds its own row, not that of a shorter or longer one" {
+    assert find("Canon EOS 5D Mark II").unwrap_or(srgb()).from_xyz[0] == 0.4716
+    assert find("Canon EOS 5D Mark III").unwrap_or(srgb()).from_xyz[0] == 0.6722
+    assert find("Canon EOS 5D").unwrap_or(srgb()).white == 0xe6c
+    assert find("NIKON CORPORATION NIKON D80").unwrap_or(srgb()).model == "Nikon D80"
+    assert find("NIKON CORPORATION NIKON D800E").unwrap_or(srgb()).model == "Nikon D800"
+}
+
+test "case, spacing, punctuation and words between maker and model do not matter" {
+    assert find("  canon   eos 5d mark iii ").is_some()
+    assert find("Leica Camera AG M9 Digital Camera").unwrap_or(srgb()).model == "Leica M9"
+    assert find("OLYMPUS IMAGING CORP.   E-M10MarkIII").unwrap_or(srgb()).model == "Olympus E-M10"
+    assert find("RICOH IMAGING COMPANY, LTD. PENTAX K-S1").unwrap_or(srgb()).model == "Pentax K-S1"
+    assert find("FUJIFILM FinePix S5Pro").unwrap_or(srgb()).model == "Fujifilm S5Pro"
+    assert find("LEICA CAMERA AG LEICA M10").unwrap_or(srgb()).from_xyz[0] == 0.8249
+}
+
+test "names from other markets lead to the same camera" {
+    assert find("KONICA MINOLTA ALPHA-7 DIGITAL").unwrap_or(srgb()).model == "Minolta DYNAX 7"
+    assert find("Canon Canon EOS DIGITAL REBEL XTi").unwrap_or(srgb()).model == "Canon EOS 400D"
+}
+
+test "a body sold under a longer number is not taken for a shorter one" {
+    assert find("Panasonic DMC-LX10").unwrap_or(srgb()).model == "Panasonic DMC-LX9"
+    assert find("Panasonic DMC-LX1").unwrap_or(srgb()).model == "Panasonic DMC-LX1"
+    assert find("Panasonic DC-GX850").unwrap_or(srgb()).model == "Panasonic DC-GF9"
+    // Where a later body has no data of its own, the beginning of its number still finds its line.
+    assert find("SONY ILCE-6000").unwrap_or(srgb()).model == "Sony ILCE-6"
+}
+
+test "every other name of a body ends at a row of the tables" {
+    for a in ALIASES { assert find(a.0).unwrap_or(srgb()).model == a.1 }
+    for body in PANASONIC {
+        for name in body.1.split(" ") {
+            let model = find("Panasonic $name").unwrap_or(srgb()).model
+            // Two rows name a line of bodies: "DMC-FZ4" and "DMC-ZS6".
+            assert "Panasonic ${body.0}".starts_with(model) && model.len() + 1 >= body.0.len() + 10
+        }
+    }
+}
+
+test "an unknown maker, a maker alone and an empty name find nothing" {
+    assert find("Acme Pictura 9").is_none()
+    assert find("Canon").is_none()
+    assert find("Cinema Canonet EOS 5D").is_none()
+    assert find("").is_none()
+}
+
+test "the sRGB matrix maps white to white" {
+    let m = srgb().from_xyz
+    let x: f32 = 0.9505
+    let z: f32 = 1.089
+    for i in 0..3u64 { assert (m[i * 3] * x + m[i * 3 + 1] + m[i * 3 + 2] * z - 1.0).abs() < 0.01 }
+}

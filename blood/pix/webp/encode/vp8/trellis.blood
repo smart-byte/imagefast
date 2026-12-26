@@ -1,0 +1,173 @@
+/// Transforms and quantisation of single blocks: the second-level luma DC block, chroma DC error diffusion, and the
+/// search for the cheapest levels of a block along a trellis.
+namespace pix.webp.encode
+
+@derive(Copy)
+priv struct DcBlock {
+    /// In writing order.
+    pub levels: [i16; 16],
+    /// What the inverse transform returns as DC of each luma block.
+    pub coeffs: [i16; 16],
+}
+
+/// `abs` of the standard library is a call.
+@inline(always) @overflow(wrap)
+priv fn magnitude32(v: i32) -> i32 { if v < 0 { 0 - v } else { v } }
+
+/// Transforms, quantises and restores the DC coefficients of the 16 luma blocks.
+@overflow(wrap)
+priv fn code_luma_dc(dc: [i16; 16], m: Matrix) -> DcBlock {
+    let t: [i32; 16] = [0; 16]
+    for i in 0..4 {
+        let (d0, d1, d2, d3) = (dc[4 * i].to_i32(), dc[4 * i + 1].to_i32(), dc[4 * i + 2].to_i32(), dc[4 * i + 3].to_i32())
+        let (a0, a1, a2, a3) = (d0 + d2, d1 + d3, d1 - d3, d0 - d2)
+        t[4 * i] = a0 + a1
+        t[4 * i + 1] = a3 + a2
+        t[4 * i + 2] = a3 - a2
+        t[4 * i + 3] = a0 - a1
+    }
+    let c: [i32; 16] = [0; 16]
+    for i in 0..4 {
+        let (a0, a1, a2, a3) = (t[i] + t[8 + i], t[4 + i] + t[12 + i], t[4 + i] - t[12 + i], t[i] - t[8 + i])
+        c[i] = (a0 + a1) >> 1
+        c[4 + i] = (a3 + a2) >> 1
+        c[8 + i] = (a3 - a2) >> 1
+        c[12 + i] = (a0 - a1) >> 1
+    }
+    let out = DcBlock { levels: [0; 16], coeffs: [0; 16] }
+    for n in 0..16 {
+        let i = ZIGZAG[n]
+        let k = std.num.min(n, 1)
+        let level = (magnitude32(c[i]) * m.inverse[k].to_i32() + m.bias[k]) >> 17
+        let signed = if c[i] < 0 { -level } else { level }
+        out.levels[n] = signed.to_i16()
+        c[i] = signed * m.step[k].to_i32()
+    }
+    for i in 0..4 {
+        let (a0, a1, a2, a3) = (c[i] + c[12 + i], c[4 + i] + c[8 + i], c[4 + i] - c[8 + i], c[i] - c[12 + i])
+        t[i] = a0 + a1
+        t[4 + i] = a3 + a2
+        t[8 + i] = a0 - a1
+        t[12 + i] = a3 - a2
+    }
+    for i in 0..4 {
+        let d = t[4 * i] + 3
+        let (a0, a1, a2, a3) = (d + t[4 * i + 3], t[4 * i + 1] + t[4 * i + 2], t[4 * i + 1] - t[4 * i + 2], d - t[4 * i + 3])
+        out.coeffs[4 * i] = ((a0 + a1) >> 3).to_i16()
+        out.coeffs[4 * i + 1] = ((a3 + a2) >> 3).to_i16()
+        out.coeffs[4 * i + 2] = ((a0 - a1) >> 3).to_i16()
+        out.coeffs[4 * i + 3] = ((a3 - a2) >> 3).to_i16()
+    }
+    out
+}
+
+/// Rounding errors of the chroma DCs, passed on to the blocks to the right and below so that flat areas keep their
+/// average colour. Two values per plane.
+@derive(Copy, Eq, Show)
+priv struct Diffusion { pub top: [i8; 4], pub left: [i8; 4] }
+
+/// Adds the neighbours' errors to the DCs of the four Cb and four Cr blocks; returns them with the errors to pass on.
+@overflow(wrap)
+priv fn diffuse_chroma(dc: [i16; 8], m: Matrix, from: Diffusion) -> ([i16; 8], Diffusion) {
+    let out = dc
+    let next = from
+    for ch in 0..2 {
+        let at = 4 * ch
+        let (t0, t1) = (from.top[2 * ch].to_i32(), from.top[2 * ch + 1].to_i32())
+        let (l0, l1) = (from.left[2 * ch].to_i32(), from.left[2 * ch + 1].to_i32())
+        let c0 = dc[at].to_i32() + ((7 * t0 + 8 * l0) >> 3)
+        let e0 = rounding_error(c0, m)
+        let c1 = dc[at + 1].to_i32() + ((7 * t1 + 8 * e0) >> 3)
+        let e1 = rounding_error(c1, m)
+        let c2 = dc[at + 2].to_i32() + ((7 * e0 + 8 * l1) >> 3)
+        let e2 = rounding_error(c2, m)
+        let c3 = dc[at + 3].to_i32() + ((7 * e1 + 8 * e2) >> 3)
+        let e3 = rounding_error(c3, m)
+        out[at] = c0.to_i16()
+        out[at + 1] = c1.to_i16()
+        out[at + 2] = c2.to_i16()
+        out[at + 3] = c3.to_i16()
+        let right = (3 * e3) >> 2
+        next.left[2 * ch] = e1.to_i8()
+        next.left[2 * ch + 1] = right.to_i8()
+        next.top[2 * ch] = e2.to_i8()
+        next.top[2 * ch + 1] = (e3 - right).to_i8()
+    }
+    (out, next)
+}
+
+/// Half of what quantising a DC loses.
+@inline(always) @overflow(wrap)
+priv fn rounding_error(c: i32, m: Matrix) -> i32 {
+    let size = magnitude32(c)
+    let level = (size * m.inverse[0].to_i32() + m.bias[0]) >> 17
+    let lost = size - level * m.step[0].to_i32()
+    (if c < 0 { -lost } else { lost }) >> 1
+}
+
+/// Importance of an error by raster position.
+priv const TRELLIS_WEIGHTS: [i64; 16] = [30, 27, 19, 11, 27, 24, 17, 10, 19, 17, 12, 8, 11, 10, 8, 6]
+priv const DEAD: i64 = 1 << 60
+
+@derive(Copy)
+priv struct Node { from: u64, level: i32 }
+
+/// Chooses between rounding down and up for every coefficient, and where the block ends, by rate and distortion.
+/// Returns the levels in writing order; positions before `first` stay 0.
+priv fn trellis(coeffs: [i16; 16], m: Matrix, r: Rates, kind: u64, first: u64, ctx: u64, lambda: i64) -> [i16; 16] {
+    let limit = m.step[1].to_i32() * m.step[1].to_i32() / 4
+    let end = first
+    for n in first..16 {
+        let c = coeffs[ZIGZAG[n]].to_i32()
+        if c * c > limit { end = n + 1 }
+    }
+    end = std.num.min(end + 1, 16)
+    let nodes: [[Node; 2]; 16] = [[Node { from: 0, level: 0 }; 2]; 16]
+    // Scores of the two choices before, and their contexts.
+    let start = r.start[kind * 3 + ctx].to_i64() * lambda
+    let score = [start, DEAD]
+    let context = [ctx, 0]
+    let best = r.empty[kind * 3 + ctx].to_i64() * lambda
+    let (best_at, best_node, best_from): (Option<u64>, u64, u64) = (.None, 0, 0)
+    for n in first..end {
+        let i = ZIGZAG[n]
+        let k = std.num.min(n, 1)
+        let size = magnitude32(coeffs[i].to_i32()) + m.sharpen[i].to_i32()
+        let exact = size * m.inverse[k].to_i32()
+        let low = std.num.min(exact >> 17, 2047)
+        let highest = std.num.min((exact + (128 << 9)) >> 17, 2047)
+        let next = [DEAD, DEAD]
+        for c in 0..2 {
+            let level = low + c.to_i32()
+            if level > highest { continue }
+            let left = size.to_i64() - level.to_i64() * m.step[k].to_i64()
+            let gain = TRELLIS_WEIGHTS[i] * (left * left - size.to_i64() * size.to_i64())
+            let (cheapest, from): (i64, u64) = (DEAD, 0)
+            for p in 0..2 {
+                if score[p] >= DEAD { continue }
+                let s = score[p] + position_rate(r, kind, n, context[p], level, false).to_i64() * lambda
+                if s < cheapest { cheapest = s; from = p }
+            }
+            nodes[n][c] = Node { from, level }
+            next[c] = cheapest + 256 * gain
+            if level > 0 {
+                let closing = position_rate(r, kind, n, context[from], level, true) - position_rate(r, kind, n, context[from], level, false)
+                let total = next[c] + closing.to_i64() * lambda
+                if total < best { best = total; best_at = .Some(n); best_node = c; best_from = from }
+            }
+        }
+        score = next
+        for c in 0..2 { context[c] = std.num.min(low + c.to_i32(), 2).to_u64() }
+    }
+    let out: [i16; 16] = [0; 16]
+    if best_at is .Some(at) {
+        let c = best_node
+        for back in 0..at + 1 - first {
+            let n = at - back
+            let level = nodes[n][c].level.to_i16()
+            out[n] = if coeffs[ZIGZAG[n]] < 0 { -level } else { level }
+            c = if back == 0 { best_from } else { nodes[n][c].from }
+        }
+    }
+    out
+}

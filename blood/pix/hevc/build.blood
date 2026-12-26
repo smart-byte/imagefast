@@ -1,0 +1,143 @@
+/// Builds the samples of a row of tree blocks from the jobs that the parser left.
+namespace pix.hevc
+
+/// Work space of one worker.
+pub struct Desk {
+    /// Coefficients and residuals of the current block; all zero between blocks.
+    coef: [i16; 1024],
+    /// Scratch space of the transforms.
+    work: [i16; 1024],
+    /// Residuals of the last luma block, for chroma that follows them.
+    luma: [i16; 1024],
+}
+
+pub fn Desk.new() -> Desk { Desk { coef: [0; 1024], work: [0; 1024], luma: [0; 1024] } }
+
+/// Predicts row `y` and adds its residuals. Each tree block waits for the two above it.
+pub fn Desk.build(mut d: Desk, b: Board, y: u64, strips: [Strip], mut band: Band, never: std.sync.WaitFlag) -> bool {
+    let p = b.shape
+    let blocks = b.setup.tiles.cols
+    let loaded: u64 = if y > 0 { 0 } else { blocks }
+    let x: u64 = 0
+    for o in strips {
+        let across = p.cells
+        let from = o.left >> 3
+        for r in 0..o.marks.len() / o.cells {
+            std.slice.copy_from(mut band.qp[r * across + from..r * across + from + o.cells], o.qp[r * o.cells..(r + 1) * o.cells])
+            std.slice.copy_from(mut band.marks[r * across + from..r * across + from + o.cells], o.marks[r * o.cells..(r + 1) * o.cells])
+        }
+        let job: u64 = 0
+        let at: u64 = 0
+        let raw: u64 = 0
+        for end in o.ends {
+            let need = std.num.min(x + 2, blocks)
+            if loaded < need {
+                let come = b.building.reached(y - 1)
+                if come < need { come = b.building.wait(y - 1, need, b.failed, never) }
+                if come < need { return false }
+                b.load_above(y, loaded, come, mut band)
+                loaded = come
+            }
+            while job < end.to_u64() {
+                let j = o.jobs[job]
+                d.block(b.setup, p, j, o.coefs[at..at + j.count.to_u64()], o.raw[raw..], mut band)
+                at += j.count.to_u64()
+                if j.residual == Residual.Raw { raw += 1 << (2 * j.log2.to_u64()) }
+                job += 1
+            }
+            b.store_below(y, x, band)
+            x += 1
+            b.building.publish(y, x)
+        }
+    }
+    true
+}
+
+/// Columns `from` to `to` of tree blocks in plane `c`, as samples.
+@inline(always)
+priv fn columns(p: Shape, c: u64, from: u64, to: u64) -> (u64, u64) {
+    let (right, stride) = (p.shifts(c).0, p.stride(c))
+    (std.num.min(from << (p.block - right), stride), std.num.min(to << (p.block - right), stride))
+}
+
+/// Where row `y` of plane `c` starts in `Board.edges`.
+@inline(always) @overflow(wrap)
+priv fn edge_at(p: Shape, y: u64, c: u64) -> u64 { (y * (p.w + 2 * p.cw) + if c == 0 { 0 } else { p.w + (c - 1) * p.cw }) / 4 }
+
+/// Takes the samples above the band, for columns `from` to `to` of tree blocks.
+@inline(never) @overflow(wrap)
+priv fn Board.load_above(b: Board, y: u64, from: u64, to: u64, mut band: Band) {
+    let p = b.shape
+    for c in 0..if p.cw == 0 { 1u64 } else { 3 } {
+        let (x0, x1) = columns(p, c, from, to)
+        let edges = b.edges.view_of()
+        load_samples(edges[edge_at(p, y - 1, c)..][x0 / 4..x1 / 4], mut band.planes[c][x0..x1])
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn load_samples(e: [std.sync.Atomic<u64>], mut row: [i16]) {
+    for i in 0..e.len() {
+        let v = pix.track.unpack(e[i].load(.Relaxed))
+        for k in 0..4u64 { row[i * 4 + k] = v[k] }
+    }
+}
+
+/// Leaves the last sample row of tree block `x` for the row below.
+@inline(never) @overflow(wrap)
+priv fn Board.store_below(b: Board, y: u64, x: u64, band: Band) {
+    let p = b.shape
+    if y + 1 == b.setup.tiles.rows { return }
+    for c in 0..if p.cw == 0 { 1u64 } else { 3 } {
+        let (x0, x1) = columns(p, c, x, x + 1)
+        let edges = b.edges.view_of()
+        let e = edges[edge_at(p, y, c)..][x0 / 4..x1 / 4]
+        let row = band.planes[c][p.rows_of(y, c) * p.stride(c)..][x0..x1]
+        for i in 0..e.len() { e[i].store(pix.track.pack(row[i * 4], row[i * 4 + 1], row[i * 4 + 2], row[i * 4 + 3]), .Relaxed) }
+    }
+}
+
+/// Predicts one block and adds its residual. `coefs` are its coefficients, and `raw` starts with its samples if it has no
+/// prediction.
+@inline(always) @overflow(wrap)
+priv fn Desk.block(mut d: Desk, s: Setup, p: Shape, j: Job, coefs: [i32], raw: [i16], mut band: Band) {
+    let c = (j.plane & 3).to_u64()
+    let log2 = (j.log2 & 7).to_u64()
+    let stride = p.stride(c)
+    let depth = if c == 0 { s.sps.depth_y.to_u64() } else { s.sps.depth_c.to_u64() }
+    let at = (j.y.to_u64() + 1) * stride + j.x.to_u64()
+    let tools = s.sps.range
+    if log2 == 2 && j.mode != NOT_PREDICTED && (j.residual == Residual.Sine || j.residual == Residual.Cosine || j.residual == Residual.None) && !s.pps.cross_component {
+        build4(mut band.planes[c], at, stride, j, Edges { mean: c == 0, sides: c == 0 && j.sides & SIDE_PLAIN == 0 }, coefs, depth)
+        return
+    }
+    if j.mode != NOT_PREDICTED {
+        let full = c == 0 || s.sps.chroma == 3
+        let filter = if !full || tools.smoothing_off { LineFilter.Off } else if c == 0 && s.sps.strong_smoothing { LineFilter.Strong } else { LineFilter.Plain }
+        let small = c == 0 && log2 < 5
+        let around = Around { below: j.below.to_u64(), sides: j.sides, right: j.right.to_u64() }
+        predict_block(mut band.planes[c], at, stride, log2, j.mode.to_u64(), around, filter, Edges { mean: small, sides: small && j.sides & SIDE_PLAIN == 0 }, depth)
+    }
+    if j.residual == Residual.None && j.follow == 0 { return }
+    let n = 1u64 << log2
+    if j.residual == Residual.Raw {
+        for r in 0..n { std.slice.copy_from(mut band.planes[c][at + r * stride..at + r * stride + n], raw[r * n..(r + 1) * n]) }
+        return
+    }
+    for v in coefs { d.coef[(v & 1023).to_u64()] = (v >> 16).to_i16() }
+    match j.residual {
+        .Cosine | .Sine => {
+            let flat = coefs.len() == 1 && coefs[0] & 0xffff == 0
+            inverse_transform(mut d.coef, mut d.work, log2, j.cols.to_u64(), j.rows.to_u64(), flat, j.residual == Residual.Sine, depth)
+        },
+        .Skipped | .Lossless => {
+            if tools.skip_rotation && log2 == 2 && j.mode != NOT_PREDICTED { turn4(mut d.coef) }
+            if j.residual == Residual.Skipped { scale_skipped(mut d.coef, log2, depth) }
+            if j.run != Run.None { sum_run(mut d.coef, log2, j.run) }
+        },
+        _ => {},
+    }
+    if c == 0 && s.pps.cross_component { std.slice.copy_from(mut d.luma[0..n * n], d.coef[0..n * n]) }
+    if j.follow != 0 { add_luma_residual(mut d.coef, d.luma, log2, j.follow.to_i32(), s.sps.depth_y, s.sps.depth_c) }
+    add_residual(mut band.planes[c], at, stride, mut d.coef, log2, depth)
+}

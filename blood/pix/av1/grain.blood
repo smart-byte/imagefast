@@ -1,0 +1,296 @@
+/// Film grain synthesis (AV1 section 7.18.3): noise with the statistics of the film, laid over finished pictures.
+namespace pix.av1
+
+/// A block of noise that every part of a plane samples at a random place.
+priv struct Texture { v: Vec<i16>, w: u64, h: u64 }
+
+priv const TEXTURE_STRIDE: u64 = 128
+/// The noise starts after a margin that the smoothing of it needs.
+priv const MARGIN: u64 = 3
+
+/// Weights of the previous and the present block where two of them overlap, for full and for halved resolution.
+priv const OVERLAP: [[[i32; 2]; 2]; 2] = [[[27, 17], [17, 27]], [[23, 22], [0, 32]]]
+
+/// Advances the generator, a register of 16 bits with feedback, and returns its upper `bits`.
+@inline(always) @overflow(wrap)
+priv fn noise_bits(mut state: u32, bits: u32) -> u64 {
+    let bit = (state ^ (state >> 1) ^ (state >> 3) ^ (state >> 12)) & 1
+    state = (state >> 1) | (bit << 15)
+    (state >> (16 - bits)).to_u64()
+}
+
+/// Divides by a power of two; halves go up.
+@inline(always) @overflow(wrap)
+priv fn scale_down(v: i32, bits: i32) -> i32 { (v + ((1i32 << bits) >> 1)) >> bits }
+
+priv fn Texture.new(g: FilmGrain, seed: u64, ar: [i64], depth: u64, ss_x: u64, ss_y: u64, luma: Option<Texture>) -> Texture {
+    let t = Texture { v: Vec.filled(73 * TEXTURE_STRIDE, 0), w: if ss_x == 1 { 44 } else { 82 }, h: if ss_y == 1 { 38 } else { 73 } }
+    let shift = (12 - depth + g.grain_scale_shift).to_i32()
+    let state = seed.to_u32()
+    for y in 0..t.h {
+        for x in 0..t.w {
+            let v = GAUSSIAN[noise_bits(mut state, 11) & 2047].to_i32()
+            t.v[y * TEXTURE_STRIDE + x] = scale_down(v, shift).to_i16()
+        }
+    }
+    t.smooth(g, ar, depth, ss_x, ss_y, luma)
+    t
+}
+
+/// Makes each value depend on those before it and on the noise of the luma plane.
+@overflow(wrap)
+priv fn Texture.smooth(mut t: Texture, g: FilmGrain, ar: [i64], depth: u64, ss_x: u64, ss_y: u64, luma: Option<Texture>) {
+    let (lag, side) = (g.ar_lag, 2 * g.ar_lag + 1)
+    let limit = 128i32 << (depth - 8).to_i32()
+    let before = lag * side
+    for y in MARGIN..t.h {
+        let row = y * TEXTURE_STRIDE
+        // Everything but the values to the left is known in advance.
+        let sums: [i32; 96] = [0; 96]
+        for i in 0..before {
+            let from = row - (lag - i / side) * TEXTURE_STRIDE - lag + i % side
+            let weight = std.simd.i32x8.splat(ar[i].to_i32())
+            let x = MARGIN
+            while x < t.w - MARGIN {
+                let v = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(t.v, from + x))
+                std.simd.i32x8.store_slice(std.simd.i32x8.load_slice(sums, x) + v * weight, mut sums, x)
+                x += 8
+            }
+        }
+        if luma is .Some(l) {
+            let weight = ar[before + lag].to_i32()
+            for x in MARGIN..t.w - MARGIN {
+                let at = (((y - MARGIN) << ss_y) + MARGIN) * TEXTURE_STRIDE + ((x - MARGIN) << ss_x) + MARGIN
+                let sum = l.v[at].to_i32()
+                if ss_x == 1 { sum += l.v[at + 1].to_i32() }
+                if ss_y == 1 { sum += l.v[at + TEXTURE_STRIDE].to_i32() + l.v[at + TEXTURE_STRIDE + 1].to_i32() }
+                sums[x] += scale_down(sum, (ss_x + ss_y).to_i32()) * weight
+            }
+        }
+        for x in MARGIN..t.w - MARGIN {
+            let sum = sums[x]
+            for i in 0..lag { sum += ar[before + i].to_i32() * t.v[row + x - lag + i].to_i32() }
+            let v = t.v[row + x].to_i32() + scale_down(sum, g.ar_shift.to_i32())
+            t.v[row + x] = std.num.clamp(v, -limit, limit - 1).to_i16()
+        }
+    }
+}
+
+/// Strength of the grain for each sample value: straight lines between the points.
+@overflow(wrap)
+priv fn strengths(points: [ScalingPoint], depth: u64) -> Vec<u8> {
+    let extra = depth - 8
+    let step = 1u64 << extra
+    let out: Vec<u8> = Vec.filled(256 * step, 0)
+    let n = points.len()
+    if n == 0 { return out }
+    std.slice.fill(mut out[0..points[0].value.to_u64() * step], points[0].scaling)
+    for i in 0..n - 1 {
+        let (from, to) = (points[i], points[i + 1])
+        let wide = to.value.to_i32() - from.value.to_i32()
+        let slope = (to.scaling.to_i32() - from.scaling.to_i32()) * ((65536 + wide / 2) / wide)
+        let at = from.value.to_u64() * step
+        for x in 0..wide {
+            let v = from.scaling.to_i32() + ((x * slope + 32768) >> 16)
+            // The end point itself, not the end of the line, closes the last step.
+            let next = if x + 1 == wide { to.scaling.to_i32() } else { from.scaling.to_i32() + (((x + 1) * slope + 32768) >> 16) }
+            for k in 0..step { out[at + k] = (v + ((k.to_i32() * (next - v) + (step / 2).to_i32()) >> extra.to_i32())).to_u8() }
+            at += step
+        }
+    }
+    let last = points[n - 1]
+    std.slice.fill(mut out[last.value.to_u64() * step..], last.scaling)
+    out
+}
+
+/// Where the values for grain strength come from in a chroma plane: factors for luma and chroma, and an offset.
+@derive(Copy)
+priv struct Mix { luma: i32, chroma: i32, offset: i32 }
+
+/// What grain has to know about a picture.
+@derive(Copy)
+pub struct Format { depth: u64, planes: u64, ss_x: u64, ss_y: u64, matrix: u8 }
+
+pub struct Layer {
+    plane: u64,
+    texture: Texture,
+    strength: Vec<u8>,
+    mix: Mix,
+    from_luma: bool,
+    /// The values allowed in the picture.
+    low: i32,
+    high: i32,
+}
+
+/// What the frame's grain takes for all its rows: a layer for each plane that has any, luma last, because the others are laid
+/// over the luma plane as it was.
+pub fn FilmGrain.layers(g: FilmGrain, f: Format) -> Vec<Layer> {
+    let depth = f.depth
+    let scale = (depth - 8).to_i32()
+    let (low, high) = if g.clip_to_restricted_range { (16i32 << scale, 235i32 << scale) } else { (0i32, (256i32 << scale) - 1) }
+    let y_strength = strengths(g.y_points, depth)
+    let luma: Option<Texture> = .None
+    if g.y_points.len() > 0 { luma = .Some(Texture.new(g, g.seed, g.ar_y, depth, 0, 0, .None)) }
+    let out: Vec<Layer> = []
+    for i in 1..f.planes {
+        let (points, ar, mix, seed) = if i == 1 {
+            (g.u_points.clone(), g.ar_u.clone(), g.u_mix, 0xb524u64)
+        } else {
+            (g.v_points.clone(), g.ar_v.clone(), g.v_mix, 0x49d8u64)
+        }
+        if points.len() == 0 && !g.chroma_from_luma { continue }
+        out.push(Layer {
+            plane: i,
+            texture: Texture.new(g, g.seed ^ seed, ar, depth, f.ss_x, f.ss_y, luma),
+            strength: if g.chroma_from_luma { y_strength.clone() } else { strengths(points, depth) },
+            mix: if g.chroma_from_luma {
+                Mix { luma: 64, chroma: 0, offset: 0 }
+            } else {
+                Mix { luma: mix[1].to_i32(), chroma: mix[0].to_i32(), offset: mix[2].to_i32() << scale }
+            },
+            from_luma: true,
+            low,
+            high: if g.clip_to_restricted_range && f.matrix != 0 { 240i32 << scale } else { high },
+        })
+    }
+    if luma is .Some(texture) {
+        out.push(Layer { plane: 0, texture, strength: y_strength, mix: Mix { luma: 0, chroma: 64, offset: 0 }, from_luma: false, low, high })
+    }
+    out
+}
+
+/// Adds the grain to rows `from..to` of luma and those of chroma that belong to them. `from` is even.
+priv fn add_grain(mut planes: [Plane], layers: [Layer], g: FilmGrain, f: Format, from: u64, to: u64) {
+    // Rows of odd length need one sample more where chroma takes the mean of two.
+    let w = planes[0].width
+    if f.planes > 1 && w & f.ss_x == 1 {
+        for y in from..to {
+            let at = planes[0].at(w, y)
+            planes[0].data[at] = planes[0].data[at - 1]
+        }
+    }
+    for l in layers {
+        let i = l.plane
+        if l.from_luma {
+            let own = std.mem.take(mut planes[i].data)
+            let p = Plane { data: own, stride: planes[i].stride, width: planes[i].width, height: planes[i].height, top: planes[i].top }
+            p.lay(planes[0], l, g, f.depth, f.ss_x, f.ss_y, from >> f.ss_y, (to + f.ss_y) >> f.ss_y)
+            planes[i].data = std.mem.take(mut p.data)
+        } else {
+            planes[i].lay(Plane {}, l, g, f.depth, 0, 0, from, to)
+        }
+    }
+}
+
+/// Lays the grain over rows `from..to` of one plane in blocks of 32x32 luma samples, each with its own place in the texture.
+@overflow(wrap)
+priv fn Plane.lay(mut p: Plane, luma: Plane, layer: Layer, g: FilmGrain, depth: u64, ss_x: u64, ss_y: u64, from: u64, to: u64) {
+    let (w, h) = (32u64 >> ss_x, 32u64 >> ss_y)
+    let limit = 128i32 << (depth - 8).to_i32()
+    let band = from / h
+    while band * h < to {
+        let state = band_seed(g.seed, band)
+        let above_state = if band > 0 { band_seed(g.seed, band - 1) } else { 0 }
+        let overlap_y = if g.overlap && band > 0 { 2u64 >> ss_y } else { 0 }
+        let first_row = std.num.max(from, band * h) - band * h
+        let rows = std.num.min(h, to - band * h)
+        // Places in the texture for this block, the one to its left, and those above both.
+        let (place, left, above, above_left) = (0u64, 0u64, 0u64, 0u64)
+        let x: u64 = 0
+        while x < p.width {
+            left = place + w
+            above_left = above + w
+            place = texture_place(noise_bits(mut state, 8), ss_x, ss_y)
+            above = texture_place(noise_bits(mut above_state, 8), ss_x, ss_y) + h * TEXTURE_STRIDE
+            let overlap_x = if g.overlap && x > 0 { 2u64 >> ss_x } else { 0 }
+            let width = std.num.min(w, p.width - x)
+            for y in first_row..rows {
+                let down = y * TEXTURE_STRIDE
+                let noise = blended_row(layer.texture.v, place + down, left + down, overlap_x, ss_x, limit)
+                if y < overlap_y {
+                    let old = blended_row(layer.texture.v, above + down, above_left + down, overlap_x, ss_x, limit)
+                    let weights = OVERLAP[ss_y & 1][y & 1]
+                    for i in 0..32 { noise[i] = blend(old[i], noise[i], weights, limit) }
+                }
+                let row = band * h + y
+                let at = p.at(x, row)
+                let values = if layer.from_luma {
+                    layer.mix.values(p.data, at, luma.data, luma.at(x << ss_x, row << ss_y), ss_x, width, depth)
+                } else {
+                    own_values(p.data, at)
+                }
+                layer.add_row(mut p.data, at, width, values, noise, g.scaling_shift.to_i32())
+            }
+            x += w
+        }
+        band += 1
+    }
+}
+
+priv fn band_seed(seed: u64, band: u64) -> u32 {
+    (seed ^ (((band * 37 + 178) & 255) << 8) ^ ((band * 173 + 105) & 255)).to_u32()
+}
+
+priv fn texture_place(random: u64, ss_x: u64, ss_y: u64) -> u64 {
+    let x = MARGIN + (2 >> ss_x) * (3 + (random >> 4))
+    let y = MARGIN + (2 >> ss_y) * (3 + (random & 15))
+    y * TEXTURE_STRIDE + x
+}
+
+@inline(always) @overflow(wrap)
+priv fn blend(old: i16, new: i16, weights: [i32; 2], limit: i32) -> i16 {
+    let v = (old.to_i32() * weights[0] + new.to_i32() * weights[1] + 16) >> 5
+    std.num.clamp(v, -limit, limit - 1).to_i16()
+}
+
+/// A row of a block, its start mixed with the block to the left.
+@inline(always) @overflow(wrap)
+priv fn blended_row(v: [i16], at: u64, left: u64, overlap: u64, ss_x: u64, limit: i32) -> [i16; 32] {
+    let out: [i16; 32] = [0; 32]
+    std.simd.i16x16.store_slice(std.simd.i16x16.load_slice(v, at), mut out, 0)
+    std.simd.i16x16.store_slice(std.simd.i16x16.load_slice(v, at + 16), mut out, 16)
+    for i in 0..overlap { out[i & 31] = blend(v[left + i], out[i & 31], OVERLAP[ss_x & 1][i & 1], limit) }
+    out
+}
+
+@inline(always) @overflow(wrap)
+priv fn own_values(p: [i16], at: u64) -> [i16; 32] {
+    let out: [i16; 32] = [0; 32]
+    std.simd.i16x16.store_slice(std.simd.i16x16.load_slice(p, at), mut out, 0)
+    std.simd.i16x16.store_slice(std.simd.i16x16.load_slice(p, at + 16), mut out, 16)
+    out
+}
+
+/// The values that decide the strength of the grain in a chroma row.
+@inline(always) @overflow(wrap)
+priv fn Mix.values(m: Mix, chroma: [i16], at: u64, luma: [i16], luma_at: u64, ss_x: u64, n: u64, depth: u64) -> [i16; 32] {
+    let out: [i16; 32] = [0; 32]
+    let max = (1i32 << depth.to_i32()) - 1
+    for i in 0..n {
+        let l = if ss_x == 1 {
+            (luma[luma_at + 2 * i].to_i32() + luma[luma_at + 2 * i + 1].to_i32() + 1) >> 1
+        } else {
+            luma[luma_at + i].to_i32()
+        }
+        let v = ((l * m.luma + chroma[at + i].to_i32() * m.chroma) >> 6) + m.offset
+        out[i & 31] = std.num.clamp(v, 0, max).to_i16()
+    }
+    out
+}
+
+@inline(always) @overflow(wrap)
+priv fn Layer.add_row(s: Layer, mut p: [i16], at: u64, n: u64, values: [i16; 32], noise: [i16; 32], shift: i32) {
+    let scales: [i16; 32] = [0; 32]
+    let mask = s.strength.len() - 1
+    for i in 0..n { scales[i & 31] = s.strength[values[i & 31].to_u64() & mask].to_i16() }
+    let (low, high) = (std.simd.i32x8.splat(s.low), std.simd.i32x8.splat(s.high))
+    let half = std.simd.i32x8.splat((1i32 << shift) >> 1)
+    let i: u64 = 0
+    while i < n {
+        let scale = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(scales, i))
+        let grain = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(noise, i))
+        let v = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(p, at + i)) + ((scale * grain + half) >> std.simd.i32x8.splat(shift))
+        put_some(mut p, at + i, pix.simd.narrow_i16(std.simd.i32x8.min(std.simd.i32x8.max(v, low), high)), n - i)
+        i += 8
+    }
+}

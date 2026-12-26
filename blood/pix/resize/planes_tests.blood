@@ -1,0 +1,97 @@
+/// Planes: what is left alone, how large chroma gets, and alpha.
+namespace pix.resize
+
+/// `stride` tells a plane that was handed through from one that was made anew, which has none to spare.
+priv fn noise_plane(w: u64, h: u64, stride: u64, seed: u64) -> pix.Plane {
+    pix.Plane { w: w.to_u32(), h: h.to_u32(), stride, data: noise(stride * h, seed) }
+}
+
+priv fn untouched(a: pix.Plane, b: pix.Plane) -> bool { a.stride == b.stride && a.data == b.data }
+
+test "planes that have their size already are handed on" {
+    provide { std.tasks.PoolTasks } {
+        let yuv = pix.Yuv {
+            w: 40, h: 30, y: noise_plane(40, 30, 48, 1), cb: noise_plane(20, 15, 32, 2), cr: noise_plane(20, 15, 32, 3),
+            alpha: .Some(noise_plane(40, 30, 41, 4)),
+        }
+        let .Planar(same) = into_size(.Planar(yuv.clone()), 40, 30, .Lanczos3) else { assert false }
+        assert untouched(same.y, yuv.y) && untouched(same.cb, yuv.cb) && untouched(same.cr, yuv.cr)
+        let (.Some(a), .Some(b)) = (move same.alpha, move yuv.alpha) else { assert false }
+        assert untouched(a, b)
+        // Luma at half its size and chroma not subsampled any more, as a decoder may give them.
+        let half = pix.Yuv { w: 80, h: 60, y: noise_plane(80, 60, 80, 1), cb: noise_plane(40, 30, 48, 2), cr: noise_plane(40, 30, 48, 3) }
+        let .Planar(full) = into_size(.Planar(half.clone()), 80, 61, .Lanczos3) else { assert false }
+        assert full.y.h == 61 && full.y.stride == 80 && (full.cb.w, full.cb.h) == (40u32, 31u32)
+        let .Packed(raster) = into_size(.Packed(pix.Raster { w: 3, h: 1, layout: .Rgb, data: [1u8, 2, 3, 4, 5, 6, 7, 8, 9] }), 3, 1, .Box) else { assert false }
+        assert raster.data == [1u8, 2, 3, 4, 5, 6, 7, 8, 9]
+    }
+}
+
+test "chroma stays as many times smaller as it was" {
+    assert as_much_smaller(512, 1024, 640) == 320 && as_much_smaller(513, 1025, 641) == 321
+    assert as_much_smaller(256, 1024, 641) == 161 && as_much_smaller(1024, 1024, 641) == 641
+    assert as_much_smaller(1, 1, 7) == 7 && as_much_smaller(1, 2, 7) == 4 && as_much_smaller(2, 3, 9) == 5
+}
+
+/// A plane weighted by alpha at its own size, resampled and divided one step at a time. The new alpha comes second.
+priv fn plane_by_steps(p: pix.Plane, alpha: pix.Plane, w: u64, h: u64, filter: Filter) -> (Vec<u8>, Vec<u8>) {
+    let (pw, ph) = (p.w.to_u64(), p.h.to_u64())
+    let cover = reference(alpha.data, alpha.stride, alpha.w.to_u64(), alpha.h.to_u64(), 1, pw, ph, filter)
+    let num: Vec<u8> = Vec.with_capacity(pw * ph)
+    for y in 0..ph { for x in 0..pw { num.push(((p.data[y * p.stride + x].to_u32() * cover[y * pw + x].to_u32() + 127) / 255).to_u8()) } }
+    let den = reference(cover, pw, pw, ph, 1, w, h, filter)
+    (unpremultiply_plane(reference(num, pw, pw, ph, 1, w, h, filter), den, 0), den)
+}
+
+/// The largest difference, each counted as much as its alpha.
+priv fn weighted_gap(ours: pix.Plane, p: pix.Plane, alpha: pix.Plane, filter: Filter) -> i32 {
+    let (theirs, cover) = plane_by_steps(p, alpha, ours.w.to_u64(), ours.h.to_u64(), filter)
+    let most: i32 = 0
+    for i in 0..theirs.len() { most = std.num.max(most, (ours.data[i].to_i32() - theirs[i].to_i32()).abs() * cover[i].to_i32() / 255) }
+    most
+}
+
+test "planes with alpha agree with the scalar resampler" {
+    provide { std.tasks.PoolTasks } {
+        let wrong = ""
+        // Without full alpha, because a filter that overshoots gets cut off at 255, and then the order of the passes matters.
+        let alpha = noise_plane(40, 30, 41, 4)
+        let yuv = pix.Yuv { w: 40, h: 30, y: noise_plane(40, 30, 48, 1), cb: noise_plane(20, 15, 32, 2), cr: noise_plane(20, 15, 32, 3), alpha: .Some(alpha.clone()) }
+        for (w, h) in [(23u32, 17u32), (36, 17), (90, 77), (20, 15)] {
+            for filter in FILTERS {
+                let .Planar(new) = resize(.Planar(yuv.clone()), w, h, filter) else { assert false }
+                assert (new.cb.w, new.cb.h) == ((w + 1) / 2, (h + 1) / 2)
+                let gap = std.num.max(
+                    weighted_gap(new.y, yuv.y, alpha, filter),
+                    std.num.max(weighted_gap(new.cb, yuv.cb, alpha, filter), weighted_gap(new.cr, yuv.cr, alpha, filter)),
+                )
+                let .Some(cover) = move new.alpha else { assert false }
+                gap = std.num.max(gap, largest_gap(cover.data, plane_by_steps(yuv.y, alpha, w.to_u64(), h.to_u64(), filter).1))
+                if gap > 3 { wrong = "$wrong$w x $h, $filter: $gap\n" }
+            }
+        }
+        assert wrong == ""
+    }
+}
+
+test "transparent pixels of planes are black and do not tint an edge" {
+    provide { std.tasks.PoolTasks } {
+        // Red on the left, and nothing on the right.
+        let half = pix.Plane { w: 64, h: 8, stride: 64, data: [if i % 64 < 32 { 255 } else { 0 } for i in 0..512] }
+        let red = pix.Yuv { w: 64, h: 8, y: flat_plane(64, 8, 76), cb: flat_plane(32, 4, 85), cr: flat_plane(32, 4, 255), alpha: .Some(move half) }
+        let small = pix.color.into_rgba(resize(.Planar(red.clone()), 32, 4, .Box)).data
+        assert small[31 * 4..32 * 4] == [0, 0, 0, 0]
+        // The last red pixel takes a quarter of its chroma from its neighbour.
+        assert small[15 * 4 + 1] < 24
+        // The planes of RGB are black at 0.
+        let rgb = pix.color.into_rgba(resize(.Planar(pix.Yuv { matrix: .Identity, ..red }), 32, 4, .Box)).data
+        assert rgb[31 * 4..32 * 4] == [0, 0, 0, 0]
+    }
+}
+
+test "RGBA of planes that have the size is their plain conversion" {
+    provide { std.tasks.PoolTasks } {
+        let yuv = pix.Yuv { w: 40, h: 30, y: noise_plane(40, 30, 48, 1), cb: noise_plane(20, 15, 32, 2), cr: noise_plane(20, 15, 32, 3) }
+        assert resize_to_rgba(.Planar(yuv.clone()), 40, 30, .Lanczos3).data == pix.color.yuv_to_rgba(yuv).data
+    }
+}

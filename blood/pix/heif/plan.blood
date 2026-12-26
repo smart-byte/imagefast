@@ -1,0 +1,342 @@
+/// The plan of a HEIF file: which coded items make the picture and how to lay them out. Nothing
+/// is decoded here; `pix.heif.open` only reads boxes.
+namespace pix.heif
+
+/// Where the configuration lies that a coded item's decoder needs.
+@derive(Eq, Show, Copy)
+pub enum Config { Hevc(ByteRange), Av1(ByteRange) }
+
+/// A coded picture: its size, the ranges of its bytes and the configuration of its codec.
+pub struct Item {
+    pub id: u32,
+    pub w: u32,
+    pub h: u32,
+    pub ranges: Vec<ByteRange>,
+    pub config: Option<Config>,
+}
+
+/// A picture placed on the canvas of an overlay, at a signed offset.
+pub struct Placement {
+    pub picture: Picture,
+    pub x: i64,
+    pub y: i64,
+}
+
+/// How a picture is made.
+pub enum Shape {
+    Coded(Item),
+    /// The one picture it holds, after that picture's own transforms.
+    Identity(Vec<Picture>),
+    /// Pictures of equal size in rows, starting at the top left. The last row and column may be cut.
+    Grid { cols: u32, tiles: Vec<Picture> },
+    /// Pictures drawn in order over a canvas of one RGBA colour with 16 bits per channel.
+    Overlay { fill: [u32; 4], parts: Vec<Placement> },
+}
+
+/// Code points of ITU-T H.273 that a file states for a picture.
+@derive(Eq, Show, Copy)
+pub struct Nclx {
+    pub primaries: u32,
+    pub transfer: u32,
+    pub matrix: u32,
+    pub full_range: bool,
+}
+
+/// Empty for sRGB.
+pub fn Nclx.profile(n: Nclx) -> Vec<u8> { pix.icc.Primaries.from_code(n.primaries).profile(pix.icc.Tone.from_code(n.transfer)) }
+
+/// A coded or derived picture with what applies to it.
+pub struct Picture {
+    pub shape: Shape,
+    /// Size before `transform`.
+    pub w: u32,
+    pub h: u32,
+    pub transform: Transform,
+    pub nclx: Option<Nclx> = .None,
+    pub icc: Option<ByteRange> = .None,
+    /// The picture whose luma is this one's alpha, if there is one.
+    pub alpha: Vec<Picture> = [],
+    pub premultiplied: bool = false,
+}
+
+/// A parsed HEIF file. Its items refer to ranges of the file.
+pub struct Plan {
+    pub picture: Picture,
+    /// Thumbnails and smaller pyramid levels that show the whole picture the same way up.
+    pub smaller: Vec<Picture> = [],
+}
+
+/// Whether the file's `ftyp` names a brand for HEVC pictures. The general brands also serve AVIF and other codecs,
+/// so they count only when no other codec's brand is there.
+pub fn sniff(bytes: [u8]) -> bool {
+    let .Some(s) = pix.bmff.read(bytes, 0, std.num.min(bytes.len(), 0xffff_ffff)) else { return false }
+    if s.kind != pix.bmff.code(b"ftyp") || s.to - s.from < 4 { return false }
+    let general = false
+    let foreign = false
+    let at = s.from
+    while at + 4 <= s.to {
+        let brand = std.bytes.load_u32_be(bytes, at)
+        for b in [b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"hevm", b"hevs"] {
+            if pix.bmff.code(b) == brand { return true }
+        }
+        for b in [b"mif1", b"mif2", b"msf1"] { if pix.bmff.code(b) == brand { general = true } }
+        for b in [b"avif", b"avis", b"jpeg", b"jpgs", b"j2ki", b"vvic", b"evbi", b"evmi", b"crx "] {
+            if pix.bmff.code(b) == brand { foreign = true }
+        }
+        // The minor version comes after the major brand.
+        at += if at == s.from { 8 } else { 4 }
+    }
+    general && !foreign
+}
+
+/// Parses the boxes of a file. Fails `Malformed` on broken structure and `Unsupported` for a valid picture whose layout
+/// this package does not know.
+pub fn open(bytes: [u8]) -> Plan fails { pix.Error } {
+    if pix.bmff.find(bytes, 0, bytes.len(), pix.bmff.code(b"meta")) is .Some(meta) {
+        let t = Tables.read(bytes, meta)?
+        if t.primary is .Some(id) { return plan_of(t, bytes, id)? }
+    }
+    let .Some(moov) = pix.bmff.find(bytes, 0, bytes.len(), pix.bmff.code(b"moov")) else { fail .Malformed }
+    Plan { picture: first_of_sequence(bytes, moov)? }
+}
+
+/// What `opened`, the plan of a file, says about its picture. Without a plan the tables tell it, so the beginning of a file is
+/// enough, up to the end of its `meta` box.
+pub fn info_of(bytes: [u8], opened: Result<Plan, pix.Error>) -> pix.Info fails { pix.Error } {
+    match opened {
+        .Ok(plan) => plan.info(),
+        .Err(.Malformed) => stated(bytes)?,
+        .Err(e) => fail e,
+    }
+}
+
+/// The properties of the primary picture, wherever its data lies.
+priv fn stated(bytes: [u8]) -> pix.Info fails { pix.Error } {
+    let .Some(meta) = pix.bmff.find(bytes, 0, bytes.len(), pix.bmff.code(b"meta")) else { fail .Malformed }
+    let t = Tables.read(bytes, meta)?
+    let info = t.find(t.primary ?? fail .Malformed)?
+    let props = t.props_of(info)?
+    let (w, h) = (0u32, 0u32)
+    for p in props {
+        if p is .Ispe { w: pw, h: ph } {
+            w = pw
+            h = ph
+        }
+    }
+    if w == 0 || h == 0 { fail .Malformed }
+    let transform = fold(props, w, h)?
+    if transform.crop is .Some(r) {
+        w = r.w
+        h = r.h
+    }
+    let has_alpha = false
+    for id in info.auxiliary { if t.is_alpha(t.find(id)?) { has_alpha = true } }
+    pix.Info { w, h, has_alpha, orientation: transform.orientation }
+}
+
+/// Like `open`, for another picture of the file than the primary one.
+pub fn open_item(bytes: [u8], id: u32) -> Plan fails { pix.Error } {
+    let .Some(meta) = pix.bmff.find(bytes, 0, bytes.len(), pix.bmff.code(b"meta")) else { fail .Malformed }
+    plan_of(Tables.read(bytes, meta)?, bytes, id)?
+}
+
+/// Every coded item of the file, whether the primary picture uses it or not.
+pub fn coded_items(bytes: [u8]) -> Vec<Item> fails { pix.Error } {
+    let .Some(meta) = pix.bmff.find(bytes, 0, bytes.len(), pix.bmff.code(b"meta")) else { fail .Malformed }
+    let t = Tables.read(bytes, meta)?
+    let out: Vec<Item> = []
+    let work = work_for(bytes)
+    for info in t.infos {
+        if is_coded(info.kind) { out.push(coded_item(t, bytes, info, t.props_of(info)?, mut work)?) }
+    }
+    out
+}
+
+/// The coded bytes of an item, its ranges joined.
+pub fn item_bytes(bytes: [u8], item: Item) -> Vec<u8> fails { pix.Error } { joined(bytes, item.ranges)? }
+
+/// The first `Exif` item's TIFF block, empty when there is none.
+pub fn exif(bytes: [u8]) -> Vec<u8> fails { pix.Error } {
+    let .Some(meta) = pix.bmff.find(bytes, 0, bytes.len(), pix.bmff.code(b"meta")) else { return [] }
+    let t = Tables.read(bytes, meta)?
+    for info in t.infos {
+        if info.kind != pix.bmff.code(b"Exif") { continue }
+        let work = work_for(bytes)
+        let data = joined(bytes, t.ranges(bytes, info, 0, mut work)?)?
+        // The offset to the TIFF header comes first.
+        let at = 4 + rd(data, 0, 4)?
+        if at > data.len() { fail .Malformed }
+        return data[at..].to_vec()
+    }
+    []
+}
+
+/// Thumbnails and pyramid levels join the plan only if they can stand in for the picture.
+priv fn plan_of(t: Tables, bytes: [u8], id: u32) -> Plan fails { pix.Error } {
+    let budget = Budget { bytes: work_for(bytes) }
+    let picture = picture_of(t, bytes, id, 0, true, mut budget)?
+    let ids = t.find(id)?.thumbnails.clone()
+    for level in t.pyramids {
+        if level.contains(id) { ids.append_copy(level) }
+    }
+    let smaller: Vec<Picture> = []
+    for other in ids {
+        if other == id { continue }
+        let .Ok(p) = try picture_of(t, bytes, other, 0, true, mut budget) else { continue }
+        if picture.stands_in(p) { smaller.push(p) }
+    }
+    Plan { picture: move picture, smaller: move smaller }
+}
+
+/// Whether `small` shows the same picture with fewer pixels: turned the same way, equal in shape up to one pixel of
+/// rounding, and with alpha if this one has it.
+priv fn Picture.stands_in(p: Picture, small: Picture) -> bool {
+    let (w, h) = p.size()
+    let (sw, sh) = small.size()
+    // Sizes come from the file and may need all 32 bits, so the products need all 64.
+    let (a, b) = (w.to_u64() * sh.to_u64(), h.to_u64() * sw.to_u64())
+    let skew = if a > b { a - b } else { b - a }
+    small.transform.orientation == p.transform.orientation
+        && small.alpha.len() == p.alpha.len()
+        && small.premultiplied == p.premultiplied
+        && sw < w && sh < h
+        && skew <= std.num.max(w, h).to_u64()
+}
+
+/// Stored size after the crop.
+pub fn Picture.size(p: Picture) -> (u32, u32) {
+    match p.transform.crop {
+        .Some(r) => (r.w, r.h),
+        .None => (p.w, p.h),
+    }
+}
+
+/// Size after crop and rotation.
+pub fn Picture.upright_size(p: Picture) -> (u32, u32) {
+    let (w, h) = p.size()
+    if p.transform.orientation.swaps_axes() { (h, w) } else { (w, h) }
+}
+
+/// What a file may still ask for. Items can refer to each other many times over, so a small file could otherwise
+/// describe endless work.
+@derive(Copy)
+priv struct Budget {
+    pictures: u64 = 70_000,
+    bytes: u64,
+}
+
+/// Bytes of item data that may be looked up and copied for a file of this size.
+priv fn work_for(file: [u8]) -> u64 { file.len() * 8 + 0x400_0000 }
+
+/// How deep derived pictures may nest.
+priv const MAX_DEPTH: u32 = 8
+/// Layers of an overlay are drawn one after the other, however small they are.
+priv const MAX_LAYERS: u64 = 4096
+priv const MAX_SMALL_TILES: u64 = 1024
+
+priv fn is_coded(kind: u32) -> bool {
+    kind == pix.bmff.code(b"hvc1") || kind == pix.bmff.code(b"hev1") || kind == pix.bmff.code(b"av01")
+}
+
+/// The picture of item `id`. Alpha is looked up only `with_alpha`, because the tiles of a grid have none of their own.
+priv fn picture_of(t: Tables, bytes: [u8], id: u32, depth: u32, with_alpha: bool, mut b: Budget) -> Picture fails { pix.Error } {
+    let info = t.find(id)?
+    if b.pictures == 0 || depth > MAX_DEPTH { fail .Malformed }
+    b.pictures -= 1
+    let props = t.props_of(info)?
+    let (shape, w, h) = shape_of(t, bytes, info, props, depth, mut b)?
+    if w == 0 || h == 0 { fail .Malformed }
+    let p = Picture { shape: move shape, w, h, transform: fold(props, w, h)?, premultiplied: info.premultiplied }
+    for prop in props {
+        match prop {
+            .Nclx(n) => p.nclx = .Some(n),
+            .Icc(r) => p.icc = .Some(r),
+            _ => {},
+        }
+    }
+    if with_alpha {
+        for a in info.auxiliary {
+            if p.alpha.len() > 0 || !t.is_alpha(t.find(a)?) { continue }
+            p.alpha.push(picture_of(t, bytes, a, depth + 1, false, mut b)?)
+        }
+    }
+    p
+}
+
+priv fn shape_of(t: Tables, bytes: [u8], info: ItemInfo, props: [Prop], depth: u32, mut b: Budget) -> (Shape, u32, u32) fails { pix.Error } {
+    if is_coded(info.kind) {
+        let item = coded_item(t, bytes, info, props, mut b.bytes)?
+        let cost: u64 = 0
+        for r in item.ranges { cost += r.to - r.from }
+        if item.config is .Some(.Hevc(r) | .Av1(r)) { cost += r.to - r.from }
+        if cost > b.bytes { fail .Malformed }
+        b.bytes -= cost
+        let (w, h) = (item.w, item.h)
+        return (Shape.Coded(move item), w, h)
+    }
+    if info.kind == pix.bmff.code(b"iden") {
+        if info.inputs.len() != 1 { fail .Malformed }
+        let p = picture_of(t, bytes, info.inputs[0], depth + 1, true, mut b)?
+        let (w, h) = p.upright_size()
+        return (Shape.Identity([move p]), w, h)
+    }
+    if info.kind != pix.bmff.code(b"grid") && info.kind != pix.bmff.code(b"iovl") { fail .Unsupported }
+    let ranges = t.ranges(bytes, info, 0, mut b.bytes)?
+    // The description is read again for every use of the picture.
+    let cost: u64 = 0
+    for r in ranges { cost += r.to - r.from }
+    if cost > b.bytes { fail .Malformed }
+    b.bytes -= cost
+    let data = joined(bytes, ranges)?
+    if rd(data, 0, 1)? != 0 { fail .Unsupported }
+    let width: u64 = if rd(data, 1, 1)? & 1 == 1 { 4 } else { 2 }
+    if info.kind == pix.bmff.code(b"grid") { return grid_of(t, bytes, info, data, width, depth, mut b)? }
+    let fill: [u32; 4] = [0; 4]
+    for c in 0..4 { fill[c] = rd(data, 2 + c * 2, 2)?.to_u32() }
+    if info.inputs.len() > MAX_LAYERS { fail .Unsupported }
+    let at = 10 + 2 * width
+    let parts: Vec<Placement> = []
+    for id in info.inputs {
+        let (x, y) = (rd(data, at, width)?, rd(data, at + width, width)?)
+        at += 2 * width
+        parts.push(Placement { picture: picture_of(t, bytes, id, depth + 1, true, mut b)?, x: signed(x, width), y: signed(y, width) })
+    }
+    (Shape.Overlay { fill, parts: move parts }, rd(data, 10, width)?.to_u32(), rd(data, 10 + width, width)?.to_u32())
+}
+
+/// Tiles have one size, cover the picture, and none lies wholly outside it.
+priv fn grid_of(t: Tables, bytes: [u8], info: ItemInfo, data: [u8], width: u64, depth: u32, mut b: Budget) -> (Shape, u32, u32) fails { pix.Error } {
+    let rows = rd(data, 2, 1)? + 1
+    let cols = rd(data, 3, 1)? + 1
+    let (w, h) = (rd(data, 4, width)?, rd(data, 4 + width, width)?)
+    if info.inputs.len() != rows * cols { fail .Malformed }
+    let tiles: Vec<Picture> = []
+    for id in info.inputs { tiles.push(picture_of(t, bytes, id, depth + 1, false, mut b)?) }
+    let (tw, th) = tiles[0].upright_size()
+    for p in tiles { if p.upright_size() != (tw, th) { fail .Malformed } }
+    let (tw, th) = (tw.to_u64(), th.to_u64())
+    // The standard asks for sides of 64 or more. Thousands of smaller tiles would take far more memory than their picture.
+    if tiles.len() > MAX_SMALL_TILES && tw * th < 64 * 64 { fail .Unsupported }
+    if tw * cols < w || th * rows < h || tw * (cols - 1) >= w || th * (rows - 1) >= h { fail .Malformed }
+    (Shape.Grid { cols: cols.to_u32(), tiles: move tiles }, w.to_u32(), h.to_u32())
+}
+
+priv fn signed(v: u64, width: u64) -> i64 {
+    if width == 4 { v.to_u32().to_i32().to_i64() } else { v.to_u16().to_i16().to_i64() }
+}
+
+priv fn coded_item(t: Tables, bytes: [u8], info: ItemInfo, props: [Prop], mut work: u64) -> Item fails { pix.Error } {
+    let item = Item { id: info.id, w: 0, h: 0, ranges: t.ranges(bytes, info, 0, mut work)?, config: .None }
+    for p in props {
+        match p {
+            .Ispe { w, h } => {
+                item.w = w
+                item.h = h
+            },
+            .Hvcc(r) => item.config = .Some(.Hevc(r)),
+            .Av1c(r) => item.config = .Some(.Av1(r)),
+            _ => {},
+        }
+    }
+    item
+}

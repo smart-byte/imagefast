@@ -1,0 +1,125 @@
+/// The JPEG pictures that cameras leave in their RAW files, and the JPEG XL ones that converters write into DNG files.
+namespace pix.raw
+
+/// A stream of the file and the size of its picture: JPEG, or JPEG XL if `jxl` is set. Minolta blanks the first byte of its
+/// JPEGs; `jpeg_of` puts it back.
+@derive(Eq, Show, Copy)
+pub struct Preview { pub w: u32, pub h: u32, pub from: u64, pub to: u64, pub jxl: bool = false }
+
+/// The longest edge.
+pub fn Preview.edge(p: Preview) -> u32 { std.num.max(p.w, p.h) }
+
+/// Longest edge of a picture that counts as a thumbnail.
+priv const THUMBNAIL_MAX: u64 = 1024
+
+priv const TAG_TILE_BYTES: u16 = 325
+/// A value of `TAG_COMPRESSION`.
+priv const JPEG_XL: u64 = 52546
+
+/// All of them, smallest first.
+pub fn previews(bytes: [u8]) -> Vec<Preview> {
+    let out: Vec<Preview> = []
+    // Files that a converter wrote keep the notes of the camera's maker, so each package looks for its own.
+    let places = pix.raw.canon.previews(bytes)
+    for more in [
+        pix.raw.crw.previews(bytes), pix.raw.fuji.previews(bytes), pix.raw.misc.previews(bytes), pix.raw.nikon.previews(bytes),
+        pix.raw.sigma.previews(bytes),
+    ] {
+        places.append_copy(more)
+    }
+    if pix.ifd.Tiff.open(bytes) is .Some(t) {
+        for d in t.directories() {
+            if place_of(d, TAG_JPEG, TAG_JPEG_BYTES) is .Some(p) { places.push(p) }
+            if !holds_samples(d) && !holds_mask(d) && place_of(d, TAG_STRIP, TAG_STRIP_BYTES) is .Some(p) { places.push(p) }
+        }
+    }
+    for (from, to) in places { if preview_at(bytes, from, to) is .Some(p) { out.push(p) } }
+    if pix.ifd.Tiff.open(bytes) is .Some(t) { for d in t.directories() { if jxl_of(d) is .Some(p) { out.push(p) } } }
+    // The sort keeps the order of equal ones, which are the same picture named twice.
+    out.sort_by { a, b => a.edge().cmp(b.edge()) }
+    out
+}
+
+priv fn place_of(d: pix.ifd.Directory, at: u16, len: u16) -> Option<(u64, u64)> {
+    let from = d.number(at)?
+    .Some((from, from + d.number(len)?))
+}
+
+/// Bytes in which the headers of a preview must end. Every directory can name a stream, and without a limit a long file could
+/// send all of them through the same endless headers.
+priv const HEADERS_MAX: u64 = 1 << 20
+
+/// The picture that lies there, `.None` if it is no JPEG or one of samples.
+priv fn preview_at(bytes: [u8], from: u64, to: u64) -> Option<Preview> {
+    // Some writers claim a few bytes more than the file has.
+    let p = Preview { w: 0, h: 0, from, to: std.num.min(to, bytes.len()) }
+    if p.to < from + 4 || std.bytes.load_u16_be(bytes, from + 1) != 0xd8ff { return .None }
+    let start = Preview { to: std.num.min(p.to, from + HEADERS_MAX), ..p }
+    let info = (if bytes[from] == 0xff { try pix.jpeg.probe(bytes[from..start.to]) } else { try pix.jpeg.probe(jpeg_of(bytes, start)) }).ok()?
+    .Some(Preview { w: info.w, h: info.h, ..p })
+}
+
+/// The JPEG XL picture of a directory. Those of samples, masks and depths are none for the eye.
+priv fn jxl_of(d: pix.ifd.Directory) -> Option<Preview> {
+    if d.number(TAG_COMPRESSION) != .Some(JPEG_XL) || !(d.number(TAG_PHOTOMETRIC) is .Some(2 | 6)) || d.number(TAG_BITS) != .Some(8) { return .None }
+    let (from, end) = place_of(d, TAG_STRIP, TAG_STRIP_BYTES) ?? place_of(d, TAG_TILES, TAG_TILE_BYTES)?
+    let bytes = d.tiff.data
+    let to = std.num.min(end, bytes.len())
+    if to <= from { return .None }
+    let info = (try pix.jxl.probe(bytes[from..std.num.min(to, from + HEADERS_MAX)])).ok()?
+    // One of several strips or tiles is not the picture.
+    if d.number(TAG_WIDTH) != .Some(info.w.to_u64()) || d.number(TAG_HEIGHT) != .Some(info.h.to_u64()) { return .None }
+    .Some(Preview { w: info.w, h: info.h, from, to, jxl: true })
+}
+
+/// The stream of a JPEG preview as a file of its own.
+pub fn jpeg_of(bytes: [u8], p: Preview) -> Vec<u8> {
+    let out = bytes[p.from..p.to].to_vec()
+    out[0] = 0xff
+    out
+}
+
+/// The preview for a picture whose longest edge is `long_edge` or more: the smallest that is large enough, or the largest that
+/// there is. It is stored like the sensor, not turned.
+pub fn preview(bytes: [u8], long_edge: u32) -> Option<Preview> { first_of(previews(bytes), long_edge) }
+
+priv fn first_of(all: [Preview], long_edge: u32) -> Option<Preview> {
+    for p in all { if p.edge() >= long_edge { return .Some(p) } }
+    if all.is_empty() { .None } else { .Some(all[all.len() - 1]) }
+}
+
+/// The camera's own JPEG as a file that every viewer shows upright: the one that `preview` would pick if there were no
+/// previews in JPEG XL. `.None` without one. If `is_adobe_rgb` holds for that one, viewers show its colours too pale, because
+/// it rarely says so itself; `decode` knows.
+pub fn camera_jpeg(bytes: [u8], long_edge: u32) -> Option<Vec<u8>> {
+    let p = first_of([p for p in previews(bytes) if !p.jxl], long_edge)?
+    let out = jpeg_of(bytes, p)
+    let info = (try probe(bytes)).ok()?
+    // Most of these pictures lie as the sensor does and do not say so, but a few have been turned already.
+    let turned = info.orientation.swaps_axes() && (p.w > p.h) != (info.w > info.h)
+    if turned || (try pix.jpeg.probe(out)).ok()?.orientation != .Up { return .Some(out) }
+    (try pix.jpeg.with_orientation(out, info.orientation)).ok()
+}
+
+/// Whether width and height are to each other as those of the developed picture, but for some rows.
+priv fn has_shape_of(p: Preview, info: pix.Info) -> bool {
+    let (a, b) = (p.w.to_f64() * info.h.to_f64(), p.h.to_f64() * info.w.to_f64())
+    (a - b).abs() < 0.02 * a
+}
+
+/// The first small picture that a directory holds as plain red, green and blue bytes. Files without a JPEG often have one,
+/// which is no substitute for the picture but tells how bright it should be.
+priv fn plain_thumbnail(bytes: [u8]) -> Option<pix.Raster> {
+    let t = pix.ifd.Tiff.open(bytes)?
+    for d in t.directories() {
+        if d.number(TAG_PHOTOMETRIC) != .Some(2) || (d.number(TAG_COMPRESSION) ?? 1) != 1 { continue }
+        let (w, h) = (d.number(TAG_WIDTH) ?? 0, d.number(TAG_HEIGHT) ?? 0)
+        let (from, to) = place_of(d, TAG_STRIP, TAG_STRIP_BYTES) ?? { continue }
+        if w == 0 || h == 0 || w > THUMBNAIL_MAX || h > THUMBNAIL_MAX || to > bytes.len() || to - from != w * h * 3 { continue }
+        // A drawing that some program put in the place of the picture. Photos have no paper around them.
+        let white = [v for v in bytes[from..to] if v == 255].len()
+        if white > (to - from) / 2 { continue }
+        return .Some(pix.Raster { w: w.to_u32(), h: h.to_u32(), layout: .Rgb, data: bytes[from..to].to_vec() })
+    }
+    .None
+}

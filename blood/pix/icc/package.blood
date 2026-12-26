@@ -1,0 +1,7 @@
+/// ICC profiles: parsing, and conversion of pixels from a profile to sRGB.
+Package {
+    name: "pix.icc"
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [Dep { name: "pix" }]
+}

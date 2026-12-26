@@ -1,0 +1,224 @@
+/// Quantiser and what surrounds each level: from the coefficients of a transform to tokens, which hold all that writing them takes.
+namespace pix.av1.encode
+
+/// Room for one transform. It lives on the heap, because the threads of a host program may have little stack.
+pub struct Quantiser {
+    /// Output of the forward transform.
+    coefs: [f32; 1040],
+    /// Quantised, by position.
+    levels: [i16; 1040],
+    /// Levels as the contexts of their neighbours count them, by position: up to 15, and from bit 8 on up to 3.
+    seen: [i16; 2056],
+    /// Both contexts of each position, as tokens have them.
+    contexts: [i16; 1040],
+    /// Tokens, the last one first.
+    tokens: [u32; 1024],
+    /// The coefficients that are not zero, in the same order: the sign in bit 0, then the position, and the level from bit 11 on.
+    some: [u32; 1024],
+    /// The values that decoders work out from `some`, as `pix.av1.Residue` takes them.
+    list: [i32; 1024],
+}
+
+pub fn Quantiser.zero() -> Box<Quantiser> {
+    Box.new(Quantiser { coefs: [0.0; 1040], levels: [0; 1040], seen: [0; 2056], contexts: [0; 1040], tokens: [0; 1024], some: [0; 1024], list: [0; 1024] })
+}
+
+/// What becomes of the coefficients of a transform. Energies are in squared steps.
+@derive(Copy)
+priv struct Quantised {
+    /// Coefficients up to the last one that is not zero in scan order, those that are not zero, and the sum of their levels.
+    count: u64 = 0,
+    some: u64 = 0,
+    sum: u64 = 0,
+    energy: f32 = 0.0,
+    error: f32 = 0.0,
+}
+
+/// Added to a coefficient before its fraction is cut off: small ones are worth less than the bits they take.
+priv const ROUND: f32 = 0.42
+
+/// What a transform's coefficients are divided by.
+@derive(Copy)
+priv struct Divisor {
+    /// Start of the scan and number of positions
+    scan: u64,
+    n: u64,
+    part: u64,
+    dc: f32,
+    ac: f32,
+}
+
+/// Steps after the quantiser matrix. Decoders round them, and with fine steps and large levels that shows.
+@inline(always)
+priv fn rounded(step: simd<f32, 8>, weights: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.i32x8.to_f32(pix.simd.whole(pix.simd.mla(step, weights, all(0.5))))
+}
+
+// Kernel: quantises eight coefficients at a time and finds the last one in scan order.
+// Reference: every decoder that rebuilds what the encoder expects
+// Test: "every quality comes back as the encoder expects it"
+@inline(never) @overflow(wrap)
+pub fn Quantiser.divide(mut q: Quantiser, j: Job, d: Divisor) -> Quantised {
+    let first = d.part * POSITIONS + d.scan
+    let weights = j.weights[first..first + 1032]
+    let ranks = j.ranks[d.scan..d.scan + 1032]
+    let (energy, error) = (all(0.0), all(0.0))
+    let zero = std.simd.i16x8.splat(0)
+    let (last, some) = (zero, zero)
+    let sum = std.simd.i32x8.splat(0)
+    let step = first_of(d.dc, d.ac)
+    let k: u64 = 0
+    while k < d.n {
+        let i = k & 1023
+        let v = std.simd.f32x8.load_slice(q.coefs, i) / rounded(step, std.simd.f32x8.load_slice(weights, i))
+        let a = pix.simd.abs(v)
+        let level = pix.simd.whole(a + all(ROUND))
+        let rest = a - std.simd.i32x8.to_f32(level)
+        energy = pix.simd.mla(a, a, energy)
+        error = pix.simd.mla(rest, rest, error)
+        let l = pix.simd.narrow_i16(level)
+        let here = l > zero
+        last = std.simd.i16x8.max(last, std.simd.i16x8.select(here, std.simd.i16x8.load_slice(ranks, i), zero))
+        some = some + std.simd.i16x8.select(here, std.simd.i16x8.splat(1), zero)
+        sum = sum + level
+        std.simd.i16x8.store_slice(std.simd.i16x8.select(v < all(0.0), zero - l, l), mut q.levels, i)
+        step = all(d.ac)
+        k += 8
+    }
+    let count: i16 = 0
+    for r in last.to_array() { count = std.num.max(count, r) }
+    Quantised {
+        count: count.to_u64(),
+        some: std.simd.i32x4.reduce_add(std.simd.i16x8.madd(some, std.simd.i16x8.splat(1))).to_u64(),
+        sum: std.simd.i32x8.reduce_add(sum).to_u64(),
+        energy: std.simd.f32x8.reduce_add(energy),
+        error: std.simd.f32x8.reduce_add(error),
+    }
+}
+
+/// The same for the four transforms of `Bench.forward_quarters` together, only to see what they would cost.
+@inline(never) @overflow(wrap)
+pub fn Quantiser.divide_quarters(q: Quantiser, j: Job, dc: f32, ac: f32) -> Quantised {
+    let (error, zero) = (all(0.0), std.simd.i32x8.splat(0))
+    let (sum, some) = (zero, zero)
+    let count: i32 = 0
+    for half in 0..2u64 {
+        let last = zero
+        for x in 0..4u64 {
+            let weights = std.simd.f32x8.from_array(j.quarter_weights[x])
+            let step = if x == 0 { std.simd.f32x8.from_array([dc, ac, ac, ac, dc, ac, ac, ac]) } else { all(ac) }
+            let a = pix.simd.abs(std.simd.f32x8.load_slice(q.coefs, half * 32 + x * 8) / rounded(step, weights))
+            let level = pix.simd.whole(a + all(ROUND))
+            let rest = a - std.simd.i32x8.to_f32(level)
+            error = pix.simd.mla(rest, rest, error)
+            let here = level > zero
+            sum = sum + level
+            some = some + std.simd.i32x8.select(here, std.simd.i32x8.splat(1), zero)
+            last = std.simd.i32x8.max(last, std.simd.i32x8.select(here, std.simd.i32x8.from_array(j.quarter_ranks[x]), zero))
+        }
+        let ends = last.to_array()
+        count += std.num.max(std.num.max(ends[0], ends[1]), std.num.max(ends[2], ends[3]))
+        count += std.num.max(std.num.max(ends[4], ends[5]), std.num.max(ends[6], ends[7]))
+    }
+    Quantised {
+        count: count.to_u64(),
+        some: std.simd.i32x8.reduce_add(some).to_u64(),
+        sum: std.simd.i32x8.reduce_add(sum).to_u64(),
+        error: std.simd.f32x8.reduce_add(error),
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn sum_of_squares(v: [f32]) -> f32 {
+    let sum = all(0.0)
+    let i: u64 = 0
+    while i < v.len() {
+        let a = std.simd.f32x8.load_slice(v, i)
+        sum = pix.simd.mla(a, a, sum)
+        i += 8
+    }
+    std.simd.f32x8.reduce_add(sum)
+}
+
+@inline(always)
+priv fn first_of(first: f32, rest: f32) -> simd<f32, 8> { std.simd.f32x8.from_array([first, rest, rest, rest, rest, rest, rest, rest]) }
+
+// Kernel: the contexts of the first `columns` columns, which have all that is not zero, eight positions at a time.
+// Reference: decoders, which lose their way with any wrong one
+// Test: "every quality comes back as the encoder expects it"
+@inline(never) @overflow(wrap)
+priv fn Quantiser.find_contexts(mut q: Quantiser, places: [i16], high: u64, columns: u64) {
+    let n = columns * high
+    let p: u64 = 0
+    while p < n {
+        let level = std.simd.i16x8.load_slice(q.levels, p & 1023)
+        let l = std.simd.i16x8.max(level, std.simd.i16x8.splat(0) - level)
+        let v = std.simd.i16x8.min(l, std.simd.i16x8.splat(15)) + (std.simd.i16x8.min(l, std.simd.i16x8.splat(3)) << 8)
+        std.simd.i16x8.store_slice(v, mut q.seen, p & 1023)
+        p += 8
+    }
+    for k in 0..high / 4 { std.simd.i16x8.store_slice(std.simd.i16x8.splat(0), mut q.seen, (n + k * 8) & 2047) }
+    // Below the last row there is nothing, but the next column in memory.
+    let ends: ([i16; 8], [i16; 8]) = if high == 4 {
+        ([-1, -1, -1, 0, -1, -1, -1, 0], [-1, -1, 0, 0, -1, -1, 0, 0])
+    } else {
+        ([-1, -1, -1, -1, -1, -1, -1, 0], [-1, -1, -1, -1, -1, -1, 0, 0])
+    }
+    let table = places[0..1032]
+    p = 0
+    while p < n {
+        let i = p & 1023
+        let (one, two) = (std.simd.i16x8.load_slice(q.seen, i + 1), std.simd.i16x8.load_slice(q.seen, i + 2))
+        let across = std.simd.i16x8.load_slice(q.seen, i + high + 1)
+        if (i & (high - 1)) + 8 >= high {
+            one = one & std.simd.i16x8.from_array(ends.0)
+            two = two & std.simd.i16x8.from_array(ends.1)
+            across = across & std.simd.i16x8.from_array(ends.0)
+        }
+        let near = one + across + std.simd.i16x8.load_slice(q.seen, i + high)
+        let sum = near + two + std.simd.i16x8.load_slice(q.seen, i + high * 2)
+        let ones = std.simd.i16x8.splat(1)
+        let low = std.simd.i16x8.min(((sum >> 8) + ones) >> 1, std.simd.i16x8.splat(4))
+        let up = std.simd.i16x8.min(((near & std.simd.i16x8.splat(255)) + ones) >> 1, std.simd.i16x8.splat(6))
+        std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(table, i) + low + (up << 6), mut q.contexts, i)
+        p += 8
+    }
+    q.contexts[0] = q.contexts[0] & ~63
+}
+
+/// Lists the coefficients up to number `s.last` in scan order, the last one first, with their contexts. Bits 0 to 5 of a token have
+/// the context of the low part of a level, or for the last coefficient that of its own symbol, bits 6 to 10 the context of the high
+/// part, and the rest from bit 12 on the level.
+@inline(never) @overflow(wrap)
+pub fn Quantiser.tokenise(mut q: Quantiser, j: Job, s: pix.av1.Shape) {
+    let scans = j.f.scans.view()
+    let high = 1u64 << (s.ch & 7)
+    let end = scans[(s.scan + s.last) & 8191].to_u64() & 1023
+    // The scan goes along diagonals.
+    q.find_contexts(j.places[s.scan..], high, std.num.min((end >> (s.ch & 7)) + (end & (high - 1)) + 1, high))
+    let n: u64 = 0
+    for k in 0..s.last + 1 {
+        let at = scans[(s.scan + s.last - k) & 8191].to_u64() & 1023
+        let v = q.levels[at].to_i64()
+        let level = (if v < 0 { -v } else { v }).to_u64()
+        q.tokens[k & 1023] = (level << 12).to_u32() | q.contexts[at].to_u32()
+        q.some[n & 1023] = (level << 11 | at << 1 | (if v < 0 { 1u64 } else { 0 })).to_u32()
+        n += if v != 0 { 1 } else { 0 }
+    }
+    if s.last > 0 { q.tokens[0] = q.tokens[0] & ~63u32 | s.end_ctx().to_u32() }
+}
+
+/// Dequantises the first `n` entries of `some` as decoders do.
+@inline(never) @overflow(wrap)
+pub fn Quantiser.values(mut q: Quantiser, f: pix.av1.Frame, s: pix.av1.Shape, plane: u64, n: u64, dc: u64, ac: u64) {
+    let shift = std.u64.saturating_sub(s.size_ctx, 2)
+    let weights = f.matrices[plane * 8192 + s.scan..plane * 8192 + s.scan + 1024]
+    for i in 0..n {
+        let v = q.some[i & 1023].to_u64()
+        let at = v >> 1 & 1023
+        let step = if at == 0 { dc } else { ac }
+        step = (step * weights[at].to_u64() + 16) >> 5
+        let value = std.num.min(((step * (v >> 11)) & 0xffffff) >> (shift & 7), 32767 + (v & 1)).to_i64()
+        q.list[i & 1023] = ((if v & 1 == 1 { -value } else { value }) << 10 | at.to_i64()).to_i32()
+    }
+}

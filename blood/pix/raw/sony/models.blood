@@ -1,0 +1,28 @@
+/// What the older files do not say about each model: the borders of the picture and the levels.
+namespace pix.raw.sony
+
+/// Columns at the right and rows at the bottom that are not part of the picture, for files without crop tags. The
+/// widths of the sensors tell the models apart. As in dcraw.
+priv fn borders(model: str, w: u64, h: u64) -> (u64, u64) {
+    match w {
+        3881 => (0, 1),
+        3984 => (59, 0),
+        4288 => (32, 0),
+        4600 => (0, if model == "DSLR-A350" { 4 } else { 0 }),
+        4928 => (if h < 3280 { 8 } else { 0 }, 0),
+        5504 => (if h > 3664 { 8 } else { 32 }, 0),
+        6048 => (if model.contains("RX1") || model.contains("A99") { 30 } else { 24 }, 0),
+        7392 => (30, 0),
+        2816 | 8000 | 9600 => (32, 0),
+        _ => (0, 0),
+    }
+}
+
+/// The value of a full photosite where the file does not name it. The curve of lossy files goes on behind 14 bits.
+priv fn full_level(model: str, bits: u16) -> u16 {
+    match model {
+        "DSLR-A100" => 4075,
+        "DSLR-A500" | "DSLR-A560" => 16596,
+        _ => (1u16 << bits) - 1,
+    }
+}

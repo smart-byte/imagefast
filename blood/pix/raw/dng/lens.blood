@@ -1,0 +1,134 @@
+/// DNG: the opcodes that straighten what the lens bent (WarpRectilinear, WarpFisheye and WarpRectilinear2). Nothing is
+/// moved here: `pix.raw.develop` does it when the colours are complete.
+namespace pix.raw.dng
+
+priv const WARP: u64 = 1
+priv const WARP_FISHEYE: u64 = 2
+priv const WARP_LONG: u64 = 14
+
+/// Steps in which the radial factor is written down. A straight line between two is off by less than a hundredth of a photosite.
+priv const RADIAL_STEPS: u64 = 256
+/// Points per side of the grid on which a warp is judged.
+priv const JUDGED: u64 = 17
+/// Photosites that a warp has to move something to be worth its time.
+priv const WORTH: f64 = 0.05
+/// Halvings of the error when a warp is followed backwards.
+priv const UNDO_ROUNDS: u64 = 40
+
+/// What the third list makes of the lens, `.None` if it leaves everything where it is.
+priv fn bend_of(dir: pix.ifd.Directory, lit: Lit) -> Option<pix.raw.sensor.Bend> {
+    let bend: Option<pix.raw.sensor.Bend> = .None
+    for (id, data) in opcodes(dir, TAG_OPCODES_COLORED) { bend = bent_by(move bend, id, data, lit) }
+    let b = bend ?? { return .None }
+    if reach(b) > WORTH { .Some(move b) } else { .None }
+}
+
+/// The bend after one more opcode, which may be of any kind. Warps that make no sense are left out.
+priv fn bent_by(move before: Option<pix.raw.sensor.Bend>, id: u64, data: [u8], lit: Lit) -> Option<pix.raw.sensor.Bend> {
+    if !(id is WARP | WARP_FISHEYE | WARP_LONG) { return before }
+    let p = Parameters { data, at: 0 }
+    let b = warp(id, mut p, lit) ?? { return before }
+    let first = before ?? { return if is_plausible(b) { .Some(move b) } else { .None } }
+    // Of two warps the later one says where to look in the picture that the earlier one made. Real files have them about the
+    // same centre, and tilts are small enough to add up.
+    let both = pix.raw.sensor.Bend {
+        lit: first.lit, x: first.x, y: first.y, unit: first.unit,
+        colors: Vec.from_fn(std.num.max(first.colors.len(), b.colors.len())) { c =>
+            let (inner, outer) = (first.ray(c), b.ray(c))
+            let factors: Vec<f32> = Vec.from_fn(RADIAL_STEPS + 1) { i =>
+                let r = i.to_f64() / RADIAL_STEPS.to_f64()
+                let f = outer.factor(r)
+                (f * inner.factor(r * f * f)).to_f32()
+            }
+            pix.raw.sensor.Ray { factors, tilt: (inner.tilt.0 + outer.tilt.0, inner.tilt.1 + outer.tilt.1) }
+        },
+    }
+    if is_plausible(both) { .Some(move both) } else { .Some(move first) }
+}
+
+/// Reads a warp for all colours alike or for three.
+priv fn warp(id: u64, mut p: Parameters, lit: Lit) -> Option<pix.raw.sensor.Bend> {
+    let count = p.u32()
+    if count != 1 && count != 3 { return .None }
+    let terms: u64 = match id { WARP => 6, WARP_FISHEYE => 4, _ => 19 }
+    if p.data.len < (count * terms + 2) * 8 + 4 { return .None }
+    let numbers: Vec<f64> = []
+    for _ in 0..count * terms { numbers.push(p.f64()) }
+    let (right, bottom) = ((lit.w - 1).to_f64(), (lit.h - 1).to_f64())
+    let (x, y) = (p.f64() * right, p.f64() * bottom)
+    let reciprocal = id == WARP_LONG && p.u32() != 0
+    let colors: Vec<pix.raw.sensor.Ray> = Vec.from_fn(count) { c =>
+        let k = numbers.view_of()[c * terms..(c + 1) * terms]
+        let factors: Vec<f32> = Vec.from_fn(RADIAL_STEPS + 1) { i =>
+            let r = (i.to_f64() / RADIAL_STEPS.to_f64()).sqrt()
+            let f = match id {
+                WARP => polynomial(k[..4], r * r),
+                WARP_FISHEYE => if i == 0 { k[0] } else { polynomial(k, r.atan() * r.atan()) * r.atan() / r },
+                _ => polynomial(k[..15], std.num.max(std.num.min(r, k[18]), k[17])),
+            }
+            (if reciprocal { 1.0 / f } else { f }).to_f32()
+        }
+        pix.raw.sensor.Ray { factors, tilt: match id { WARP => (k[4], k[5]), WARP_FISHEYE => (0.0, 0.0), _ => (k[15], k[16]) } }
+    }
+    let (wide, high) = (std.num.max(x, right - x), std.num.max(y, bottom - y))
+    .Some(pix.raw.sensor.Bend {
+        lit: pix.raw.sensor.Area { x: lit.x.to_u32(), y: lit.y.to_u32(), w: lit.w.to_u32(), h: lit.h.to_u32() },
+        x: lit.x.to_f64() + x, y: lit.y.to_f64() + y,
+        unit: std.num.max((wide * wide + high * high).sqrt(), 1.0), colors,
+    })
+}
+
+/// The sum of `k[i]` times `x` to the power of `i`.
+priv fn polynomial(k: [f64], x: f64) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..k.len { sum = sum * x + k[k.len - 1 - i] }
+    sum
+}
+
+/// Place `i` and `j` steps into the grid, from the centre and in its unit.
+priv fn judged(b: pix.raw.sensor.Bend, i: u64, j: u64) -> (f64, f64) {
+    let part = 1.0 / (JUDGED - 1).to_f64()
+    let (x, y) = (b.lit.x.to_f64() + b.lit.w.to_f64() * part * i.to_f64(), b.lit.y.to_f64() + b.lit.h.to_f64() * part * j.to_f64())
+    ((x - b.x) / b.unit, (y - b.y) / b.unit)
+}
+
+/// Whether neighbours stay neighbours: a warp must not fold the picture, stretch it to nothing or contain wild numbers.
+priv fn is_plausible(b: pix.raw.sensor.Bend) -> bool {
+    if !b.is_sound() { return false }
+    for ray in b.colors {
+        for k in 0..JUDGED * JUDGED {
+            let (i, j) = (k % JUDGED, k / JUDGED)
+            let (x, y) = judged(b, i, j)
+            let (x1, y1) = judged(b, i + 1, j + 1)
+            let (here, right, down) = (ray.source(x, y), ray.source(x1, y), ray.source(x, y1))
+            let (across, along) = ((right.0 - here.0) / (x1 - x), (down.1 - here.1) / (y1 - y))
+            let (lift, drift) = ((right.1 - here.1) / (x1 - x), (down.0 - here.0) / (y1 - y))
+            if !(across > 0.1 && across < 2.5 && along > 0.1 && along < 2.5 && lift.abs() < 1.0 && drift.abs() < 1.0) { return false }
+        }
+    }
+    true
+}
+
+/// How many photosites a warp moves anything at most.
+priv fn reach(b: pix.raw.sensor.Bend) -> f64 {
+    let most: f64 = 0.0
+    for ray in b.colors {
+        for k in 0..JUDGED * JUDGED {
+            let (x, y) = judged(b, k % JUDGED, k / JUDGED)
+            let to = ray.source(x, y)
+            most = std.num.max(most, std.num.max((to.0 - x).abs(), (to.1 - y).abs()) * b.unit)
+        }
+    }
+    most
+}
+
+/// Where the light of green that lies at a place in the samples, given from the centre, belongs in the straight picture.
+priv fn undo(b: pix.raw.sensor.Bend, x: f64, y: f64) -> (f64, f64) {
+    let (u, v) = (x, y)
+    for _ in 0..UNDO_ROUNDS {
+        let (a, c) = b.ray(1).source(u, v)
+        u += (x - a) * 0.5
+        v += (y - c) * 0.5
+    }
+    (u, v)
+}

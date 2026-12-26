@@ -1,0 +1,83 @@
+/// The header and tag directory of an ICC profile. Tags are located here and read by their users.
+namespace pix.icc
+
+priv const MAGIC: u32 = 0x6163_7370
+priv const SPACE_RGB: u32 = 0x5247_4220
+priv const SPACE_GRAY: u32 = 0x4752_4159
+priv const SPACE_CMYK: u32 = 0x434D_594B
+priv const SPACE_XYZ: u32 = 0x5859_5A20
+priv const SPACE_LAB: u32 = 0x4C61_6220
+priv const CLASS_LINK: u32 = 0x6C69_6E6B
+priv const CLASS_ABSTRACT: u32 = 0x6162_7374
+priv const CLASS_NAMED: u32 = 0x6E6D_636C
+priv const TAG_RED: u32 = 0x7258_595A
+priv const TAG_GREEN: u32 = 0x6758_595A
+priv const TAG_BLUE: u32 = 0x6258_595A
+priv const TAG_RED_CURVE: u32 = 0x7254_5243
+priv const TAG_GREEN_CURVE: u32 = 0x6754_5243
+priv const TAG_BLUE_CURVE: u32 = 0x6254_5243
+priv const TAG_GRAY_CURVE: u32 = 0x6B54_5243
+/// Device to connection space, perceptual and relative colorimetric.
+priv const TAG_A2B0: u32 = 0x4132_4230
+priv const TAG_A2B1: u32 = 0x4132_4231
+
+@derive(Eq, Show, Copy)
+priv struct Tag { sig: u32, at: u64, len: u64 }
+
+pub struct Profile {
+    space: u32,
+    /// The connection space is Lab, not XYZ.
+    pub lab: bool,
+    tags: Vec<Tag>,
+}
+
+/// Reads the header and the tag table. Entries that point outside the file are dropped.
+pub fn Profile.parse(b: [u8]) -> Profile fails { pix.Error } {
+    if be_u32(b, 36)? != MAGIC { fail .Malformed }
+    let class = be_u32(b, 12)?
+    if class == CLASS_LINK || class == CLASS_ABSTRACT || class == CLASS_NAMED { fail .Unsupported }
+    let pcs = be_u32(b, 20)?
+    if pcs != SPACE_XYZ && pcs != SPACE_LAB { fail .Malformed }
+    let count = be_u32(b, 128)?.to_u64()
+    if count > (b.len() - 132) / 12 { fail .Malformed }
+    let tags: Vec<Tag> = []
+    for i in 0..count {
+        let entry = 132 + i * 12
+        let at = be_u32(b, entry + 4)?.to_u64()
+        let len = be_u32(b, entry + 8)?.to_u64()
+        if at <= b.len() && len <= b.len() - at { tags.push(Tag { sig: be_u32(b, entry)?, at, len }) }
+    }
+    Profile { space: be_u32(b, 16)?, lab: pcs == SPACE_LAB, tags }
+}
+
+pub fn Profile.find(p: Profile, sig: u32) -> Option<Tag> {
+    for t in p.tags { if t.sig == sig { return .Some(t) } }
+    .None
+}
+
+/// Where the table for relative colorimetric intent is. The perceptual one stands in for it.
+pub fn Profile.table(p: Profile) -> Option<Tag> {
+    let colorimetric = p.find(TAG_A2B1)
+    if colorimetric is .Some(_) { colorimetric } else { p.find(TAG_A2B0) }
+}
+
+/// The bytes of a tag. A profile without a tag it needs is `Unsupported`.
+pub fn Profile.bytes(p: Profile, b: [u8], sig: u32) -> [u8] from { b } fails { pix.Error } {
+    let .Some(t) = p.find(sig) else { fail .Unsupported }
+    b[t.at..t.at + t.len]
+}
+
+pub fn Profile.curve(p: Profile, b: [u8], sig: u32) -> Curve fails { pix.Error } {
+    let (curve, _) = read_curve(p.bytes(b, sig)?)?
+    curve
+}
+
+priv fn read_xyz(b: [u8]) -> [f64; 3] fails { pix.Error } {
+    if be_u32(b, 0)? != SPACE_XYZ { fail .Malformed }
+    [be_s15(b, 8)?, be_s15(b, 12)?, be_s15(b, 16)?]
+}
+
+/// Linear RGB of the profile to XYZ under D50.
+pub fn Profile.colorants(p: Profile, b: [u8]) -> Mat3 fails { pix.Error } {
+    Mat3.from_columns(read_xyz(p.bytes(b, TAG_RED)?)?, read_xyz(p.bytes(b, TAG_GREEN)?)?, read_xyz(p.bytes(b, TAG_BLUE)?)?)
+}

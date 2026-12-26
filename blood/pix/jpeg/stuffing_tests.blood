@@ -1,0 +1,59 @@
+namespace pix.jpeg
+
+test "stuffing goes, everything else stays" {
+    let plain: Vec<u8> = []
+    let stuffed: Vec<u8> = []
+    let seed: u32 = 7
+    let looks: u64 = 0
+    for i in 0..3000u64 {
+        seed = seed.wrapping_mul(1103515245).wrapping_add(12345)
+        let b: u8 = if (seed >> 16) % 5 == 0 { 0xff } else { (seed >> 24).to_u8() }
+        plain.push(b)
+        stuffed.push(b)
+        if b == 0xff { stuffed.push(0) }
+        if i % 97 == 0 {
+            looks += 1
+            let out = Vec.filled<u8>(stuffed.len() + 16, 1)
+            let drops: Vec<u32> = []
+            let n = unstuff(stuffed, mut out, mut drops)
+            assert out[0..n] == plain[0..plain.len()]
+            assert n + drops.len() == stuffed.len()
+            for d in drops { assert out[d.to_u64() - 1] == 0xff }
+        }
+    }
+    assert looks == 31
+}
+
+test "markers are found across the borders of parts, stuffing and fill bytes are not" {
+    provide { std.tasks.PoolTasks } {
+        let bytes = Vec.filled<u8>(PART * 2 + 90, 0x55)
+        for at in [3u64, 70, PART + 2, PART * 2 - 64, PART * 2 + 2, PART * 2 + 63, PART * 2 + 88] {
+            bytes[at] = 0xff
+            bytes[at + 1] = if at == 70 { 0 } else { 0xd3 }
+        }
+        bytes[200] = 0xff
+        bytes[201] = 0xff
+        bytes[202] = 0xd9
+        bytes[PART * 2 + 89] = 0xff
+        assert markers(bytes, 0) == [3, 201, PART + 2, PART * 2 - 64, PART * 2 + 2, PART * 2 + 63]
+        assert markers(bytes, 202) == [PART + 2, PART * 2 - 64, PART * 2 + 2, PART * 2 + 63]
+        assert markers(bytes, bytes.len()).len() == 0
+    }
+}
+
+test "damaged data loses the byte after each FF too, wherever it is cut" {
+    let bytes: Vec<u8> = []
+    let seed: u64 = 9
+    for _ in 0..400 { bytes.push([0xffu8, 0xff, 0, 1][dice(mut seed, 4)]) }
+    // What is right for the whole is right for any part that does not begin behind an FF.
+    let kept: Vec<u64> = [i for i in 0..bytes.len() if i == 0 || bytes[i - 1] != 0xff]
+    for from in kept {
+        for to in from..std.num.min(from + 50, bytes.len()) + 1 {
+            let out = Vec.filled<u8>(to - from + 16, 1)
+            let drops: Vec<u32> = []
+            let n = unstuff(bytes[from..to], mut out, mut drops)
+            assert out[0..n] == [bytes[i] for i in kept if i >= from && i < to]
+            assert n + drops.len() == to - from
+        }
+    }
+}

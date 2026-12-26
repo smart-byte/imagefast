@@ -1,0 +1,203 @@
+/// Palettes of a block and the colour index of each of its pixels (AV1 sections 5.11.46, 5.11.49 and 5.11.50).
+namespace pix.av1
+
+/// palette_mode_info(): sets the palette sizes of `b` and appends their colours to the output.
+pub fn Tile.palettes(mut t: Tile, f: Frame, data: [u8], mut b: Block) {
+    let d = b.size.to_u64() * 4
+    let size_ctx = (BLOCK_DIM[d + 2] + BLOCK_DIM[d + 3]).to_u64() - 2
+    if b.y_mode == DC_PRED {
+        let neighbours = count_set(t.ctx[CTX_PALETTE + t.above()], t.ctx[CTX_PALETTE + t.left()])
+        if t.m.flag(data, mut t.cdf, AT_PAL_Y + (size_ctx * 3 + neighbours) * 2) { b.palette_y = t.palette(f, data, 0, size_ctx) }
+    }
+    if b.has_chroma && b.uv_mode == DC_PRED {
+        let ctx: u64 = if b.palette_y > 0 { 1 } else { 0 }
+        if t.m.flag(data, mut t.cdf, AT_PAL_UV + ctx * 2) {
+            b.palette_uv = t.palette(f, data, 1, size_ctx)
+            t.palette_v(f, data, b.palette_uv.to_u64())
+        }
+    }
+}
+
+priv fn count_set(a: u8, b: u8) -> u64 { (if a > 0 { 1u64 } else { 0 }) + (if b > 0 { 1u64 } else { 0 }) }
+
+/// The distinct colours of the neighbours' palettes in rising order.
+priv fn Tile.color_cache(t: Tile, plane: u64, mut cache: [u16; 16]) -> u64 {
+    let kind = if plane == 0 { CTX_PALETTE } else { CTX_PALETTE_UV }
+    let left = t.ctx[kind + t.left()].to_u64()
+    // Palettes above count only inside the same row of 64x64 blocks.
+    let above: u64 = if t.y & 15 != 0 { t.ctx[kind + t.above()].to_u64() } else { 0 }
+    let left_at = ((t.y & 31) * 3 + plane) * 8
+    let above_at = (t.above() * 3 + plane) * 8
+    let (i, k, n) = (0u64, 0u64, 0u64)
+    while i < left || k < above {
+        let from_left = k >= above || i < left && t.left_colors[left_at + i] < t.above_colors[above_at + k]
+        let c = if from_left { t.left_colors[left_at + i] } else { t.above_colors[above_at + k] }
+        if from_left { i += 1 } else { k += 1 }
+        if n == 0 || cache[n - 1] != c {
+            cache[n] = c
+            n += 1
+        }
+    }
+    n
+}
+
+/// Reads the palette of luma or U. Returns its size.
+priv fn Tile.palette(mut t: Tile, f: Frame, data: [u8], plane: u64, size_ctx: u64) -> u8 {
+    let n = t.m.symbol(data, mut t.cdf, AT_PAL_SZ + (plane * 7 + size_ctx) * 8, 6) + 2
+    let cache: [u16; 16] = [0; 16]
+    let cached = t.color_cache(plane, mut cache)
+    let colors: [u16; 8] = [0; 8]
+    let used: u64 = 0
+    for i in 0..cached {
+        if used == n { break }
+        if t.m.bit(data) == 1 {
+            colors[used] = cache[i]
+            used += 1
+        }
+    }
+    if used < n {
+        let depth = f.seq.color.bit_depth.to_u64()
+        let top = (1u64 << depth) - 1
+        // Luma colours are distinct, so a difference of 0 is not coded.
+        let least: u64 = 1 - plane
+        let c = t.m.bits(data, depth)
+        colors[used] = c.to_u16()
+        let i = used + 1
+        if i < n {
+            let bits = depth - 3 + t.m.bits(data, 2)
+            while i < n {
+                c = std.num.min(c + t.m.bits(data, bits) + least, top)
+                colors[i] = c.to_u16()
+                i += 1
+                if c + least >= top {
+                    while i < n {
+                        colors[i] = top.to_u16()
+                        i += 1
+                    }
+                } else {
+                    bits = std.num.min(bits, 64 - (top - c - least).leading_zeros())
+                }
+            }
+        }
+        merge(mut colors, used, n)
+    }
+    for i in 0..n { t.out.palettes.push(colors[i]) }
+    n.to_u8()
+}
+
+/// Merges the rising runs `0..middle` and `middle..n`.
+priv fn merge(mut c: [u16; 8], middle: u64, n: u64) {
+    for i in middle..n {
+        let v = c[i]
+        let j = i
+        while j > 0 && c[j - 1] > v {
+            c[j] = c[j - 1]
+            j -= 1
+        }
+        c[j] = v
+    }
+}
+
+/// Reads the `n` colours of V, which are in no particular order.
+priv fn Tile.palette_v(mut t: Tile, f: Frame, data: [u8], n: u64) {
+    let depth = f.seq.color.bit_depth.to_u64()
+    if t.m.bit(data) == 0 {
+        for _ in 0..n { t.out.palettes.push(t.m.bits(data, depth).to_u16()) }
+        return
+    }
+    let bits = depth - 4 + t.m.bits(data, 2)
+    let size = 1u64 << depth
+    let c = t.m.bits(data, depth)
+    t.out.palettes.push(c.to_u16())
+    for _ in 1..n {
+        let delta = t.m.bits(data, bits)
+        if delta > 0 && t.m.bit(data) == 1 { delta = size * 2 - delta }
+        c = (c + delta) & (size - 1)
+        t.out.palettes.push(c.to_u16())
+    }
+}
+
+/// Hands the block's colours, the last ones in the output, to its neighbours. Chroma goes by the luma position.
+pub fn Tile.keep_colors(mut t: Tile, b: Block) {
+    let d = b.size.to_u64() * 4
+    let at = t.out.palettes.len() - b.palette_y.to_u64() - b.palette_uv.to_u64() * 2
+    for plane in 0..3u64 {
+        let n = (if plane == 0 { b.palette_y } else { b.palette_uv }).to_u64()
+        for i in 0..n {
+            let c = t.out.palettes[at + i]
+            for x in 0..BLOCK_DIM[d].to_u64() { t.above_colors[((t.above() + x) * 3 + plane) * 8 + i] = c }
+            for y in 0..BLOCK_DIM[d + 1].to_u64() { t.left_colors[(((t.y + y) & 31) * 3 + plane) * 8 + i] = c }
+        }
+        at += n
+    }
+}
+
+/// palette_tokens() for one map of `width * height` pixels, of which `inside_w * inside_h` are coded. The rest repeats the last
+/// column and row.
+pub fn Tile.color_map(mut t: Tile, data: [u8], chroma: u64, n: u64, width: u64, height: u64, inside_w: u64, inside_h: u64) {
+    let map: Vec<u8> = Vec.filled(width * height, 0)
+    let m = t.m
+    let rows = AT_COLOR_MAP + (chroma * 7 + n - 2) * 40
+    map[0] = m.uniform(data, n).to_u8()
+    for d in 1..inside_w + inside_h - 1 {
+        let first = std.num.min(d, inside_w - 1)
+        let last = if d >= inside_h { d - inside_h + 1 } else { 0 }
+        for k in 0..first - last + 1 {
+            let x = first - k
+            let at = (d - x) * width + x
+            // Neighbours by falling likelihood; without repeats, which the context counts.
+            let near = if x == 0 {
+                Near { ctx: 0, n: 1, a: map[at - width] }
+            } else if x == d {
+                Near { ctx: 0, n: 1, a: map[at - 1] }
+            } else {
+                Near.of(map[at - 1], map[at - width], map[at - width - 1])
+            }
+            let code = m.symbol(data, mut t.cdf, rows + near.ctx * 8, n - 1)
+            map[at] = near.color(code.to_u8())
+        }
+    }
+    t.m = m
+    for y in 0..height {
+        let row = std.num.min(y, inside_h - 1) * width
+        for x in 0..width { t.out.indices.push(map[row + std.num.min(x, inside_w - 1)]) }
+    }
+}
+
+/// The distinct colour indices around a pixel, most likely one first.
+@derive(Copy)
+priv struct Near {
+    ctx: u64,
+    n: u8,
+    a: u8,
+    b: u8 = 0,
+    c: u8 = 0,
+}
+
+@inline(always)
+priv fn Near.of(left: u8, top: u8, corner: u8) -> Near {
+    if left == top {
+        if corner == left { Near { ctx: 4, n: 1, a: left } } else { Near { ctx: 3, n: 2, a: left, b: corner } }
+    } else if corner == left {
+        Near { ctx: 2, n: 2, a: left, b: top }
+    } else if corner == top {
+        Near { ctx: 2, n: 2, a: top, b: left }
+    } else {
+        let (lo, hi) = if left < top { (left, top) } else { (top, left) }
+        Near { ctx: 1, n: 3, a: lo, b: hi, c: corner }
+    }
+}
+
+/// The colour of a code: first the neighbours', then all others in rising order.
+@inline(always) @overflow(wrap)
+priv fn Near.color(s: Near, code: u8) -> u8 {
+    if code == 0 { return s.a }
+    if s.n > 1 && code == 1 { return s.b }
+    if s.n > 2 && code == 2 { return s.c }
+    let v = code - s.n
+    // Skip the neighbours' colours, in rising order.
+    let sorted = [s.a, if s.n > 1 { s.b } else { 255 }, if s.n > 2 { s.c } else { 255 }]
+    std.slice.sort(mut sorted)
+    for c in sorted { if v >= c { v += 1 } }
+    v
+}

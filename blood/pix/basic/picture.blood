@@ -1,0 +1,67 @@
+/// Fills a picture band by band on all cores, at full size or averaged down.
+namespace pix.basic
+
+/// Bytes that one task writes, about.
+priv const BAND_BYTES: u64 = 262_144
+/// What `shrink` may read behind the rows.
+pub const SPARE: u64 = 16
+
+/// How a picture is cut up: its size, bytes per pixel, the step of the reduction, and full-size rows per band.
+@derive(Copy)
+pub struct Plan { pub w: u64, pub h: u64, pub channels: u64, pub step: u64, pub rows: u64 }
+
+/// Checks the size and plans the bands. A picture that one call can fill has a single band.
+pub fn plan(w: u32, h: u32, layout: pix.Layout, options: pix.Options) -> Plan needs { std.tasks.Tasks } fails { pix.Error } {
+    let area = options.admit(w, h)?
+    let step = std.num.min(options.reduction(w, h).to_u64(), pix.resize.MOST_REDUCTION)
+    let channels = layout.channels()
+    let row = w.to_u64() * channels
+    let rows = if step > 1 { std.num.max(1, BAND_BYTES / row / step) * step }
+        else if std.tasks.Tasks.width() == 1 || area * channels < 2 * BAND_BYTES { h.to_u64() }
+        else { std.num.max(1, BAND_BYTES / row) }
+    Plan { w: w.to_u64(), h: h.to_u64(), channels, step, rows }
+}
+
+/// Something that can draw any band of a picture.
+pub trait Painter {
+    /// Fills `rows`, which starts out as zeros, with whole rows from row `first` on.
+    fn paint(d: Self, p: Plan, first: u64, mut rows: [u8]);
+}
+
+/// Builds the picture. `layout` is `.Gray` or `.Rgba`.
+pub fn picture<P: Painter + std.Shareable + ?Discard>(painter: P, p: Plan, layout: pix.Layout) -> pix.Image needs { std.tasks.Tasks } {
+    let (w, h) = ((p.w + p.step - 1) / p.step, (p.h + p.step - 1) / p.step)
+    let row = p.w * p.channels
+    let out_row = w * p.channels
+    let data = Vec.filled<u8>(h * out_row, 0)
+    if p.step == 1 {
+        if p.rows >= p.h {
+            painter.paint(p, 0, mut data.view_of_mut())
+        } else {
+            std.tasks.par_for_chunks_mut<u8>(mut data.view_of_mut(), p.rows * row) { band, mut part => painter.paint(p, band * p.rows, mut part) }
+        }
+    } else {
+        std.tasks.par_for_chunks_mut<u8>(mut data.view_of_mut(), p.rows / p.step * out_row) { band, mut part =>
+            let first = band * p.rows
+            let rows = std.num.min(p.rows, p.h - first)
+            let full = Vec.filled<u8>(rows * row + SPARE, 0)
+            painter.paint(p, first, mut full.slice_mut(0, rows * row))
+            shrink(full, p, rows, layout, mut part)
+        }
+    }
+    pix.Image {
+        pixels: .Packed(pix.Raster { w: w.to_u32(), h: h.to_u32(), layout, data: move data }),
+        full_w: p.w.to_u32(),
+        full_h: p.h.to_u32(),
+    }
+}
+
+/// Averages the first `rows` rows of `full` into the rows of `out`. `SPARE` bytes follow them.
+pub fn shrink(full: [u8], p: Plan, rows: u64, layout: pix.Layout, mut out: [u8]) {
+    let row = p.w * p.channels
+    let out_row = (p.w + p.step - 1) / p.step * p.channels
+    for y in 0..out.len() / out_row {
+        let from = y * p.step
+        pix.resize.average_rows(layout, full[from * row..], row, p.w, std.num.min(p.step, rows - from), p.step, mut out[y * out_row..(y + 1) * out_row])
+    }
+}

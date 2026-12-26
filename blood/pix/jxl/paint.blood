@@ -1,0 +1,223 @@
+/// From the colours that frames are stored in, XYB or YCbCr, to those of the picture. Follows libjxl's
+/// dec_xyb.cc, stage_ycbcr.cc, stage_from_linear.cc and transfer_functions-inl.h (BSD-3).
+namespace pix.jxl
+
+/// How the three planes of a frame become the colours of the picture.
+pub enum Paint {
+    /// They are those already.
+    Plain,
+    Ycbcr,
+    Xyb(Opsin),
+    /// XYB is what the picture shall have, moved to the range from 0 to 1.
+    ScaledXyb,
+}
+
+priv struct Opsin {
+    /// From the mixed colours to linear light, row by row.
+    matrix: [f32; 9],
+    bias: [f32; 3],
+    roots: [f32; 3],
+    curve: Transfer,
+    /// Light at 1, in units of 10000 nits.
+    peak: f32,
+    /// For HLG: how much each colour adds to the brightness, and the exponent that leads back to the light of the scene.
+    luminance: [f32; 3],
+    scene: f32,
+}
+
+/// Which colours the pixels have that `decode` returns. XYB can be turned into those that a file names, but not into
+/// what an ICC profile describes; it then becomes sRGB.
+pub fn Header.output(h: Header) -> Color {
+    if !h.xyb { return Color { ..h.color } }
+    let gray = h.color.space == .Gray
+    if h.color.profile || h.color.transfer == .Unknown || h.color.space == .Unknown || (gray && h.color.primaries.white != pix.icc.SRGB.white) {
+        return Color { space: if gray { .Gray } else { .Rgb } }
+    }
+    Color { ..h.color }
+}
+
+priv fn paint_of(h: Header, f: Frame) -> Paint fails { pix.Error } {
+    if f.ycbcr { return .Ycbcr }
+    if !h.xyb { return .Plain }
+    let to = h.output()
+    if to.space == .Xyb { return .ScaledXyb }
+    let m = pix.icc.Mat3 { m: [0.0; 9] }
+    for i in 0..9u64 { m.m[i] = h.transform.opsin[i].to_f64() }
+    let luminance: [f64; 3] = [0.2126, 0.7152, 0.0722]
+    if to.space == .Gray {
+        for c in 0..3u64 {
+            let sum = luminance[0] * m.m[c] + luminance[1] * m.m[3 + c] + luminance[2] * m.m[6 + c]
+            for r in 0..3u64 { m.m[r * 3 + c] = sum }
+        }
+    } else if to.primaries != pix.icc.SRGB {
+        luminance = to.primaries.luminance()?
+        m = to.primaries.to_xyz()?.inverse()?.mul(pix.icc.SRGB.to_xyz()?).mul(m)
+    }
+    let scale = 255.0 / h.tone.intensity.to_f64()
+    let o = Opsin {
+        matrix: [0.0; 9],
+        bias: h.transform.bias,
+        roots: [0.0; 3],
+        curve: to.transfer,
+        peak: h.tone.intensity / 10000.0,
+        luminance: [luminance[0].to_f32(), luminance[1].to_f32(), luminance[2].to_f32()],
+        scene: (std.f64.pow(1.111, -std.f64.log2(h.tone.intensity.to_f64() / 1000.0)) / 1.2 - 1.0).to_f32(),
+    }
+    for i in 0..9u64 { o.matrix[i] = (m.m[i] * scale).to_f32() }
+    for c in 0..3 { o.roots[c] = std.f64.cbrt(o.bias[c].to_f64()).to_f32() }
+    .Xyb(o)
+}
+
+/// Turns `n` samples of the three planes into the picture's colours. The planes lie `stride` apart in `rows`, and
+/// there is room for a multiple of eight.
+pub fn Paint.apply(p: Paint, mut rows: [f32], stride: u64, n: u64) {
+    let room = div_up(n, 8) * 8
+    if room > stride || rows.len() < 2 * stride + room { return }
+    match p {
+        .Plain => {}
+        .Ycbcr => from_ycbcr(mut rows, stride, room),
+        .ScaledXyb => {
+            for i in 0..n {
+                rows[2 * stride + i] = (rows[2 * stride + i] - rows[stride + i] + 0.27770459) * 1.502141333
+                rows[i] = (rows[i] + 0.015386134) * 22.995788804
+                rows[stride + i] = rows[stride + i] * 1.183000077
+            }
+        }
+        .Xyb(o) => {
+            to_light(o, mut rows, stride, room)
+            if o.curve == .Srgb { for c in 0..3 { to_srgb(mut rows[c * stride..c * stride + room]) } }
+            if o.curve == .Hlg { to_scene(o, mut rows, stride, n) }
+            for c in 0..3 { bend(o, mut rows[c * stride..c * stride + n]) }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn from_ycbcr(mut rows: [f32], stride: u64, n: u64) {
+    let half = std.simd.f32x8.splat(128.0 / 255.0)
+    let (red, blue) = (std.simd.f32x8.splat(1.402), std.simd.f32x8.splat(1.772))
+    let (green_red, green_blue) = (std.simd.f32x8.splat(-0.299f32 * 1.402 / 0.587), std.simd.f32x8.splat(-0.114f32 * 1.772 / 0.587))
+    let i: u64 = 0
+    while i < n {
+        let cb = std.simd.f32x8.load_slice(rows, i)
+        let y = std.simd.f32x8.load_slice(rows, stride + i) + half
+        let cr = std.simd.f32x8.load_slice(rows, 2 * stride + i)
+        std.simd.f32x8.store_slice(pix.simd.mla(red, cr, y), mut rows, i)
+        std.simd.f32x8.store_slice(pix.simd.mla(green_red, cr, pix.simd.mla(green_blue, cb, y)), mut rows, stride + i)
+        std.simd.f32x8.store_slice(pix.simd.mla(blue, cb, y), mut rows, 2 * stride + i)
+        i += 8
+    }
+}
+
+/// XYB to linear light: undoes the mixing of X and Y, the cube root and the mixing of the three receptors.
+@derive(Copy)
+pub struct Light { roots: [simd<f32, 8>; 3], bias: [simd<f32, 8>; 3], m: [simd<f32, 8>; 9] }
+
+@inline(always)
+pub fn Light.new(o: Opsin) -> Light {
+    let zero = std.simd.f32x8.splat(0.0)
+    let l = Light { roots: [zero; 3], bias: [zero; 3], m: [zero; 9] }
+    for c in 0..3 {
+        l.roots[c] = std.simd.f32x8.splat(o.roots[c])
+        l.bias[c] = std.simd.f32x8.splat(o.bias[c])
+    }
+    for i in 0..9 { l.m[i] = std.simd.f32x8.splat(o.matrix[i]) }
+    l
+}
+
+@inline(always)
+pub fn Light.of(l: Light, x: simd<f32, 8>, y: simd<f32, 8>, z: simd<f32, 8>) -> [simd<f32, 8>; 3] {
+    let (r, g, s) = (y + x - l.roots[0], y - x - l.roots[1], z - l.roots[2])
+    let (l0, l1, l2) = (pix.simd.mla(r * r, r, l.bias[0]), pix.simd.mla(g * g, g, l.bias[1]), pix.simd.mla(s * s, s, l.bias[2]))
+    let out = [l0, l1, l2]
+    for c in 0..3 { out[c] = pix.simd.mla(l.m[c * 3 + 2], l2, pix.simd.mla(l.m[c * 3 + 1], l1, l.m[c * 3] * l0)) }
+    out
+}
+
+@overflow(wrap)
+priv fn to_light(o: Opsin, mut rows: [f32], stride: u64, n: u64) {
+    let l = Light.new(o)
+    let i: u64 = 0
+    while i < n {
+        let v = l.of(std.simd.f32x8.load_slice(rows, i), std.simd.f32x8.load_slice(rows, stride + i), std.simd.f32x8.load_slice(rows, 2 * stride + i))
+        for c in 0..3 { std.simd.f32x8.store_slice(v[c], mut rows, c * stride + i) }
+        i += 8
+    }
+}
+
+@overflow(wrap)
+priv fn to_srgb(mut x: [f32]) {
+    let i: u64 = 0
+    while i + 8 <= x.len() {
+        std.simd.f32x8.store_slice(srgb_of(std.simd.f32x8.load_slice(x, i)), mut x, i)
+        i += 8
+    }
+}
+
+/// The curve of sRGB, as a quotient of polynomials of the square root.
+@inline(always)
+priv fn srgb_of(v: simd<f32, 8>) -> simd<f32, 8> {
+    let light = pix.simd.abs(v)
+    let r = std.simd.f32x8.sqrt(light)
+    let p = pix.simd.mla(std.simd.f32x8.splat(0.7352629620), r, std.simd.f32x8.splat(1.474205315))
+    p = pix.simd.mla(p, r, std.simd.f32x8.splat(0.3903842876))
+    p = pix.simd.mla(p, r, std.simd.f32x8.splat(0.005287254571))
+    p = pix.simd.mla(p, r, std.simd.f32x8.splat(-0.0005135152395))
+    let q = pix.simd.mla(std.simd.f32x8.splat(0.02424867759), r, std.simd.f32x8.splat(0.9258482155))
+    q = pix.simd.mla(q, r, std.simd.f32x8.splat(1.340816930))
+    q = pix.simd.mla(q, r, std.simd.f32x8.splat(0.3036675394))
+    q = pix.simd.mla(q, r, std.simd.f32x8.splat(0.01004519624))
+    let low = light * std.simd.f32x8.splat(12.92)
+    let out = std.simd.f32x8.select(light > std.simd.f32x8.splat(0.0031308), p / q, low)
+    std.simd.f32x8.select(v < std.simd.f32x8.splat(0.0), -out, out)
+}
+
+/// The other curves; nothing for the linear one and that of sRGB.
+priv fn bend(o: Opsin, mut x: [f32]) {
+    match o.curve {
+        .Bt709 => for v in mut x { v = if v <= 0.018 { 4.5 * v } else { pix.simd.mla1(1.099, power(v, 0.45), -0.099) } },
+        .Pq => for v in mut x { v = pq_of(v, o.peak) },
+        .Hlg => for v in mut x { v = hlg_of(v) },
+        .Dci => for v in mut x { v = if v <= 0.00001 { 0.0 } else { power(v, 1.0f32 / 2.6) } },
+        .Gamma(g) => for v in mut x { v = if v <= 0.00001 { 0.0 } else { power(v, g.to_f32()) } },
+        _ => {}
+    }
+}
+
+/// A quotient of two polynomials of degree 4, the lowest coefficients first.
+@inline(always)
+priv fn quotient(x: f32, p: [f32; 5], q: [f32; 5]) -> f32 {
+    let (a, b) = (p[4], q[4])
+    for i in 0..4 {
+        a = pix.simd.mla1(a, x, p[3 - i])
+        b = pix.simd.mla1(b, x, q[3 - i])
+    }
+    a / b
+}
+
+priv fn pq_of(v: f32, peak: f32) -> f32 {
+    let x = v.abs()
+    let r = (x * peak).sqrt().sqrt()
+    let out = if x < 0.0001 {
+        quotient(r, [0.000009863406, 0.3881234, 135.2821, 68898.62, -286482.4], [33.71868, 1477.719, 16084.77, -43898.84, -207254.6])
+    } else {
+        quotient(r, [0.01351392, -1.095778, 55.22776, 149.2516, 48.38434], [1.012416, 20.16708, 92.63710, 112.0607, 25.90418])
+    }
+    if v < 0.0 { -out } else { out }
+}
+
+priv fn hlg_of(v: f32) -> f32 {
+    let x = v.abs()
+    let out = if x <= 1.0f32 / 12.0 { (3.0 * x).sqrt() } else { pix.simd.mla1(0.17883277f32 * 0.6931471805599453, log2_of(12.0 * x - 0.28466892), 0.5599107295) }
+    if v < 0.0 { -out } else { out }
+}
+
+/// From the light of a display to that of the scene, for HLG.
+priv fn to_scene(o: Opsin, mut rows: [f32], stride: u64, n: u64) {
+    if o.scene.abs() <= 0.01 { return }
+    for i in 0..n {
+        let light = pix.simd.mla1(o.luminance[0], rows[i], pix.simd.mla1(o.luminance[1], rows[stride + i], o.luminance[2] * rows[2 * stride + i]))
+        let ratio = std.num.min(power(light, o.scene), 1000000000.0)
+        for c in 0..3 { rows[c * stride + i] = rows[c * stride + i] * ratio }
+    }
+}

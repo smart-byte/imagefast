@@ -1,0 +1,104 @@
+// Kernel: residuals_of transforms four 4x4 blocks, two in each vector.
+// Reference: pix/webp/vp8_kernel_tests.blood#ref_idct
+// Test: pix/webp/vp8_kernel_tests.blood#the inverse transform of four blocks equals the reference
+/// The inverse DCT of RFC 6386 section 14.4 with libwebp's 16-bit arithmetic.
+namespace pix.webp
+
+/// `(v * factor) >> 16` lane by lane.
+@inline(always) @overflow(wrap)
+priv fn mul_high(v: simd<i16, 8>, factor: i32) -> simd<i16, 8> {
+    let w = v.to_array()
+    let wide = std.simd.i32x8.from_array([
+        w[0].to_i32(), w[1].to_i32(), w[2].to_i32(), w[3].to_i32(), w[4].to_i32(), w[5].to_i32(), w[6].to_i32(), w[7].to_i32(),
+    ])
+    let x = ((wide * std.simd.i32x8.splat(factor)) >> std.simd.i32x8.splat(16)).to_array()
+    std.simd.i16x8.from_array([
+        x[0].to_i16(), x[1].to_i16(), x[2].to_i16(), x[3].to_i16(), x[4].to_i16(), x[5].to_i16(), x[6].to_i16(), x[7].to_i16(),
+    ])
+}
+
+/// One pass of the transform: `r` holds its four inputs, the result its four outputs.
+@inline(always) @overflow(wrap)
+priv fn idct_pass(r: [simd<i16, 8>; 4]) -> [simd<i16, 8>; 4] {
+    let a = r[0] + r[2]
+    let b = r[0] - r[2]
+    // Factors 20091 / 65536 + 1 and 35468 / 65536, the second written as 1 - 30068 / 65536 to fit 16 bits.
+    let c = (r[1] + mul_high(r[1], -30068)) - (r[3] + mul_high(r[3], 20091))
+    let d = (r[1] + mul_high(r[1], 20091)) + (r[3] + mul_high(r[3], -30068))
+    [a + d, b + c, b - c, a - d]
+}
+
+/// Transposes the 4x4 blocks in the low and in the high halves.
+@inline(always)
+priv fn transpose4(r: [simd<i16, 8>; 4]) -> [simd<i16, 8>; 4] {
+    let (a, b) = trn16(shorts_as_words(r[0]), shorts_as_words(r[1]))
+    let (c, d) = trn16(shorts_as_words(r[2]), shorts_as_words(r[3]))
+    let (o0, o2) = trn32(a, c)
+    let (o1, o3) = trn32(b, d)
+    [as_shorts(o0), as_shorts(o1), as_shorts(o2), as_shorts(o3)]
+}
+
+/// Two blocks of four rows become four rows of two blocks, and back.
+@inline(always)
+priv fn pair_rows(b: [simd<i16, 8>; 4]) -> [simd<i16, 8>; 4] {
+    let (r0, r1) = zip64(shorts_as_words(b[0]), shorts_as_words(b[2]))
+    let (r2, r3) = zip64(shorts_as_words(b[1]), shorts_as_words(b[3]))
+    [as_shorts(r0), as_shorts(r1), as_shorts(r2), as_shorts(r3)]
+}
+
+@inline(always)
+priv fn unpair_rows(r: [simd<i16, 8>; 4]) -> [simd<i16, 8>; 4] {
+    let (a0, b0) = zip64(shorts_as_words(r[0]), shorts_as_words(r[1]))
+    let (a1, b1) = zip64(shorts_as_words(r[2]), shorts_as_words(r[3]))
+    [as_shorts(a0), as_shorts(a1), as_shorts(b0), as_shorts(b1)]
+}
+
+/// The residuals of two blocks side by side: result `y` is row `y` of both.
+@inline(never) @overflow(wrap)
+priv fn idct_pair(blocks: [simd<i16, 8>; 4]) -> [simd<i16, 8>; 4] {
+    let t = transpose4(idct_pass(pair_rows(blocks)))
+    let o = idct_pass([t[0] + std.simd.i16x8.splat(4), t[1], t[2], t[3]])
+    let n = std.simd.i16x8.splat(3)
+    transpose4([o[0] >> n, o[1] >> n, o[2] >> n, o[3] >> n])
+}
+
+/// Takes the next four blocks from `coefs`, those whose two bits in the top byte of `codes` are not 0, and
+/// transforms them. With `rows`, entry `2 y + i` is row `y` of blocks `2 i` and `2 i + 1`; otherwise entries
+/// `2 b` and `2 b + 1` hold block `b`.
+@inline(never) @overflow(wrap)
+priv fn residuals_of(codes: u32, coefs: [i16], mut used: u64, rows: bool) -> [simd<i16, 8>; 8] {
+    let out = [std.simd.i16x8.splat(0); 8]
+    let at = used
+    if codes & 0xaa00_0000 == 0 {
+        // Only first coefficients: each block is flat.
+        let flat: [i16; 4] = [0; 4]
+        for i in 0..4 {
+            if (codes >> (30 - 2 * i.to_u32())) & 3 != 0 {
+                flat[i] = (coefs[at] + 4) >> 3
+                at += 16
+            }
+        }
+        used = at
+        let (a, b, c, d) = (flat[0], flat[1], flat[2], flat[3])
+        if rows {
+            let left = std.simd.i16x8.from_array([a, a, a, a, b, b, b, b])
+            let right = std.simd.i16x8.from_array([c, c, c, c, d, d, d, d])
+            return [left, right, left, right, left, right, left, right]
+        }
+        let (a, b, c, d) = (std.simd.i16x8.splat(a), std.simd.i16x8.splat(b), std.simd.i16x8.splat(c), std.simd.i16x8.splat(d))
+        return [a, a, b, b, c, c, d, d]
+    }
+    for i in 0..4 {
+        if (codes >> (30 - 2 * i.to_u32())) & 3 != 0 {
+            out[2 * i] = std.simd.i16x8.load_slice(coefs, at)
+            out[2 * i + 1] = std.simd.i16x8.load_slice(coefs, at + 8)
+            at += 16
+        }
+    }
+    used = at
+    let l = idct_pair([out[0], out[1], out[2], out[3]])
+    let r = idct_pair([out[4], out[5], out[6], out[7]])
+    if rows { return [l[0], r[0], l[1], r[1], l[2], r[2], l[3], r[3]] }
+    let (l, r) = (unpair_rows(l), unpair_rows(r))
+    [l[0], l[1], l[2], l[3], r[0], r[1], r[2], r[3]]
+}

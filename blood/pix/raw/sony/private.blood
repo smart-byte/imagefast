@@ -1,0 +1,107 @@
+/// The maker's private data: levels and white balance, in an encrypted directory or, in the first model, in blocks as
+/// MRW files have them.
+namespace pix.raw.sony
+
+/// What the private data says; `.None` for what it leaves out.
+@derive(Copy)
+priv struct Levels {
+    /// For each position of the 2x2 tile.
+    black: Option<[u16; 4]> = .None,
+    gains: Option<[f32; 3]> = .None,
+}
+
+/// The levels from every place that may have them. Newer files repeat them, readable, next to the sensor data.
+priv fn levels_of(first: pix.ifd.Directory, raw: pix.ifd.Directory) -> Levels {
+    let open = directory_levels(raw)
+    if open.gains is .Some(_) && open.black is .Some(_) { open } else { private_levels(first) ?? Levels {} }
+}
+
+priv fn private_levels(first: pix.ifd.Directory) -> Option<Levels> {
+    let t = first.tiff
+    let e = first.find(50740)?
+    let at = (if e.kind == 4 { t.uint(e, 0)? } else { t.u32_at(e.at)?.to_u64() })
+    if block_gains(t.data, at) is .Some(gains) { return .Some(Levels { gains: .Some(gains) }) }
+    let d = t.directory(at)?
+    let (from, size) = (d.number(0x7200)?, d.number(0x7201)?)
+    let key = t.u32_at(d.find(0x7221)?.at)?
+    if from > t.data.len() || size > t.data.len() - from || size > MOST_PRIVATE { return .None }
+    let plain = decrypt(t.data[from..from + size], key)
+    .Some(inner_levels(plain, from))
+}
+
+/// The encrypted directory takes a few ten thousand bytes in all files. More than this is not read.
+priv const MOST_PRIVATE: u64 = 1048576
+
+/// The words of `data` xor a sequence that `key` starts: 127 words from the key, then each from two before it.
+@overflow(wrap)
+priv fn decrypt(data: [u8], key: u32) -> Vec<u8> {
+    let pad: [u32; 128] = [0; 128]
+    let k = key
+    for i in 0..4u64 {
+        k = k * 48828125 + 1
+        pad[i] = k
+    }
+    pad[3] = pad[3] << 1 | (pad[0] ^ pad[2]) >> 31
+    for i in 4..127u64 { pad[i] = (pad[i - 4] ^ pad[i - 2]) << 1 | (pad[i - 3] ^ pad[i - 1]) >> 31 }
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    for i in 0..data.len() / 4 {
+        let p = (i + 127) & 127
+        pad[p] = pad[(p + 1) & 127] ^ pad[(p + 65) & 127]
+        for shift in [24u32, 16, 8, 0] { out.push(data[out.len()] ^ (pad[p] >> shift).to_u8()) }
+    }
+    out
+}
+
+/// Levels of the decrypted directory. Its offsets count from the start of the file, where it stood at `from`.
+priv fn inner_levels(plain: [u8], from: u64) -> Levels {
+    if plain.len() < 2 { return Levels {} }
+    // Behind a header of its own, with the offsets moved, it reads like any other directory.
+    let t = pix.ifd.Tiff { data: plain, big_endian: false, magic: 42, first: 0 }
+    let count = std.num.min((t.u16_at(0) ?? 0).to_u64(), (plain.len() - 2) / 12)
+    let l = Levels {}
+    for i in 0..count {
+        let at = 2 + i * 12
+        let tag = t.u16_at(at) ?? 0
+        if tag != 0x7300 && tag != 0x7303 && tag != 0x7310 && tag != 0x7313 { continue }
+        let kind = t.u16_at(at + 2) ?? 0
+        let place = (t.u32_at(at + 8) ?? 0).to_u64()
+        if t.u32_at(at + 4) != .Some(4) || (kind != 3 && kind != 8) || place < from || place - from + 8 > plain.len() { continue }
+        let v: [u16; 4] = [0; 4]
+        for k in 0..4u64 { v[k] = t.u16_at(place - from + k * 2) ?? 0 }
+        match tag {
+            // Red, green, blue, green; the only model with this tag has green in the first corner.
+            0x7300 => l.black = .Some([v[1], v[0], v[2], v[3]]),
+            0x7310 => l.black = .Some(v),
+            0x7303 => l.gains = ratio(v[1], v[0], v[2]),
+            _ => l.gains = ratio(v[0], v[1], v[3]),
+        }
+    }
+    l
+}
+
+/// Levels that stand in the directory of the sensor data itself.
+priv fn directory_levels(d: pix.ifd.Directory) -> Levels {
+    let v = four_of(d, 0x7313) ?? [0; 4]
+    Levels { black: four_of(d, 0x7310), gains: ratio(v[0], v[1], v[3]) }
+}
+
+priv fn ratio(r: u16, g: u16, b: u16) -> Option<[f32; 3]> {
+    if r == 0 || g == 0 || b == 0 || r > 0x7fff || g > 0x7fff || b > 0x7fff { return .None }
+    .Some([r.to_f32() / g.to_f32(), 1.0, b.to_f32() / g.to_f32()])
+}
+
+/// The white balance block (WBG) of an MRW header at `at`: four denominators, then red, green, green and blue.
+priv fn block_gains(data: [u8], at: u64) -> Option<[f32; 3]> {
+    if at > data.len() || data.len() - at < 8 || data[at..at + 3] != b"\x00MR" { return .None }
+    let t = pix.ifd.Tiff { data, big_endian: data[at + 3] == 'M', magic: 42, first: 0 }
+    let end = std.num.min(at + 8 + t.u32_at(at + 4)?.to_u64(), data.len())
+    let p = at + 8
+    while p + 8 <= end {
+        let size = t.u32_at(p + 4)?.to_u64()
+        if data[p..p + 4] == b"\x00WBG" {
+            return ratio(t.u16_at(p + 12)?, t.u16_at(p + 14)?, t.u16_at(p + 18)?)
+        }
+        p += 8 + size
+    }
+    .None
+}

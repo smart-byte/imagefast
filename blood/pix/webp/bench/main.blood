@@ -1,0 +1,86 @@
+/// Times WebP decoding: `decode FILE` with the conversion to RGBA, `yuv FILE` the planes alone,
+/// `frames FILE` a whole animation; `frames FILE --dump frames` prints a hash of each. With `--dump`,
+/// `yuv` is not timed and writes the visible part of Y, Cb, Cr and, if there is one, alpha. For `fuzz`, `cut` and `asis`
+/// see fuzz.blood.
+namespace pix.webp.bench
+
+priv fn append_plane(mut out: Vec<u8>, p: pix.Plane) {
+    let (w, h, stride) = (p.w.to_u64(), p.h.to_u64(), p.stride)
+    for y in 0..h { for b in p.data[y * stride..y * stride + w] { out.push(b) } }
+}
+
+priv fn planes(pixels: pix.Pixels) -> Vec<u8> fails { pix.Error } {
+    let out: Vec<u8> = []
+    match pixels {
+        pix.Pixels.Planar(yuv) => {
+            append_plane(mut out, yuv.y)
+            append_plane(mut out, yuv.cb)
+            append_plane(mut out, yuv.cr)
+            if yuv.alpha is .Some(a) { append_plane(mut out, a) }
+        },
+        _ => fail .Unsupported,
+    }
+    out
+}
+
+/// With `--dump frames` a line per frame: the time at which it ends and a hash of the canvas.
+priv fn frames(job: pix.harness.Job) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(job.args[1])?
+    if job.dump != "frames" {
+        pix.harness.run(job, "pix.webp frames") {
+            match try pix.webp.frames(data, pix.Options {}) {
+                .Ok(film) => pix.harness.Output { w: film.frames.len().to_u32(), h: 1, bytes: [] },
+                .Err(_) => pix.harness.Output { w: 0, h: 0, bytes: [] },
+            }
+        }?
+        return 0
+    }
+    let film = match try pix.webp.frames(data, pix.Options {}) {
+        .Ok(film) => move film,
+        .Err(_) => {
+            std.sys.Stdio.write_out("refused\n")?
+            return 0
+        },
+    }
+    let end: u64 = 0
+    for i in 0..film.frames.len() {
+        let f = film.frames[i]
+        end += f.delay_ms.to_u64()
+        std.sys.Stdio.write_out("$i end $end hash ${hash(f.pixels.data)}\n")?
+    }
+    0
+}
+
+@overflow(wrap)
+priv fn hash(data: [u8]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..data.len() / 4 { h = (h ^ std.bytes.load_u32_le(data, i * 4).to_u64()) * 0x100_0000_01b3 }
+    h
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, pix.harness.Error, pix.Error } {
+    provide { std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() > 1 && (args[1] == "fuzz" || args[1] == "cut" || args[1] == "asis") { return fuzz(args[1..])? }
+        let job = pix.harness.Job.parse(args)?
+        if job.args[0] == "frames" { return frames(job)? }
+        if job.args[0] != "yuv" {
+            pix.harness.decode(job, "pix.webp") { data, options => try pix.webp.decode(data, options) }?
+            return 0
+        }
+        let data = std.sys.Fs.read(job.args[1])?
+        let options = pix.Options { long_edge: job.want }
+        if job.dump.len() > 0 {
+            let image = pix.webp.decode(data, options)?
+            std.sys.Fs.write_atomic(job.dump, planes(image.pixels)?)?
+            return 0
+        }
+        pix.harness.run(job, "pix.webp") {
+            match try pix.webp.decode(data, options) {
+                .Ok(image) => pix.harness.Output { w: image.full_w, h: image.full_h, bytes: [] },
+                .Err(_) => pix.harness.Output { w: 0, h: 0, bytes: [] },
+            }
+        }?
+        0
+    }
+}

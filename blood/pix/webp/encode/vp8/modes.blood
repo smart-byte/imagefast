@@ -1,0 +1,122 @@
+/// The modes of a macroblock as tokens for the first partition.
+namespace pix.webp.encode
+
+/// Room that the modes of one macroblock need at most.
+priv const MODE_TOKENS: u64 = 128
+
+/// Until the whole picture is known a token is a bit (`ONE`) and a place: one of those whose probability depends on the
+/// picture, or `FIXED` plus the probability.
+priv const ONE: u32 = 2048
+priv const FIXED: u32 = 1536
+priv const SEGMENT_PROBS: u32 = 1056
+priv const SKIP_PROB: u32 = 1059
+
+/// The decisions for each 4x4 mode: which of the nine probabilities, and `ONE` where the bit is set.
+priv const NODES4: [[u8; 16]; 10] = mode_paths().nodes
+priv const BITS4: [[i16; 8]; 10] = mode_paths().bits
+priv const LEN4: [u64; 10] = [1, 2, 3, 5, 6, 6, 5, 6, 7, 7]
+/// `MODE4_PROBS`, long enough to load 16 anywhere.
+priv const PROBS4: [u8; 912] = longer_probs()
+
+priv struct ModePaths { nodes: [[u8; 16]; 10], bits: [[i16; 8]; 10] }
+
+/// Decision `node` + 1, negative for a 0; 0 ends the path.
+priv const TREE4: [[i32; 7]; 10] = [
+    [-1, 0, 0, 0, 0, 0, 0], [1, -2, 0, 0, 0, 0, 0], [1, 2, -3, 0, 0, 0, 0],
+    [1, 2, 3, -4, -5, 0, 0], [1, 2, 3, -4, 5, -6, 0], [1, 2, 3, -4, 5, 6, 0],
+    [1, 2, 3, 4, -7, 0, 0], [1, 2, 3, 4, 7, -8, 0], [1, 2, 3, 4, 7, 8, -9], [1, 2, 3, 4, 7, 8, 9],
+]
+
+priv fn mode_paths() -> ModePaths {
+    let out = ModePaths { nodes: [[0; 16]; 10], bits: [[0; 8]; 10] }
+    for m in 0..10 {
+        for i in 0..7 {
+            let step = TREE4[m][i]
+            if step == 0 { continue }
+            out.nodes[m][i] = (step.abs() - 1).to_u8()
+            out.bits[m][i] = (FIXED + if step > 0 { ONE } else { 0 }).to_i16()
+        }
+    }
+    out
+}
+
+priv fn longer_probs() -> [u8; 912] {
+    let out: [u8; 912] = [0; 912]
+    for i in 0..900 { out[i] = MODE4_PROBS[i] }
+    out
+}
+
+@inline(always)
+priv fn put_token(mut t: Tape, bit: bool, at: u32) {
+    t.buffer[t.len] = (at | if bit { ONE } else { 0 }).to_i16()
+    t.len += 1
+}
+
+/// Appends what the header says about a macroblock: its segment if there is a map, whether it is empty, and its modes.
+/// `edge` holds the modes above and to the left.
+@inline(never)
+priv fn record_modes(mut t: Tape, b: Block, edge: ModeEdge, mapped: bool) {
+    t.room(MODE_TOKENS)
+    if mapped {
+        put_token(mut t, b.segment >= 2, SEGMENT_PROBS)
+        put_token(mut t, b.segment & 1 == 1, SEGMENT_PROBS + 1 + (b.segment >> 1).to_u32())
+    }
+    put_token(mut t, b.empty, SKIP_PROB)
+    put_token(mut t, !b.split, FIXED + 145)
+    if b.split {
+        let end = record_modes4(mut t.buffer[t.len..t.len + 120], b.modes, edge)
+        t.len += end
+    } else {
+        let mode = b.modes[0].to_u64()
+        let odd = mode == TRUE_MOTION || mode == HORIZONTAL
+        put_token(mut t, odd, FIXED + 156)
+        put_token(mut t, mode == TRUE_MOTION || mode == VERTICAL, FIXED + if odd { 128 } else { 163 })
+    }
+    let mode = b.chroma.to_u64()
+    put_token(mut t, mode != DC, FIXED + 142)
+    if mode != DC {
+        put_token(mut t, mode != VERTICAL, FIXED + 114)
+        if mode != VERTICAL { put_token(mut t, mode != HORIZONTAL, FIXED + 183) }
+    }
+}
+
+/// The modes of 16 blocks, each coded after those above and to the left of it. Returns the number of tokens.
+@inline(always) @overflow(wrap)
+priv fn record_modes4(mut out: [i16], modes: [u8; 16], edge: ModeEdge) -> u64 requires out.len == 120 {
+    let (above, left) = (edge.top, edge.left)
+    let end: u64 = 0
+    for k in 0..16 {
+        let (x, y) = (k & 3, k >> 2)
+        let row = above[x].to_u64() * 90 + left[y].to_u64() * 9
+        let m = modes[k].to_u64()
+        let p = std.simd.u8x16.swizzle(std.simd.u8x16.load(PROBS4, row), std.simd.u8x16.load(NODES4[m], 0))
+        let (low, _) = pix.simd.split(std.simd.i16x16.widen_u8(p))
+        std.simd.i16x8.store_slice(low + std.simd.i16x8.load_slice(BITS4[m], 0), mut out, end)
+        end += LEN4[m]
+        above[x] = modes[k]
+        left[y] = modes[k]
+    }
+    end
+}
+
+/// Turns the places in a row of tokens into probabilities, given those of the segment tree and of macroblocks with levels,
+/// and appends them.
+priv fn settle(modes: [i16], tree: [u8; 3], skip: u8, mut out: Tape) {
+    let row: [i16; 4] = [2 * tree[0].to_i16(), 2 * tree[1].to_i16(), 2 * tree[2].to_i16(), 2 * skip.to_i16()]
+    out.room(modes.len())
+    for i in 0..modes.len() {
+        let place = modes[i].to_u32() & (ONE - 1)
+        let zero = if place >= FIXED { 2 * (place - FIXED).to_i16() } else { row[(place & 3).to_u64()] }
+        out.buffer[out.len + i] = zero | (modes[i] >> 11)
+    }
+    out.len += modes.len()
+}
+
+/// Adds the tables that settled tokens need.
+pub fn Steps.add_modes(mut s: Steps, tree: [u8; 3], skip: u8) {
+    for p in tree { s.add(p) }
+    s.add(skip)
+    for p in MODE4_PROBS { s.add(p) }
+    let others: [u8; 6] = [114, 142, 145, 156, 163, 183]
+    for p in others { s.add(p) }
+}

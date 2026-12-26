@@ -1,0 +1,41 @@
+/// Bits, most significant first, and the units around them (AV1 sections 4.10 and 5.3).
+namespace pix.av1.encode
+
+pub struct BitWriter {
+    bytes: Vec<u8> = [],
+    /// Bits written so far.
+    len: u64 = 0,
+}
+
+/// f(n): an unsigned n-bit number.
+pub fn BitWriter.f(mut b: BitWriter, n: u64, v: u64) {
+    for i in 0..n {
+        if b.len % 8 == 0 { b.bytes.push(0) }
+        if (v >> (n - 1 - i)) & 1 == 1 { b.bytes[b.len / 8] |= 128u8 >> (b.len % 8).to_u8() }
+        b.len += 1
+    }
+}
+
+pub fn BitWriter.flag(mut b: BitWriter, v: bool) { b.f(1, if v { 1 } else { 0 }) }
+
+/// ns(n): a number in 0..n with a shorter code for the small values.
+pub fn BitWriter.ns(mut b: BitWriter, n: u64, v: u64) {
+    let w = 64 - n.leading_zeros()
+    let short = (1u64 << w) - n
+    if v < short { b.f(w - 1, v) } else { b.f(w, v + short) }
+}
+
+/// Fills the last byte with zeros.
+pub fn BitWriter.byte_align(mut b: BitWriter) { b.len = b.bytes.len() * 8 }
+
+/// A unit with a size field in front of its payload.
+priv fn push_unit(mut out: Vec<u8>, kind: u8, payload: [u8]) {
+    out.push(kind << 3 | 2)
+    let size = payload.len()
+    while size >= 128 {
+        out.push((size & 127 | 128).to_u8())
+        size >>= 7
+    }
+    out.push(size.to_u8())
+    out.push_bytes(payload)
+}

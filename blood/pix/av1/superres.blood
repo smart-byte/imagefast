@@ -1,0 +1,47 @@
+/// Super-resolution: frames coded narrower than shown are stretched after the directional filter (AV1 section 7.16).
+namespace pix.av1
+
+/// Whether the frame is stretched. Frames of up to 16 columns keep their width whatever the denominator says.
+pub fn FrameHeader.stretches(h: FrameHeader) -> bool { h.width != h.upscaled_width }
+
+/// Stretches rows `from..to` of a plane into those of `out`. `known` samples of each row are decoded; the last one repeats.
+/// The filter overshoots, so `high`, the largest sample of the bit depth, limits the result.
+@overflow(wrap)
+priv fn Plane.stretch(p: Plane, mut out: Plane, from: u64, to: u64, known: u64, high: i32) {
+    let (narrow, wide) = (p.width.to_i64(), out.width.to_i64())
+    // Positions count in 16384ths of a sample.
+    let step = ((narrow << 14) + wide / 2) / wide
+    let error = wide * step - (narrow << 14)
+    let start = ((-((wide - narrow) << 13) + wide / 2) / wide + 128 - error / 2) & 16383
+    let taps: [i16; 512] = [0; 512]
+    for i in 0..512 { taps[i] = -RESIZE_TAPS[i].to_i16() }
+    let row: Vec<i16> = Vec.filled(known + 16, 0)
+    for y in from..to {
+        let first = p.at(0, y)
+        std.slice.fill(mut row[0..8], p.data[first])
+        std.slice.copy_from(mut row[8..8 + known], p.data[first..first + known])
+        std.slice.fill(mut row[8 + known..], p.data[first + known - 1])
+        let at = start
+        let line = out.at(0, y)
+        for x in 0..out.width {
+            // The sample before the position is the fourth of eight.
+            let i = std.num.min((at >> 14).to_u64() + 4, known + 8)
+            let v = std.simd.i16x8.madd(
+                std.simd.i16x8.load_slice(row, i),
+                std.simd.i16x8.load_slice(taps, ((at & 16383) >> 8).to_u64() * 8 & 511),
+            )
+            out.data[line + x] = std.num.clamp((v.reduce_add() + 64) >> 7, 0, high).to_i16()
+            at += step
+        }
+    }
+}
+
+/// Stretches rows of all planes to the size that the frame is shown in. `from` and `to` count rows of luma.
+priv fn stretch(planes: [Plane], mut out: [Plane], f: Frame, from: u64, to: u64) {
+    let high = (1i32 << f.seq.color.bit_depth.to_i32()) - 1
+    for i in 0..planes.len() {
+        let (ss_x, ss_y) = if i == 0 { (0u64, 0u64) } else { (f.ss_x, f.ss_y) }
+        let end = std.num.min((to + ss_y) >> ss_y, planes[i].height)
+        planes[i].stretch(mut out[i], from >> ss_y, end, f.cols * 4 >> ss_x, high)
+    }
+}

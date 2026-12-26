@@ -1,0 +1,12 @@
+/// Times the RGBA resize on its own: `resize LIB IN.rgba W H TO_W TO_H --filter NAME`.
+Package {
+    name: "pix.resize.bench"
+    entry: "pix.resize.bench.main"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.color" }
+        Dep { name: "pix.resize" }
+        Dep { name: "pix.harness", caps: [.Fs, .Stdio, .Scheduler] }
+    ]
+}

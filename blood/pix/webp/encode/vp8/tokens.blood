@@ -1,0 +1,313 @@
+/// Entropy coding: the boolean coder, and what it codes as streams of tokens.
+namespace pix.webp.encode
+
+/// Boolean arithmetic coder.
+pub struct Coder {
+    /// The first `len` bytes are final but for a carry.
+    out: Vec<u8>,
+    len: u64,
+    /// Bits not written yet: `pending` + 8 of them, and a carry above.
+    low: u64,
+    pending: u32,
+    /// 128 to 255.
+    range: u32,
+}
+
+/// So many bits are written at once.
+priv const BATCH: u32 = 48
+
+pub fn Coder.new(capacity: u64) -> Coder {
+    Coder { out: Vec.filled<u8>(capacity + 16, 0), len: 0, low: 0, pending: 0, range: 255 }
+}
+
+/// Makes room for `n` more bits, each of which can take up to 7.
+pub fn Coder.room(mut c: Coder, n: u64) {
+    let need = c.len + n * 7 / 8 + 24
+    if c.out.len() >= need { return }
+    let larger = Vec.filled<u8>(need + need / 2, 0)
+    let _ = std.slice.copy_bytes(mut larger[..c.len], c.out[..c.len])
+    c.out = move larger
+}
+
+/// Adds `bit`, which is 0 with probability `prob` / 256.
+@overflow(wrap)
+pub fn Coder.put(mut c: Coder, bit: bool, prob: u32) {
+    let split = 1 + (((c.range - 1) * prob) >> 8)
+    if bit { c.low += split.to_u64(); c.range -= split } else { c.range = split }
+    let shift = std.u32.leading_zeros(c.range) - 24
+    c.range = c.range << shift
+    c.low = c.low << shift
+    c.pending += shift
+    if c.pending >= BATCH {
+        c.room(0)
+        c.low = write_batch(mut c.out, c.len, c.low, c.pending)
+        c.len += 6
+        c.pending -= BATCH
+    }
+}
+
+/// Writes `n` bits, highest first, each as likely 0 as 1.
+pub fn Coder.put_bits(mut c: Coder, value: u32, n: u32) {
+    for k in 0..n { c.put((value >> (n - 1 - k)) & 1 == 1, 128) }
+}
+
+/// A flag, then the value as size and sign when it is not zero.
+pub fn Coder.put_signed(mut c: Coder, value: i32, n: u32) {
+    c.put(value != 0, 128)
+    if value != 0 {
+        c.put_bits(value.abs().to_u32(), n)
+        c.put(value < 0, 128)
+    }
+}
+
+/// Writes the highest `BATCH` of the `pending` + 8 bits at `at` and returns the others.
+@inline(never) @overflow(wrap)
+priv fn write_batch(mut out: [u8], at: u64, low: u64, pending: u32) -> u64 {
+    let keep = (pending + 8 - BATCH).to_u64()
+    let word = low >> keep
+    if word >> BATCH.to_u64() != 0 { carry(mut out[..at]) }
+    std.bytes.store_u64_be_slice(mut out, at, word << 16)
+    low & ((1u64 << keep) - 1)
+}
+
+@cold
+priv fn carry(mut out: [u8]) {
+    let i = out.len()
+    while i > 0 {
+        i -= 1
+        if out[i] != 255 { out[i] += 1; return }
+        out[i] = 0
+    }
+}
+
+pub fn Coder.finish(move c: Coder) -> Vec<u8> {
+    c.room(16)
+    // Zeros up to the next byte, then what is left.
+    let bits = c.pending + 8
+    let pad = (8 - bits % 8) % 8
+    let rest = c.low << pad.to_u64()
+    let bytes = ((bits + pad) / 8).to_u64()
+    if rest >> (bytes * 8) != 0 { carry(mut c.out[..c.len]) }
+    for k in 0..bytes { c.out[c.len + k] = (rest >> ((bytes - 1 - k) * 8)).to_u8() }
+    c.out.truncate(c.len + bytes)
+    c.out
+}
+
+/// A buffer for the tokens of a row. A token is twice the probability of a 0 (in 1/256), plus the bit; those of the modes
+/// are looked up later, see modes.blood. `room` must be asked for before each macroblock.
+pub struct Tape { buffer: Vec<i16>, len: u64 }
+
+pub fn Tape.new() -> Tape { Tape { buffer: [], len: 0 } }
+
+/// Makes room for `n` tokens.
+pub fn Tape.room(mut t: Tape, n: u64) {
+    if t.buffer.len() >= t.len + n { return }
+    let larger = Vec.filled<i16>(2 * t.buffer.len() + 4 * n, 0)
+    for i in 0..t.len { larger[i] = t.buffer[i] }
+    t.buffer = move larger
+}
+
+/// Tokens `from..to`, or those of them that there are.
+pub fn Tape.span(t: Tape, from: u64, to: u64) -> [i16] { t.buffer[std.num.min(from, t.len)..std.num.min(to, t.len)] }
+
+/// The coder's arithmetic as tables, so that one token depends on the one before through a single load.
+pub struct Steps {
+    /// By token and range: the next range; and 8 times what is added to `low`, plus the shift after it.
+    next: Vec<[u8; 256]>,
+    change: Vec<[u16; 256]>,
+    filled: [bool; 256],
+}
+
+/// For the picture's level probabilities and those of extra bits and signs.
+pub fn Steps.of(probs: [u8]) -> Steps {
+    let (none8, none16): ([u8; 256], [u16; 256]) = ([0; 256], [0; 256])
+    let s = Steps {
+        next: Vec.filled<[u8; 256]>(512, none8), change: Vec.filled<[u16; 256]>(512, none16),
+        filled: [false; 256],
+    }
+    for p in probs { s.add(p) }
+    for p in EXTRA_BITS { s.add(p) }
+    s.add(128)
+    s
+}
+
+/// Adds the tables for a probability.
+@overflow(wrap)
+pub fn Steps.add(mut s: Steps, prob: u8) {
+    let p = prob.to_u64()
+    if s.filled[p] { return }
+    s.filled[p] = true
+    for r in 128..256 {
+        let split = 1 + (((r - 1) * p) >> 8)
+        let (zero, one) = (std.u64.leading_zeros(split) - 56, std.u64.leading_zeros(r - split) - 56)
+        s.next[2 * p][r] = (split << zero).to_u8()
+        s.change[2 * p][r] = zero.to_u16()
+        s.next[2 * p + 1][r] = ((r - split) << one).to_u8()
+        s.change[2 * p + 1][r] = (8 * split + one).to_u16()
+    }
+}
+
+/// Coder registers while tokens are written.
+@derive(Copy)
+pub struct Registers { low: u64, pending: u32, range: u8, at: u64 }
+
+pub fn Coder.registers(c: Coder) -> Registers { Registers { low: c.low, pending: c.pending, range: c.range.to_u8(), at: c.len } }
+
+pub fn Coder.keep(mut c: Coder, r: Registers) {
+    c.low = r.low
+    c.pending = r.pending
+    c.range = r.range.to_u32()
+    c.len = r.at
+}
+
+/// So many tokens fit into the registers after `flush`.
+priv const GROUP: u64 = 6
+
+/// One token: 10 instructions, but only one load in the chain from token to token.
+@inline(always) @overflow(wrap)
+priv fn Registers.code(mut c: Registers, token: i16, next: [[u8; 256]], change: [[u16; 256]])
+    requires next.len == 512 && change.len == 512
+{
+    let r = (token.to_u16() & 511).to_u64()
+    let step = change[r][c.range.to_u64()]
+    c.range = next[r][c.range.to_u64()]
+    let shift = (step & 7).to_u64()
+    c.low = (c.low + (step >> 3).to_u64()) << shift
+    c.pending += shift.to_u32()
+}
+
+/// Writes all whole bytes. Without a branch for the carry: it is added to the bytes before in the same go.
+@inline(always) @overflow(wrap)
+pub fn Registers.flush(mut c: Registers, mut out: [u8]) {
+    let bytes = (c.pending >> 3).to_u64()
+    let keep = (c.pending & 7).to_u64() + 8
+    let word = c.low >> keep
+    c.low = c.low & ((1u64 << keep) - 1)
+    c.pending = c.pending & 7
+    if c.at >= 8 {
+        let all = (std.bytes.load_u64_be(out, c.at - 8) << (8 * bytes)) + word
+        std.bytes.store_u64_be_slice(mut out, c.at - 8 + bytes, all)
+        if all < word { carry(mut out[..c.at - 8 + bytes]) }
+    } else { write_first(mut out, c.at, word, bytes) }
+    c.at += bytes
+}
+
+/// The first bytes of a partition.
+@cold @overflow(wrap)
+priv fn write_first(mut out: [u8], at: u64, word: u64, bytes: u64) {
+    if word >> (8 * bytes) != 0 { carry(mut out[..at]) }
+    for k in 0..bytes { out[at + k] = (word >> (8 * (bytes - 1 - k))).to_u8() }
+}
+
+/// Kernel: 12 instructions per token.
+/// Reference: `Coder.put`.
+/// Test: "tokens and single bits give the same bytes".
+@inline(never)
+priv fn code_tokens(mut out: [u8], tokens: [i16], next: [[u8; 256]], change: [[u16; 256]], start: Registers) -> Registers
+    requires next.len == 512 && change.len == 512
+{
+    let c = start
+    c.flush(mut out)
+    let i: u64 = 0
+    while i < tokens.len() {
+        let end = std.num.min(i + GROUP, tokens.len())
+        for k in i..end { c.code(tokens[k], next, change) }
+        c.flush(mut out)
+        i = end
+    }
+    c
+}
+
+/// Two streams side by side; `tokens1` holds whole groups.
+@inline(never)
+priv fn code_two(
+    mut out1: [u8], mut out2: [u8], tokens1: [i16], tokens2: [i16], next: [[u8; 256]], change: [[u16; 256]],
+    mut one: Registers, mut two: Registers,
+) requires next.len == 512 && change.len == 512 && tokens1.len == tokens2.len {
+    let (a, b) = (one, two)
+    a.flush(mut out1)
+    b.flush(mut out2)
+    for g in 0..tokens1.len() / GROUP {
+        for k in g * GROUP..g * GROUP + GROUP {
+            a.code(tokens1[k], next, change)
+            b.code(tokens2[k], next, change)
+        }
+        a.flush(mut out1)
+        b.flush(mut out2)
+    }
+    one = a
+    two = b
+}
+
+/// Four streams side by side: each token waits for the one before in its stream, and four chains fill the gaps.
+@inline(never)
+priv fn code_four(
+    mut out1: [u8], mut out2: [u8], mut out3: [u8], mut out4: [u8], tokens1: [i16], tokens2: [i16], tokens3: [i16], tokens4: [i16],
+    next: [[u8; 256]], change: [[u16; 256]], mut state: [Registers; 4],
+) requires next.len == 512 && change.len == 512
+    && tokens1.len == tokens2.len && tokens1.len == tokens3.len && tokens1.len == tokens4.len
+{
+    let (a, b, c, d) = (state[0], state[1], state[2], state[3])
+    a.flush(mut out1)
+    b.flush(mut out2)
+    c.flush(mut out3)
+    d.flush(mut out4)
+    for g in 0..tokens1.len() / GROUP {
+        for k in g * GROUP..g * GROUP + GROUP {
+            a.code(tokens1[k], next, change)
+            b.code(tokens2[k], next, change)
+            c.code(tokens3[k], next, change)
+            d.code(tokens4[k], next, change)
+        }
+        a.flush(mut out1)
+        b.flush(mut out2)
+        c.flush(mut out3)
+        d.flush(mut out4)
+    }
+    state = [a, b, c, d]
+}
+
+priv fn write_tokens(mut c: Coder, tokens: [i16], s: Steps) {
+    c.room(tokens.len())
+    let r = c.registers()
+    r = code_tokens(mut c.out, tokens, s.next, s.change, r)
+    c.keep(r)
+}
+
+/// Writes one stream into each of two coders.
+priv fn write_both(mut c: Coder, mut d: Coder, upper: [i16], lower: [i16], s: Steps) {
+    c.room(upper.len())
+    d.room(lower.len())
+    let n = std.num.min(upper.len(), lower.len()) / GROUP * GROUP
+    let (a, b) = (c.registers(), d.registers())
+    code_two(mut c.out, mut d.out, upper[..n], lower[..n], s.next, s.change, mut a, mut b)
+    c.keep(a)
+    d.keep(b)
+    write_tokens(mut c, upper[n..], s)
+    write_tokens(mut d, lower[n..], s)
+}
+
+/// Coders of neighbouring partitions.
+pub struct Coders { a: Coder, b: Coder, c: Coder, d: Coder }
+
+pub fn Coders.new(bytes: u64) -> Coders { Coders { a: Coder.new(bytes), b: Coder.new(bytes), c: Coder.new(bytes), d: Coder.new(bytes) } }
+
+/// Writes tokens `from..to` of each stream, or those of them that it has, into each of four coders.
+priv fn write_four(mut c: Coders, t: [Tape], from: u64, to: u64, s: Steps) requires t.len == 4 {
+    let four = [t[0].span(from, to), t[1].span(from, to), t[2].span(from, to), t[3].span(from, to)]
+    let n = std.num.min(std.num.min(four[0].len(), four[1].len()), std.num.min(four[2].len(), four[3].len())) / GROUP * GROUP
+    c.a.room(n)
+    c.b.room(n)
+    c.c.room(n)
+    c.d.room(n)
+    let state = [c.a.registers(), c.b.registers(), c.c.registers(), c.d.registers()]
+    code_four(
+        mut c.a.out, mut c.b.out, mut c.c.out, mut c.d.out, four[0][..n], four[1][..n], four[2][..n], four[3][..n], s.next, s.change, mut state,
+    )
+    c.a.keep(state[0])
+    c.b.keep(state[1])
+    c.c.keep(state[2])
+    c.d.keep(state[3])
+    write_both(mut c.a, mut c.b, four[0][n..], four[1][n..], s)
+    write_both(mut c.c, mut c.d, four[2][n..], four[3][n..], s)
+}

@@ -1,0 +1,26 @@
+/// AVIF encoder.
+namespace pix.avif.encode
+
+/// What to encode and how.
+pub struct Options {
+    /// From 0 to 100, on the scale of libavif, for the colours and for alpha.
+    pub quality: u32 = 60,
+    /// Embedded ICC profile; empty writes none.
+    pub icc: Vec<u8> = [],
+    /// Written as rotation and mirroring; the pixels stay as they are.
+    pub orientation: pix.Orientation = pix.Orientation.Up,
+}
+
+/// Encodes pixels as an AVIF file with chroma at half size. An opaque alpha channel is left out.
+pub fn encode(pixels: pix.Pixels, options: Options) -> Vec<u8> needs { std.tasks.Tasks } fails { pix.Error } {
+    let (w, h) = pixels.size()?
+    let coding = pix.av1.encode.Options { quality: options.quality, has_profile: options.icc.len() > 0 }
+    let (color, alpha) = pix.av1.encode.encode(pixels, coding)?
+    let items: Vec<Item> = [Item { stream: move color }]
+    if alpha is .Some(a) { items.push(Item { stream: move a }) }
+    // Places in the file have 32 bits.
+    let size = options.icc.len()
+    for i in items { size += i.stream.data.len() }
+    if size > 0xffff_0000 { fail .TooLarge { w, h } }
+    write_file(mut items, w, h, options)
+}

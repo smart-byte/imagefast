@@ -1,0 +1,149 @@
+/// Panasonic's format 8: strips side by side, in one row or two, each a stream of coded differences.
+///
+/// A stream goes through its strip in pairs of rows, and in each pair through tiles of two by two samples: top left,
+/// bottom left, top right, bottom right. Each place in the tile continues the same place of the tile before.
+namespace pix.raw.misc
+
+/// Sizes of the strips, one number each after a count.
+priv const TAG_STRIP_OFFSETS: u16 = 0x44
+/// Left and top of a strip, 16 bits each.
+priv const TAG_STRIP_CORNERS: u16 = 0x45
+priv const TAG_STRIP_BITS: u16 = 0x46
+priv const TAG_STRIP_WIDTHS: u16 = 0x47
+priv const TAG_STRIP_HEIGHTS: u16 = 0x48
+priv const TAG_CODES: u16 = 0x40
+priv const TAG_SHIFTS: u16 = 0x41
+priv const TAG_HIGHEST: u16 = 0x3b
+/// Start values of the four places of a tile, row by row.
+priv const TAG_STARTS: u16 = 0x3c
+
+/// Far more than known files have.
+priv const STRIPS_MAX: u64 = 64
+
+/// Place and size of a strip in the picture, and where its bytes are in the file.
+@derive(Copy)
+priv struct Strip { x: u64, y: u64, w: u64, h: u64, at: u64, bytes: u64 }
+
+/// The list in a field, without the 16-bit number of its values in front.
+priv fn list_of(d: pix.ifd.Directory, tag: u16) -> [u8] fails { pix.Error } {
+    let b = d.tiff.bytes(d.find(tag) ?? { fail .Malformed })
+    if b.len() < 2 { fail .Malformed }
+    b[2..]
+}
+
+/// Value `i` of a list of 16-bit numbers.
+priv fn short_of(list: [u8], i: u64) -> u64 fails { pix.Error } {
+    if list.len() < i * 2 + 2 { fail .Malformed }
+    std.bytes.load_u16_le(list, i * 2).to_u64()
+}
+
+/// Value `i` of a list of 32-bit numbers.
+priv fn long_of(list: [u8], i: u64) -> u64 fails { pix.Error } {
+    if list.len() < i * 4 + 4 { fail .Malformed }
+    std.bytes.load_u32_le(list, i * 4).to_u64()
+}
+
+/// The codes for 0 to 16 bits of difference.
+priv fn strip_words(d: pix.ifd.Directory) -> Vec<pix.raw.stream.Word> fails { pix.Error } {
+    let (codes, shifts) = (list_of(d, TAG_CODES)?, list_of(d, TAG_SHIFTS)?)
+    let words: Vec<pix.raw.stream.Word> = []
+    for size in 0..17u64 {
+        // A shift would scale the differences of this size. No known file has one.
+        if short_of(shifts, size)? != 0 { fail .Unsupported }
+        let (len, code) = (short_of(codes, size * 2)?, short_of(codes, size * 2 + 1)?)
+        // `Table.of` takes no other codes.
+        if len > 14 || (len != 0 && code >> len != 0) { fail .Unsupported }
+        words.push(pix.raw.stream.Word { code: code.to_u32(), len: len.to_u32(), size: size.to_u32() })
+    }
+    words
+}
+
+/// The strips from left to right and from top to bottom. Fails if they do not cover the picture.
+priv fn strip_places(d: pix.ifd.Directory, w: u64, h: u64) -> Vec<Strip> fails { pix.Error } {
+    let field = d.find(TAG_STRIP_OFFSETS) ?? { fail .Malformed }
+    let count = (d.tiff.u16_at(field.at) ?? 0).to_u64()
+    if count == 0 || count > STRIPS_MAX || h % 2 != 0 { fail .Unsupported }
+    // A lower number would limit the samples. No known file has one.
+    if (d.number(TAG_HIGHEST) ?? 65535) != 65535 { fail .Unsupported }
+    let (offsets, bits, corners) = (list_of(d, TAG_STRIP_OFFSETS)?, list_of(d, TAG_STRIP_BITS)?, list_of(d, TAG_STRIP_CORNERS)?)
+    let (widths, heights) = (list_of(d, TAG_STRIP_WIDTHS)?, list_of(d, TAG_STRIP_HEIGHTS)?)
+    let strips: Vec<Strip> = []
+    let (x, y): (u64, u64) = (0, 0)
+    for i in 0..count {
+        let s = Strip { x, y, w: short_of(widths, i)?, h: short_of(heights, i)?, at: long_of(offsets, i)?, bytes: (long_of(bits, i)? + 7) / 8 }
+        if long_of(corners, i)? != x | y << 16 { fail .Unsupported }
+        if s.w % 2 != 0 || s.w == 0 || s.w > w - x || s.h % 2 != 0 || s.h == 0 || s.h > h - y { fail .Unsupported }
+        // Those of a row have the same height.
+        if x > 0 && s.h != strips[i - 1].h { fail .Unsupported }
+        strips.push(s)
+        x += s.w
+        if x == w {
+            x = 0
+            y += s.h
+        }
+    }
+    if y != h { fail .Unsupported }
+    strips
+}
+
+/// The bytes with their bits in reverse order: streams take each byte from its lowest bit up.
+@inline(never) @overflow(wrap)
+priv fn mirror(data: [u8], mut out: [u8]) requires out.len == data.len {
+    let i: u64 = 0
+    while i + 8 <= data.len() {
+        std.bytes.store_u64_be_slice(mut out, i, std.u64.reverse_bits(std.bytes.load_u64_le(data, i)))
+        i += 8
+    }
+    while i < data.len() {
+        out[i] = std.u8.reverse_bits(data[i])
+        i += 1
+    }
+}
+
+priv const MIRROR_CHUNK: u64 = 1 << 20
+
+priv fn unpack_strips(d: pix.ifd.Directory, w: u64, h: u64) -> Vec<u16> needs { std.tasks.Tasks } fails { pix.Error } {
+    let codes: Vec<(u64, pix.raw.stream.Table)> = [(std.u64.MAX, pix.raw.stream.Table.of(strip_words(d)?)?)]
+    let strips = strip_places(d, w, h)?
+    let start: [u16; 4] = [0; 4]
+    // The stream has the rows of a tile inside its columns.
+    for (place, tag) in [(0u64, TAG_STARTS), (2, TAG_STARTS + 1), (1, TAG_STARTS + 2), (3, TAG_STARTS + 3)] {
+        start[place] = ((d.number(tag) ?? 0) & 65535).to_u16()
+    }
+    let decoded: Vec<Vec<u16>> = []
+    for s in strips { decoded.push(strip_samples(d.tiff.data, s, codes, start)?) }
+    let out = Vec.filled<u16>(w * h, 0)
+    std.tasks.par_for_chunks_mut<u16>(mut out.view_of_mut(), w * 2 * BAND) { band, mut chunk =>
+        for pair in 0..chunk.len() / (w * 2) {
+            let row = (band * BAND + pair) * 2
+            for i in 0..strips.len() {
+                let s = strips[i]
+                if row < s.y || row >= s.y + s.h { continue }
+                let from = (row - s.y) * s.w
+                apart(decoded[i].view_of()[from..from + s.w * 2], s.x, mut chunk[pair * w * 2..(pair + 1) * w * 2])
+            }
+        }
+    }
+    out
+}
+
+/// The samples of a strip, two rows in turns.
+priv fn strip_samples(file: [u8], s: Strip, codes: [(u64, pix.raw.stream.Table)], start: [u16; 4]) -> Vec<u16> needs { std.tasks.Tasks } fails { pix.Error } {
+    if s.at > file.len() || s.bytes > file.len() - s.at { fail .Malformed }
+    let from = file[s.at..s.at + s.bytes]
+    let data = Vec.filled<u8>(s.bytes, 0)
+    std.tasks.par_for_chunks_mut<u8>(mut data.view_of_mut(), MIRROR_CHUNK) { c, mut chunk =>
+        mirror(from[c * MIRROR_CHUNK..c * MIRROR_CHUNK + chunk.len()], mut chunk)
+    }
+    pix.raw.stream.Stream { data, claimed: s.bytes, w: s.w * 2, h: s.h / 2, chain: .Four, start: [start, start] }.decode(codes)?
+}
+
+/// Puts samples that belong in turns to two rows into those rows, from column `x` on.
+@inline(never) @overflow(wrap)
+priv fn apart(both: [u16], x: u64, mut rows: [u16]) requires both.len <= rows.len && x <= rows.len / 2 - both.len / 2 {
+    let (n, below) = (both.len() / 2, x + rows.len() / 2)
+    for i in 0..n {
+        rows[x + i] = both[i * 2]
+        rows[below + i] = both[i * 2 + 1]
+    }
+}

@@ -1,0 +1,174 @@
+/// Loop restoration: a separate choice of filter for each unit of a plane (AV1 section 7.17).
+///
+/// The picture is cut into stripes of 64 luma rows, the first one 8 rows shorter. Two rows above and below a stripe come
+/// from the picture as it was before the directional filter, and rows beyond repeat them.
+namespace pix.av1
+
+/// Samples that one step works on, up to 64x64 with three more on each side, and what the filters make of them on the way.
+pub struct Patch {
+    p: [i16; 6720] = [0; 6720],
+    w: u64 = 0,
+    h: u64 = 0,
+    depth: u64 = 0,
+    rows: [i16; 6720] = [0; 6720],
+    boxes: Boxes = Boxes { sums: [0; 5600], squares: [0; 5600], weight: [0; 5280], mean: [0; 5280] },
+    /// What the large and the small box filter would change.
+    detail: [[i32; 4096]; 2] = [[0; 4096]; 2],
+}
+
+priv const PATCH_STRIDE: u64 = 96
+/// Index of the first sample to filter.
+priv const PATCH_FIRST: u64 = 3 * PATCH_STRIDE + 8
+
+/// Whether any plane has filters.
+pub fn FrameHeader.restores(h: FrameHeader) -> bool { h.lr.kind.any(|k| k != .Off) }
+
+/// Where the filters of a plane's units are in the list of all units.
+@derive(Copy)
+priv struct UnitGrid { log2: u64 = 0, cols: u64 = 0, rows: u64 = 0, at: u64 = 0 }
+
+/// The grids of all planes, and how many units they have together.
+priv fn unit_grids(f: Frame) -> ([UnitGrid; 3], u64) {
+    let out = [UnitGrid {}; 3]
+    let n: u64 = 0
+    for plane in 0..(if f.layout == 0 { 1u64 } else { 3 }) {
+        if f.header.lr.kind[plane] == .Off { continue }
+        let (ss_x, ss_y) = if plane == 0 { (0u64, 0u64) } else { (f.ss_x, f.ss_y) }
+        let log2 = f.header.lr.unit_log2[plane]
+        let half = 1u64 << (log2 - 1)
+        let cols = std.num.max((((f.header.upscaled_width + ss_x) >> ss_x) + half) >> log2, 1)
+        let rows = std.num.max((((f.header.height + ss_y) >> ss_y) + half) >> log2, 1)
+        out[plane] = UnitGrid { log2, cols, rows, at: n }
+        n += cols * rows
+    }
+    (out, n)
+}
+
+/// A unit's filter as a number, so that all cores can note and read it; 0 stands for none.
+pub fn RestorationUnit.packed(u: RestorationUnit) -> u64 {
+    let w = u.wiener
+    if u.kind == .Wiener {
+        return 1 | std.bytes.load_u64_le([0, w[0].to_u8(), w[1].to_u8(), w[2].to_u8(), w[3].to_u8(), w[4].to_u8(), w[5].to_u8(), 0], 0)
+    }
+    2 | std.bytes.load_u32_le([0, u.set, u.weights[0].to_u8(), u.weights[1].to_u8()], 0).to_u64()
+}
+
+/// Filters the rows of a stripe of `plane` that start with row `y` and end before row `end`. `before` holds the samples
+/// without the directional filter, two rows more above and below. `out` has the samples of `from` already.
+pub fn Patch.stripe(mut patch: Patch, mut out: Plane, from: Plane, before: Plane, g: UnitGrid, units: [std.sync.Atomic<u64>], ss_y: u64, y: u64, end: u64) {
+    let row = std.num.min((y + (8 >> ss_y)) >> g.log2, g.rows - 1)
+    let x: u64 = 0
+    while x < from.width {
+        let next = std.num.min(x + 64, from.width)
+        // Units may start at any multiple of 32.
+        let col = std.num.min(x >> g.log2, g.cols - 1)
+        if g.log2 < 6 { next = std.num.min(next, x + 32) }
+        let unit = units[g.at + row * g.cols + col].load(.Relaxed)
+        if unit != 0 {
+            patch.w = next - x
+            patch.h = end - y
+            patch.fill(from, before, x, y)
+            let v: [i8; 8] = [0; 8]
+            for i in 0..8u64 { v[i] = ((unit >> (i * 8)) & 255).to_i8() }
+            if v[0] == 1 {
+                patch.wiener([v[1], v[2], v[3], v[4], v[5], v[6]], mut out, x, y)
+            } else {
+                patch.self_guided(v[1].to_u64(), [v[2], v[3]], mut out, x, y)
+            }
+        }
+        x = next
+    }
+}
+
+/// Loads the samples around `x`, `y`.
+@overflow(wrap)
+priv fn Patch.fill(mut s: Patch, from: Plane, before: Plane, x: u64, y: u64) {
+    for i in 0..s.h { s.row(3 + i, from, x, y + i) }
+    if y > 0 {
+        s.row(1, before, x, y - 2)
+        s.row(2, before, x, y - 1)
+        s.repeat(0, 1)
+    } else {
+        for i in 0..3 { s.repeat(i, 3) }
+    }
+    let end = y + s.h
+    if end < from.height {
+        s.row(3 + s.h, before, x, end)
+        s.row(4 + s.h, before, x, std.num.min(end + 1, from.height - 1))
+        s.repeat(5 + s.h, 4 + s.h)
+    } else {
+        for i in 0..3 { s.repeat(3 + s.h + i, 2 + s.h) }
+    }
+}
+
+@overflow(wrap)
+priv fn Patch.repeat(mut s: Patch, to: u64, from: u64) {
+    std.slice.copy_within(mut s.p, to * PATCH_STRIDE, from * PATCH_STRIDE, PATCH_STRIDE)
+}
+
+/// Copies a row with three samples more on both sides, or repeats the last one at the edge of the picture.
+@inline(always) @overflow(wrap)
+priv fn Patch.row(mut s: Patch, to: u64, from: Plane, x: u64, y: u64) {
+    let (at, first) = (to * PATCH_STRIDE + 8, from.at(x, y))
+    let i: u64 = 0
+    while i < s.w + 3 {
+        std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(from.data, first + i), mut s.p, at + i)
+        i += 8
+    }
+    for k in 0..3 {
+        s.p[at - 1 - k] = if x > 0 { from.data[first - 1 - k] } else { from.data[first] }
+        if x + s.w + k >= from.width { s.p[at + s.w + k] = from.data[from.at(from.width - 1, y)] }
+    }
+}
+
+/// The Wiener filter, first along the rows, then down the columns.
+@overflow(wrap)
+priv fn Patch.wiener(mut s: Patch, taps: [i8; 6], mut out: Plane, x: u64, y: u64) {
+    let extra: i32 = if s.depth == 12 { 2 } else { 0 }
+    let depth = s.depth.to_i32()
+    let (first_bits, last_bits) = (3 + extra, 11 - extra)
+    // Rows are kept less half of their range, so that two of them add up in 16 bits.
+    let half = 1i32 << (depth + 7 - first_bits)
+    let across = Symmetric.new([taps[3], taps[4], taps[5]], (1i32 << (first_bits - 1)) - (1i32 << (depth + 6)), first_bits, -half, half - 1)
+    let down = Symmetric.new([taps[0], taps[1], taps[2]], (1i32 << (last_bits - 1)) + (1i32 << (depth + last_bits - 1)), last_bits, 0, (1i32 << depth) - 1)
+    for i in 0..s.h + 6 {
+        let k: u64 = 0
+        while k < s.w {
+            std.simd.i16x8.store_slice(across.apply(s.p, i * PATCH_STRIDE + 5 + k, 1), mut s.rows, i * PATCH_STRIDE + k)
+            k += 8
+        }
+    }
+    for i in 0..s.h {
+        let to = out.at(x, y + i)
+        let k: u64 = 0
+        while k < s.w {
+            put_some(mut out.data, to + k, down.apply(s.rows, i * PATCH_STRIDE + k, PATCH_STRIDE), s.w - k)
+            k += 8
+        }
+    }
+}
+
+/// A filter of seven taps, of which the last three mirror the first three.
+@derive(Copy)
+priv struct Symmetric { taps: [i16; 4], start: i32, bits: i32, min: i16, max: i16 }
+
+/// `start` is added to the products, and their sum shifted by `bits` and clipped.
+priv fn Symmetric.new(taps: [i8; 3], start: i32, bits: i32, min: i32, max: i32) -> Symmetric {
+    let (a, b, c) = (taps[0].to_i16(), taps[1].to_i16(), taps[2].to_i16())
+    Symmetric { taps: [a, b, c, 128 - 2 * (a + b + c)], start, bits, min: min.to_i16(), max: max.to_i16() }
+}
+
+@inline(always)
+priv fn Symmetric.tap(s: Symmetric, n: u64) -> simd<i32, 8> { std.simd.i32x8.widen_i16(std.simd.i16x8.splat(s.taps[n])) }
+
+/// Filters eight samples from seven groups of them, the first at `at` and each `step` after the last.
+@inline(always) @overflow(wrap)
+priv fn Symmetric.apply(s: Symmetric, p: [i16; 6720], at: u64, step: u64) -> simd<i16, 8> {
+    let sum = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(p, at + 3 * step)) * s.tap(3) + std.simd.i32x8.splat(s.start)
+    for n in 0..3u64 {
+        let pair = std.simd.i16x8.load_slice(p, at + n * step) + std.simd.i16x8.load_slice(p, at + (6 - n) * step)
+        sum = sum + std.simd.i32x8.widen_i16(pair) * s.tap(n)
+    }
+    let v = pix.simd.saturate_i16(sum >> std.simd.i32x8.splat(s.bits))
+    std.simd.i16x8.min(std.simd.i16x8.max(v, std.simd.i16x8.splat(s.min)), std.simd.i16x8.splat(s.max))
+}

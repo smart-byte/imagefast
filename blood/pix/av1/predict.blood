@@ -1,0 +1,199 @@
+/// Intra predictors that fill a transform block from its neighbours (AV1 sections 7.11.2.1, 7.11.2.2 and 7.11.2.5 to 7.11.2.7).
+///
+/// Rows are written eight samples at a time. Four samples too many go to the right of narrow blocks, where nothing is decoded yet.
+namespace pix.av1
+
+/// What the predictors are told besides the edges.
+@derive(Copy)
+pub struct Area {
+    /// Size in samples and position of the first one.
+    pub w: u64,
+    pub h: u64,
+    pub first: u64,
+    pub stride: u64,
+    pub depth: u64,
+}
+
+/// `angle` counts degrees for the directional predictors, and names the filter set of `Filter`.
+@overflow(wrap)
+pub fn Edges.predict(mut e: Edges, mut out: [i16], s: Area, p: Predictor, angle: i64, d: Directions) {
+    match p {
+        .Dc | .DcTop | .DcLeft | .DcNone => flat(mut out, s, e.mean(s, p)),
+        .Vertical => e.vertical(mut out, s),
+        .Horizontal => {
+            for y in 0..s.h { put_row(mut out, s.first + y * s.stride, s.w, std.simd.i16x8.splat(e.p[CORNER - 1 - y & 255])) }
+        }
+        .Smooth => e.smooth(mut out, s),
+        .SmoothV => e.smooth_down(mut out, s),
+        .SmoothH => e.smooth_across(mut out, s),
+        .Paeth => e.paeth(mut out, s),
+        .Filter => e.filter(mut out, s, angle.to_u64()),
+        .FromTop => e.from_top(mut out, s, angle, d),
+        .FromLeft => e.from_left(mut out, s, angle, d),
+        .FromBoth => e.from_both(mut out, s, angle, d),
+    }
+}
+
+/// The value of the flat predictors.
+@overflow(wrap)
+pub fn Edges.mean(e: Edges, s: Area, p: Predictor) -> i16 {
+    let sum: u64 = 0
+    let n: u64 = 0
+    if p == .DcNone { return (1u64 << (s.depth - 1)).to_i16() }
+    if p != .DcLeft {
+        for v in e.p[CORNER + 1..CORNER + 1 + s.w] { sum += v.to_u64() }
+        n += s.w
+    }
+    if p != .DcTop {
+        for v in e.p[CORNER - s.h..CORNER] { sum += v.to_u64() }
+        n += s.h
+    }
+    ((sum + n / 2) / n).to_i16()
+}
+
+@inline(always) @overflow(wrap)
+priv fn put_row(mut out: [i16], at: u64, w: u64, v: simd<i16, 8>) {
+    let x: u64 = 0
+    while x < w {
+        std.simd.i16x8.store_slice(v, mut out, at + x)
+        x += 8
+    }
+}
+
+@overflow(wrap)
+priv fn flat(mut out: [i16], s: Area, v: i16) { for y in 0..s.h { put_row(mut out, s.first + y * s.stride, s.w, std.simd.i16x8.splat(v)) } }
+
+@overflow(wrap)
+priv fn Edges.vertical(e: Edges, mut out: [i16], s: Area) {
+    let x: u64 = 0
+    while x < s.w {
+        let v = e.above(x)
+        for y in 0..s.h { std.simd.i16x8.store_slice(v, mut out, s.first + y * s.stride + x) }
+        x += 8
+    }
+}
+
+/// Eight samples of the row above.
+@inline(always) @overflow(wrap)
+priv fn Edges.above(e: Edges, x: u64) -> simd<i16, 8> { std.simd.i16x8.load_slice(e.p, CORNER + 1 + (x & 127)) }
+
+@inline(always)
+priv fn Edges.left(e: Edges, y: u64) -> i32 { e.p[CORNER - 1 - (y & 127)].to_i32() }
+
+/// Eight smooth weights for the columns from `x` on of a block `w` wide.
+@inline(always) @overflow(wrap)
+priv fn smooth_weights(w: u64, x: u64) -> simd<i32, 8> {
+    let at = w + x & 127
+    std.simd.i32x8.from_array([
+        SMOOTH_WEIGHTS[at].to_i32(), SMOOTH_WEIGHTS[at + 1 & 127].to_i32(), SMOOTH_WEIGHTS[at + 2 & 127].to_i32(),
+        SMOOTH_WEIGHTS[at + 3 & 127].to_i32(), SMOOTH_WEIGHTS[at + 4 & 127].to_i32(), SMOOTH_WEIGHTS[at + 5 & 127].to_i32(),
+        SMOOTH_WEIGHTS[at + 6 & 127].to_i32(), SMOOTH_WEIGHTS[at + 7 & 127].to_i32(),
+    ])
+}
+
+/// Both directions; the sum of the parts is halved again.
+@overflow(wrap)
+priv fn Edges.smooth(e: Edges, mut out: [i16], s: Area) {
+    let right = e.p[CORNER + s.w].to_i32()
+    let bottom = e.left(s.h - 1)
+    let x: u64 = 0
+    while x < s.w {
+        let above = std.simd.i32x8.widen_i16(e.above(x))
+        let across = smooth_weights(s.w, x)
+        let fixed = (std.simd.i32x8.splat(256) - across) * std.simd.i32x8.splat(right)
+        for y in 0..s.h {
+            let down = SMOOTH_WEIGHTS[s.h + y & 127].to_i32()
+            let v = above * std.simd.i32x8.splat(down) + across * std.simd.i32x8.splat(e.left(y)) + fixed
+            let sum = v + std.simd.i32x8.splat((256 - down) * bottom + 256)
+            std.simd.i16x8.store_slice(pix.simd.narrow_i16(sum >> std.simd.i32x8.splat(9)), mut out, s.first + y * s.stride + x)
+        }
+        x += 8
+    }
+}
+
+@overflow(wrap)
+priv fn Edges.smooth_down(e: Edges, mut out: [i16], s: Area) {
+    let bottom = e.left(s.h - 1)
+    for y in 0..s.h {
+        let down = SMOOTH_WEIGHTS[s.h + y & 127].to_i32()
+        let rest = std.simd.i32x8.splat((256 - down) * bottom + 128)
+        let x: u64 = 0
+        while x < s.w {
+            let v = std.simd.i32x8.widen_i16(e.above(x)) * std.simd.i32x8.splat(down) + rest
+            std.simd.i16x8.store_slice(pix.simd.narrow_i16(v >> std.simd.i32x8.splat(8)), mut out, s.first + y * s.stride + x)
+            x += 8
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn Edges.smooth_across(e: Edges, mut out: [i16], s: Area) {
+    let right = e.p[CORNER + s.w].to_i32()
+    let x: u64 = 0
+    while x < s.w {
+        let across = smooth_weights(s.w, x)
+        let rest = (std.simd.i32x8.splat(256) - across) * std.simd.i32x8.splat(right) + std.simd.i32x8.splat(128)
+        for y in 0..s.h {
+            let v = across * std.simd.i32x8.splat(e.left(y)) + rest
+            std.simd.i16x8.store_slice(pix.simd.narrow_i16(v >> std.simd.i32x8.splat(8)), mut out, s.first + y * s.stride + x)
+        }
+        x += 8
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn magnitude(v: simd<i16, 8>) -> simd<i16, 8> { std.simd.i16x8.max(v, std.simd.i16x8.splat(0) - v) }
+
+/// Whichever neighbour is nearest to `left + above - corner`.
+@overflow(wrap)
+priv fn Edges.paeth(e: Edges, mut out: [i16], s: Area) {
+    let corner = std.simd.i16x8.splat(e.p[CORNER])
+    let x: u64 = 0
+    while x < s.w {
+        let above = e.above(x)
+        let rise = above - corner
+        let left_distance = magnitude(rise)
+        for y in 0..s.h {
+            let left = std.simd.i16x8.splat(e.left(y).to_i16())
+            let above_distance = magnitude(left - corner)
+            let corner_distance = magnitude(left - corner + rise)
+            let rest = std.simd.i16x8.select(above_distance <= corner_distance, above, corner)
+            let v = std.simd.i16x8.select((left_distance <= above_distance) & (left_distance <= corner_distance), left, rest)
+            std.simd.i16x8.store_slice(v, mut out, s.first + y * s.stride + x)
+        }
+        x += 8
+    }
+}
+
+/// Groups of 4x2 samples, each filtered from the seven samples around it.
+@overflow(wrap)
+priv fn Edges.filter(e: Edges, mut out: [i16], s: Area, set: u64) {
+    let max = std.simd.i16x8.splat(((1u64 << s.depth) - 1).to_i16())
+    let y: u64 = 0
+    while y < s.h {
+        let first = s.first + y * s.stride
+        let left = [e.left(y), e.left(y + 1)]
+        let corner = if y == 0 { e.p[CORNER].to_i32() } else { e.left(y - 1) }
+        let x: u64 = 0
+        while x < s.w {
+            let above = if y == 0 { e.above(x) } else { std.simd.i16x8.load_slice(out, first - s.stride + x) }
+            let a = above.to_array()
+            let near = [corner, a[0].to_i32(), a[1].to_i32(), a[2].to_i32(), a[3].to_i32(), left[0], left[1]]
+            let sum = std.simd.i32x8.splat(8)
+            for k in 0..7 {
+                let taps = std.simd.i16x8.load_slice(FILTER_TAPS, (set & 7) * 64 + k * 8)
+                sum = sum + std.simd.i32x8.widen_i16(taps) * std.simd.i32x8.splat(near[k])
+            }
+            let v = pix.simd.narrow_i16(sum >> std.simd.i32x8.splat(4))
+            let r = std.simd.i16x8.min(std.simd.i16x8.max(v, std.simd.i16x8.splat(0)), max).to_array()
+            for i in 0..4 {
+                out[first + x + i] = r[i]
+                out[first + s.stride + x + i] = r[4 + i]
+            }
+            left = [r[3].to_i32(), r[7].to_i32()]
+            corner = a[3].to_i32()
+            x += 4
+        }
+        y += 2
+    }
+}

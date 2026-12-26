@@ -1,0 +1,151 @@
+/// Transposes for the VP8 kernels. Exchanges of bytes and of 16-bit lanes are written as shifts and masks of
+/// 32-bit lanes: picking the odd ones by index compiles to a chain of single-lane moves.
+namespace pix.webp
+
+@inline(always)
+priv fn as_words(v: simd<u8, 16>) -> simd<u32, 4> {
+    let t: [u8; 16] = [0; 16]
+    std.simd.u8x16.store(v, mut t, 0)
+    std.simd.u32x4.load(t, 0)
+}
+
+@inline(always)
+priv fn as_bytes(v: simd<u32, 4>) -> simd<u8, 16> {
+    let t: [u8; 16] = [0; 16]
+    std.simd.u32x4.store(v, mut t, 0)
+    std.simd.u8x16.load(t, 0)
+}
+
+@inline(always)
+priv fn shorts_as_words(v: simd<i16, 8>) -> simd<u32, 4> {
+    let t: [u8; 16] = [0; 16]
+    std.simd.i16x8.store(v, mut t, 0)
+    std.simd.u32x4.load(t, 0)
+}
+
+@inline(always)
+priv fn as_shorts(v: simd<u32, 4>) -> simd<i16, 8> {
+    let t: [u8; 16] = [0; 16]
+    std.simd.u32x4.store(v, mut t, 0)
+    std.simd.i16x8.load(t, 0)
+}
+
+/// The even and the odd bytes of both vectors by turns: `a0 b0 a2 b2 ..` and `a1 b1 a3 b3 ..`.
+@inline(always) @overflow(wrap)
+priv fn trn8(a: simd<u32, 4>, b: simd<u32, 4>) -> (simd<u32, 4>, simd<u32, 4>) {
+    let low = std.simd.u32x4.splat(0x00ff_00ff)
+    let n = std.simd.u32x4.splat(8)
+    ((a & low) | ((b << n) & ~low), ((a >> n) & low) | (b & ~low))
+}
+
+/// The same for 16-bit lanes.
+@inline(always) @overflow(wrap)
+priv fn trn16(a: simd<u32, 4>, b: simd<u32, 4>) -> (simd<u32, 4>, simd<u32, 4>) {
+    let low = std.simd.u32x4.splat(0xffff)
+    let n = std.simd.u32x4.splat(16)
+    ((a & low) | (b << n), (a >> n) | (b & ~low))
+}
+
+@inline(always)
+priv fn trn32(a: simd<u32, 4>, b: simd<u32, 4>) -> (simd<u32, 4>, simd<u32, 4>) {
+    let (x, y) = (a.to_array(), b.to_array())
+    (std.simd.u32x4.from_array([x[0], y[0], x[2], y[2]]), std.simd.u32x4.from_array([x[1], y[1], x[3], y[3]]))
+}
+
+/// The low halves and the high halves of both vectors.
+@inline(always)
+priv fn zip64(a: simd<u32, 4>, b: simd<u32, 4>) -> (simd<u32, 4>, simd<u32, 4>) {
+    let (x, y) = (a.to_array(), b.to_array())
+    (std.simd.u32x4.from_array([x[0], x[1], y[0], y[1]]), std.simd.u32x4.from_array([x[2], x[3], y[2], y[3]]))
+}
+
+/// Transposes the 8x8 blocks in the low and in the high halves of eight rows, each on its own.
+@inline(always)
+priv fn transpose_words(r: [simd<u32, 4>; 8]) -> [simd<u32, 4>; 8] {
+    let (a0, a1) = trn8(r[0], r[1])
+    let (a2, a3) = trn8(r[2], r[3])
+    let (a4, a5) = trn8(r[4], r[5])
+    let (a6, a7) = trn8(r[6], r[7])
+    let (b0, b2) = trn16(a0, a2)
+    let (b1, b3) = trn16(a1, a3)
+    let (b4, b6) = trn16(a4, a6)
+    let (b5, b7) = trn16(a5, a7)
+    let (c0, c4) = trn32(b0, b4)
+    let (c1, c5) = trn32(b1, b5)
+    let (c2, c6) = trn32(b2, b6)
+    let (c3, c7) = trn32(b3, b7)
+    [c0, c1, c2, c3, c4, c5, c6, c7]
+}
+
+@inline(always)
+priv fn transpose_halves(r: [simd<u8, 16>; 8]) -> [simd<u8, 16>; 8] {
+    let t = transpose_words([
+        as_words(r[0]), as_words(r[1]), as_words(r[2]), as_words(r[3]),
+        as_words(r[4]), as_words(r[5]), as_words(r[6]), as_words(r[7]),
+    ])
+    [
+        as_bytes(t[0]), as_bytes(t[1]), as_bytes(t[2]), as_bytes(t[3]),
+        as_bytes(t[4]), as_bytes(t[5]), as_bytes(t[6]), as_bytes(t[7]),
+    ]
+}
+
+/// Rows become columns.
+@inline(always)
+priv fn transpose16(r: [simd<u8, 16>; 16]) -> [simd<u8, 16>; 16] {
+    let t = transpose_words([
+        as_words(r[0]), as_words(r[1]), as_words(r[2]), as_words(r[3]),
+        as_words(r[4]), as_words(r[5]), as_words(r[6]), as_words(r[7]),
+    ])
+    let b = transpose_words([
+        as_words(r[8]), as_words(r[9]), as_words(r[10]), as_words(r[11]),
+        as_words(r[12]), as_words(r[13]), as_words(r[14]), as_words(r[15]),
+    ])
+    let (c0, c8) = zip64(t[0], b[0])
+    let (c1, c9) = zip64(t[1], b[1])
+    let (c2, c10) = zip64(t[2], b[2])
+    let (c3, c11) = zip64(t[3], b[3])
+    let (c4, c12) = zip64(t[4], b[4])
+    let (c5, c13) = zip64(t[5], b[5])
+    let (c6, c14) = zip64(t[6], b[6])
+    let (c7, c15) = zip64(t[7], b[7])
+    [
+        as_bytes(c0), as_bytes(c1), as_bytes(c2), as_bytes(c3), as_bytes(c4), as_bytes(c5), as_bytes(c6), as_bytes(c7),
+        as_bytes(c8), as_bytes(c9), as_bytes(c10), as_bytes(c11), as_bytes(c12), as_bytes(c13), as_bytes(c14), as_bytes(c15),
+    ]
+}
+
+/// Four columns of 16 rows, `stride` bytes apart: eight rows from `at` on and eight from `at2` on.
+@inline(always) @overflow(wrap)
+priv fn load_columns4(b: [u8], at: u64, at2: u64, stride: u64) -> [simd<u8, 16>; 4] {
+    let t: [u8; 64] = [0; 64]
+    // Rows 0, 4, 8, 12 fill the first vector, rows 1, 5, 9, 13 the second: `trn` then finishes the job.
+    for i in 0..8 {
+        std.bytes.store_u32_le_slice(mut t, (i % 4) * 16 + i / 4 * 4, std.bytes.load_u32_le(b, at + i * stride))
+        std.bytes.store_u32_le_slice(mut t, (i % 4) * 16 + i / 4 * 4 + 8, std.bytes.load_u32_le(b, at2 + i * stride))
+    }
+    let (r0, r1) = (std.simd.u32x4.load(t, 0), std.simd.u32x4.load(t, 16))
+    let (r2, r3) = (std.simd.u32x4.load(t, 32), std.simd.u32x4.load(t, 48))
+    let (a0, a1) = trn8(r0, r1)
+    let (a2, a3) = trn8(r2, r3)
+    let (c0, c2) = trn16(a0, a2)
+    let (c1, c3) = trn16(a1, a3)
+    [as_bytes(c0), as_bytes(c1), as_bytes(c2), as_bytes(c3)]
+}
+
+/// The inverse of `load_columns4`.
+@inline(always) @overflow(wrap)
+priv fn store_columns4(c: [simd<u8, 16>; 4], mut b: [u8], at: u64, at2: u64, stride: u64) {
+    let (a0, a1) = trn8(as_words(c[0]), as_words(c[1]))
+    let (a2, a3) = trn8(as_words(c[2]), as_words(c[3]))
+    let (r0, r2) = trn16(a0, a2)
+    let (r1, r3) = trn16(a1, a3)
+    let t: [u8; 64] = [0; 64]
+    std.simd.u32x4.store(r0, mut t, 0)
+    std.simd.u32x4.store(r1, mut t, 16)
+    std.simd.u32x4.store(r2, mut t, 32)
+    std.simd.u32x4.store(r3, mut t, 48)
+    for i in 0..8 {
+        std.bytes.store_u32_le_slice(mut b, at + i * stride, std.bytes.load_u32_le(t, (i % 4) * 16 + i / 4 * 4))
+        std.bytes.store_u32_le_slice(mut b, at2 + i * stride, std.bytes.load_u32_le(t, (i % 4) * 16 + i / 4 * 4 + 8))
+    }
+}

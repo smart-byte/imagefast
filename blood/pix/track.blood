@@ -1,0 +1,52 @@
+/// Threads that work on neighbouring rows of one picture: how far each has come, and samples in the form in which they are
+/// passed on.
+namespace pix.track
+
+/// One counter for each row, for workers that need the results of the row above.
+pub struct Track { counts: Vec<std.sync.Atomic<u64>> }
+
+/// Distance between counters, so that each has a cache line of its own.
+priv const APART: u64 = 16
+/// How often a thread looks before it starts to nap: about ten microseconds.
+priv const SPINS: u64 = 4_000
+priv const NAP_NS: u64 = 30_000
+
+pub fn Track.of(rows: u64) -> Track { Track { counts: Vec.zeroed_atomic_u64(rows * APART) } }
+
+/// Tells the others that `row` has come to `count`, and shows them everything that this thread has written.
+@inline
+pub fn Track.publish(t: Track, row: u64, count: u64) {
+    let counts = t.counts.view_of()
+    counts[row * APART].store(count, .Release)
+}
+
+@inline
+pub fn Track.reached(t: Track, row: u64) -> u64 {
+    let counts = t.counts.view_of()
+    counts[row * APART].load(.Acquire)
+}
+
+/// Waits until `row` has come to `need` and returns its count, or 0 once `failed` is set. `never` is a flag that nobody
+/// raises, to nap on.
+@inline(never)
+pub fn Track.wait(t: Track, row: u64, need: u64, failed: std.sync.Atomic<u64>, never: std.sync.WaitFlag) -> u64 {
+    let looks: u64 = 0
+    loop {
+        let count = t.reached(row)
+        if count >= need { return count }
+        if failed.load(.Relaxed) != 0 { return 0 }
+        looks += 1
+        if looks > SPINS { let _ = never.wait_timeout(NAP_NS) }
+    }
+}
+
+/// Four samples in one word.
+@inline(always) @overflow(wrap)
+pub fn pack(a: i16, b: i16, c: i16, d: i16) -> u64 {
+    a.to_u16().to_u64() | (b.to_u16().to_u64() << 16) | (c.to_u16().to_u64() << 32) | (d.to_u16().to_u64() << 48)
+}
+
+@inline(always) @overflow(wrap)
+pub fn unpack(v: u64) -> [i16; 4] {
+    [(v & 0xffff).to_i16(), ((v >> 16) & 0xffff).to_i16(), ((v >> 32) & 0xffff).to_i16(), (v >> 48).to_i16()]
+}

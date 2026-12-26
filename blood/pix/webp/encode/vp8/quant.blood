@@ -1,0 +1,130 @@
+/// Quality to quantiser steps, per segment, with the rate-distortion weights and filter levels that go with them.
+/// Formulas and constants are libwebp's, so a quality means the same as there.
+namespace pix.webp.encode
+
+/// Steps of one kind of block. Entry 0 of the pairs is for the DC coefficient, entry 1 for all others.
+@derive(Copy)
+priv struct Matrix {
+    pub step: [i16; 2],
+    /// 2^17 / step.
+    pub inverse: [i16; 2],
+    /// Rounding offset in units of 2^-17 steps.
+    pub bias: [i32; 2],
+    /// Added to a coefficient's size before rounding, by raster position: keeps some high frequencies alive.
+    pub sharpen: [i16; 16],
+    pub mean: i64,
+}
+
+/// Rate-distortion weights are factors for the rate, in 1/256 bit, against 256 times the squared error.
+priv struct Segment {
+    pub index: u32,
+    pub filter: u32,
+    pub y1: Matrix,
+    pub y2: Matrix,
+    pub uv: Matrix,
+    pub lambda4: i64,
+    pub lambda16: i64,
+    pub lambda_uv: i64,
+    pub lambda_mode: i64,
+    pub lambda_trellis4: i64,
+    pub lambda_trellis16: i64,
+    /// Weight of lost texture against squared error, in 1/256.
+    pub texture: i64,
+    /// Squared error from which a macroblock without AC coefficients counts as blocky.
+    pub blocky_error: i64,
+    pub penalty4: i64,
+}
+
+/// How a segment differs from the average, from the analysis pass: `ease` in -127..=127 grows with how well it hides
+/// errors, `flatness` in 0..=255 weakens the loop filter.
+@derive(Copy, Eq, Show)
+priv struct Trait { pub ease: i32, pub flatness: i32 }
+
+/// Quantiser index offsets of the frame header.
+@derive(Copy, Eq, Show)
+priv struct ChromaDelta { pub dc: i32, pub ac: i32 }
+
+/// Strength of the adaptation to the picture's content, in percent.
+priv const ADAPTATION: i32 = 50
+
+priv const SHARPENING: [i32; 16] = [0, 30, 60, 90, 30, 60, 90, 90, 60, 90, 90, 90, 90, 90, 90, 90]
+
+priv fn clamp_index(q: i32, top: i32) -> u64 { std.num.clamp(q, 0, top).to_u64() }
+
+priv fn Matrix.of(dc: i32, ac: i32, bias_dc: i32, bias_ac: i32, sharpened: bool) -> Matrix {
+    let m = Matrix { step: [dc.to_i16(), ac.to_i16()], inverse: [0; 2], bias: [bias_dc << 9, bias_ac << 9], sharpen: [0; 16], mean: 0 }
+    // A step of 4 would need 32768. One less gives the same levels for every coefficient a 4x4 block can have.
+    for i in 0..2 { m.inverse[i] = std.num.min(131072 / m.step[i].to_i32(), 32767).to_i16() }
+    if sharpened { for i in 0..16 { m.sharpen[i] = ((SHARPENING[i] * ac) >> 11).to_i16() } }
+    m.mean = ((dc + 15 * ac + 8) >> 4).to_i64()
+    m
+}
+
+priv fn Segment.of(index: u32, filter: u32, delta: ChromaDelta, rd_texture: bool) -> Segment {
+    let q = index.to_i32()
+    let (dc, ac) = (DC_STEPS[clamp_index(q, 127)].to_i32(), AC_STEPS[clamp_index(q, 127)].to_i32())
+    let y1 = Matrix.of(dc, ac, 96, 110, true)
+    let y2 = Matrix.of(2 * dc, std.num.max(8, ac * 155 / 100), 96, 108, false)
+    let uv_dc = DC_STEPS[clamp_index(q + delta.dc, 117)].to_i32()
+    let uv_ac = AC_STEPS[clamp_index(q + delta.ac, 127)].to_i32()
+    let uv = Matrix.of(uv_dc, uv_ac, 110, 115, false)
+    let (q4, q16, quv) = (y1.mean * y1.mean, y2.mean * y2.mean, uv.mean * uv.mean)
+    Segment {
+        index,
+        filter,
+        y1,
+        y2,
+        uv,
+        lambda4: std.num.max(1, (3 * q4) >> 7),
+        lambda16: 3 * q16,
+        lambda_uv: std.num.max(1, (3 * quv) >> 6),
+        lambda_mode: std.num.max(1, q4 >> 7),
+        lambda_trellis4: std.num.max(1, (7 * q4) >> 3),
+        lambda_trellis16: std.num.max(1, q16 >> 2),
+        texture: if rd_texture { std.num.max(1, (ADAPTATION.to_i64() * y1.mean) >> 5) } else { 1 },
+        blocky_error: 20 * dc.to_i64(),
+        penalty4: 1000 * q4,
+    }
+}
+
+/// Quantiser index for a quality of 0 to 100 in a segment of the given ease.
+priv fn quant_index(quality: u32, ease: i32) -> u32 {
+    let q = std.num.min(quality, 100).to_f64() / 100.0
+    let linear = if q < 0.75 { q * 2.0 / 3.0 } else { 2.0 * q - 1.0 }
+    let base = std.f64.pow(linear, 1.0 / 3.0)
+    let exponent = 1.0 - 0.9 * ADAPTATION.to_f64() / 100.0 / 128.0 * ease.to_f64()
+    clamp_index((127.0 * (1.0 - std.f64.pow(base, exponent))).to_i32(), 127).to_u32()
+}
+
+/// Loop filter level that hides the edges a quantiser index leaves.
+priv fn filter_level(index: u32, flatness: i32, strength: u32, sharpness: u32) -> u32 {
+    let step = (AC_STEPS[index.to_u64()] >> 2).to_u64()
+    let base = weakest_filter(step, sharpness).to_i32()
+    let level = base * 5 * std.num.min(strength, 100).to_i32() / (256 + flatness)
+    if level < 2 { 0 } else { std.num.min(level, 63).to_u32() }
+}
+
+priv fn weakest_filter(step: u64, sharpness: u32) -> u32 {
+    FILTER_LEVELS[std.num.min(sharpness, 7).to_u64() * 64 + std.num.min(step, 63)].to_u32()
+}
+
+/// Chroma offsets from the mean chroma susceptibility of the picture.
+priv fn chroma_delta(uv_alpha: i32) -> ChromaDelta {
+    let ac = (uv_alpha - 64) * 10 / 70 * ADAPTATION / 100
+    ChromaDelta { dc: -4 * ADAPTATION / 100, ac: std.num.clamp(ac, -4, 6) }
+}
+
+/// The segments' parameters. Segments that end up equal are merged; the second result maps the old numbers.
+priv fn segments_of(traits: [Trait], quality: u32, delta: ChromaDelta, options: Options) -> (Vec<Segment>, [u8; 4]) {
+    let out: Vec<Segment> = []
+    let map: [u8; 4] = [0; 4]
+    for i in 0..traits.len() {
+        let index = quant_index(quality, traits[i].ease)
+        let filter = filter_level(index, traits[i].flatness, options.filter_strength, options.filter_sharpness)
+        let found = out.len()
+        for k in 0..out.len() { if out[k].index == index && out[k].filter == filter { found = k; break } }
+        if found == out.len() { out.push(Segment.of(index, filter, delta, options.effort >= 3)) }
+        map[i] = found.to_u8()
+    }
+    (out, map)
+}

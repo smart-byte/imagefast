@@ -1,0 +1,103 @@
+namespace imagefast
+
+test "a picture fits inside or fills the box and is never enlarged" {
+    assert Box { width: 512 }.scale(4032, 3024) == (512, 384)
+    assert Box { width: 512, height: 100 }.scale(4032, 3024) == (133, 100)
+    assert Box { width: 256, height: 256, fit: .Cover }.scale(4032, 3024) == (341, 256)
+    assert Box { width: 256, fit: .Cover }.scale(3024, 4032) == (256, 341)
+    assert Box { width: 5000, height: 5000 }.scale(640, 480) == (640, 480)
+    assert Box { width: 10 }.scale(4000, 1) == (10, 1)
+}
+
+test "every encoder writes what the library reads again, from gray, colour and planes" {
+    let (w, h) = (37u32, 21u32)
+    provide { std.tasks.PoolTasks } {
+        for layout in [pix.Layout.Gray, pix.Layout.GrayAlpha, pix.Layout.Rgb, pix.Layout.Rgba] {
+            let data: Vec<u8> = [(i / 3 * 5 % 251).to_u8() for i in 0..(w * h).to_u64() * layout.channels()]
+            let source: pix.Pixels = .Packed(pix.Raster { w, h, layout, data })
+            let rgba = pix.color.into_rgba(source.clone())
+            for e in [
+                Encoding.Jpeg { quality: 90 }, Encoding.Webp { quality: 90 }, Encoding.Avif { quality: 90 }, Encoding.Jxl { quality: 90 },
+                Encoding.WebpLossless, Encoding.JxlLossless, Encoding.Png { level: 1 }, Encoding.Gif, Encoding.Bmp, Encoding.Qoi, Encoding.Pnm, Encoding.Tga,
+            ] {
+                let file = encode(source, e)?
+                let read = decode(file, pix.Options {})?
+                let back = pix.color.into_rgba(move read.pixels)
+                assert (back.w, back.h) == (w, h)
+                if e is .WebpLossless | .JxlLossless | .Png | .Bmp | .Qoi | .Pnm | .Tga { assert back.data == rgba.data }
+            }
+        }
+    }
+}
+
+/// A picture in which every pixel tells where it is.
+priv fn map(w: u32, h: u32) -> pix.Pixels {
+    let data = Vec.with_capacity<u8>((w * h * 4).to_u64())
+    for i in 0..w * h { data.push_bytes([(i % w).to_u8(), (i / w).to_u8(), 7, 255]) }
+    .Packed(pix.Raster { w, h, layout: .Rgba, data: move data })
+}
+
+/// The icon file around a PNG file, with a size of its own in the directory.
+priv fn icon(png: [u8], w: u8, h: u8) -> Vec<u8> {
+    let out: Vec<u8> = [0, 0, 1, 0, 1, 0, w, h, 0, 0, 1, 0, 32, 0]
+    for v in [png.len().to_u32(), 22] { for k in 0..4u32 { out.push((v >> (8 * k) & 255).to_u8()) } }
+    out.push_bytes(png)
+    out
+}
+
+test "an icon has the size of the PNG file in it, whatever its directory says" {
+    provide { std.tasks.PoolTasks } {
+        let file = icon(encode(map(200, 50), .Png { level: 1 })?, 16, 128)
+        assert detect(file) == .Some(.Ico)
+        let i = probe(file)?
+        assert (i.w, i.h) == (200, 50)
+        let p = thumbnail(file, Box { width: 100, packed: true })?
+        assert (p.w, p.h, p.source_w, p.source_h) == (100, 25, 200, 50)
+    }
+}
+
+test "gray as well as colours with a tone curve of their own become sRGB" {
+    provide { std.tasks.PoolTasks } {
+        for layout in [pix.Layout.Gray, .Rgb] {
+            let png = encode(.Packed(pix.Raster { w: 2, h: 2, layout, data: Vec.filled<u8>(4 * layout.channels(), 128) }), .Png { level: 1 })?
+            // Behind the header, a gAMA chunk that says that the samples are light itself.
+            let file = png[..33].to_vec()
+            file.push_bytes(b"\0\0\0\x04gAMA\0\x01\x86\xa0")
+            file.push_u32_be(std.hash.crc32(file[37..45]))
+            file.push_bytes(png[33..])
+            let p = thumbnail(file, Box {})?
+            assert pix.color.into_rgba(move p.pixels).data[..4] == [188, 188, 188, 255]
+        }
+    }
+}
+
+test "cover cuts the same from both sides, and a small buffer still learns the size" {
+    provide { std.tasks.PoolTasks } {
+        let file = encode(map(200, 50), .Png { level: 1 })?
+        let b = Box { width: 20, height: 60, fit: .Cover }
+        let info: [u32; 6] = [0; 6]
+        let rgba = Vec.zeroed_u8(20 * 50 * 4)
+        assert abi.thumbnail(try thumbnail(file, b), .Png, mut rgba[..3999], mut info) == abi.BUFFER_TOO_SMALL
+        assert info == [20, 50, 200, 50, 1, 1]
+        assert abi.thumbnail(try thumbnail(file, b), .Png, mut rgba, mut info) == abi.DONE
+        assert rgba[..4] == [90, 0, 7, 255]
+        assert rgba[3996..] == [109, 49, 7, 255]
+    }
+}
+
+test "colours stay in place when planes of an odd size are turned" {
+    provide { std.tasks.PoolTasks } {
+        // Stripes of red and blue, 8 pixels wide.
+        let stripes: Vec<u8> = []
+        for i in 0..33 * 33u32 { stripes.push_bytes(if (i % 33 + i / 33) / 8 % 2 == 0 { [200, 30, 40] } else { [40, 60, 210] }) }
+        let file = encode(.Packed(pix.Raster { w: 33, h: 33, layout: .Rgb, data: move stripes }), .Jpeg { quality: 95 })?
+        for orientation in [pix.Orientation.Up, .FlipX, .Rotate180, .FlipY, .Transpose, .Rotate90, .Transverse, .Rotate270] {
+            let turned = pix.jpeg.with_orientation(file, orientation)?
+            let (planes, exact) = (thumbnail(turned, Box {})?, thumbnail(turned, Box { packed: true })?)
+            let (a, b) = (pix.color.into_rgba(move planes.pixels), pix.color.into_rgba(move exact.pixels))
+            let off: u32 = 0
+            for i in 0..a.data.len() { off += (a.data[i].to_i32() - b.data[i].to_i32()).abs().to_u32() }
+            assert off * 4 < a.data.len().to_u32()
+        }
+    }
+}

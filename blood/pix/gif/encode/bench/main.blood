@@ -1,0 +1,35 @@
+/// One benchmark run. `encode gif` writes one picture and `encode dither` one with error diffusion; `--quality` below
+/// 85 sets the number of colours. `encode anim` reads W x H frames one below the other. `again FILE.gif` encodes the
+/// frames of an animation.
+namespace pix.gif.encode.bench
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, pix.harness.Error, pix.Error } {
+    provide { std.tasks.PoolTasks } {
+        let job = pix.harness.Job.parse(std.os.args())?
+        let options = pix.gif.encode.Options { colors: if job.quality < 85 { job.quality } else { 256 }, dither: job.args[1] == "dither" }
+        let frames: Vec<pix.Raster> = []
+        let delays: Vec<u32> = []
+        if job.args[0] == "again" {
+            let data = std.sys.Fs.read(job.args[1])?
+            for frame in move pix.gif.frames(data, pix.Options { max_pixels: 1_000_000_000 })? {
+                let pix.gif.Frame { pixels, delay_ms } = move frame
+                frames.push(move pixels)
+                delays.push(delay_ms / 10)
+            }
+        } else if job.args[1] == "anim" {
+            let (w, h) = (job.number(3)?, job.number(4)?)
+            let data = std.sys.Fs.read(job.args[2])?
+            let size = w.to_u64() * h.to_u64() * 4
+            for i in 0..data.len() / size { frames.push(pix.Raster { w, h, layout: .Rgba, data: data[i * size..(i + 1) * size].to_vec() }) }
+        } else {
+            frames.push(pix.harness.read_rgba(job, 2)?)
+        }
+        pix.harness.run(job, "pix.gif.encode") {
+            match try pix.gif.encode.encode_animation(frames, delays, options) {
+                .Ok(bytes) => pix.harness.Output { w: frames[0].w, h: frames[0].h, bytes: move bytes },
+                .Err(_) => pix.harness.Output { w: 0, h: 0, bytes: [] },
+            }
+        }?
+        0
+    }
+}

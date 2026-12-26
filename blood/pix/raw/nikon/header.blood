@@ -1,0 +1,160 @@
+/// The directories of a NEF or NRW file: where the sensor data lies and the maker's own notes.
+namespace pix.raw.nikon
+
+priv const TAG_WIDTH: u16 = 256
+priv const TAG_HEIGHT: u16 = 257
+priv const TAG_BITS: u16 = 258
+priv const TAG_COMPRESSION: u16 = 259
+priv const TAG_PHOTOMETRIC: u16 = 262
+priv const TAG_MAKE: u16 = 271
+priv const TAG_MODEL: u16 = 272
+priv const TAG_STRIP: u16 = 273
+priv const TAG_STRIP_BYTES: u16 = 279
+priv const TAG_MOSAIC: u16 = 33422
+
+priv const COLOUR_FILTERED: u64 = 32803
+/// Huffman coded, or only packed: the number of bytes tells.
+priv const COMPRESSED: u64 = 34713
+
+/// What a file says about its samples.
+priv struct Nef {
+    /// The first directory.
+    main: pix.ifd.Directory,
+    raw: Raw,
+    notes: Option<pix.ifd.Directory>,
+    /// "D3S", "COOLPIX P340".
+    model: str,
+    strips: Strips,
+    coding: Coding,
+    /// What the notes say, by place in the mosaic.
+    black: Option<[u16; 4]>,
+    frame: pix.raw.sensor.Frame,
+}
+
+/// How the samples are stored.
+@derive(Copy)
+priv enum Coding {
+    /// In a Huffman coded stream.
+    Stream,
+    Packed(pix.raw.packed.Rows),
+    /// As a finished picture in a smaller size (sNEF).
+    Reduced,
+}
+
+/// The directory that describes the sensor data.
+priv struct Raw {
+    dir: pix.ifd.Directory,
+    w: u64,
+    h: u64,
+    bits: u64,
+    compression: u64,
+    /// Colours of the first 2x2 samples.
+    tile: [u8; 4],
+}
+
+/// Reads all headers. Fails with `Unsupported` where nothing here can read the samples.
+priv fn open(bytes: [u8]) -> Nef fails { pix.Error } {
+    let main = pix.ifd.Directory.first(bytes) ?? { fail .Malformed }
+    let raw = find_raw(main.tiff) ?? { fail .Unsupported }
+    if raw.bits != 12 && raw.bits != 14 { fail .Unsupported }
+    for c in raw.tile { if c > 2 { fail .Unsupported } }
+    let notes = find_notes(main)
+    let model = main.text(TAG_MODEL)
+    if (try model.strip_prefix("NIKON ")) is .Ok(short) { model = short }
+    let strips = strips_of(raw.dir)?
+    let (w, coding) = coding_of(raw, strips.len, model)?
+    if coding is .Stream && code_field(notes ?? { fail .Unsupported }).is_none() { fail .Unsupported }
+    // Reduced files count the light in 14 bits.
+    let bits = if coding is .Reduced { 14 } else { raw.bits }
+    let black: Option<[u16; 4]> = if notes is .Some(n) { black_levels(n, bits, raw.tile) } else { .None }
+    if coding is .Reduced && black.is_none() { fail .Unsupported }
+    let frame = pix.raw.sensor.Frame { w, h: raw.h, crop: crop_of(notes, model, w, raw.h), orientation: main.orientation() }
+    Nef { main, raw, notes, model, strips, coding, black, frame }
+}
+
+/// The largest directory with colour filter data among the first one, its sub-directories and those that follow.
+priv fn find_raw(t: pix.ifd.Tiff) -> Option<Raw> {
+    let best: Option<Raw> = .None
+    let most: u64 = 0
+    for d in t.directories() {
+        let .Some(r) = raw_of(d) else { continue }
+        if r.w * r.h > most {
+            most = r.w * r.h
+            best = .Some(r)
+        }
+    }
+    best
+}
+
+priv fn raw_of(d: pix.ifd.Directory) -> Option<Raw> {
+    if d.number(TAG_PHOTOMETRIC)? != COLOUR_FILTERED { return .None }
+    let (w, h) = (d.number(TAG_WIDTH)?, d.number(TAG_HEIGHT)?)
+    if w == 0 || h == 0 || w > 65535 || h > 65535 { return .None }
+    let tile: [u8; 4] = [0, 1, 1, 2]
+    if d.find(TAG_MOSAIC) is .Some(e) {
+        let colours = d.tiff.bytes(e)
+        if colours.len() >= 4 { tile = [colours[0], colours[1], colours[2], colours[3]] }
+    }
+    .Some(Raw { dir: d, w, h, bits: d.number(TAG_BITS)?, compression: d.number(TAG_COMPRESSION) ?? 1, tile })
+}
+
+/// The strips of the samples: the first byte, the number of all bytes, and whether they follow each other.
+@derive(Copy)
+priv struct Strips { at: u64, len: u64, follow: bool }
+
+priv fn strips_of(d: pix.ifd.Directory) -> Strips fails { pix.Error } {
+    let (.Some(at), .Some(len)) = (d.find(TAG_STRIP), d.find(TAG_STRIP_BYTES)) else { fail .Malformed }
+    let n = std.num.min(at.count, len.count)
+    let first = strip_value(d, at, 0)
+    // A picture has no more strips than rows. A field of bytes could claim one for each byte of the file.
+    if n == 0 || n > 65535 || first >= d.tiff.data.len() { fail .Malformed }
+    let s = Strips { at: first, len: 0, follow: true }
+    for i in 0..n {
+        if strip_value(d, at, i) != first + s.len { s.follow = false }
+        s.len += strip_value(d, len, i)
+    }
+    s
+}
+
+/// The bytes of strips that lie apart, one after another.
+priv fn joined(d: pix.ifd.Directory) -> Vec<u8> fails { pix.Error } {
+    let (.Some(at), .Some(len)) = (d.find(TAG_STRIP), d.find(TAG_STRIP_BYTES)) else { fail .Malformed }
+    let bytes = d.tiff.data
+    let out: Vec<u8> = []
+    for i in 0..std.num.min(at.count, len.count) {
+        let (from, count) = (strip_value(d, at, i), strip_value(d, len, i))
+        // Overlapping strips could otherwise ask for far more than the file holds.
+        if from > bytes.len() || count > bytes.len() - from || out.len() + count > bytes.len() { fail .Malformed }
+        out.push_bytes(bytes[from..from + count])
+    }
+    out
+}
+
+/// Offsets and lengths beyond 32 bits are not in any such file, and limited they cannot overflow a sum.
+priv fn strip_value(d: pix.ifd.Directory, e: pix.ifd.Entry, i: u64) -> u64 { std.num.min(d.tiff.uint(e, i) ?? 0, 0xffff_ffff) }
+
+/// The maker's notes: a directory whose offsets count from their own start in all but the oldest files.
+priv fn find_notes(main: pix.ifd.Directory) -> Option<pix.ifd.Directory> {
+    let t = main.tiff
+    let e = main.maker_note()?
+    let b = t.bytes(e)
+    if b.len() < 18 { return .None }
+    if b[..6] != b"Nikon\0" { return t.directory(e.at) }
+    if b[6] == 1 { return t.directory(e.at + 8) }
+    pix.ifd.Directory.first(t.data[e.at + 10..])
+}
+
+/// The picture: what the notes say, or everything but the border of the model.
+priv fn crop_of(notes: Option<pix.ifd.Directory>, model: str, w: u64, h: u64) -> pix.raw.sensor.Area {
+    if notes is .Some(n) && crop_in(n, w, h) is .Some(a) { return a }
+    let m = model_of(model)
+    pix.raw.sensor.Area.inside(w, h, m.left.to_u64(), 0, w.saturating_sub(m.cut_w.to_u64()), h.saturating_sub(m.cut_h.to_u64()))
+        ?? pix.raw.sensor.Area.whole(w, h)
+}
+
+/// Corner and size of the picture.
+priv const NOTE_CROP: u16 = 0x45
+
+priv fn crop_in(n: pix.ifd.Directory, w: u64, h: u64) -> Option<pix.raw.sensor.Area> {
+    pix.raw.sensor.Area.inside(w, h, n.number(NOTE_CROP)?, n.number_at(NOTE_CROP, 1)?, n.number_at(NOTE_CROP, 2)?, n.number_at(NOTE_CROP, 3)?)
+}

@@ -1,0 +1,240 @@
+/// Slice segment headers (H.265 section 7.3.6).
+namespace pix.hevc
+
+@derive(Copy, Eq, Show)
+priv enum SliceKind { B, P, I }
+
+/// One slice segment. A dependent segment repeats the fields of the slice it continues.
+priv struct Header {
+    first: bool,
+    dependent: bool,
+    pps_id: u32,
+    /// Coding order position of the first tree block of the segment, and of the slice it belongs to, as raster addresses.
+    address: u64,
+    slice_address: u64,
+    kind: SliceKind,
+    sao_y: bool,
+    sao_c: bool,
+    /// Reference pictures per list; 0 where the list does not exist.
+    refs_l0: u32,
+    refs_l1: u32,
+    mvd_l1_zero: bool,
+    init_flag: bool,
+    merge_candidates: u32,
+    qp: i32,
+    cb_offset: i32,
+    cr_offset: i32,
+    chroma_offsets: bool,
+    deblock_off: bool,
+    beta_offset: i32,
+    tc_offset: i32,
+    filter_across: bool,
+    /// Bytes of each part of the data that an entropy decoder can start on, except the last one's.
+    entries: Vec<u32>,
+    /// Where the entropy-coded data starts in the unit's payload.
+    data_at: u64,
+}
+
+/// Reads the id of the picture parameter set, which decides how to read the rest.
+priv fn peek_pps_id(u: Unit) -> u32 fails { pix.Error } {
+    let b = Bits { data: u.data[0..std.num.min(u.data.len(), 16)].to_vec() }
+    b.flag()?
+    if u.kind >= 16 && u.kind <= 23 { b.flag()? }
+    b.ue(63)?
+}
+
+/// Bits that number `count` things.
+priv fn bits_for(count: u64) -> u32 {
+    let n: u32 = 0
+    while (1u64 << n) < count { n += 1 }
+    n
+}
+
+/// Reads a slice segment header. `previous` is the header of the segment before it in the same picture.
+priv fn read_header(u: Unit, s: Sps, p: Pps, previous: Option<Header>) -> Header fails { pix.Error } {
+    // Entry points of a large picture can make the header long, but never longer than this.
+    let b = Bits { data: u.data[0..std.num.min(u.data.len(), 1 << 20)].to_vec() }
+    let first = b.flag()?
+    if u.kind >= 16 && u.kind <= 23 { b.flag()? }
+    let pps_id = b.ue(63)?
+    let edge = 1u64 << s.log2_ctb
+    let blocks = ((s.w.to_u64() + edge - 1) >> s.log2_ctb) * ((s.h.to_u64() + edge - 1) >> s.log2_ctb)
+    let dependent = !first && p.dependent_slices && b.flag()?
+    let address = if first { 0 } else { b.take(bits_for(blocks))?.to_u64() }
+    if address >= blocks || (!first && address == 0) { fail .Malformed }
+    let h = if dependent {
+        let .Some(old) = previous else { fail .Malformed }
+        Header { first, dependent, address, entries: [], ..old }
+    } else {
+        read_independent(mut b, u, s, p, first, pps_id, address)?
+    }
+    if p.tiles.is_some() || p.wavefront {
+        let count = b.ue(65535)?
+        if count > 0 {
+            let width = b.ue(31)? + 1
+            if count.to_u64() * width.to_u64() > b.data.len() * 8 - b.at { fail .Malformed }
+            for _ in 0..count { h.entries.push(b.take(width)?.saturating_add(1)) }
+        }
+    }
+    if p.header_extension {
+        let len = b.ue(256)?
+        b.skip(len.to_u64() * 8)?
+    }
+    h.data_at = b.align()?
+    h
+}
+
+priv fn read_independent(mut b: Bits, u: Unit, s: Sps, p: Pps, first: bool, pps_id: u32, address: u64) -> Header fails { pix.Error } {
+    b.skip(p.extra_bits.to_u64())?
+    let kind = match b.ue(2)? {
+        0 => SliceKind.B,
+        1 => SliceKind.P,
+        _ => SliceKind.I,
+    }
+    if p.output_flag { b.flag()? }
+    let temporal_mvp = false
+    // Pictures the current one may predict from.
+    let usable: u32 = 0
+    if u.kind < NAL_IDR_FIRST || u.kind > NAL_IDR_LAST {
+        let (count, mvp) = read_references(mut b, s)?
+        usable = count
+        temporal_mvp = mvp
+    }
+    let sao_y = s.sao && b.flag()?
+    let sao_c = s.sao && s.chroma != 0 && b.flag()?
+    let refs_l0: u32 = 0
+    let refs_l1: u32 = 0
+    let mvd_l1_zero = false
+    let init_flag = false
+    let merge_candidates: u32 = 5
+    if kind != SliceKind.I {
+        refs_l0 = p.refs_l0
+        if kind == SliceKind.B { refs_l1 = p.refs_l1 }
+        if b.flag()? {
+            refs_l0 = b.ue(14)? + 1
+            if kind == SliceKind.B { refs_l1 = b.ue(14)? + 1 }
+        }
+        if p.modify_lists && usable > 1 {
+            for count in [refs_l0, refs_l1] {
+                if count > 0 && b.flag()? {
+                    for _ in 0..count { b.take(bits_for(usable.to_u64()))? }
+                }
+            }
+        }
+        if kind == SliceKind.B { mvd_l1_zero = b.flag()? }
+        if p.init_flag { init_flag = b.flag()? }
+        if temporal_mvp {
+            let from_l0 = kind != SliceKind.B || b.flag()?
+            if (from_l0 && refs_l0 > 1) || (!from_l0 && refs_l1 > 1) { b.ue(14)? }
+        }
+        if (p.weighted && kind == SliceKind.P) || (p.weighted_bi && kind == SliceKind.B) {
+            skip_weights(mut b, s, refs_l0, refs_l1)?
+        }
+        merge_candidates = 5 - b.ue(4)?
+    }
+    let qp = p.init_qp + b.se(127)?
+    if qp > 51 || qp < -6 * (s.depth_y.to_i32() - 8) { fail .Malformed }
+    let cb_offset: i32 = 0
+    let cr_offset: i32 = 0
+    if p.slice_chroma_offsets {
+        cb_offset = b.se(12)?
+        cr_offset = b.se(12)?
+    }
+    let chroma_offsets = p.chroma_offsets.len() > 0 && b.flag()?
+    let deblock_off = p.deblock_off
+    let beta_offset = p.beta_offset
+    let tc_offset = p.tc_offset
+    if p.deblock_override && b.flag()? {
+        deblock_off = b.flag()?
+        if !deblock_off {
+            beta_offset = b.se(6)? * 2
+            tc_offset = b.se(6)? * 2
+        }
+    }
+    let filter_across = p.filter_across_slices
+    if filter_across && (sao_y || sao_c || !deblock_off) { filter_across = b.flag()? }
+    Header {
+        first,
+        dependent: false,
+        pps_id,
+        address,
+        slice_address: address,
+        kind,
+        sao_y,
+        sao_c,
+        refs_l0,
+        refs_l1,
+        mvd_l1_zero,
+        init_flag,
+        merge_candidates,
+        qp,
+        cb_offset,
+        cr_offset,
+        chroma_offsets,
+        deblock_off,
+        beta_offset,
+        tc_offset,
+        filter_across,
+        entries: [],
+        data_at: 0,
+    }
+}
+
+/// Reads the picture order count and the reference picture sets; returns how many pictures the current one may use
+/// and whether motion vectors may come from another picture.
+priv fn read_references(mut b: Bits, s: Sps) -> (u32, bool) fails { pix.Error } {
+    b.take(s.log2_poc)?
+    let count = s.ref_sets.len().to_u32()
+    let set = if b.flag()? {
+        if count == 0 { fail .Malformed }
+        let index = b.take(bits_for(count.to_u64()))?
+        if index >= count { fail .Malformed }
+        s.ref_sets[index.to_u64()].clone()
+    } else {
+        read_ref_set(mut b, s.ref_sets, count, count)?
+    }
+    let usable: u32 = 0
+    for r in set.before { if r.1 { usable += 1 } }
+    for r in set.after { if r.1 { usable += 1 } }
+    if s.long_term {
+        let known = s.long_term_used.len()
+        let from_sps = if known > 0 { b.ue(32)? } else { 0 }
+        let own = b.ue(32)?
+        for i in 0..from_sps + own {
+            let used = if i < from_sps {
+                let index = b.take(bits_for(known))?.to_u64()
+                if index >= known { fail .Malformed }
+                s.long_term_used[index]
+            } else {
+                b.take(s.log2_poc)?
+                b.flag()?
+            }
+            if used { usable += 1 }
+            if b.flag()? { b.ue(0xffff_fffe)? }
+        }
+    }
+    (usable, s.temporal_mvp && b.flag()?)
+}
+
+/// Skips the prediction weight table.
+priv fn skip_weights(mut b: Bits, s: Sps, refs_l0: u32, refs_l1: u32) fails { pix.Error } {
+    b.ue(7)?
+    if s.chroma != 0 { b.se(7)? }
+    for count in [refs_l0, refs_l1] {
+        let luma: [bool; 16] = [false; 16]
+        let chroma: [bool; 16] = [false; 16]
+        for i in 0..count { luma[i] = b.flag()? }
+        if s.chroma != 0 {
+            for i in 0..count { chroma[i] = b.flag()? }
+        }
+        for i in 0..count {
+            if luma[i] {
+                b.se(128)?
+                b.se(1 << 16)?
+            }
+            if chroma[i] {
+                for _ in 0..4 { b.se(1 << 18)? }
+            }
+        }
+    }
+}

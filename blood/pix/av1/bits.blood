@@ -1,0 +1,108 @@
+/// MSB-first bit reader over a byte slice, with the descriptors of the AV1 specification (section 4.10).
+namespace pix.av1
+
+/// Position in bits from the start of `data`. Reads past the end fail with `Malformed`.
+@derive(Copy)
+pub struct Bits {
+    pub data: [u8],
+    pub pos: u64 = 0,
+}
+
+pub fn Bits.left(b: Bits) -> u64 { b.data.len() * 8 - b.pos }
+
+/// f(n): an unsigned n-bit number, most significant bit first. Headers call it several hundred times, so it stays a call.
+@inline(never)
+pub fn Bits.f(mut b: Bits, n: u64) -> u64 fails { pix.Error } {
+    if n > b.left() { fail .Malformed }
+    let v: u64 = 0
+    for _ in 0..n {
+        let byte = b.data[b.pos >> 3]
+        let shift = (7 - (b.pos & 7)).to_u8()
+        v = (v << 1) | ((byte >> shift) & 1).to_u64()
+        b.pos += 1
+    }
+    v
+}
+
+pub fn Bits.flag(mut b: Bits) -> bool fails { pix.Error } { b.f(1)? == 1 }
+
+/// uvlc(): a number with a unary length prefix, used for timing values.
+pub fn Bits.uvlc(mut b: Bits) -> u64 fails { pix.Error } {
+    let zeros: u64 = 0
+    while b.f(1)? == 0 {
+        zeros += 1
+        if zeros >= 32 { fail .Malformed }
+    }
+    if zeros == 0 { 0 } else { b.f(zeros)? + (1 << zeros) - 1 }
+}
+
+/// le(n): n bytes, least significant first, byte aligned.
+pub fn Bits.le(mut b: Bits, n: u64) -> u64 fails { pix.Error } {
+    let t: u64 = 0
+    for i in 0..n {
+        t += b.f(8)? << (i * 8)
+    }
+    t
+}
+
+/// leb128(): a variable-length number of up to eight bytes.
+pub fn Bits.leb128(mut b: Bits) -> u64 fails { pix.Error } {
+    let value: u64 = 0
+    for i in 0..8u64 {
+        let byte = b.f(8)?
+        value |= (byte & 0x7f) << (i * 7)
+        if byte & 0x80 == 0 { return value }
+    }
+    fail .Malformed
+}
+
+/// su(n): an n-bit two's complement number.
+pub fn Bits.su(mut b: Bits, n: u64) -> i64 fails { pix.Error } {
+    let v = b.f(n)?
+    let sign: u64 = 1 << (n - 1)
+    if v & sign != 0 { (v.to_i64()) - ((sign << 1).to_i64()) } else { v.to_i64() }
+}
+
+/// decode_signed_subexp_with_ref(): a value of `n` bits and a sign, coded by its distance from `near`.
+pub fn Bits.subexp(mut b: Bits, near: i64, n: u64) -> i64 fails { pix.Error } {
+    let bias = (1u64 << n).to_i64()
+    let from = near + bias
+    let end = 2 * bias
+    if from < 0 || from > end { fail .Malformed }
+    let v: i64 = 0
+    let bits: u64 = 3
+    while true {
+        if end < v + 3 * (1u64 << bits).to_i64() {
+            v += b.ns((end - v + 1).to_u64())?.to_i64()
+            break
+        }
+        if !b.flag()? {
+            v += b.f(bits)?.to_i64()
+            break
+        }
+        v += (1u64 << bits).to_i64()
+        if v > 8 { bits += 1 }
+    }
+    let far = from * 2 > end
+    let r = if far { end - from } else { from }
+    let out = if v > 2 * r { v } else if v & 1 == 0 { r + (v >> 1) } else { r - ((v + 1) >> 1) }
+    (if far { end - out } else { out }) - bias
+}
+
+/// ns(n): a number in 0..n with a shorter code for the small values.
+pub fn Bits.ns(mut b: Bits, n: u64) -> u64 fails { pix.Error } {
+    let w: u64 = 0
+    let x = n
+    while x != 0 {
+        x = x >> 1
+        w += 1
+    }
+    let m: u64 = (1 << w) - n
+    let v = b.f(w - 1)?
+    if v < m { v } else { (v << 1) - m + b.f(1)? }
+}
+
+/// Skips to the next byte boundary.
+pub fn Bits.byte_align(mut b: Bits) {
+    b.pos = (b.pos + 7) / 8 * 8
+}

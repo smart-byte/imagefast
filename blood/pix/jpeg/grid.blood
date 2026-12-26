@@ -1,0 +1,99 @@
+/// Where the blocks of a scan belong in the picture.
+namespace pix.jpeg
+
+/// One component's share of each MCU: `h` blocks side by side, `v` on top of each other.
+@derive(Copy)
+priv struct Share {
+    pub comp: u64,
+    pub h: u64,
+    pub v: u64,
+    /// Its part of a canvas begins here and has `rows` rows of `stride` pixels.
+    pub at: u64,
+    pub rows: u64,
+    pub stride: u64,
+}
+
+/// The place of an MCU's block on a canvas; that of the next MCU is `step` further to the right.
+@derive(Copy)
+priv struct Spot {
+    pub comp: u64 = 0,
+    pub at: u64 = 0,
+    pub step: u64 = 0,
+    pub stride: u64 = 0,
+}
+
+/// Where a block is on a canvas of several rows of MCUs.
+@derive(Copy)
+pub struct Position { pub turn: u64, pub mcu: u64, pub base: u64 }
+
+/// A canvas holds one row of MCUs, one component below the other, in whole blocks of `side` x `side` pixels.
+pub struct Grid {
+    pub side: u64,
+    /// MCUs per row, and rows of MCUs.
+    pub across: u64,
+    pub down: u64,
+    /// Blocks per MCU.
+    pub blocks: u64 = 0,
+    pub shares: Vec<Share> = [],
+    pub spots: [Spot; 16] = [Spot {}; 16],
+    pub canvas: u64 = 0,
+}
+
+/// A scan of a single component has one block per MCU and leaves out blocks that lie outside the picture.
+pub fn Grid.of(frame: Frame, scan: Scan, side: u64) -> Grid {
+    if scan.parts.len() == 1 {
+        let comp = scan.parts[0].comp.to_u64()
+        let f = frame.fields()[comp]
+        let g = Grid { side, across: f.own_wide, down: f.own_high }
+        g.add(comp, 1, 1)
+        return g
+    }
+    let (across, down) = frame.mcus()
+    let g = Grid { side, across: across.to_u64(), down: down.to_u64() }
+    for part in scan.parts {
+        let c = frame.comps[part.comp.to_u64()]
+        g.add(part.comp.to_u64(), c.h.to_u64(), c.v.to_u64())
+    }
+    g
+}
+
+pub fn Grid.add(mut g: Grid, comp: u64, h: u64, v: u64) {
+    let stride = g.across * h * g.side
+    for y in 0..v {
+        for x in 0..h {
+            g.spots[g.blocks & 15] = Spot { comp, at: g.canvas + (y * stride + x) * g.side, step: h * g.side, stride }
+            g.blocks += 1
+        }
+    }
+    g.shares.push(Share { comp, h, v, at: g.canvas, rows: v * g.side, stride })
+    g.canvas += stride * v * g.side
+}
+
+/// The place of block `n` on a canvas that begins with block `first`, which is not behind it.
+@overflow(wrap)
+pub fn Grid.place(g: view Grid, n: u64, first: u64) -> Position {
+    let mcus = (n - first) / g.blocks
+    Position { turn: (n - first) % g.blocks, mcu: mcus % g.across, base: mcus / g.across * g.canvas }
+}
+
+@inline(always) @overflow(wrap)
+pub fn Position.advance(mut p: Position, g: view Grid) {
+    p.turn += 1
+    if p.turn == g.blocks {
+        p.turn = 0
+        p.mcu += 1
+        if p.mcu == g.across {
+            p.mcu = 0
+            p.base += g.canvas
+        }
+    }
+}
+
+pub fn Grid.total(g: view Grid) -> u64 { g.across * g.down * g.blocks }
+
+/// Quantisation factors for blocks that keep `side` x `side` coefficients, in the order of those.
+priv fn reduced_quant(quant: [u16; 64], side: u64) -> [i16; 64] {
+    let out: [i16; 64] = [0; 64]
+    for v in 0..side { for u in 0..side { out[v * side + u] = quant[v * 8 + u].to_i16() } }
+    out
+}

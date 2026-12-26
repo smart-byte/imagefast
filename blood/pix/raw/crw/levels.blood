@@ -1,0 +1,37 @@
+/// Black level and white balance.
+namespace pix.raw.crw
+
+/// The dark photosites of a sensor size, as dcraw's table has them: columns `from` to `to` at the left, columns from
+/// `right` on to `right_end`, and rows `top` to `bottom`.
+@derive(Copy)
+priv struct Border { w: u64, h: u64, from: u64, to: u64, right: u64, right_end: u64, top: u64, bottom: u64 }
+
+priv const BORDERS: [Border; 7] = [
+    Border { w: 2144, h: 1560, from: 2, to: 2, right: 2094, right_end: 2119, top: 8, bottom: 1558 },
+    Border { w: 2224, h: 1456, from: 2, to: 46, right: 2224, right_end: 2224, top: 6, bottom: 1454 },
+    Border { w: 2376, h: 1728, from: 2, to: 10, right: 2326, right_end: 2376, top: 6, bottom: 1726 },
+    Border { w: 2672, h: 1968, from: 2, to: 10, right: 2630, right_end: 2672, top: 6, bottom: 1966 },
+    Border { w: 3152, h: 2068, from: 2, to: 62, right: 3152, right_end: 3152, top: 12, bottom: 2068 },
+    Border { w: 3160, h: 2344, from: 2, to: 42, right: 3158, right_end: 3160, top: 12, bottom: 2340 },
+    Border { w: 3344, h: 2484, from: 2, to: 2, right: 3294, right_end: 3344, top: 6, bottom: 2478 },
+]
+
+/// The mean of the dark photosites for each position of a 2x2 tile, 0 for a sensor size that is not known.
+priv fn black_of(samples: [u16], w: u64, h: u64) -> [u16; 4] {
+    let (sum, count): ([u64; 4], [u64; 4]) = ([0; 4], [0; 4])
+    for b in BORDERS {
+        if b.w != w || b.h != h { continue }
+        for y in b.top..b.bottom {
+            for (from, to) in [(b.from, b.to), (b.right, b.right_end)] {
+                for x in from..to {
+                    let k = (y & 1) * 2 + (x & 1)
+                    sum[k] += samples[y * w + x].to_u64()
+                    count[k] += 1
+                }
+            }
+        }
+    }
+    let out: [u16; 4] = [0; 4]
+    for k in 0..4u64 { if count[k] > 0 { out[k] = (sum[k] / count[k]).to_u16() } }
+    out
+}

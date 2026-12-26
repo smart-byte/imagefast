@@ -1,0 +1,319 @@
+/// Decodes HEVC still pictures: a coded item with its decoder configuration, or an access unit in Annex B form.
+namespace pix.hevc
+
+/// One plane of 16-bit samples, `stride` apart from row to row.
+pub struct Plane16 {
+    pub w: u32,
+    pub h: u32,
+    pub data: Vec<u16>,
+}
+
+/// A picture at its own sample depth. The chroma planes are empty for monochrome pictures.
+pub struct Deep {
+    pub w: u32,
+    pub h: u32,
+    pub depth_y: u32,
+    pub depth_c: u32,
+    pub y: Plane16,
+    pub cb: Plane16,
+    pub cr: Plane16,
+    pub colour: Colour,
+}
+
+/// What reading a picture's syntax without building it found.
+@derive(Copy, Eq, Show)
+pub struct Survey {
+    pub w: u32,
+    pub h: u32,
+    pub depth: u32,
+    pub chroma_format: u32,
+    /// Tree blocks in the picture and those that were read.
+    pub blocks: u64,
+    pub read: u64,
+    /// Every slice segment ended on the stop bit that closes its data.
+    pub exact: bool,
+    pub inter: bool,
+    /// 8x8 cells with an edge for the deblocking filter, and tree blocks with sample adaptive offsets.
+    pub edges: u64,
+    pub offsets: u64,
+}
+
+/// The parameter sets of an item's configuration and the item's own units.
+priv fn units_of_item(hvcc: [u8], data: [u8]) -> Vec<Unit> fails { pix.Error } {
+    let r = read_record(hvcc)?
+    let units: Vec<Unit> = []
+    for range in r.sets { units.push(unit_of(hvcc[range.0..range.1])?) }
+    for range in prefixed_ranges(data, r.prefix)? { units.push(unit_of(data[range.0..range.1])?) }
+    units
+}
+
+priv fn units_of_stream(data: [u8]) -> Vec<Unit> fails { pix.Error } {
+    let units: Vec<Unit> = []
+    for range in annexb_ranges(data) { units.push(unit_of(data[range.0..range.1])?) }
+    units
+}
+
+/// Reads the headers of a picture and decodes it. A picture whose entry points were wrong is decoded again without them.
+priv fn decode(move units: Vec<Unit>, options: pix.Options, aim: Aim) -> Finished needs { std.tasks.Tasks } fails { pix.Error } {
+    let boards: Vec<Board> = [Board.of(Draft.read(move units, options, aim, true)?)]
+    decode_boards(boards)
+    let done = finish_boards(move boards, options)?
+    match done.try_pop() { .Some(f) => f, .None => fail .Malformed }
+}
+
+/// Closes the boards. Those that failed get another chance if they were split into parts that the headers name, and those
+/// that turned out too coarse for their short way out are decoded again with the loop filters.
+priv fn finish_boards(move boards: Vec<Board>, options: pix.Options) -> Vec<Finished> needs { std.tasks.Tasks } fails { pix.Error } {
+    let out: Vec<Finished> = []
+    for b in move boards { out.push(b.close()) }
+    let drafts: Vec<Draft> = []
+    let places: Vec<u64> = []
+    for i in 0..out.len() {
+        if !out[i].failed && !out[i].rough { continue }
+        if out[i].failed && !out[i].split { fail .Malformed }
+        let aim = Aim { unfiltered: false, ..out[i].aim }
+        drafts.push(Draft.read(std.mem.take(mut out[i].units), options, aim, !out[i].failed)?)
+        places.push(i)
+    }
+    if drafts.len() == 0 { return out }
+    let again: Vec<Board> = []
+    for d in move drafts { again.push(Board.of(move d)) }
+    decode_boards(again)
+    let next: u64 = 0
+    for b in move again {
+        out[places[next]] = b.close()
+        next += 1
+    }
+    for f in out { if f.failed { fail .Malformed } }
+    out
+}
+
+priv fn deep_plane(f: Finished, c: u64) -> Plane16 {
+    let (_, _, w, h) = visible(f.setup.sps, c)
+    let data: Vec<u16> = Vec.with_capacity(w * h)
+    for p in f.pieces { data.append_copy(p.deep[c]) }
+    Plane16 { w: w.to_u32(), h: h.to_u32(), data }
+}
+
+priv fn deep_of(move f: Finished) -> Deep {
+    let y = deep_plane(f, 0)
+    let sps = f.setup.sps
+    Deep {
+        w: y.w,
+        h: y.h,
+        depth_y: sps.depth_y,
+        depth_c: sps.depth_c,
+        y,
+        cb: deep_plane(f, 1),
+        cr: deep_plane(f, 2),
+        colour: sps.colour,
+    }
+}
+
+priv fn matrix_of(c: Colour) -> pix.Matrix {
+    match c.matrix {
+        0 => .Identity,
+        1 => .Bt709,
+        8 => .YCgCo,
+        9 | 10 => .Bt2020,
+        _ => .Bt601,
+    }
+}
+
+/// Lays pictures of the same format side by side, `cols` to a row, and cuts the result to `w` by `h` luma samples before
+/// it shrinks as they did.
+priv fn paved(tiles: [Finished], cols: u64, w: u64, h: u64) -> pix.Yuv needs { std.tasks.Tasks } {
+    let s = tiles[0].setup.sps
+    let (right, down) = s.shifts()
+    let shrink = tiles[0].aim.shrink
+    let planes: Vec<pix.Plane> = []
+    for c in 0..3u64 {
+        if c > 0 && s.chroma == 0 {
+            planes.push(pix.Plane { w: 0, h: 0, stride: 0, data: [] })
+            continue
+        }
+        let (right, down) = if c == 0 { (0u64, 0u64) } else { (right, down) }
+        // A smaller picture has its chroma planes at full size.
+        let (across, along) = if shrink > 0 { (shrink - right, shrink - down) } else { (0u64, 0u64) }
+        let (pw, ph) = (pix.resize.shrunk(pix.resize.shrunk(w, right), across), pix.resize.shrunk(pix.resize.shrunk(h, down), along))
+        let (_, _, tw, th) = visible(s, c)
+        let (tw, th) = (pix.resize.shrunk(tw, across), pix.resize.shrunk(th, along))
+        let rows = s.log2_ctb.to_u64() - down - along
+        // Rows of tree blocks above the visible part count, too.
+        let skip = s.crop_top.to_u64() >> down
+        let data: Vec<u8> = Vec.zeroed_u8(pw * ph)
+        std.tasks.par_for_chunks_mut<u8>(mut data.view_of_mut(), pw * PAVE_ROWS) { band, mut out =>
+            for r in 0..out.len() / pw {
+                let y = band * PAVE_ROWS + r
+                let line = y % th + skip
+                let piece = line >> rows
+                let from = (line - std.num.max(piece << rows, skip)) * tw
+                for x in 0..(pw + tw - 1) / tw {
+                    let n = std.num.min(tw, pw - x * tw)
+                    let src = tiles[y / th * cols + x].pieces[piece].planes[c][from..from + n]
+                    std.slice.copy_bytes(mut out[r * pw + x * tw..r * pw + x * tw + n], src)
+                }
+            }
+        }
+        planes.push(pix.Plane { w: pw.to_u32(), h: ph.to_u32(), stride: pw, data: move data })
+    }
+    let empty = pix.Plane { w: 0, h: 0, stride: 0, data: [] }
+    let cr = planes.pop() ?? empty.clone()
+    let cb = planes.pop() ?? empty.clone()
+    pix.Yuv {
+        w: pix.resize.shrunk(w, shrink).to_u32(), h: pix.resize.shrunk(h, shrink).to_u32(), y: planes.pop() ?? empty, cb, cr,
+        matrix: matrix_of(s.colour), full_range: s.colour.full_range,
+    }
+}
+
+
+/// Rows that a worker copies at a time.
+priv const PAVE_ROWS: u64 = 64
+
+priv fn yuv_of(move f: Finished) -> pix.Yuv needs { std.tasks.Tasks } {
+    let (_, _, w, h) = visible(f.setup.sps, 0)
+    paved([move f], 1, w, h)
+}
+
+/// Reads all syntax of a picture without building its samples.
+priv fn survey(move units: Vec<Unit>, options: pix.Options) -> Survey fails { pix.Error } {
+    let b = Board.of(Draft.read(move units, options, Aim { parse_only: true }, false)?)
+    let s = b.setup.sps
+    let r = Survey {
+        w: s.w,
+        h: s.h,
+        depth: s.depth_y,
+        chroma_format: s.chroma,
+        blocks: b.slice.len(),
+        read: 0,
+        exact: false,
+        inter: false,
+        edges: 0,
+        offsets: 0,
+    }
+    for g in b.segments { r.inter = r.inter || g.h.kind != SliceKind.I }
+    let pool = Pool.new()
+    let w = b.walk_from(b.places[0])
+    let o = Strip.empty()
+    let whole = true
+    for i in b.order {
+        whole = whole && w.strip(b, i.to_u64(), mut o, pool.never)
+        if !whole { break }
+        r.read += b.places[i.to_u64()].n
+        for m in o.marks { if m & (MARK_LEFT | MARK_TOP) != 0 { r.edges += 1 } }
+    }
+    for i in 0..r.read {
+        let v = b.offsets(b.setup.tiles.raster[i].to_u64())
+        if v[0].kind != 0 || v[1].kind != 0 || v[2].kind != 0 { r.offsets += 1 }
+    }
+    r.exact = w.exact
+    pool.close()
+    b.close()
+    if !whole { fail .Malformed }
+    r
+}
+
+/// Decodes a coded item to 8 bits per sample. `hvcc` is its decoder configuration record, `data` its bytes. The chroma
+/// planes are empty for monochrome pictures. Matrix and range are those of the stream; a file may state others.
+pub fn decode_item(hvcc: [u8], data: [u8], options: pix.Options) -> pix.Yuv needs { std.tasks.Tasks } fails { pix.Error } {
+    yuv_of(decode(units_of_item(hvcc, data)?, options, Aim {})?)
+}
+
+/// A coded item: its decoder configuration record, its bytes, and the most samples it may have.
+@derive(Copy)
+pub struct Item {
+    pub hvcc: [u8],
+    pub data: [u8],
+    pub max_pixels: u64,
+}
+
+/// Decodes items, at least one, that lie side by side, `across` to a row, in a picture of `width` by `height` luma samples.
+/// Returns that picture, or one for each item if their formats differ. With a `long_edge` that is small enough, squares of 2, 4 or 8
+/// samples become one. The loop filters are left out then, unless the picture is so coarse that it would show.
+pub fn decode_tiles(items: [Item], across: u32, width: u32, height: u32, options: pix.Options) -> Vec<pix.Yuv>
+    needs { std.tasks.Tasks } fails { pix.Error } requires items.len() > 0 && across > 0
+{
+    let drafts = std.tasks.par_map_dynamic<Item, std.Result<Draft, pix.Error>>(items, 1) { i =>
+        try open_item(i, options)
+    }
+    let good: Vec<Draft> = Vec.with_capacity(items.len())
+    for d in move drafts { good.push((move d)?) }
+    let (cols, w, h) = (across.to_u64(), width.to_u64(), height.to_u64())
+    let whole = fits(good, cols, w, h)
+    let shrink = if whole { shrink_of(good[0].setup, good.len(), options.reduction(width, height).to_u64()) } else { 0 }
+    let boards: Vec<Board> = Vec.with_capacity(good.len())
+    for d in move good {
+        if shrink > 0 {
+            let (_, _, tw, th) = visible(d.setup.sps, 0)
+            let i = boards.len()
+            // The part of the picture that is left for this tile.
+            let unfiltered = true
+            for g in d.segments { unfiltered = unfiltered && g.h.qp <= ROUGH_QP }
+            d.aim = Aim { shrink, unfiltered, most_w: w.saturating_sub(i % cols * tw), most_h: h.saturating_sub(i / cols * th) }
+        }
+        boards.push(Board.of(move d))
+    }
+    decode_boards(boards)
+    let done = finish_boards(move boards, options)?
+    if whole { return [paved(done, cols, w, h)] }
+    let out: Vec<pix.Yuv> = []
+    for f in move done { out.push(yuv_of(move f)) }
+    out
+}
+
+priv fn open_item(i: Item, options: pix.Options) -> Draft fails { pix.Error } {
+    Draft.read(units_of_item(i.hvcc, i.data)?, pix.Options { max_pixels: i.max_pixels, ..options }, Aim {}, true)?
+}
+
+/// The largest power of two up to `most` by which tiles can shrink, as a power of two up to 3. Every sample of the result
+/// must come from a single tile.
+priv fn shrink_of(s: Setup, tiles: u64, most: u64) -> u64 {
+    if s.sps.crop_left != 0 || s.sps.crop_top != 0 { return 0 }
+    let (_, _, tw, th) = visible(s.sps, 0)
+    let log2: u64 = 0
+    while log2 < 3 && 2 << log2 <= most {
+        let step = 2u64 << log2
+        if tiles > 1 && (tw % step != 0 || th % step != 0) { break }
+        log2 += 1
+    }
+    log2
+}
+
+/// Whether pictures can be laid side by side plane by plane: the same format, and no chroma sample across a seam.
+priv fn fits(tiles: [Draft], cols: u64, w: u64, h: u64) -> bool {
+    let s = tiles[0].setup.sps
+    let (right, down) = s.shifts()
+    let (_, _, tw, th) = visible(s, 0)
+    if tiles.len() > 1 && (tw & ((1 << right) - 1) != 0 || th & ((1 << down) - 1) != 0) { return false }
+    if cols * tw < w || tiles.len() / cols * th < h { return false }
+    for i in 0..tiles.len() {
+        let o = tiles[i].setup.sps
+        if visible(o, 0) != visible(s, 0) || o.chroma != s.chroma || o.log2_ctb != s.log2_ctb || o.colour != s.colour { return false }
+    }
+    true
+}
+
+/// Decodes the first picture of an Annex B stream to 8 bits per sample.
+pub fn decode_stream(data: [u8], options: pix.Options) -> pix.Yuv needs { std.tasks.Tasks } fails { pix.Error } {
+    yuv_of(decode(units_of_stream(data)?, options, Aim {})?)
+}
+
+/// Decodes a coded item at its own sample depth. `hvcc` is its decoder configuration record, `data` its bytes.
+pub fn decode_item_deep(hvcc: [u8], data: [u8], options: pix.Options) -> Deep needs { std.tasks.Tasks } fails { pix.Error } {
+    deep_of(decode(units_of_item(hvcc, data)?, options, Aim { deep: true })?)
+}
+
+/// Decodes the first picture of an Annex B stream at its own sample depth.
+pub fn decode_stream_deep(data: [u8], options: pix.Options) -> Deep needs { std.tasks.Tasks } fails { pix.Error } {
+    deep_of(decode(units_of_stream(data)?, options, Aim { deep: true })?)
+}
+
+/// Reads all syntax of a coded item without building its samples.
+pub fn survey_item(hvcc: [u8], data: [u8], options: pix.Options) -> Survey fails { pix.Error } {
+    survey(units_of_item(hvcc, data)?, options)?
+}
+
+/// Reads all syntax of the first picture of an Annex B stream without building its samples.
+pub fn survey_stream(data: [u8], options: pix.Options) -> Survey fails { pix.Error } {
+    survey(units_of_stream(data)?, options)?
+}

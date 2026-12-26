@@ -1,0 +1,215 @@
+/// The vector kernels against plain versions of the same formulas.
+namespace pix.webp
+
+priv fn two(e: [u32; 13], i: u64) -> u32 { (e[i] + e[std.num.min(i + 1, 12)] + 1) >> 1 }
+priv fn three(e: [u32; 13], i: u64) -> u32 { (e[if i == 0 { 0 } else { i - 1 }] + 2 * e[i] + e[std.num.min(i + 1, 12)] + 2) >> 2 }
+
+/// Prediction of sample (`x`, `y`) from the edge `e`: l3 at 0 up to l0 at 3, the corner at 4, a0 .. a7 from 5 on.
+priv fn ref_predict4(mode: u64, e: [u32; 13], x: u64, y: u64) -> u32 {
+    match mode {
+        0 => {
+            let sum: u32 = 4
+            for i in 0..4 { sum += e[i] + e[5 + i] }
+            sum >> 3
+        },
+        1 => std.num.clamp(e[3 - y].to_i32() + e[5 + x].to_i32() - e[4].to_i32(), 0, 255).to_u32(),
+        2 => three(e, 5 + x),
+        3 => three(e, 3 - y),
+        4 => three(e, 4 + x - y),
+        5 => if y == 3 && x == 0 { three(e, 2) } else if y == 2 && x == 0 { three(e, 3) } else if y % 2 == 0 { two(e, 4 + x - y / 2) } else { three(e, 4 + x - y / 2) },
+        6 => three(e, 6 + x + y),
+        7 => if x == 3 && y == 2 { three(e, 10) } else if x == 3 && y == 3 { three(e, 11) } else if y % 2 == 0 { two(e, 5 + x + y / 2) } else { three(e, 6 + x + y / 2) },
+        8 => if x % 2 == 0 && x < 2 * y + 2 { two(e, 3 - y + x / 2) } else if x == 1 || x < 2 * y + 2 { three(e, 4 - y + x / 2) } else { three(e, 3 + x - y) },
+        _ => {
+            let i = x + 2 * y
+            if i > 5 { e[0] } else if i % 2 == 0 { two(e, 2 - i / 2) } else { three(e, 2 - i / 2) }
+        },
+    }
+}
+
+test "sub-block prediction equals the reference for every mode" {
+    let r = TestRandom { state: 1 }
+    for round in 0..200 {
+        let e: [u32; 13] = [0; 13]
+        for i in 0..13 { e[i] = (if round % 3 == 0 { draw(mut r, 2) * 255 } else { draw(mut r, 256) }).to_u32() }
+        let bytes: [u8; 16] = [0; 16]
+        bytes[0] = e[0].to_u8()
+        for i in 0..13 { bytes[i + 1] = e[i].to_u8() }
+        bytes[14] = e[12].to_u8()
+        bytes[15] = e[12].to_u8()
+        for mode in 0..10 {
+            let got = vp8_predict4(mode, std.simd.u8x16.load(bytes, 0)).to_array()
+            for y in 0..4 { for x in 0..4 { assert got[4 * y + x].to_u32() == ref_predict4(mode, e, x, y) } }
+        }
+    }
+}
+
+priv fn clip(v: i32, low: i32, high: i32) -> i32 { std.num.clamp(v, low, high) }
+priv fn dist(a: i32, b: i32) -> i32 { if a > b { a - b } else { b - a } }
+
+/// One place along an edge: 0 the simple filter, 1 the one for sub-blocks, 2 the one for macroblocks.
+priv fn ref_filter(kind: u64, v: [i32; 8], limit: i32, inner: i32, hev: i32) -> [i32; 8] {
+    let o = v
+    let (p1, p0, q0, q1) = (v[2], v[3], v[4], v[5])
+    if 4 * dist(p0, q0) + dist(p1, q1) > 2 * limit + 1 { return o }
+    let steep = dist(p1, p0) > hev || dist(q1, q0) > hev
+    if kind > 0 { for i in 0..7 { if i != 3 && dist(v[i], v[i + 1]) > inner { return o } } }
+    let a = 3 * (q0 - p0) + (if kind != 1 || steep { clip(p1 - q1, -128, 127) } else { 0 })
+    if kind == 2 && !steep {
+        a = clip(a, -128, 127)
+        for i in 1..4 {
+            let step = (9 * i.to_i32() * a + 63) >> 7
+            o[i] = clip(v[i] + step, 0, 255)
+            o[7 - i] = clip(v[7 - i] - step, 0, 255)
+        }
+        return o
+    }
+    let down = clip((a + 4) >> 3, -16, 15)
+    o[3] = clip(p0 + clip((a + 3) >> 3, -16, 15), 0, 255)
+    o[4] = clip(q0 - down, 0, 255)
+    if kind == 1 && !steep {
+        o[2] = clip(p1 + ((down + 1) >> 1), 0, 255)
+        o[5] = clip(q1 - ((down + 1) >> 1), 0, 255)
+    }
+    o
+}
+
+test "edge filters equal the reference" {
+    let r = TestRandom { state: 5 }
+    for round in 0..2000 {
+        // Close values, so that a good part of the places passes the thresholds.
+        let spread = 1 + draw(mut r, 40)
+        let base = draw(mut r, 256 - spread)
+        let step = draw(mut r, 30).to_i32()
+        let rows: [[u8; 16]; 8] = [[0; 16]; 8]
+        for i in 0..8 {
+            for x in 0..16 {
+                let v = (base + draw(mut r, spread)).to_i32() + (if i > 3 { step } else { 0 })
+                rows[i][x] = clip(v, 0, 255).to_u8()
+            }
+        }
+        let k = Vp8Edge { limit: 1 + draw(mut r, 189).to_i32(), ilevel: 1 + draw(mut r, 63).to_i32(), hev: draw(mut r, 3).to_i32() }
+        let e = [std.simd.u8x16.splat(0); 8]
+        for i in 0..8 { e[i] = std.simd.u8x16.load(rows[i], 0) }
+        let simple = filter_simple([e[2], e[3], e[4], e[5]], k.limit)
+        let narrow = filter_narrow(e, k)
+        let wide = filter_wide(e, k.limit, k)
+        for x in 0..16 {
+            let v: [i32; 8] = [0; 8]
+            for i in 0..8 { v[i] = rows[i][x].to_i32() }
+            let want = [ref_filter(0, v, k.limit, k.ilevel, k.hev), ref_filter(1, v, k.limit, k.ilevel, k.hev), ref_filter(2, v, k.limit, k.ilevel, k.hev)]
+            for i in 0..4 {
+                assert simple[i].lane(x).to_i32() == want[0][2 + i]
+                assert narrow[i].lane(x).to_i32() == want[1][2 + i]
+            }
+            for i in 0..6 { assert wide[i].lane(x).to_i32() == want[2][1 + i] }
+        }
+    }
+}
+
+priv fn high(a: i32) -> i32 { a + ((a * 20091) >> 16) }
+priv fn low(a: i32) -> i32 { (a * 35468) >> 16 }
+
+/// The transform of one block as RFC 6386 gives it, columns first.
+priv fn ref_idct(c: [i32; 16]) -> [i32; 16] {
+    let t: [i32; 16] = [0; 16]
+    for i in 0..4 {
+        let (a, b) = (c[i] + c[8 + i], c[i] - c[8 + i])
+        let (d, e) = (low(c[4 + i]) - high(c[12 + i]), high(c[4 + i]) + low(c[12 + i]))
+        t[i] = a + e
+        t[4 + i] = b + d
+        t[8 + i] = b - d
+        t[12 + i] = a - e
+    }
+    let o: [i32; 16] = [0; 16]
+    for y in 0..4 {
+        let (a, b) = (t[4 * y] + 4 + t[4 * y + 2], t[4 * y] + 4 - t[4 * y + 2])
+        let (d, e) = (low(t[4 * y + 1]) - high(t[4 * y + 3]), high(t[4 * y + 1]) + low(t[4 * y + 3]))
+        o[4 * y] = (a + e) >> 3
+        o[4 * y + 1] = (b + d) >> 3
+        o[4 * y + 2] = (b - d) >> 3
+        o[4 * y + 3] = (a - e) >> 3
+    }
+    o
+}
+
+test "the inverse transform of four blocks equals the reference" {
+    let r = TestRandom { state: 9 }
+    for round in 0..300 {
+        let coefs: Vec<i16> = []
+        let want: [[i32; 16]; 4] = [[0; 16]; 4]
+        let codes: u32 = 0
+        for b in 0..4 {
+            let c: [i32; 16] = [0; 16]
+            let code = if round % 5 == 0 { draw(mut r, 2) } else { draw(mut r, 4) }
+            if code > 0 { for i in 0..(if code == 1 { 1u64 } else { 16 }) { if draw(mut r, 3) > 0 { c[i] = draw(mut r, 4001).to_i32() - 2000 } } }
+            if code > 0 { for v in c { coefs.push(v.to_i16()) } }
+            codes = (codes << 2) | code.to_u32()
+            want[b] = ref_idct(c)
+        }
+        let (used, again) = (0u64, 0u64)
+        let rows = residuals_of(codes << 24, coefs, mut used, true)
+        let blocks = residuals_of(codes << 24, coefs, mut again, false)
+        assert used == coefs.len() && again == used
+        for b in 0..4 {
+            for i in 0..16 {
+                assert rows[i / 4 * 2 + b / 2].lane(4 * (b % 2) + i % 4).to_i32() == want[b][i]
+                assert blocks[2 * b + i / 8].lane(i % 8).to_i32() == want[b][i]
+            }
+        }
+    }
+}
+
+test "box reduction equals means of the groups" {
+    let r = TestRandom { state: 3 }
+    for k in [2u64, 3, 4, 6, 7, 16, 24, 64] {
+        let (w, h) = (70 + draw(mut r, 200), 1 + draw(mut r, 90))
+        let src: Vec<u8> = [draw(mut r, 256).to_u8() for _ in 0..w * h]
+        let red = Reduction { w, h, k }
+        let (dw, dh) = reduced_size(red)
+        let out = Vec.zeroed_u8(dw * dh)
+        let sums: Vec<u16> = Vec.filled(w, 0)
+        // In two strips, as macroblock rows deliver them.
+        let cut = draw(mut r, h)
+        let first = rows_done(red, cut) * dw
+        reduce_strip(red, src, w, 0, cut, mut sums[..], mut out[0..first])
+        reduce_strip(red, src[cut * w..], w, cut, h - cut, mut sums[..], mut out[first..])
+        for y in 0..dh {
+            for x in 0..dw {
+                let (sum, n) = (0u64, 0u64)
+                for j in y * k..std.num.min((y + 1) * k, h) {
+                    for i in x * k..std.num.min((x + 1) * k, w) { sum += src[j * w + i].to_u64(); n += 1 }
+                }
+                assert out[y * dw + x].to_u64() == (sum + n / 2) / n
+            }
+        }
+    }
+}
+
+/// The split, the choice and the new state for every range and probability, at the values around the split.
+test "boolean decisions are those of RFC 6386" {
+    let checked: u64 = 0
+    for range in 128..256 {
+        for prob in 0..256 {
+            let split = 1 + ((range - 1) * prob >> 8)
+            for top in [0u64, split - 1, split, range - 1] {
+                let low: u64 = 0x00ab_cdef_0123_4567
+                let r = BoolReader { pos: 0, value: (top << 56) | low, range: range << 56, avail: 40, eof: false }
+                let bit = bool_bit(mut r, [], prob)
+                let (value, width) = if top >= split { (top - split, range - split) } else { (top, split) }
+                let shift = width.leading_zeros() - 56
+                assert bit == (top >= split)
+                assert r.range == width << (56 + shift)
+                assert r.value == ((value << 56) | low) << shift
+                assert r.avail == 40 - shift.to_i64()
+                if prob == 128 && range < 255 {
+                    let s = BoolReader { pos: 0, value: (top << 56) | low, range: range << 56, avail: 40, eof: false }
+                    assert (bool_sign(mut s, [], 5) < 0) == bit
+                    assert s.value == r.value && s.range == r.range && s.avail == r.avail
+                }
+                checked += 1
+            }
+        }
+    }
+    assert checked == 128 * 256 * 4
+}

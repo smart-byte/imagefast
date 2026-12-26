@@ -1,0 +1,193 @@
+/// Picture parameter sets (H.265 section 7.3.2.3) and the tile layout they define (section 6.5.1).
+namespace pix.hevc
+
+/// Tile boundaries as the picture parameter set codes them.
+priv enum Spacing {
+    Even { cols: u32, rows: u32 },
+    /// Sizes of all but the last column and row, in coding tree blocks.
+    Explicit { cols: Vec<u32>, rows: Vec<u32> },
+}
+
+priv struct Pps {
+    id: u32,
+    sps_id: u32,
+    dependent_slices: bool,
+    output_flag: bool,
+    extra_bits: u32,
+    sign_hiding: bool,
+    init_flag: bool,
+    refs_l0: u32,
+    refs_l1: u32,
+    init_qp: i32,
+    constrained_intra: bool,
+    transform_skip: bool,
+    /// Depth of quantisation groups below the coding tree block, `.None` without QP deltas.
+    delta_qp_depth: Option<u32>,
+    cb_offset: i32,
+    cr_offset: i32,
+    slice_chroma_offsets: bool,
+    weighted: bool,
+    weighted_bi: bool,
+    lossless: bool,
+    tiles: Option<Spacing>,
+    wavefront: bool,
+    filter_across_tiles: bool = true,
+    filter_across_slices: bool = false,
+    deblock_control: bool = false,
+    deblock_override: bool = false,
+    deblock_off: bool = false,
+    beta_offset: i32 = 0,
+    tc_offset: i32 = 0,
+    scaling: Option<Scaling> = .None,
+    modify_lists: bool = false,
+    header_extension: bool = false,
+    /// Largest transform size that may skip the transform.
+    log2_max_skip: u32 = 2,
+    cross_component: bool = false,
+    chroma_offset_depth: u32 = 0,
+    /// Extra chroma QP offsets that coding units may choose from; empty when the tool is off.
+    chroma_offsets: Vec<(i32, i32)> = [],
+    sao_shift_y: u32 = 0,
+    sao_shift_c: u32 = 0,
+}
+
+priv fn read_pps(mut b: Bits) -> Pps fails { pix.Error } {
+    let id = b.ue(63)?
+    let sps_id = b.ue(15)?
+    let p = Pps {
+        id,
+        sps_id,
+        dependent_slices: b.flag()?,
+        output_flag: b.flag()?,
+        extra_bits: b.take(3)?,
+        sign_hiding: b.flag()?,
+        init_flag: b.flag()?,
+        refs_l0: b.ue(14)? + 1,
+        refs_l1: b.ue(14)? + 1,
+        init_qp: b.se(74)? + 26,
+        constrained_intra: b.flag()?,
+        transform_skip: b.flag()?,
+        delta_qp_depth: if b.flag()? { .Some(b.ue(3)?) } else { .None },
+        cb_offset: b.se(12)?,
+        cr_offset: b.se(12)?,
+        slice_chroma_offsets: b.flag()?,
+        weighted: b.flag()?,
+        weighted_bi: b.flag()?,
+        lossless: b.flag()?,
+        tiles: .None,
+        wavefront: false,
+    }
+    let tiled = b.flag()?
+    p.wavefront = b.flag()?
+    if tiled {
+        // Level 6.2 allows 20 by 22 tiles; the picture's size limits them further.
+        let cols = b.ue(4095)?
+        let rows = b.ue(4095)?
+        if b.flag()? {
+            p.tiles = .Some(.Even { cols: cols + 1, rows: rows + 1 })
+        } else {
+            let widths: Vec<u32> = []
+            let heights: Vec<u32> = []
+            for _ in 0..cols { widths.push(b.ue(65535)? + 1) }
+            for _ in 0..rows { heights.push(b.ue(65535)? + 1) }
+            p.tiles = .Some(.Explicit { cols: widths, rows: heights })
+        }
+        p.filter_across_tiles = b.flag()?
+    }
+    p.filter_across_slices = b.flag()?
+    p.deblock_control = b.flag()?
+    if p.deblock_control {
+        p.deblock_override = b.flag()?
+        p.deblock_off = b.flag()?
+        if !p.deblock_off {
+            p.beta_offset = b.se(6)? * 2
+            p.tc_offset = b.se(6)? * 2
+        }
+    }
+    if b.flag()? { p.scaling = .Some(read_scaling(mut b)?) }
+    p.modify_lists = b.flag()?
+    b.ue(4)?
+    p.header_extension = b.flag()?
+    if b.flag()? {
+        let has_range = b.flag()?
+        let others = b.take(7)?
+        if has_range { read_range(mut b, mut p)? }
+        if others & 0x10 != 0 { fail .Unsupported }
+    }
+    p
+}
+
+priv fn read_range(mut b: Bits, mut p: Pps) fails { pix.Error } {
+    // Sizes past the largest transform are not allowed, but do occur, and mean the same as the largest.
+    if p.transform_skip { p.log2_max_skip = b.ue(30)? + 2 }
+    p.cross_component = b.flag()?
+    if b.flag()? {
+        p.chroma_offset_depth = b.ue(3)?
+        for _ in 0..b.ue(5)? + 1 { p.chroma_offsets.push((b.se(12)?, b.se(12)?)) }
+    }
+    p.sao_shift_y = b.ue(6)?
+    p.sao_shift_c = b.ue(6)?
+}
+
+/// The order in which coding tree blocks are coded.
+pub struct Tiles {
+    /// Tree blocks per row and column of the picture.
+    cols: u64,
+    rows: u64,
+    /// Raster address of the block coded at each position.
+    raster: Vec<u32>,
+    /// Coding position of each raster address.
+    order: Vec<u32>,
+    /// Tile number of each raster address.
+    tile: Vec<u16>,
+    /// First column of the tile that each column belongs to.
+    left: Vec<u32>,
+}
+
+priv fn boundaries(count: u64, sizes: [u32]) -> Vec<u64> fails { pix.Error } {
+    let out: Vec<u64> = [0]
+    let at: u64 = 0
+    for s in sizes {
+        at += s.to_u64()
+        if at >= count { fail .Malformed }
+        out.push(at)
+    }
+    out.push(count)
+    out
+}
+
+priv fn even_boundaries(count: u64, parts: u64) -> Vec<u64> fails { pix.Error } {
+    if parts > count { fail .Malformed }
+    [i * count / parts for i in 0..parts + 1]
+}
+
+pub fn Tiles.of(s: Sps, p: Pps) -> Tiles fails { pix.Error } {
+    let edge = 1u64 << s.log2_ctb
+    let cols = (s.w.to_u64() + edge - 1) >> s.log2_ctb
+    let rows = (s.h.to_u64() + edge - 1) >> s.log2_ctb
+    let (xs, ys) = match p.tiles {
+        .None => (even_boundaries(cols, 1)?, even_boundaries(rows, 1)?),
+        .Some(.Even { cols: a, rows: b }) => (even_boundaries(cols, a.to_u64())?, even_boundaries(rows, b.to_u64())?),
+        .Some(.Explicit { cols: a, rows: b }) => (boundaries(cols, a)?, boundaries(rows, b)?),
+    }
+    let raster: Vec<u32> = Vec.with_capacity(cols * rows)
+    let order: Vec<u32> = Vec.filled(cols * rows, 0)
+    let tile: Vec<u16> = Vec.filled(cols * rows, 0)
+    let left: Vec<u32> = Vec.filled(cols, 0)
+    let number: u16 = 0
+    for ty in 0..ys.len() - 1 {
+        for tx in 0..xs.len() - 1 {
+            for y in ys[ty]..ys[ty + 1] {
+                for x in xs[tx]..xs[tx + 1] {
+                    let at = y * cols + x
+                    order[at] = raster.len().to_u32()
+                    raster.push(at.to_u32())
+                    tile[at] = number
+                    left[x] = xs[tx].to_u32()
+                }
+            }
+            number = number.wrapping_add(1)
+        }
+    }
+    Tiles { cols, rows, raster, order, tile, left }
+}

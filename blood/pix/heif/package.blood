@@ -1,0 +1,12 @@
+/// The HEIF container (ISO/IEC 23008-12): items, their data, properties and transforms.
+Package {
+    name: "pix.heif"
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.color" }
+        Dep { name: "pix.icc" }
+        Dep { name: "pix.resize" }
+    ]
+}

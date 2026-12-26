@@ -1,0 +1,253 @@
+/// Splines: curved strokes, with colours and a width that change along them, on top of a frame. Follows libjxl's
+/// splines.cc and fast_math-inl.h (BSD-3).
+namespace pix.jxl
+
+/// A stroke: the points it passes through, and cosine coefficients of its three colours and its width.
+priv struct Stroke { points: Vec<(f32, f32)>, colors: [[f32; 32]; 3], width: [f32; 32] }
+
+/// Weights of X, Y, B and the width.
+priv const STROKE_WEIGHTS: [f32; 4] = [0.0042, 0.075, 0.07, 0.3333]
+priv const MAX_POINTS: u64 = 1 << 20
+priv const FAR: i64 = 1 << 23
+priv const HALF_ROOT: f32 = 0.70710678118654752
+
+/// Reads the splines of a frame of `w` x `h`.
+priv fn read_strokes(mut r: Bits, w: u64, h: u64) -> Vec<Stroke> fails { pix.Error } {
+    let codes = read_codes(mut r, 6)?
+    let begin = r.at()
+    let s = Source.open(codes, r, 0)?
+    let limit = std.num.min(MAX_POINTS, w * h / 2)
+    let count = s.next(codes, 2).to_u64() + 1
+    if count > limit { fail .Malformed }
+    let starts: Vec<(i64, i64)> = []
+    let (x, y): (i64, i64) = (0, 0)
+    for i in 0..count {
+        let (a, b) = (s.next(codes, 1), s.next(codes, 1))
+        if i == 0 {
+            x = a.to_i64()
+            y = b.to_i64()
+        } else {
+            x += unpack_signed(a).to_i64()
+            y += unpack_signed(b).to_i64()
+        }
+        if x.abs() >= FAR || y.abs() >= FAR || s.bits.overrun() { fail .Malformed }
+        s.justify(begin, 2 * i)?
+        starts.push((x, y))
+    }
+    let adjust = unpack_signed(s.next(codes, 0)).to_f32() * 0.125
+    let scale = if adjust >= 0.0 { 1.0 / (1.0 + adjust) } else { 1.0 - adjust }
+    let total = count
+    let out: Vec<Stroke> = []
+    for start in starts {
+        let n = s.next(codes, 3).to_u64()
+        total += n
+        if total > limit { fail .Malformed }
+        let one = Stroke { points: read_points(mut s, codes, start, n)?, colors: [[0.0; 32]; 3], width: [0.0; 32] }
+        for c in 0..4 {
+            for i in 0..32 {
+                let v = unpack_signed(s.next(codes, 5)).to_f32() * STROKE_WEIGHTS[c] * scale * (if i == 0 { HALF_ROOT } else { 1.0 })
+                if c < 3 { one.colors[c][i] = v } else { one.width[i] = v }
+            }
+        }
+        if s.bits.overrun() { fail .Malformed }
+        out.push(move one)
+        s.justify(begin, 128 * out.len() + 2 * total)?
+    }
+    s.close()?
+    r.skip(s.bits.at() - r.at())?
+    out
+}
+
+/// The points of a spline, stored as differences of differences.
+priv fn read_points(mut s: Source, codes: Codes, start: (i64, i64), n: u64) -> Vec<(f32, f32)> fails { pix.Error } {
+    let (x, y) = start
+    let (dx, dy): (i64, i64) = (0, 0)
+    let out: Vec<(f32, f32)> = [(x.to_f32(), y.to_f32())]
+    for _i in 0..n {
+        dx += unpack_signed(s.next(codes, 4)).to_i64()
+        dy += unpack_signed(s.next(codes, 4)).to_i64()
+        // Without a direction the curve is not defined.
+        if dx.abs() >= FAR || dy.abs() >= FAR || (dx == 0 && dy == 0) || s.bits.overrun() { fail .Malformed }
+        x += dx
+        y += dy
+        if x.abs() >= FAR || y.abs() >= FAR { fail .Malformed }
+        out.push((x.to_f32(), y.to_f32()))
+    }
+    out
+}
+
+priv fn length(a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (dx, dy) = (a.0 - b.0, a.1 - b.1)
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// The point at `t` parts of the way from `a` to `b`.
+priv fn between(a: (f32, f32), b: (f32, f32), t: f32) -> (f32, f32) { (a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1)) }
+
+/// Puts sixteen points into each piece of a centripetal Catmull-Rom spline.
+priv fn curve_of(points: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
+    let n = points.len()
+    if n < 2 { return points.clone() }
+    let all: Vec<(f32, f32)> = [between(points[0], points[1], -1.0)]
+    for p in points { all.push(p) }
+    all.push(between(points[n - 1], points[n - 2], -1.0))
+    let out: Vec<(f32, f32)> = Vec.with_capacity(16 * n)
+    for from in 0..n - 1 {
+        let p = [all[from], all[from + 1], all[from + 2], all[from + 3]]
+        out.push(p[1])
+        let d: [f32; 3] = [0.0; 3]
+        let t: [f32; 4] = [0.0; 4]
+        for k in 0..3 {
+            d[k] = length(p[k + 1], p[k]).sqrt()
+            t[k + 1] = t[k] + d[k]
+        }
+        for i in 1..16u64 {
+            let at = d[0] + i.to_f32() / 16.0 * d[1]
+            let a = [p[0], p[0], p[0]]
+            for k in 0..3 { a[k] = between(p[k], p[k + 1], (at - t[k]) / d[k]) }
+            let b = [p[0], p[0]]
+            for k in 0..2 { b[k] = between(a[k], a[k + 1], (at - t[k]) / (d[k] + d[k + 1])) }
+            out.push(between(b[0], b[1], (at - t[1]) / d[1]))
+        }
+    }
+    out.push(points[n - 1])
+    out
+}
+
+/// Walks along a curve in steps of one sample. Each point comes with the length of its step, and the last one has what
+/// is left.
+priv fn steps_along(curve: Vec<(f32, f32)>, limit: u64) -> Vec<((f32, f32), f32)> fails { pix.Error } {
+    let at = curve[0]
+    let out: Vec<((f32, f32), f32)> = [(at, 1.0)]
+    let next: u64 = 0
+    while next < curve.len() {
+        let done: f32 = 0.0
+        while true {
+            if next == curve.len() {
+                out.push((at, done))
+                break
+            }
+            let rest = length(curve[next], at)
+            if done + rest >= 1.0 {
+                if out.len() >= limit { fail .Unsupported }
+                at = between(at, curve[next], (1.0 - done) / rest)
+                out.push((at, 1.0))
+                break
+            }
+            done += rest
+            at = curve[next]
+            next += 1
+        }
+    }
+    out
+}
+
+/// A round spot of a stroke.
+@derive(Copy)
+priv struct Dab { x: f32, y: f32, reach: f32, colors: [f32; 3], inverse: f32, strength: f32 }
+
+/// The value of a row of 32 cosine coefficients at a place between them. `waves` holds the cosines for it.
+priv fn value_at(k: [f32; 32], waves: [f32; 32]) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..32 { sum = pix.simd.mla1(k[i], waves[i], sum) }
+    sum * 1.41421356237309505
+}
+
+@overflow(wrap)
+priv fn waves_at(t: f32) -> [f32; 32] {
+    let step = std.f64.cos(std.f64.PI / 32.0 * (t.to_f64() + 0.5))
+    let out: [f32; 32] = [1.0; 32]
+    let (before, now) = (1.0f64, step)
+    for i in 1..32 {
+        out[i] = now.to_f32()
+        let next = 2.0 * step * now - before
+        before = now
+        now = next
+    }
+    out
+}
+
+/// About how many samples of a frame could be computed in the time that a point of a stroke takes, and a step along it.
+priv const POINT_PRICE: u64 = 256
+priv const STEP_PRICE: u64 = 16
+
+/// All spots that touch a frame of `w` x `h`. `tint` says how much of Y the other planes take on. Long and wide strokes
+/// take few bytes, so they are paid from `budget`.
+priv fn dabs_of(strokes: Vec<Stroke>, tint: [f32; 2], w: u64, h: u64, mut budget: Budget) -> Vec<Dab> fails { pix.Error } {
+    let out: Vec<Dab> = []
+    // The spots have to fit into memory.
+    let left = std.num.min(1 << 22, 4 * w * h + 65536)
+    for s in strokes {
+        budget.pay(POINT_PRICE * s.points.len())?
+        let steps = steps_along(curve_of(s.points), left)?
+        left -= std.num.min(steps.len(), left)
+        budget.pay(STEP_PRICE * steps.len())?
+        let total = (steps.len() - 2).to_f32() + steps[steps.len() - 1].1
+        if total <= 0.0 { continue }
+        for i in 0..steps.len() {
+            let ((x, y), part) = steps[i]
+            let waves = waves_at(31.0 * std.num.min(1.0, i.to_f32() / total))
+            let luma = value_at(s.colors[1], waves)
+            let colors = [pix.simd.mla1(tint[0], luma, value_at(s.colors[0], waves)), luma, pix.simd.mla1(tint[1], luma, value_at(s.colors[2], waves))]
+            let width = value_at(s.width, waves)
+            let inverse = 1.0 / width
+            let top: f32 = 0.01
+            for v in colors { top = std.num.max(top, (v * part).abs()) }
+            let reach = (2.0 * width * width * (6.90775527898 + std.f64.ln(top.to_f64()).to_f32())).sqrt()
+            if !(reach < 1000000000.0) || !(inverse.abs() < 1000000000000.0) || width == 0.0 { continue }
+            if y + reach < -1.0 || y - reach > h.to_f32() || x + reach < -1.0 || x - reach > w.to_f32() { continue }
+            let side = 2.0 * reach.to_f64() + 1.0
+            budget.pay((std.num.min(side, w.to_f64()) * std.num.min(side, h.to_f64())).to_u64())?
+            out.push(Dab { x, y, reach, colors, inverse, strength: 0.25 * width * part })
+        }
+    }
+    out
+}
+
+/// Rounds to whole numbers, halves away from zero.
+priv fn round_far(v: f32) -> i64 { if v < 0.0 { -((0.5 - v.to_f64()).to_i64()) } else { (v.to_f64() + 0.5).to_i64() } }
+
+/// Draws the strokes over a frame that has not been enlarged yet.
+priv fn draw_strokes(mut l: Layer, dabs: Vec<Dab>) needs { std.tasks.Tasks } {
+    if dabs.is_empty() { return }
+    let part = whole(l)
+    let (w, stride) = (l.w, part.stride())
+    let done = std.tasks.par_map_dynamic<u64, Vec<f32>>(bands_of(part).view_of(), 1) { y0 =>
+        let rows = take_band(l, part, 3, y0)
+        let end = y0 + rows.len() / (3 * stride)
+        for d in dabs {
+            let first = std.num.max(round_far(d.y - d.reach), y0.to_i64())
+            let last = std.num.min(round_far(d.y + d.reach) + 1, end.to_i64())
+            let (x0, x1) = (clip(round_far(d.x - d.reach), w), clip(round_far(d.x + d.reach) + 1, w))
+            if x0 >= x1 || first >= last { continue }
+            for y in first.to_u64()..last.to_u64() { draw_dab(d, y, x0, x1, stride, mut rows[(y - y0) * 3 * stride..(y - y0 + 1) * 3 * stride]) }
+        }
+        rows
+    }
+    put_bands(mut l, part, 3, done)
+}
+
+/// The error function, about.
+@inline(always)
+priv fn error_function(v: f32) -> f32 {
+    let x = v.abs()
+    let p = pix.simd.mla1(x, 0.0777394369, 0.000205260015)
+    p = pix.simd.mla1(pix.simd.mla1(pix.simd.mla1(p, x, 0.232120216), x, 0.277820801), x, 1.0)
+    let q = 1.0 / (p * p)
+    let out = pix.simd.mla1(-q, q, 1.0)
+    if v <= 0.0 { -out } else { out }
+}
+
+@overflow(wrap)
+priv fn draw_dab(d: Dab, y: u64, x0: u64, x1: u64, stride: u64, mut rows: [f32]) {
+    let dy = y.to_f32() - d.y
+    for x in x0..x1 {
+        let dx = x.to_f32() - d.x
+        let far = pix.simd.mla1(dx, dx, dy * dy).sqrt()
+        let slope = error_function(pix.simd.mla1(far, 0.5, 0.353553391) * d.inverse) - error_function(pix.simd.mla1(far, 0.5, -0.353553391) * d.inverse)
+        let v = d.strength * (slope * slope)
+        rows[x] = pix.simd.mla1(d.colors[0], v, rows[x])
+        rows[stride + x] = pix.simd.mla1(d.colors[1], v, rows[stride + x])
+        rows[2 * stride + x] = pix.simd.mla1(d.colors[2], v, rows[2 * stride + x])
+    }
+}

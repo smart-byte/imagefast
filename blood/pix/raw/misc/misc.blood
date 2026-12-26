@@ -1,0 +1,98 @@
+/// Entry points for the files of the smaller makers.
+namespace pix.raw.misc
+
+/// A format with its test and its reader.
+@derive(Copy)
+priv enum Kind {
+    Minolta,
+    Panasonic,
+    Olympus,
+    PhaseOne(IiqTags),
+    Hasselblad(pix.ifd.Directory),
+    /// Epson and Mamiya.
+    Epson(pix.ifd.Directory),
+    Leaf(pix.ifd.Directory),
+    Kodak(pix.ifd.Directory),
+    /// These two are plain TIFF files that only the maker's name tells apart from others.
+    Pentax(pix.ifd.Directory),
+    Samsung(pix.ifd.Directory),
+}
+
+/// DNG files have this tag and are read by the DNG reader, whoever made them.
+priv const TAG_DNG_VERSION: u16 = 50706
+
+priv fn kind_of(bytes: [u8]) -> Option<Kind> {
+    if mrw_sniff(bytes) { return .Some(.Minolta) }
+    if rw2_sniff(bytes) { return .Some(.Panasonic) }
+    if orf_sniff(bytes) { return .Some(.Olympus) }
+    if iiq_tags(bytes) is .Some(t) { return .Some(.PhaseOne(t)) }
+    let t = pix.ifd.Tiff.open(bytes)?
+    if t.magic != 42 { return .None }
+    let d = t.directory(t.first)?
+    if d.find(TAG_DNG_VERSION).is_some() { return .None }
+    if hasselblad_sniff(d) { return .Some(.Hasselblad(d)) }
+    if epson_sniff(d) { return .Some(.Epson(d)) }
+    if leaf_sniff(d) { return .Some(.Leaf(d)) }
+    if kodak_sniff(d) { return .Some(.Kodak(d)) }
+    if pef_sniff(d) { return .Some(.Pentax(d)) }
+    if srw_sniff(d) { return .Some(.Samsung(d)) }
+    .None
+}
+
+pub fn sniff(bytes: [u8]) -> bool { kind_of(bytes).is_some() }
+
+/// Size, picture and orientation, from headers alone.
+pub fn probe(bytes: [u8]) -> pix.raw.sensor.Frame fails { pix.Error } { frame_of(kind_of(bytes) ?? { fail .Malformed }, bytes)? }
+
+/// Fails with `Unsupported` where nothing here can read the samples.
+priv fn frame_of(kind: Kind, bytes: [u8]) -> pix.raw.sensor.Frame fails { pix.Error } {
+    match kind {
+        .Minolta => mrw_frame(bytes)?,
+        .Panasonic => rw2_frame(bytes)?,
+        .Olympus => orf_frame(bytes)?,
+        .PhaseOne(t) => iiq_frame(t)?,
+        .Hasselblad(d) => hasselblad_frame(d)?,
+        .Epson(d) => epson_frame(d)?,
+        .Leaf(d) => leaf_frame(d)?,
+        .Kodak(d) => kodak_frame(d)?,
+        .Pentax(d) => pef_frame(d)?,
+        .Samsung(d) => srw_frame(d)?,
+    }
+}
+
+pub fn read(bytes: [u8]) -> pix.raw.sensor.Sensor needs { std.tasks.Tasks } fails { pix.Error } {
+    let kind = kind_of(bytes) ?? { fail .Malformed }
+    let f = frame_of(kind, bytes)?
+    pix.raw.sensor.admit(f.w, f.h)?
+    match kind {
+        .Minolta => mrw_read(bytes, f)?,
+        .Panasonic => rw2_read(bytes, f)?,
+        .Olympus => orf_read(bytes, f)?,
+        .PhaseOne(t) => iiq_read(t, f)?,
+        .Hasselblad(d) => hasselblad_read(d, f)?,
+        .Epson(d) => epson_read(d, f)?,
+        .Leaf(d) => leaf_read(d, f)?,
+        .Kodak(d) => kodak_read(d, f)?,
+        .Pentax(d) => pef_read(d, f)?,
+        .Samsung(d) => srw_read(d, f)?,
+    }
+}
+
+/// Where previews are that only a maker's own tags or notes lead to. DNG files can have such notes too.
+pub fn previews(bytes: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if mrw_preview(bytes) is .Some(p) { out.push(p) }
+    if pix.ifd.Directory.first(bytes) is .Some(d) {
+        if rw2_sniff(bytes) && d.find(TAG_RW2_PREVIEW) is .Some(e) { out.push((e.at, e.at + e.count)) }
+        if orf_preview(d) is .Some(p) { out.push(p) }
+        if pef_preview(d) is .Some(p) { out.push(p) }
+        if leaf_notes(d).preview is .Some(p) { out.push(p) }
+    }
+    out
+}
+
+/// The directory that names the camera in a file that does not start with it. `.None` for other files.
+pub fn main_directory(bytes: [u8]) -> Option<pix.ifd.Directory> { if mrw_sniff(bytes) { mrw_directory(bytes) } else { .None } }
+
+/// Whether the camera was set to Adobe RGB, `.None` if its notes do not say.
+pub fn is_adobe_rgb(bytes: [u8]) -> Option<bool> { .Some(pef_note(pix.ifd.Directory.first(bytes)?)?.number(TAG_PEF_COLOR_SPACE)? == 1) }

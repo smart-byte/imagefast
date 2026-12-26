@@ -1,0 +1,121 @@
+/// Sums over blocks of samples.
+namespace pix.av1.encode
+
+/// Index in a square of up to 64 by 64 samples in rows of 64, which has room for loads and stores that run over the end.
+@inline(always) @overflow(wrap)
+priv fn in_square(at: u64, x: u64, y: u64) -> u64 { (at + y * 64 + x) & 4095 }
+
+/// The lanes that count in a block that is `w` wide.
+@inline(always)
+priv fn lanes_of(w: u64) -> simd<i16, 8> { if w == 4 { std.simd.i16x8.from_array([-1, -1, -1, -1, 0, 0, 0, 0]) } else { std.simd.i16x8.splat(-1) } }
+
+// Kernel: sum of the absolute values after a Hadamard transform of every square of 8 by 8 samples, or 4 by 4 in blocks of that
+// size, in the scale of an orthonormal transform. `a` counts from sample `at` on.
+// Reference: the plain transform in the test
+// Test: "the Hadamard sum is that of the plain transform"
+@inline(never) @overflow(wrap)
+priv fn hadamard_sum(a: [i16; 4104], at: u64, b: [i16; 4104], side: u64) -> f32 {
+    let ones = std.simd.i16x8.splat(1)
+    let zero = std.simd.i16x8.splat(0)
+    let total = std.simd.i32x4.splat(0)
+    if side == 4 {
+        let v = [zero; 8]
+        for r in 0..4 { v[r] = (std.simd.i16x8.load_slice(a, in_square(at, 0, r)) - std.simd.i16x8.load_slice(b, r * 64)) & lanes_of(4) }
+        let t = butterfly4(pix.simd.transpose8(v))
+        let u = butterfly4(pix.simd.transpose8([t[0], t[1], t[2], t[3], zero, zero, zero, zero]))
+        for r in 0..4 { total = total + std.simd.i16x8.madd(magnitude(u[r]), ones) }
+        return std.simd.i32x4.reduce_add(total).to_f32() * 0.25
+    }
+    let y: u64 = 0
+    while y < side {
+        let x: u64 = 0
+        while x < side {
+            let v = [zero; 8]
+            for r in 0..8 { v[r] = std.simd.i16x8.load_slice(a, in_square(at, x, y + r)) - std.simd.i16x8.load_slice(b, in_square(0, x, y + r)) }
+            let (low, high) = halves4(v)
+            let t = pix.simd.transpose8([
+                low[0] + high[0], low[1] + high[1], low[2] + high[2], low[3] + high[3], low[0] - high[0], low[1] - high[1], low[2] - high[2],
+                low[3] - high[3],
+            ])
+            let (p, q) = halves4(t)
+            // The larger of two magnitudes is half of what the sum and the difference of the values have together.
+            for r in 0..4 { total = total + std.simd.i16x8.madd(std.simd.i16x8.max(magnitude(p[r]), magnitude(q[r])), ones) }
+            x += 8
+        }
+        y += 8
+    }
+    std.simd.i32x4.reduce_add(total).to_f32() * 0.25
+}
+
+@inline(always) @overflow(wrap)
+priv fn magnitude(v: simd<i16, 8>) -> simd<i16, 8> { std.simd.i16x8.max(v, std.simd.i16x8.splat(0) - v) }
+
+@inline(always) @overflow(wrap)
+priv fn butterfly4(v: [simd<i16, 8>; 8]) -> [simd<i16, 8>; 4] {
+    let (a, b, c, d) = (v[0] + v[1], v[0] - v[1], v[2] + v[3], v[2] - v[3])
+    [a + c, b + d, a - c, b - d]
+}
+
+/// Transforms the first and the last four.
+@inline(always) @overflow(wrap)
+priv fn halves4(v: [simd<i16, 8>; 8]) -> ([simd<i16, 8>; 4], [simd<i16, 8>; 4]) {
+    (butterfly4(v), butterfly4([v[4], v[5], v[6], v[7], v[0], v[0], v[0], v[0]]))
+}
+
+/// The energy of the difference of two whole squares.
+@inline(never) @overflow(wrap)
+priv fn energy(a: [i16; 4104], b: [i16; 4104]) -> f32 {
+    let sum = std.simd.i32x4.splat(0)
+    let i: u64 = 0
+    while i < 4096 {
+        let v = std.simd.i16x8.load_slice(a, i) - std.simd.i16x8.load_slice(b, i)
+        sum = sum + std.simd.i16x8.madd(v, v)
+        i += 8
+    }
+    std.simd.i32x4.reduce_add(sum).to_f32()
+}
+
+/// How a block of 8 by 8 samples changes: its variance, and sums over the products of its slopes.
+@derive(Copy)
+pub struct Slopes { variance: f32 = 0.0, xx: f32 = 0.0, yy: f32 = 0.0, xy: f32 = 0.0 }
+
+@inline(always)
+pub fn Slopes.add(a: Slopes, b: Slopes) -> Slopes { Slopes { variance: a.variance + b.variance, xx: a.xx + b.xx, yy: a.yy + b.yy, xy: a.xy + b.xy } }
+
+/// `p` has the samples from the one above and to the left of the block on.
+@inline(never) @overflow(wrap)
+priv fn slopes_of(p: [i16], stride: u64) -> Slopes {
+    let (sum, squares) = (std.simd.i32x4.splat(0), std.simd.i32x4.splat(0))
+    let (xx, yy, xy) = (squares, squares, squares)
+    for y in 0..8u64 {
+        let at = (y + 1) * stride
+        let v = std.simd.i16x8.load_slice(p, at + 1)
+        // Slopes between the lines, so that the block needs nothing to the right and below.
+        let dx = v - std.simd.i16x8.load_slice(p, at)
+        let dy = v - std.simd.i16x8.load_slice(p, at + 1 - stride)
+        sum = sum + std.simd.i16x8.madd(v, std.simd.i16x8.splat(1))
+        squares = squares + std.simd.i16x8.madd(v, v)
+        xx = xx + std.simd.i16x8.madd(dx, dx)
+        yy = yy + std.simd.i16x8.madd(dy, dy)
+        xy = xy + std.simd.i16x8.madd(dx, dy)
+    }
+    let total = std.simd.i32x4.reduce_add(sum).to_f32()
+    Slopes {
+        variance: std.simd.i32x4.reduce_add(squares).to_f32() - total * total / 64.0,
+        xx: std.simd.i32x4.reduce_add(xx).to_f32(),
+        yy: std.simd.i32x4.reduce_add(yy).to_f32(),
+        xy: std.simd.i32x4.reduce_add(xy).to_f32(),
+    }
+}
+
+/// Copies a square of samples; up to four more are written to the right of narrow ones.
+@inline(always) @overflow(wrap)
+priv fn copy_square(from: [i16; 4104], mut to: [i16], stride: u64, side: u64) {
+    for y in 0..side {
+        let x: u64 = 0
+        while x < side {
+            std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(from, in_square(0, x, y)), mut to, y * stride + x)
+            x += 8
+        }
+    }
+}

@@ -1,0 +1,299 @@
+/// DNG: the strips and tiles of the raw image, each unpacked, inflated or decoded on its own.
+namespace pix.raw.dng
+
+/// Blocks that a core decodes at a time. Those of lossless JPEGs are decoded side by side.
+priv const GROUP: u64 = 8
+/// Rows of the image that a core copies at a time.
+priv const COPY_ROWS: u64 = 16
+
+/// A group of decoded blocks, one behind the other with `full_w * spp` samples a row, or why there is none.
+priv struct Group { samples: Vec<u16>, error: Option<pix.Error> = .None }
+
+/// Groups that cores have decoded and that wait to be copied to the image.
+priv struct Shelf {
+    groups: Vec<std.sync.Mutex<Group>>,
+    /// Open once the group is there.
+    ready: Vec<std.sync.Latch>,
+    /// The bands of the image that still need the group.
+    users: Vec<std.sync.Atomic<u64>>,
+    /// The next group that nobody has begun.
+    next: std.sync.Atomic<u64>,
+    /// Memory of groups that nobody needs any more.
+    spare: std.sync.Mutex<Vec<Vec<u16>>>,
+}
+
+/// Decodes every block into one image of `w * spp` samples a row.
+priv fn read_samples(bytes: [u8], l: Layout) -> Vec<u16> needs { std.tasks.Tasks } fails { pix.Error } {
+    let stride = l.w * l.spp
+    let mixed = is_mixed(l)
+    check_streams(bytes, l)?
+    let only = l.chunks[0]
+    if l.compression == COMPRESSION_JXL && !mixed && l.full_w == l.w && only.rows == l.h {
+        // Phones store the whole image as one block, which needs no copy.
+        let s = decode_jxl(bytes[only.offset..only.offset + only.bytes], l)?
+        linearise(l, only, mut s.data[0..], stride)
+        return s.data
+    }
+    let out: Vec<u16> = Vec.filled<u16>(stride * l.h, 0)
+    let width = std.tasks.Tasks.width()
+    if width <= 1 && !mixed {
+        decode_group(bytes, l, l.chunks, .None, mut out.view_of_mut())?
+        return out
+    }
+    if l.chunks.len() < width && !mixed && !(l.chunks.len() > 1 && in_turn(bytes, l)?) {
+        let rows = out.view_of_mut()
+        for c in l.chunks {
+            let from = c.y * stride + c.x * l.spp
+            let to = from + (c.h - 1) * stride + c.w * l.spp
+            decode_large(bytes[c.offset..c.offset + c.bytes], l, c, mut rows[from..to], stride)?
+        }
+        return out
+    }
+    decode_side_by_side(bytes, l, mut out)?
+    out
+}
+
+/// Decodes groups of blocks on all cores. Each task copies a band of rows. It decodes groups that nobody has
+/// begun until its own are there, so few of them are kept at any time.
+priv fn decode_side_by_side(bytes: [u8], l: Layout, mut out: Vec<u16>) needs { std.tasks.Tasks } fails { pix.Error } {
+    let stride = l.w * l.spp
+    // Small groups at the end keep the cores busy to the last.
+    let group = std.num.clamp(l.chunks.len() / (std.tasks.Tasks.width() * 3), 1, GROUP)
+    let shelf = new_shelf(l, group)
+    let blocks: Vec<Chunk> = l.chunks.clone()
+    if is_mixed(l) { for c in mut blocks { c = whole(c, l) } }
+    // A few large blocks get all cores in turn.
+    if l.compression == COMPRESSION_JXL && blocks.len() < std.tasks.Tasks.width() { while fill_next(shelf, group, bytes, l, blocks) {} }
+    std.tasks.par_for_chunks_mut<u16>(mut out.view_of_mut(), stride * COPY_ROWS) { band, mut part =>
+        let (first, last) = groups_at(l, group, band)
+        for g in first..last + 1 {
+            while !shelf.ready[g].try_wait() {
+                // On this core alone: one that waits for helpers may take up another band, which then waits for this group.
+                let more = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { fill_next(shelf, group, bytes, l, blocks) }
+                // Others are at work on the rest.
+                if !more { shelf.ready[g].wait() }
+            }
+        }
+        copy_band(shelf, l, group, band * COPY_ROWS, mut part)
+        for g in first..last + 1 { leave_group(shelf, g) }
+    }
+    let Shelf { groups, ready: _, users, next, spare } = move shelf
+    let _ = next.into_inner()
+    let _ = std.sync.Mutex.into_inner(move spare)
+    for n in move users { let _ = n.into_inner() }
+    let error: Option<pix.Error> = .None
+    for g in move groups {
+        // The first one, as a single core would find it.
+        let own = std.sync.Mutex.into_inner(move g).error
+        if error.is_none() { error = own }
+    }
+    if error is .Some(e) { fail e }
+}
+
+/// The first and the last group that a band of rows is made of.
+priv fn groups_at(l: Layout, group: u64, band: u64) -> (u64, u64) {
+    let across = (l.w - 1) / l.full_w + 1
+    let (top, bottom) = (band * COPY_ROWS, std.num.min((band + 1) * COPY_ROWS, l.h) - 1)
+    (top / l.full_h * across / group, (bottom / l.full_h * across + across - 1) / group)
+}
+
+priv fn new_shelf(l: Layout, group: u64) -> Shelf {
+    let n = (l.chunks.len() - 1) / group + 1
+    let users: Vec<u64> = Vec.filled(n, 0)
+    for band in 0..(l.h - 1) / COPY_ROWS + 1 {
+        let (first, last) = groups_at(l, group, band)
+        for g in first..last + 1 { users[g] += 1 }
+    }
+    let s = Shelf { groups: [], ready: [], users: [], next: std.sync.Atomic.new<u64>(0), spare: std.sync.Mutex.new<Vec<Vec<u16>>>([]) }
+    for i in 0..n {
+        s.groups.push(std.sync.Mutex.new(Group { samples: [] }))
+        s.ready.push(std.sync.Latch.new(1))
+        s.users.push(std.sync.Atomic.new<u64>(users[i]))
+    }
+    s
+}
+
+/// Decodes the next group. False if there is none.
+priv fn fill_next(shelf: Shelf, group: u64, bytes: [u8], l: Layout, all: [Chunk]) -> bool needs { std.tasks.Tasks } {
+    let i = shelf.next.fetch_add(1, .Relaxed)
+    if i >= shelf.groups.len() { return false }
+    let blocks = all[i * group..std.num.min(i * group + group, all.len())]
+    let size = l.full_w * l.spp * l.full_h
+    let old = shelf.spare.with { mut spare => spare.try_pop() }
+    let samples = old ?? Vec.filled<u16>(size * blocks.len(), 0)
+    // Only the last group is shorter than the others.
+    if samples.len() < size * blocks.len() { samples = Vec.filled<u16>(size * blocks.len(), 0) }
+    let error = (try decode_group(bytes, l, blocks, .Some(size), mut samples.view_of_mut())).err()
+    let done = Group { samples, error }
+    shelf.groups[i].with { mut g => g = move done }
+    shelf.ready[i].count_down()
+    true
+}
+
+/// Notes that a band no longer needs a group, whose memory the last one keeps for others.
+priv fn leave_group(shelf: Shelf, i: u64) {
+    let users = shelf.users.view_of()
+    if users[i].fetch_sub(1, .AcqRel) > 1 { return }
+    let samples = shelf.groups[i].with { mut g => std.mem.replace(mut g.samples, []) }
+    shelf.spare.with { mut spare => spare.push(move samples) }
+}
+
+/// Copies the rows from `top` on, as many as `part` holds, from all blocks that they cross.
+priv fn copy_band(shelf: Shelf, l: Layout, group: u64, top: u64, mut part: [u16]) {
+    let (stride, row) = (l.w * l.spp, l.full_w * l.spp)
+    let across = (l.w - 1) / l.full_w + 1
+    let bottom = top + part.len() / stride
+    // What one core copies, others may be waiting for, so it does not take longer than it must.
+    let own: Vec<u16> = Vec.filled(row * COPY_ROWS, 0)
+    for i in top / l.full_h * across..((bottom - 1) / l.full_h + 1) * across {
+        let c = l.chunks[i]
+        let (from, to) = (std.num.max(top, c.y), std.num.min(bottom, c.y + c.h))
+        let start = i % group * row * l.full_h
+        shelf.groups[i / group].with { mut g =>
+            for y in from..to {
+                let at = start + stored_at(y - c.y, c.rows, l.row_fields) * row
+                let _ = std.slice.copy_from(mut own[(y - from) * row..(y - from + 1) * row], g.samples[at..at + row])
+            }
+        }
+        for y in from..to {
+            let (stored, at) = (own[(y - from) * row..(y - from + 1) * row], (y - top) * stride + c.x * l.spp)
+            let count = c.w * l.spp
+            if l.column_fields > 1 { join_fields(stored, l.spp, l.column_fields, mut part[at..at + count]) }
+            else { std.slice.copy_from(mut part[at..at + count], stored[0..count]) }
+        }
+    }
+}
+
+/// True for JPEGs that a single core decodes about as fast as all.
+priv fn in_turn(bytes: [u8], l: Layout) -> bool fails { pix.Error } {
+    let c = l.chunks[0]
+    l.compression == COMPRESSION_JPEG && pix.ljpeg.needs_row_above(bytes[c.offset..c.offset + c.bytes])?
+}
+
+/// Decodes blocks on one core: into their places in the image, or one behind the other, `apart` samples each.
+priv fn decode_group(bytes: [u8], l: Layout, chunks: [Chunk], apart: Option<u64>, mut out: [u16]) needs { std.tasks.Tasks } fails { pix.Error } {
+    let stride = if apart is .Some(_) { l.full_w * l.spp } else { l.w * l.spp }
+    let parts: Vec<pix.ljpeg.Part> = []
+    for i in 0..chunks.len() {
+        let c = chunks[i]
+        let src = bytes[c.offset..c.offset + c.bytes]
+        let at = if apart is .Some(n) { i * n } else { c.y * stride + c.x * l.spp }
+        if l.compression == COMPRESSION_JPEG {
+            parts.push(pix.ljpeg.Part { bytes: src, at, row: row_in(pix.ljpeg.probe(src)?, l, c), w: c.w * l.spp, h: c.h })
+        } else {
+            let to = at + (c.h - 1) * stride + c.w * l.spp
+            decode_chunk(src, l, c, mut out[at..to], stride)?
+        }
+    }
+    if parts.is_empty() { return }
+    pix.ljpeg.decode_parts_into(parts, mut out, stride, l.dialect)?
+    for i in 0..chunks.len() {
+        let to = parts[i].at + (parts[i].h - 1) * stride + parts[i].w
+        linearise(l, chunks[i], mut out[parts[i].at..to], stride)
+    }
+}
+
+/// Samples that a block's JPEG has for each row of the block. They are as many as the block's rows need if the
+/// JPEG has enough, whatever it calls a row itself.
+priv fn row_in(head: pix.ljpeg.Header, l: Layout, c: Chunk) -> u64 {
+    let full = l.full_w * l.spp
+    if head.row() != full && head.row() * head.rows() >= full * c.h { full } else { head.row() }
+}
+
+/// Decodes a block into its place, with all cores when it is a JPEG stream worth sharing.
+priv fn decode_large(src: [u8], l: Layout, c: Chunk, mut out: [u16], stride: u64) needs { std.tasks.Tasks } fails { pix.Error } {
+    if l.compression == COMPRESSION_JPEG {
+        let head = pix.ljpeg.probe(src)?
+        if head.row() == c.w * l.spp && head.rows() == c.h {
+            pix.ljpeg.decode_parallel_into(src, mut out, stride, l.dialect)?
+        } else {
+            let block: Vec<u16> = Vec.filled<u16>(head.row() * head.rows(), 0)
+            pix.ljpeg.decode_parallel_into(src, mut block.view_of_mut(), head.row(), l.dialect)?
+            place(head, block, l, c, mut out, stride)?
+        }
+        linearise(l, c, mut out, stride)
+        return
+    }
+    decode_chunk(src, l, c, mut out, stride)?
+}
+
+/// Decodes a block that is no lossless JPEG into `out`, whose rows are `stride` samples apart.
+priv fn decode_chunk(src: [u8], l: Layout, c: Chunk, mut out: [u16], stride: u64) needs { std.tasks.Tasks } fails { pix.Error } {
+    match l.compression {
+        COMPRESSION_LOSSY => decode_lossy(src, l, c, mut out, stride)?,
+        COMPRESSION_JXL => place_jxl(decode_jxl(src, l)?, l, c, mut out, stride),
+        COMPRESSION_DEFLATE => {
+            let size = row_bytes(l) * l.full_h
+            if size / 1032 > src.len() { fail .Malformed }
+            let plain: Vec<u8> = Vec.filled<u8>(size, 0)
+            let got = pix.flate.unzlib_into(src, mut plain.view_of_mut())?
+            if got < row_bytes(l) * c.h { fail .Malformed }
+            unpack(plain, l, c, mut out, stride)?
+        },
+        _ => unpack(src, l, c, mut out, stride)?,
+    }
+    linearise(l, c, mut out, stride)
+}
+
+/// Reads the headers of all blocks that are lossless JPEGs or JPEG XL. Those that no core can decode are found here, before
+/// cores share the blocks: what is broken further on is `Malformed`, whichever core comes upon it first.
+priv fn check_streams(bytes: [u8], l: Layout) fails { pix.Error } {
+    if l.compression != COMPRESSION_JPEG && l.compression != COMPRESSION_JXL { return }
+    for c in l.chunks {
+        let src = bytes[c.offset..c.offset + c.bytes]
+        if l.compression == COMPRESSION_JXL {
+            if !fits(pix.jxl.probe(src)?, l, if is_mixed(l) { whole(c, l) } else { c }) { fail .Malformed }
+            continue
+        }
+        let head = pix.ljpeg.probe(src)?
+        if head.lumas > 1 { fail .Unsupported }
+        // A JPEG may be cut differently than its block, but not hold much more than that.
+        if head.row() * head.rows() > 2 * l.full_w * l.full_h * l.spp { fail .Malformed }
+        let _ = pix.ljpeg.needs_row_above(src)?
+    }
+}
+
+/// Copies a JPEG whose size is not that of the block's visible part.
+priv fn place(head: pix.ljpeg.Header, block: Vec<u16>, l: Layout, c: Chunk, mut out: [u16], stride: u64) fails { pix.Error } {
+    let n = c.w * l.spp
+    let from = row_in(head, l, c)
+    if from < n || from * c.h > head.row() * head.rows() { fail .Malformed }
+    for y in 0..c.h { std.slice.copy_from(mut out[y * stride..y * stride + n], block.view_of()[y * from..y * from + n]) }
+}
+
+/// Sends the samples through the linearisation table.
+priv fn linearise(l: Layout, c: Chunk, mut out: [u16], stride: u64) {
+    if l.table.is_empty() || l.float { return }
+    for y in 0..c.h { look_up(l.table, mut out[y * stride..y * stride + c.w * l.spp]) }
+}
+
+@inline(never)
+priv fn look_up(table: [u16], mut row: [u16]) requires table.len >= 65536 {
+    for v in mut row { v = table[v.to_u64()] }
+}
+
+/// Unpacks the visible part of a raw or inflated block. Stored rows are padded to whole bytes.
+priv fn unpack(src: [u8], l: Layout, c: Chunk, mut out: [u16], stride: u64) fails { pix.Error } {
+    let row = row_bytes(l)
+    if src.len() < row * c.h { fail .Malformed }
+    let n = c.w * l.spp
+    for y in 0..c.h {
+        unpack_line(src[y * row..(y + 1) * row], l, mut out[y * stride..y * stride + n])
+    }
+}
+
+priv fn unpack_line(src: [u8], l: Layout, mut out: [u16]) {
+    if l.float { unpack_float(src, l, mut out); return }
+    // 16 bits are in the byte order of the file, any other depth has the first sample in the top bits.
+    pix.raw.packed.unpack_row(if l.bits == 16 { pix.raw.packed.plain(l.big_endian) } else { .High(l.bits) }, src, mut out)
+    if l.predictor != 1 { sum_row(mut out, l) }
+}
+
+/// Undoes horizontal differences: each sample adds the one a pixel, or for the DNG variants two or
+/// four pixels, before it.
+@overflow(wrap)
+priv fn sum_row(mut out: [u16], l: Layout) {
+    let step = l.spp * (match l.predictor { 34892 => 2, 34893 => 4, _ => 1 })
+    let mask = ((1u32 << l.bits.to_u32()) - 1).to_u16()
+    for i in step..std.num.max(out.len(), step) { out[i] = (out[i] + out[i - step]) & mask }
+}

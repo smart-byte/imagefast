@@ -1,0 +1,51 @@
+/// Blocks of eight by eight floats, whose rows become columns.
+namespace pix.simd
+
+/// Eight rows of eight, `stride` apart.
+@inline(always) @overflow(wrap)
+pub fn rows8(x: [f32], at: u64, stride: u64) -> [simd<f32, 8>; 8] {
+    [
+        std.simd.f32x8.load_slice(x, at), std.simd.f32x8.load_slice(x, at + stride),
+        std.simd.f32x8.load_slice(x, at + 2 * stride), std.simd.f32x8.load_slice(x, at + 3 * stride),
+        std.simd.f32x8.load_slice(x, at + 4 * stride), std.simd.f32x8.load_slice(x, at + 5 * stride),
+        std.simd.f32x8.load_slice(x, at + 6 * stride), std.simd.f32x8.load_slice(x, at + 7 * stride),
+    ]
+}
+
+/// Rows become columns.
+@inline(always)
+pub fn turn8(v: [simd<f32, 8>; 8]) -> [simd<f32, 8>; 8] {
+    let t: [f32; 64] = [0.0; 64]
+    store_turned(v[0], v[1], v[2], v[3], mut t, 0, 8)
+    store_turned(v[4], v[5], v[6], v[7], mut t, 4, 8)
+    rows8(t, 0, 8)
+}
+
+/// Writes four rows of eight as the first four columns of eight rows, which begin `stride` apart.
+@inline(always) @overflow(wrap)
+pub fn store_turned(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>, d: simd<f32, 8>, mut out: [f32], at: u64, stride: u64) {
+    let (ab, ab2) = zip_floats(a, b)
+    let (cd, cd2) = zip_floats(c, d)
+    let (low, high) = (zip_doubles(ab, cd), zip_doubles(ab2, cd2))
+    for i in 0..4 { std.simd.f32x4.store_slice(low[i], mut out, at + i * stride) }
+    for i in 0..4 { std.simd.f32x4.store_slice(high[i], mut out, at + (4 + i) * stride) }
+}
+
+/// Interleaves the lanes of two vectors, those of the lower quarters first.
+@inline(always)
+priv fn zip_floats(a: simd<f32, 8>, b: simd<f32, 8>) -> (simd<f64, 4>, simd<f64, 4>) {
+    let (x, y) = (a.to_array(), b.to_array())
+    let t: [u8; 64] = [0; 64]
+    std.simd.f32x8.store(std.simd.f32x8.from_array([x[0], y[0], x[1], y[1], x[2], y[2], x[3], y[3]]), mut t, 0)
+    std.simd.f32x8.store(std.simd.f32x8.from_array([x[4], y[4], x[5], y[5], x[6], y[6], x[7], y[7]]), mut t, 32)
+    (std.simd.f64x4.load(t, 0), std.simd.f64x4.load(t, 32))
+}
+
+@inline(always)
+priv fn zip_doubles(a: simd<f64, 4>, b: simd<f64, 4>) -> [simd<f32, 4>; 4] {
+    let (x, y) = (a.to_array(), b.to_array())
+    let t: [u8; 64] = [0; 64]
+    std.simd.f64x4.store(std.simd.f64x4.from_array([x[0], y[0], x[1], y[1]]), mut t, 0)
+    std.simd.f64x4.store(std.simd.f64x4.from_array([x[2], y[2], x[3], y[3]]), mut t, 32)
+    [std.simd.f32x4.load(t, 0), std.simd.f32x4.load(t, 16), std.simd.f32x4.load(t, 32), std.simd.f32x4.load(t, 48)]
+}

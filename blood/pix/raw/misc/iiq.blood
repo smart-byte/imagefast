@@ -1,0 +1,141 @@
+/// Phase One: IIQ files and the TIFF files of its older backs. The TIFF directory only names the camera; the tags of the
+/// picture are in a list of their own.
+namespace pix.raw.misc
+
+/// Where that list's header starts. Its offsets count from here.
+priv const IIQ_BASE: u64 = 8
+
+/// More tags than any file has. Every search goes through all of them.
+priv const IIQ_TAGS_MAX: u64 = 4096
+
+/// How far the camera was turned.
+priv const TAG_IIQ_TURN: u32 = 0x100
+priv const TAG_IIQ_GAINS: u32 = 0x107
+/// Width and height of the frame, left, top, width and height of the picture.
+priv const TAG_IIQ_FRAME: u32 = 0x108
+priv const TAG_IIQ_PICTURE: u32 = 0x10a
+priv const TAG_IIQ_FORMAT: u32 = 0x10e
+priv const TAG_IIQ_DATA: u32 = 0x10f
+priv const TAG_IIQ_KEY: u32 = 0x112
+priv const TAG_IIQ_ROWS: u32 = 0x21c
+priv const TAG_IIQ_BLACK: u32 = 0x21d
+
+/// Shortest possible group of eight samples, in bits: a header bit for each half and five bits for each sample.
+priv const IIQ_LEAST_BITS: u64 = 3
+
+/// The tag list. `file` counts its offsets from `IIQ_BASE`.
+@derive(Copy)
+priv struct IiqTags { file: pix.ifd.Tiff, at: u64, count: u64 }
+
+priv fn iiq_tags(bytes: [u8]) -> Option<IiqTags> {
+    if bytes.len() < IIQ_BASE + 16 { return .None }
+    let file = pix.ifd.Tiff.open(bytes[IIQ_BASE..])?
+    // "IIII" or "MMMM", then "Raw" as a number of the file's byte order.
+    if file.u16_at(0)? != file.u16_at(2)? || file.u32_at(4)? >> 8 != 0x52_6177 { return .None }
+    let at = file.u32_at(8)?.to_u64()
+    let count = file.u32_at(at)?.to_u64()
+    if count == 0 || count > IIQ_TAGS_MAX || count > (file.data.len() - at) / 16 { return .None }
+    .Some(IiqTags { file, at: at + 8, count })
+}
+
+/// Length and value of a tag. The value is an offset if the length exceeds four bytes.
+priv fn IiqTags.find(t: IiqTags, tag: u32) -> Option<(u64, u64)> {
+    for i in 0..t.count {
+        let at = t.at + i * 16
+        if t.file.u32_at(at)? == tag { return .Some((t.file.u32_at(at + 8)?.to_u64(), t.file.u32_at(at + 12)?.to_u64())) }
+    }
+    .None
+}
+
+priv fn IiqTags.value(t: IiqTags, tag: u32) -> Option<u64> { .Some(t.find(tag)?.1) }
+
+/// Number `i` of a list of floats.
+priv fn IiqTags.float(t: IiqTags, tag: u32, i: u64) -> Option<f64> {
+    let (len, at) = t.find(tag)?
+    if (i + 1) * 4 > len { return .None }
+    let v = std.f32.from_bits(t.file.u32_at(at + i * 4)?).to_f64()
+    // No matrix or gain comes near this limit, but broken files hold numbers that are none.
+    if v > -1.0e6 && v < 1.0e6 { .Some(v) } else { .None }
+}
+
+/// How the samples are stored, by the number that the file has for it.
+priv fn iiq_format(t: IiqTags) -> u64 fails { pix.Error } {
+    let format = t.value(TAG_IIQ_FORMAT) ?? 0
+    if format > 8 || format == 4 || format == 7 { fail .Unsupported }
+    format
+}
+
+priv fn iiq_frame(t: IiqTags) -> pix.raw.sensor.Frame fails { pix.Error } {
+    let (w, h) = sides(t.value(TAG_IIQ_FRAME), t.value(TAG_IIQ_FRAME + 1))?
+    let _ = iiq_format(t)?
+    let orientation: pix.Orientation = match (t.value(TAG_IIQ_TURN) ?? 0) % 4 { 1 => .Rotate90, 2 => .Rotate270, 3 => .Rotate180, _ => .Up }
+    framed_by(iiq_crop(t, w, h), w, h, orientation)
+}
+
+priv fn iiq_crop(t: IiqTags, w: u64, h: u64) -> Option<pix.raw.sensor.Area> {
+    let (x, y) = (t.value(TAG_IIQ_PICTURE)?, t.value(TAG_IIQ_PICTURE + 1)?)
+    pix.raw.sensor.Area.inside(w, h, x, y, t.value(TAG_IIQ_PICTURE + 2)?, t.value(TAG_IIQ_PICTURE + 3)?)
+}
+
+priv fn iiq_read(t: IiqTags, f: pix.raw.sensor.Frame) -> pix.raw.sensor.Sensor needs { std.tasks.Tasks } fails { pix.Error } {
+    let (w, h) = (f.w, f.h)
+    if w % 2 != 0 || w * h * IIQ_LEAST_BITS > t.file.data.len() * 8 { fail .Malformed }
+    let samples = iiq_samples(t, w, h)?
+    // The first backs record no black level. Their masked columns are of no use: they are brighter than dark parts of the picture.
+    let black = std.num.min(t.value(TAG_IIQ_BLACK) ?? 0, 0x3fff).to_u16()
+    // The picture starts with a red sample.
+    let (left, top) = (t.value(TAG_IIQ_PICTURE) ?? 0, t.value(TAG_IIQ_PICTURE + 1) ?? 0)
+    let tile: [u8; 4] = [0; 4]
+    for i in 0..4u64 { tile[i] = ((i / 2 + top) % 2 + (i + left) % 2).to_u8() }
+    pix.raw.sensor.Sensor {
+        w: w.to_u32(),
+        h: h.to_u32(),
+        samples,
+        mosaic: .Bayer(tile),
+        crop: f.crop,
+        black: [black; 4],
+        white: 0xfffc,
+        gains: gains_of(t.float(TAG_IIQ_GAINS, 0) ?? 0.0, t.float(TAG_IIQ_GAINS, 1) ?? 0.0, t.float(TAG_IIQ_GAINS, 2) ?? 0.0),
+        // The matrices of these files, and those of the tables, turn skies to cyan and wood to red.
+        from_xyz: pix.raw.matrix.typical().from_xyz,
+        orientation: f.orientation,
+    }
+}
+
+priv fn iiq_samples(t: IiqTags, w: u64, h: u64) -> Vec<u16> needs { std.tasks.Tasks } fails { pix.Error } {
+    let .Some(at) = t.value(TAG_IIQ_DATA) else { fail .Malformed }
+    if at > t.file.data.len() { fail .Malformed }
+    let data = t.file.data[at..]
+    let format = iiq_format(t)?
+    match format {
+        0 => pix.raw.packed.unpack(data, plain_words(t.file.big_endian), w, h)?,
+        1 | 2 => iiq_swapped(t, data, format, w, h)?,
+        _ => {
+            let .Some((_, rows)) = t.find(TAG_IIQ_ROWS) else { fail .Malformed }
+            let starts: Vec<u64> = Vec.with_capacity(h)
+            for y in 0..h {
+                let .Some(from) = t.file.u32_at(rows + y * 4) else { fail .Malformed }
+                if from.to_u64() >= data.len() { fail .Malformed }
+                starts.push(from.to_u64())
+            }
+            iiq_rows(data, starts, format, w, h)
+        },
+    }
+}
+
+/// The first backs exchanged bits between neighbours and hid them behind two keys.
+priv fn iiq_swapped(t: IiqTags, data: [u8], format: u64, w: u64, h: u64) -> Vec<u16> needs { std.tasks.Tasks } fails { pix.Error } {
+    let key = t.value(TAG_IIQ_KEY) ?? 0
+    let (low, high) = ((key & 0xffff).to_u16(), (key >> 16).to_u16())
+    let (a, b) = if t.file.big_endian { (high, low) } else { (low, high) }
+    let mask: u16 = if format == 1 { 0x5555 } else { 0x1354 }
+    let out = pix.raw.packed.unpack(data, plain_words(t.file.big_endian), w, h)?
+    std.tasks.par_for_chunks_mut<u16>(mut out.view_of_mut(), w * ROW_BAND) { _, mut chunk =>
+        for i in 0..chunk.len() / 2 {
+            let (x, y) = (chunk[i * 2] ^ a, chunk[i * 2 + 1] ^ b)
+            chunk[i * 2] = (x & mask) | (y & ~mask)
+            chunk[i * 2 + 1] = (y & mask) | (x & ~mask)
+        }
+    }
+    out
+}

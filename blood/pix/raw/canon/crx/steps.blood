@@ -1,0 +1,103 @@
+/// CR3: the steps that C-RAW's coefficients are multiples of. Older files have one for each band; later ones
+/// carry a small picture of them, a value for every eight columns and two rows of a plane.
+namespace pix.raw.canon
+
+/// Six steps double the size of what is dropped; 64 stands for 1.
+priv const SIXTHS: [i32; 6] = [40, 45, 51, 57, 64, 72]
+
+priv const LARGEST_STEP: i32 = 0x16_8000
+
+/// The number of step 1, from which the first one of a picture is predicted.
+priv const FINEST: i32 = 4
+
+/// The step that a number stands for. Cameras write none below 0.
+@overflow(wrap)
+priv fn step_of(q: i32) -> i32 {
+    let base = SIXTHS[std.num.max(q, 0).to_u64() % 6]
+    let octave = std.num.max(q, 0) / 6
+    if octave >= 6 { base << ((octave - 6) & 31) } else { base >> (6 - octave) }
+}
+
+/// The steps of a tile for every level: a value for each group of columns and each row of a band.
+priv struct Steps {
+    /// Values in a row, the same for all levels.
+    w: u64,
+    levels: [Vec<i32>; 3],
+}
+
+priv fn no_steps() -> Steps { Steps { w: 0, levels: [[], [], []] } }
+
+/// Reads the steps of a tile whose planes have `w` by `h` samples.
+priv fn steps_of(src: [u8], tile: CrxTile) -> Steps fails { pix.Error } {
+    let w = (tile.w / 2 + 7) / 8
+    let h = (tile.h / 2 + 1) / 2
+    let q: Vec<i32> = Vec.with_capacity(w * h)
+    let above: Vec<i32> = Vec.filled<i32>(w + 2, 0)
+    let row: Vec<i32> = Vec.filled<i32>(w + 2, 0)
+    let c = coder_at(src, tile.steps_from)
+    for y in 0..h {
+        steps_row(mut c, src, y == 0, above, mut row.view_of_mut())
+        if c.broken || bit_at(c.bits) > tile.steps_to * 8 { fail .Malformed }
+        for x in 0..w { q.push(row[x + 1]) }
+        std.mem.swap(mut above, mut row)
+    }
+    let levels: [Vec<i32>; 3] = [[], [], []]
+    for k in 0..3u64 {
+        // Coarser levels take the mean of the rows they cover.
+        let rows = 1u64 << k
+        levels[k] = Vec.with_capacity(w * ((h + rows - 1) / rows))
+        let y: u64 = 0
+        while y < h {
+            for x in 0..w {
+                let sum: i32 = 0
+                for i in 0..rows { sum = sum.wrapping_add(q[std.num.min(y + i, h - 1) * w + x]) }
+                levels[k].push(step_of(sum / rows.to_i32()))
+            }
+            y += rows
+        }
+    }
+    Steps { w, levels }
+}
+
+/// A row of numbers predicted by the median. The first and last entry of both rows are neighbours outside.
+@overflow(wrap)
+priv fn steps_row(mut c: Coder, src: [u8], first: bool, above: [i32], mut out: [i32]) requires src.len >= 8 && above.len == out.len && out.len > 2 {
+    let n = out.len() - 2
+    out[0] = if first { FINEST } else { above[1] }
+    let corner = above[1]
+    for i in 0..n {
+        fill(mut c.bits, src)
+        let v = step_golomb(mut c)
+        let guess = if first { out[i] } else { median(out[i], above[i + 1], corner) }
+        out[i + 1] = guess + alternating(v)
+        corner = above[i + 1]
+        let turn: i32 = if first || i + 1 == n { 0 } else { above[i + 2] - above[i + 1] }
+        let sum = if first || i + 1 == n { 2 * v } else { v + 2 * std.num.max(turn, -turn).to_u64() }
+        c.k = std.num.min(next_k(c.k, sum), 7)
+    }
+}
+
+/// A Golomb code whose escape comes earlier, after 23 zeros, and has eight bits.
+@overflow(wrap)
+priv fn step_golomb(mut c: Coder) -> u64 {
+    let zeros = c.bits.window.leading_zeros()
+    if zeros > 40 { c.broken = true; return 0 }
+    take(mut c.bits, zeros + 1)
+    if zeros >= 23 { take(mut c.bits, 8) } else { zeros << c.k | take(mut c.bits, c.k) }
+}
+
+/// The steps of all coefficients in row `y` of a band, and up to `REACH` more.
+@inline(never)
+@overflow(wrap)
+priv fn steps_across(s: Steps, b: Band, y: u64, mut out: [i32]) {
+    let steps = s.levels[(b.level.to_u64() - 1) & 3]
+    let from = std.num.min(y, steps.len() / s.w - 1) * s.w
+    let group = 1u64 << ((3 - b.level.to_u64()) & 3)
+    let row = steps.view_of()[from..from + s.w]
+    out[0] = std.num.clamp(b.base + ((row[0] * b.factor) >> 3), 1, LARGEST_STEP)
+    // A leading column shares the first step, and the last step serves all that is left.
+    for x in 0..row.len() {
+        let step = std.num.clamp(b.base + ((row[x] * b.factor) >> 3), 1, LARGEST_STEP)
+        std.simd.i32x8.store_slice(std.simd.i32x8.splat(step), mut out, b.lead.to_u64() + x * group)
+    }
+}

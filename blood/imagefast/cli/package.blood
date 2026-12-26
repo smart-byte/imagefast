@@ -1,0 +1,11 @@
+/// `imagefast`: sizes, thumbnails and conversions from the shell.
+Package {
+    name: "imagefast.cli"
+    entry: "imagefast.cli.main"
+    caps: [.Env, .Fs, .Stdio, .Scheduler]
+    deps: [
+        Dep { name: "imagefast" }
+        Dep { name: "pix" }
+        Dep { name: "pix.raw" }
+    ]
+}

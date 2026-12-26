@@ -1,0 +1,142 @@
+/// Box reduction while decoding: every `k` by `k` samples become their mean. Groups at the right and lower
+/// edge that are cut off by the picture average what is there.
+namespace pix.webp
+
+/// The largest factor. Sums of that many rows fit 16 bits, and pictures end up 256 samples wide at most.
+priv const MAX_REDUCTION: u64 = 64
+
+@inline(always)
+priv fn widen_u16(v: simd<u8, 16>) -> simd<u16, 16> {
+    let x = v.to_array()
+    std.simd.u16x16.from_array([
+        x[0].to_u16(), x[1].to_u16(), x[2].to_u16(), x[3].to_u16(), x[4].to_u16(), x[5].to_u16(), x[6].to_u16(), x[7].to_u16(),
+        x[8].to_u16(), x[9].to_u16(), x[10].to_u16(), x[11].to_u16(), x[12].to_u16(), x[13].to_u16(), x[14].to_u16(), x[15].to_u16(),
+    ])
+}
+
+/// Adds one row of samples to the column sums.
+@inline(never) @overflow(wrap)
+priv fn add_row(row: [u8], mut sums: [u16]) {
+    let n = std.num.min(row.len(), sums.len())
+    let i: u64 = 0
+    while i + 16 <= n {
+        let s = std.simd.u16x16.load_slice(sums, i) + widen_u16(std.simd.u8x16.load(row, i))
+        std.simd.u16x16.store_slice(s, mut sums, i)
+        i += 16
+    }
+    while i < n {
+        sums[i] += row[i].to_u16()
+        i += 1
+    }
+}
+
+/// Replaces lanes `2 i` and `2 i + 1` by their sum in lane `i`, for `n` lanes.
+@inline(never) @overflow(wrap)
+priv fn add_pairs(mut sums: [u16], n: u64) {
+    let i: u64 = 0
+    while 2 * i + 32 <= n {
+        let (a, b) = (std.simd.u16x16.load_slice(sums, 2 * i).to_array(), std.simd.u16x16.load_slice(sums, 2 * i + 16).to_array())
+        let even = std.simd.u16x16.from_array([
+            a[0], a[2], a[4], a[6], a[8], a[10], a[12], a[14], b[0], b[2], b[4], b[6], b[8], b[10], b[12], b[14],
+        ])
+        let odd = std.simd.u16x16.from_array([
+            a[1], a[3], a[5], a[7], a[9], a[11], a[13], a[15], b[1], b[3], b[5], b[7], b[9], b[11], b[13], b[15],
+        ])
+        std.simd.u16x16.store_slice(even + odd, mut sums, i)
+        i += 16
+    }
+    while 2 * i < n {
+        sums[i] = sums[2 * i] + (if 2 * i + 1 < n { sums[2 * i + 1] } else { 0 })
+        i += 1
+    }
+}
+
+/// `(sum + half) >> bits` for the first lanes of `sums`, 16 at a time; returns how many were done.
+@inline(never) @overflow(wrap)
+priv fn shift_means(sums: [u16], bits: u32, mut out: [u8]) -> u64 {
+    let half = std.simd.u16x16.splat((1u32 << bits >> 1).to_u16())
+    let shift = std.simd.u16x16.splat(bits.to_u16())
+    let n = std.num.min(out.len(), sums.len())
+    let i: u64 = 0
+    while i + 16 <= n {
+        let v = ((std.simd.u16x16.load_slice(sums, i) + half) >> shift).to_array()
+        std.simd.u8x16.store(std.simd.u8x16.from_array([
+            v[0].to_u8(), v[1].to_u8(), v[2].to_u8(), v[3].to_u8(), v[4].to_u8(), v[5].to_u8(), v[6].to_u8(), v[7].to_u8(),
+            v[8].to_u8(), v[9].to_u8(), v[10].to_u8(), v[11].to_u8(), v[12].to_u8(), v[13].to_u8(), v[14].to_u8(), v[15].to_u8(),
+        ]), mut out, i)
+        i += 16
+    }
+    i
+}
+
+/// Means of `rest` lanes each over `area` samples, from group `done` on. The sums stay below 2^20 and `area` is
+/// at most 2^12, so that multiplying by the rounded up reciprocal divides exactly.
+@inline(never) @overflow(wrap)
+priv fn group_means(sums: [u16], rest: u64, area: u64, done: u64, mut out: [u8]) {
+    let reciprocal = (1u64 << 40) / area + 1
+    let half = area / 2
+    if rest == 3 {
+        for i in done..out.len() {
+            let s = sums[3 * i..][0..3]
+            out[i] = ((s[0].to_u64() + s[1].to_u64() + s[2].to_u64() + half) * reciprocal >> 40).to_u8()
+        }
+        return
+    }
+    for i in done..out.len() {
+        let sum = half
+        for x in sums[i * rest..(i + 1) * rest] { sum += x.to_u64() }
+        out[i] = (sum * reciprocal >> 40).to_u8()
+    }
+}
+
+/// Turns the sums of `rows` rows into one row of means and clears them.
+priv fn finish_group(mut sums: [u16], k: u64, rows: u64, mut out: [u8]) {
+    let w = sums.len()
+    // Pairs of lanes are added in place for as long as their sums fit.
+    let (lanes, rest, width) = (w, k, 1u64)
+    while rest % 2 == 0 && rows * width * 2 <= 256 {
+        add_pairs(mut sums, lanes)
+        lanes = (lanes + 1) / 2
+        rest = rest / 2
+        width *= 2
+    }
+    let area = k * rows
+    let done: u64 = 0
+    if rest == 1 && area.popcount() == 1 { done = shift_means(sums[0..w / k], area.trailing_zeros().to_u32(), mut out) }
+    // Only the last group can be narrower.
+    let whole = w / k
+    if done < whole { group_means(sums[0..whole * rest], rest, area, done, mut out[0..whole]) }
+    for i in std.num.max(done, whole)..out.len() {
+        let sum: u64 = 0
+        for j in i * rest..std.num.min((i + 1) * rest, lanes) { sum += sums[j].to_u64() }
+        let n = std.num.min(k, w - i * k) * rows
+        out[i] = ((sum + n / 2) / n).to_u8()
+    }
+    std.slice.fill(mut sums, 0)
+}
+
+/// A plane of `w` by `h` samples that shrinks by `k`.
+@derive(Copy)
+priv struct Reduction { w: u64, h: u64, k: u64 }
+
+/// The size after the reduction.
+priv fn reduced_size(r: Reduction) -> (u64, u64) { ((r.w + r.k - 1) / r.k, (r.h + r.k - 1) / r.k) }
+
+/// How many reduced rows the first `y` rows complete.
+priv fn rows_done(r: Reduction, y: u64) -> u64 { if y >= r.h { (r.h + r.k - 1) / r.k } else { y / r.k } }
+
+/// Takes `rows` rows from picture row `y` on and writes the groups they complete to `out`. `sums` holds the
+/// `w` column sums of the unfinished group before and after.
+priv fn reduce_strip(r: Reduction, strip: [u8], stride: u64, y: u64, rows: u64, mut sums: [u16], mut out: [u8]) {
+    let (dw, _) = reduced_size(r)
+    let done: u64 = 0
+    for i in 0..rows {
+        let at = y + i
+        if at >= r.h { return }
+        add_row(strip[i * stride..i * stride + r.w], mut sums)
+        if (at + 1) % r.k == 0 || at + 1 == r.h {
+            finish_group(mut sums, r.k, at % r.k + 1, mut out[done..done + dw])
+            done += dw
+        }
+    }
+}

@@ -1,0 +1,174 @@
+/// The VP8L transforms against plain versions written channel by channel after the specification.
+namespace pix.webp
+
+priv fn ref_channel(p: u32, k: u64) -> i32 { ((p >> (8 * k).to_u32()) & 255).to_i32() }
+
+priv fn ref_average(a: u32, b: u32) -> u32 {
+    let out: u32 = 0
+    for k in 0..4 { out |= ((ref_channel(a, k) + ref_channel(b, k)) / 2).to_u32() << (8 * k).to_u32() }
+    out
+}
+
+priv fn ref_abs(v: i32) -> i32 { if v < 0 { -v } else { v } }
+
+priv fn ref_select(l: u32, t: u32, tl: u32) -> u32 {
+    let (to_left, to_top) = (0i32, 0i32)
+    for k in 0..4 {
+        let guess = ref_channel(l, k) + ref_channel(t, k) - ref_channel(tl, k)
+        to_left += ref_abs(guess - ref_channel(l, k))
+        to_top += ref_abs(guess - ref_channel(t, k))
+    }
+    if to_left < to_top { l } else { t }
+}
+
+priv fn ref_predict(mode: u32, l: u32, t: u32, tl: u32, tr: u32) -> u32 {
+    let out: u32 = 0
+    match mode {
+        1 => return l,
+        2 => return t,
+        3 => return tr,
+        4 => return tl,
+        5 => return ref_average(ref_average(l, tr), t),
+        6 => return ref_average(l, tl),
+        7 => return ref_average(l, t),
+        8 => return ref_average(tl, t),
+        9 => return ref_average(t, tr),
+        10 => return ref_average(ref_average(l, tl), ref_average(t, tr)),
+        11 => return ref_select(l, t, tl),
+        12 => for k in 0..4 {
+            let v = ref_channel(l, k) + ref_channel(t, k) - ref_channel(tl, k)
+            out |= std.num.clamp(v, 0, 255).to_u32() << (8 * k).to_u32()
+        },
+        13 => for k in 0..4 {
+            let a = ref_channel(ref_average(l, t), k)
+            out |= std.num.clamp(a + (a - ref_channel(tl, k)) / 2, 0, 255).to_u32() << (8 * k).to_u32()
+        },
+        _ => return 0xff00_0000,
+    }
+    out
+}
+
+priv fn ref_sum(a: u32, b: u32) -> u32 {
+    let out: u32 = 0
+    for k in 0..4 { out |= ((ref_channel(a, k) + ref_channel(b, k)) & 255).to_u32() << (8 * k).to_u32() }
+    out
+}
+
+priv fn ref_undo_predictor(t: Vp8lTransform, h: u64, mut px: [u32]) {
+    let w = t.width
+    for i in 0..w * h {
+        let (x, y) = (i % w, i / w)
+        let guess = if i == 0 {
+            0xff00_0000
+        } else if y == 0 {
+            px[i - 1]
+        } else if x == 0 {
+            px[i - w]
+        } else {
+            let tile = t.data[(y >> t.bits.to_u64()) * subsample(w, t.bits) + (x >> t.bits.to_u64())]
+            ref_predict((tile >> 8) & 15, px[i - 1], px[i - w], px[i - w - 1], px[i - w + 1])
+        }
+        px[i] = ref_sum(px[i], guess)
+    }
+}
+
+/// Residuals as they come: mostly small, some anything, some rows of zeros.
+priv fn residuals(mut r: TestRandom, count: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(count)
+    let quiet: u64 = 0
+    while out.len() < count {
+        if quiet == 0 && draw(mut r, 50) == 0 { quiet = draw(mut r, 60) }
+        let any = draw(mut r, 0x1_0000_0000).to_u32()
+        if quiet > 0 {
+            quiet -= 1
+            out.push(0)
+        } else if draw(mut r, 4) == 0 {
+            out.push(any)
+        } else {
+            out.push(any & 0x0307_0307)
+        }
+    }
+    out
+}
+
+test "predictors equal the reference" {
+    let r = TestRandom { state: 88172645463325252 }
+    let differing: u64 = 0
+    for case in 0..80 {
+        let w = [1u64, 2, 5, 31, 32, 33, 64, 97, 130, 200][case % 10]
+        let h = 1 + draw(mut r, 30)
+        let bits = (2 + draw(mut r, 4)).to_u32()
+        let tiles = subsample(w, bits) * subsample(h, bits)
+        // Every mode alone, then mixtures.
+        let modes = [if case < 32 { (case % 16).to_u32() << 8 } else { draw(mut r, 0x1_0000).to_u32() } for _ in 0..tiles]
+        let t = Vp8lTransform { kind: 0, bits, width: w, data: modes }
+        let px = residuals(mut r, w * h)
+        let want = px.clone()
+        ref_undo_predictor(t, h, mut want[..])
+        let step = 4 * (1 + draw(mut r, 4))
+        let above: Vec<u32> = []
+        let y: u64 = 0
+        while y < h {
+            let rows = std.num.min(step, h - y)
+            let b = LBand { px: Vec.filled(band_len(w, rows), 0x1234_5678), spare: [] }
+            for i in 0..rows * w { b.px[PREDICT_LEAD + w + i] = px[y * w + i] }
+            undo_band_predictor(t, y, rows, mut b, mut above)
+            if b.px[PREDICT_LEAD + w..PREDICT_LEAD + (rows + 1) * w] != want[y * w..(y + rows) * w] { differing += 1 }
+            y += rows
+        }
+    }
+    assert differing == 0
+}
+
+priv fn ref_signed(v: i32) -> i32 { if v > 127 { v - 256 } else { v } }
+
+priv fn ref_cross_color(p: u32, m: u32) -> u32 {
+    let green = ref_signed(ref_channel(p, 1))
+    let red = (ref_channel(p, 2) + ((ref_signed(ref_channel(m, 0)) * green) >> 5)) & 255
+    let blue = ref_channel(p, 0) + ((ref_signed(ref_channel(m, 1)) * green) >> 5) + ((ref_signed(ref_channel(m, 2)) * ref_signed(red)) >> 5)
+    (p & 0xff00_ff00) | (red.to_u32() << 16) | (blue & 255).to_u32()
+}
+
+test "colour transforms equal the reference" {
+    let r = TestRandom { state: 0x9e37_79b9_7f4a_7c15 }
+    for case in 0..40 {
+        let (w, h) = (1 + draw(mut r, 90), 1 + draw(mut r, 9))
+        let bits = (2 + draw(mut r, 3)).to_u32()
+        let px = [draw(mut r, 0x1_0000_0000).to_u32() for _ in 0..w * h]
+        let tiles = [if draw(mut r, 5) == 0 { 0 } else { draw(mut r, 0x1_0000_0000).to_u32() } for _ in 0..subsample(w, bits) * subsample(h, bits)]
+        let t = Vp8lTransform { kind: 1, bits, width: w, data: tiles }
+        let got = px.clone()
+        undo_cross_color(t, 0, h, mut got[..])
+        for i in 0..w * h {
+            let m = t.data[(i / w >> bits.to_u64()) * subsample(w, bits) + (i % w >> bits.to_u64())]
+            assert got[i] == ref_cross_color(px[i], m)
+        }
+        let greens = px.clone()
+        undo_subtract_green(mut greens[..])
+        let (plain, added) = (Vec.zeroed_u8(w * h * 4), Vec.zeroed_u8(w * h * 4))
+        write_rgba(px, false, mut plain[..])
+        write_rgba(px, true, mut added[..])
+        for i in 0..w * h {
+            let g = (px[i] >> 8) & 255
+            assert greens[i] == ref_sum(px[i], (g << 16) | g)
+            for k in 0..4 {
+                let from: u64 = if k == 3 { 3 } else { 2 - k }
+                assert plain[i * 4 + k].to_i32() == ref_channel(px[i], from)
+                assert added[i * 4 + k].to_i32() == ref_channel(greens[i], from)
+            }
+        }
+        let depth_bits = (case % 4).to_u32()
+        let packed = [draw(mut r, 0x1_0000_0000).to_u32() for _ in 0..subsample(w, depth_bits) * h]
+        let palette = [draw(mut r, 0x1_0000_0000).to_u32() for _ in 0..256]
+        let p = Vp8lTransform { kind: 3, bits: depth_bits, width: w, data: palette }
+        let wide: Vec<u32> = Vec.filled(w * h, 0)
+        expand_palette(p, h, packed, mut wide[..])
+        let depth = 8u32 >> depth_bits
+        for i in 0..w * h {
+            let (x, y) = (i % w, i / w)
+            let v = (packed[y * subsample(w, depth_bits) + (x >> depth_bits.to_u64())] >> 8) & 255
+            let at = (x & ((1u64 << depth_bits.to_u64()) - 1)).to_u32() * depth
+            assert wide[i] == p.data[((v >> at) & ((1u32 << depth) - 1)).to_u64()]
+        }
+    }
+}

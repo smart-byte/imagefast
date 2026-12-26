@@ -1,0 +1,94 @@
+// Kernel: transformed samples to levels, 16 at a time.
+// Reference: pix/jxl/encode/vardct/levels.blood#reference_level
+// Test: pix/jxl/encode/vardct/levels.blood#levels are rounded and small ones dropped
+namespace pix.jxl.encode
+
+/// Added to a number below 2^22 in size, this leaves the nearest whole number in the lowest bits.
+priv const ROUNDER: f32 = 12582912.0
+
+/// The nearest whole numbers of what `ROUNDER` was added to.
+@inline(always)
+priv fn wholes(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<i16, 16> {
+    let t: [u8; 64] = [0; 64]
+    std.simd.f32x8.store(a, mut t, 0)
+    std.simd.f32x8.store(b, mut t, 32)
+    let (x, y) = (std.simd.i16x16.load(t, 0).to_array(), std.simd.i16x16.load(t, 32).to_array())
+    std.simd.i16x16.from_array([x[0], x[2], x[4], x[6], x[8], x[10], x[12], x[14], y[0], y[2], y[4], y[6], y[8], y[10], y[12], y[14]])
+}
+
+/// Eight levels, still with the `ROUNDER`.
+@inline(always)
+priv fn rounded(v: simd<f32, 8>, least: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.select(pix.simd.abs(v) < least, std.simd.f32x8.splat(0.0), v) + std.simd.f32x8.splat(ROUNDER)
+}
+
+/// The levels of a block: samples times `units`, or zero for what is below `least`. `drawn` gets the levels as numbers.
+@inline(always) @overflow(wrap)
+priv fn find_levels(
+    samples: [f32], units: [f32], least: f32, mut drawn: [f32], mut out: [i16],
+) requires samples.len == out.len && units.len == out.len && drawn.len == out.len {
+    let n = out.len()
+    let (l, r) = (std.simd.f32x8.splat(least), std.simd.f32x8.splat(ROUNDER))
+    let i: u64 = 0
+    while i + 16 <= n {
+        let a = rounded(std.simd.f32x8.load_slice(samples, i) * std.simd.f32x8.load_slice(units, i), l)
+        let b = rounded(std.simd.f32x8.load_slice(samples, i + 8) * std.simd.f32x8.load_slice(units, i + 8), l)
+        std.simd.f32x8.store_slice(a - r, mut drawn, i)
+        std.simd.f32x8.store_slice(b - r, mut drawn, i + 8)
+        std.simd.i16x16.store_slice(wholes(a, b), mut out, i)
+        i += 16
+    }
+}
+
+/// The same for a colour, less `tint` times the levels of brightness.
+@inline(always) @overflow(wrap)
+priv fn find_tinted_levels(
+    samples: [f32], units: [f32], least: f32, bright: [f32], ratios: [f32], tint: f32, mut out: [i16],
+) requires samples.len == out.len && units.len == out.len && bright.len == out.len && ratios.len == out.len {
+    let n = out.len()
+    let (l, t) = (std.simd.f32x8.splat(least), std.simd.f32x8.splat(-tint))
+    let i: u64 = 0
+    while i + 16 <= n {
+        let a = pix.simd.mla(
+            std.simd.f32x8.load_slice(bright, i) * std.simd.f32x8.load_slice(ratios, i), t,
+            std.simd.f32x8.load_slice(samples, i) * std.simd.f32x8.load_slice(units, i),
+        )
+        let b = pix.simd.mla(
+            std.simd.f32x8.load_slice(bright, i + 8) * std.simd.f32x8.load_slice(ratios, i + 8), t,
+            std.simd.f32x8.load_slice(samples, i + 8) * std.simd.f32x8.load_slice(units, i + 8),
+        )
+        std.simd.i16x16.store_slice(wholes(rounded(a, l), rounded(b, l)), mut out, i)
+        i += 16
+    }
+}
+
+/// How much of the brightness a colour follows, by least squares over some samples: sums of the products of both in the
+/// colour's units, and of the squares.
+@inline(always) @overflow(wrap)
+priv fn follow(bright: [f32], samples: [f32], units: [f32], mut sums: (f32, f32)) requires samples.len == bright.len && units.len == bright.len {
+    let n = bright.len()
+    let (products, squares) = (std.simd.f32x8.splat(0.0), std.simd.f32x8.splat(0.0))
+    let i: u64 = 0
+    while i + 8 <= n {
+        let u = std.simd.f32x8.load_slice(units, i)
+        let y = std.simd.f32x8.load_slice(bright, i) * u
+        products = pix.simd.mla(y, std.simd.f32x8.load_slice(samples, i) * u, products)
+        squares = pix.simd.mla(y, y, squares)
+        i += 8
+    }
+    sums = (sums.0 + std.simd.f32x8.reduce_add(products), sums.1 + std.simd.f32x8.reduce_add(squares))
+}
+
+priv fn reference_level(v: f32, least: f32) -> i16 { if v.abs() < least { 0 } else { v.round_ties_even().to_i16() } }
+
+test "levels are rounded and small ones dropped" {
+    let samples: Vec<f32> = Vec.from_fn(64) { i => (i.to_f32() - 31.0) * (if i % 5 == 0 { 90.0 } else { 0.07 }) }
+    let units: Vec<f32> = Vec.filled(64, 2.0)
+    let (drawn, out, tinted): (Vec<f32>, Vec<i16>, Vec<i16>) = (Vec.filled(64, 0.0), Vec.filled(64, 0), Vec.filled(64, 0))
+    find_levels(samples, units, 0.6, mut drawn, mut out)
+    find_tinted_levels(samples, units, 0.6, drawn, units, 0.25, mut tinted)
+    for i in 0..64 {
+        assert out[i] == reference_level(samples[i] * 2.0, 0.6) && drawn[i] == out[i].to_f32()
+        assert tinted[i] == reference_level(samples[i] * 2.0 - drawn[i] * 0.5, 0.6)
+    }
+}

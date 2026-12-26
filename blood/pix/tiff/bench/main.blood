@@ -1,0 +1,10 @@
+/// One benchmark run. A decode that fails ends the program.
+namespace pix.tiff.bench
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, pix.harness.Error } {
+    provide { std.tasks.PoolTasks } {
+        let job = pix.harness.Job.parse(std.os.args())?
+        pix.harness.decode(job, "pix.tiff") { data, options => try pix.tiff.decode(data, options) }?
+        0
+    }
+}

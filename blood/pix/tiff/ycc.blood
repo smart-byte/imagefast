@@ -1,0 +1,71 @@
+/// YCbCr samples outside of JPEG data. The arithmetic follows libtiff, so that results agree to the last bit.
+namespace pix.tiff
+
+/// On the heap, because the threads of a host program may have little stack.
+pub struct YccTables { priv tables: Box<[[i32; 256]; 5]> }
+
+priv const LUMA: u64 = 0
+priv const CR_RED: u64 = 1
+priv const CB_BLUE: u64 = 2
+/// Both parts of green, with 16 more bits.
+priv const CR_GREEN: u64 = 3
+priv const CB_GREEN: u64 = 4
+
+priv fn fixed(v: f64) -> i32 { (v * 65536.0 + 0.5).to_i32() }
+
+/// The value of code `v` when `black` and `white` are the codes for 0 and `top`.
+priv fn from_code(v: f64, black: f64, white: f64, top: f64) -> i32 {
+    let (b, w) = (black.to_i32().to_f64(), white.to_i32().to_f64())
+    let range = if w == b { 1.0 } else { w - b }
+    std.f64.clamp((v - b) * top / range, -4096.0, 4096.0).to_i32()
+}
+
+/// `weights` are those of red, green and blue in luma, `range` the codes for black and white of Y, Cb and Cr.
+pub fn YccTables.new(weights: [f64; 3], range: [f64; 6]) -> YccTables fails { pix.Error } {
+    let (red, green, blue) = (weights[0], weights[1], weights[2])
+    if !(green > 0.0) || !(red >= 0.0) || !(blue >= 0.0) { fail .Malformed }
+    let to_red = std.f64.clamp(2.0 - 2.0 * red, 0.0, 2.0)
+    let to_blue = std.f64.clamp(2.0 - 2.0 * blue, 0.0, 2.0)
+    let red_green = fixed(std.f64.clamp(red * (2.0 - 2.0 * red) / green, 0.0, 2.0))
+    let blue_green = fixed(std.f64.clamp(blue * (2.0 - 2.0 * blue) / green, 0.0, 2.0))
+    let t = YccTables { tables: Box.new([[0; 256]; 5]) }
+    let tables = t.tables.view_of_mut()
+    for i in 0..256u64 {
+        let x = i.to_f64()
+        let cr = from_code(x - 128.0, range[4] - 128.0, range[5] - 128.0, 127.0)
+        let cb = from_code(x - 128.0, range[2] - 128.0, range[3] - 128.0, 127.0)
+        tables[0][LUMA][i] = from_code(x, range[0], range[1], 255.0)
+        tables[0][CR_RED][i] = (fixed(to_red) * cr + 32768) >> 16
+        tables[0][CB_BLUE][i] = (fixed(to_blue) * cb + 32768) >> 16
+        tables[0][CR_GREEN][i] = -red_green * cr
+        tables[0][CB_GREEN][i] = 32768 - blue_green * cb
+    }
+    t
+}
+
+@inline
+priv fn clip(v: i32) -> u8 { std.num.clamp(v, 0, 255).to_u8() }
+
+@inline @overflow(wrap)
+priv fn ycc_to_rgb(t: [[i32; 256]; 5], y: u8, cb: u8, cr: u8) -> (u8, u8, u8) {
+    let (l, b, r) = (t[LUMA][y.to_u64()], cb.to_u64(), cr.to_u64())
+    (clip(l + t[CR_RED][r]), clip(l + ((t[CB_GREEN][b] + t[CR_GREEN][r]) >> 16)), clip(l + t[CB_BLUE][b]))
+}
+
+/// One row of a block whose data comes in units: `sub_x * sub_y` luma samples, then one Cb and one Cr. `units` holds the
+/// row of units, `line` counts the rows in it. Pixels whose units are missing become black.
+pub fn YccTables.units(t: YccTables, units: [u8], sub_x: u64, sub_y: u64, line: u64, n: u64, mut out: [u8]) {
+    let tables = t.tables.view()
+    let size = sub_x * sub_y + 2
+    for x in 0..n {
+        let at = x / sub_x * size
+        if at + size > units.len() {
+            std.slice.fill(mut out[x * 3..n * 3], 0)
+            return
+        }
+        let (r, g, b) = ycc_to_rgb(tables, units[at + line * sub_x + x % sub_x], units[at + size - 2], units[at + size - 1])
+        out[x * 3] = r
+        out[x * 3 + 1] = g
+        out[x * 3 + 2] = b
+    }
+}

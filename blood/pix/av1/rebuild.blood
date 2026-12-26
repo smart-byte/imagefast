@@ -1,0 +1,304 @@
+/// Reconstruction of the blocks of one tile: prediction plus residue, before any filter (AV1 sections 7.11 and 7.12).
+namespace pix.av1
+
+/// Position in the lists of `TileData`, and what neighbours leave for the edge filter.
+pub struct Rebuild {
+    transform: u64 = 0,
+    coef: u64 = 0,
+    palette: u64 = 0,
+    index: u64 = 0,
+    prediction: u64 = 0,
+    residue: Box<Residue>,
+    edges: Box<Edges>,
+    window: Box<Window>,
+    /// Filter levels of the last block, and what they were worked out from.
+    levels: [u32; 2] = [0; 2],
+    levels_of: u64 = std.u64.MAX,
+    /// Reference of the block at hand, counted from 1, or 0 without; and whether it moves otherwise than the whole picture.
+    reference: u64 = 0,
+    moves: bool = false,
+}
+
+/// Extent of a block in one plane, in units of four samples.
+@derive(Copy)
+pub struct Footprint {
+    x: u64,
+    y: u64,
+    pub w: u64,
+    pub h: u64,
+    /// The part inside the picture.
+    pub in_w: u64,
+    pub in_h: u64,
+}
+
+@inline(always) @overflow(wrap)
+pub fn Block.extent(b: Block, f: Frame, ss_x: u64, ss_y: u64) -> Footprint {
+    let d = b.size.to_u64() * 4 & 127
+    let (w, h) = (BLOCK_DIM[d].to_u64(), BLOCK_DIM[d + 1].to_u64())
+    let (x, y) = (b.x.to_u64(), b.y.to_u64())
+    Footprint {
+        x: x >> ss_x,
+        y: y >> ss_y,
+        w: (w + ss_x) >> ss_x,
+        h: (h + ss_y) >> ss_y,
+        in_w: (std.num.min(w, f.cols - x) + ss_x) >> ss_x,
+        in_h: (std.num.min(h, f.rows - y) + ss_y) >> ss_y,
+    }
+}
+
+/// Starts at the front of the lists of a tile or a row of it.
+pub fn Rebuild.start(mut r: Rebuild) {
+    r.transform = 0
+    r.coef = 0
+    r.palette = 0
+    r.index = 0
+    r.prediction = 0
+    r.reference = 0
+    r.levels_of = std.u64.MAX
+}
+
+/// Rebuilds the blocks `from..to` of the list, which follow those of the call before. `p` holds everything before them that
+/// they are predicted from. `kept` and `m` are for blocks predicted from other frames.
+@overflow(wrap)
+pub fn Rebuild.blocks(mut r: Rebuild, mut p: Band, f: Frame, t: TileData, from: u64, to: u64, kept: [Picture], mut m: Moving) {
+    for b in t.blocks[from..to] {
+        let luma = b.extent(f, 0, 0)
+        if b.intrabc {
+            let window = r.window.view_of_mut()
+            p.copy_block(mut window[0], f, b)
+        } else if f.has_refs {
+            if b.inter {
+                let q = t.predictions[r.prediction]
+                let (window, edges) = (r.window.view_of_mut(), r.edges.view_of_mut())
+                for plane in 0..(if b.has_chroma { 3u64 } else { 1 }) { p.follow(kept, mut m, mut window[0], mut edges[0], f, t, b, q, plane) }
+                m.own(t, b, luma, r.prediction.to_i32())
+                r.reference = q.refs[0].to_u64() + 1
+                r.moves = q.mode != (if q.join == JOIN_NONE { MODE_GLOBAL } else { PAIR_GLOBAL })
+                r.prediction += 1
+            } else {
+                m.own(t, b, luma, -1)
+                r.reference = 0
+            }
+        }
+        for part_y in 0..(luma.in_h + 15) / 16 {
+            for part_x in 0..(luma.in_w + 15) / 16 {
+                r.part(mut p, f, t, b, 0, luma, part_x * 16, part_y * 16)
+                if b.has_chroma {
+                    let chroma = b.extent(f, f.ss_x, f.ss_y)
+                    if part_x + part_y == 0 && b.uv_mode == CFL_PRED && !b.inter { r.from_luma(mut p, f, t, b, chroma) }
+                    for plane in 1..3 { r.part(mut p, f, t, b, plane, chroma, part_x * 16 >> f.ss_x, part_y * 16 >> f.ss_y) }
+                }
+            }
+        }
+        r.trace(mut p, f, b, luma)
+    }
+}
+
+/// Predicts and completes the part of a block in one plane that starts at `from_x`, `from_y` and covers 64x64 pixels.
+@overflow(wrap)
+priv fn Rebuild.part(mut r: Rebuild, mut p: Band, f: Frame, t: TileData, b: Block, plane: u64, e: Footprint, from_x: u64, from_y: u64) {
+    let is_chroma = plane != 0
+    let (ss_x, ss_y) = if is_chroma { (f.ss_x, f.ss_y) } else { (0u64, 0u64) }
+    let tx = if is_chroma { b.uv_tx.to_u64() } else { b.tx.to_u64() }
+    let (w, h) = (TX_DIM[tx * 8 & 255].to_u64(), TX_DIM[(tx * 8 & 255) + 1].to_u64())
+    let to_x = std.num.min(e.in_w, from_x + (16 >> ss_x))
+    let to_y = std.num.min(e.in_h, from_y + (16 >> ss_y))
+    if b.inter {
+        if b.skip { return }
+        let y = from_y
+        while y < to_y {
+            let x = from_x
+            while x < to_x {
+                if is_chroma {
+                    r.complete(mut p, t, plane, e.x + x, e.y + y)
+                } else {
+                    r.tree(mut p, f, t, b, tx, 0, x / w, y / h, e.x + x, e.y + y)
+                }
+                x += w
+            }
+            y += h
+        }
+        return
+    }
+    let done = if is_chroma { b.palette_uv > 0 } else { b.palette_y > 0 }
+    if done { r.paint(mut p, t, b, plane, e) }
+    let mode = if is_chroma { b.uv_mode } else { b.y_mode }
+    if is_chroma && mode == CFL_PRED {
+        done = (if plane == 1 { b.cfl_u } else { b.cfl_v }) != 0
+        mode = DC_PRED
+    }
+    let y = from_y
+    while y < to_y {
+        let x = from_x
+        while x < to_x {
+            if !done {
+                let (a, d) = b.place(f, t, plane, e, x, y, w, h)
+                r.predict(mut p.planes[plane], a, mode, if is_chroma { b.uv_angle } else { b.y_angle }, d, p.depth)
+            }
+            if !b.skip { r.complete(mut p, t, plane, e.x + x, e.y + y) }
+            x += w
+        }
+        y += h
+    }
+}
+
+/// Where the transform at `x`, `y` of a block lies in its plane, and what its predictor may look at. All sizes are in units
+/// of four samples; `w` and `h` are those of the transform.
+@inline(always) @overflow(wrap)
+pub fn Block.place(b: Block, f: Frame, t: TileData, plane: u64, e: Footprint, x: u64, y: u64, w: u64, h: u64) -> (Place, Directions) {
+    let is_chroma = plane != 0
+    let (ss_x, ss_y) = if is_chroma { (f.ss_x, f.ss_y) } else { (0u64, 0u64) }
+    let (from_x, from_y) = (x & ~((16 >> ss_x) - 1), y & ~((16 >> ss_y) - 1))
+    let to_x = std.num.min(e.in_w, from_x + (16 >> ss_x))
+    let to_y = std.num.min(e.in_h, from_y + (16 >> ss_y))
+    // Which of the areas next to this part of 64x64 pixels are decoded already.
+    let has_right = to_x < e.in_w || from_y == 0 && b.edges & (1u8 << (3 - f.layout).to_u8() * (if is_chroma { 1 } else { 0 })) != 0
+    let has_below = from_x == 0 && (to_y < e.in_h || b.edges & (8u8 << (3 - f.layout).to_u8() * (if is_chroma { 1 } else { 0 })) != 0)
+    let a = Place {
+        plane,
+        x: e.x + x,
+        y: e.y + y,
+        w,
+        h,
+        x0: t.x0 >> ss_x,
+        y0: t.y0 >> ss_y,
+        x1: t.x1 >> ss_x,
+        y1: t.y1 >> ss_y,
+        top_right: x + w < to_x || y == from_y && has_right,
+        bottom_left: x == from_x && (y + h < to_y || has_below),
+    }
+    let d = Directions {
+        filter: f.seq.enable_intra_edge_filter,
+        smooth: b.near_smooth & (if is_chroma { 2 } else { 1 }) != 0,
+        max_w: ((f.cols >> ss_x) - e.x - x) * 4,
+        max_h: ((f.rows >> ss_y) - e.y - y) * 4,
+    }
+    (a, d)
+}
+
+@inline(always) @overflow(wrap)
+priv fn Rebuild.predict(mut r: Rebuild, mut p: Plane, a: Place, mode: u8, delta: i8, d: Directions, depth: u64) {
+    let edges = r.edges.view_of_mut()
+    let (predictor, angle) = edges[0].collect(p, a, mode, delta, depth, d.filter)
+    let s = Area { w: a.w * 4, h: a.h * 4, first: p.at(a.x * 4, a.y * 4), stride: p.stride, depth }
+    edges[0].predict(mut p.data, s, predictor, if predictor == .Filter { delta.to_i64() } else { angle }, d)
+}
+
+/// Adds the next transform at a position in units of four samples.
+@overflow(wrap)
+priv fn Rebuild.complete(mut r: Rebuild, mut p: Band, t: TileData, plane: u64, x: u64, y: u64) {
+    let next = t.transforms[r.transform]
+    r.transform += 1
+    let n = next.count()
+    if n == 0 { return }
+    let stride = p.planes[plane].stride
+    let at = p.planes[plane].at(x * 4, y * 4)
+    let residue = r.residue.view_of_mut()
+    residue[0].add(next, t.coefs[r.coef..r.coef + n], mut p.planes[plane].data[at..], stride, p.depth)
+    r.coef += n
+}
+
+/// Completes the luma of a block predicted by motion, following its transform splits.
+priv fn Rebuild.tree(mut r: Rebuild, mut p: Band, f: Frame, t: TileData, b: Block, tx: u64, depth: u64, col: u64, row: u64, x: u64, y: u64) {
+    if !b.splits(depth, col, row) { return r.complete(mut p, t, 0, x, y) }
+    let d = tx * 8 & 255
+    let (w, h) = (TX_DIM[d], TX_DIM[d + 1])
+    let sub = TX_DIM[d + 6].to_u64()
+    let (step_x, step_y) = (TX_DIM[sub * 8 & 255].to_u64(), TX_DIM[(sub * 8 & 255) + 1].to_u64())
+    for j in 0..(if h >= w { 2u64 } else { 1 }) {
+        for i in 0..(if w >= h { 2u64 } else { 1 }) {
+            let (sub_x, sub_y) = (x + i * step_x, y + j * step_y)
+            if sub_x < f.cols && sub_y < f.rows {
+                r.tree(mut p, f, t, b, sub, depth + 1, col * 2 + i, row * 2 + j, sub_x, sub_y)
+            }
+        }
+    }
+}
+
+/// Whether the luma transform at a place of the split tree is split again.
+priv fn Block.splits(b: Block, depth: u64, col: u64, row: u64) -> bool {
+    let bits = if depth == 0 { b.split0.to_u64() } else if depth == 1 { b.split1.to_u64() } else { 0 }
+    // Lossless blocks have more transforms than there are bits, but no splits.
+    bits != 0 && (bits >> (row * 4 + col)) & 1 == 1
+}
+
+/// Fills a block with the colours of its palette.
+priv fn Rebuild.paint(mut r: Rebuild, mut p: Band, t: TileData, b: Block, plane: u64, e: Footprint) {
+    let n = (if plane == 0 { b.palette_y } else { b.palette_uv }).to_u64()
+    let colors: [i16; 8] = [0; 8]
+    for i in 0..n { colors[i & 7] = t.palettes[r.palette + i].to_i16() }
+    r.palette += n
+    let (w, h) = (e.w * 4, e.h * 4)
+    let map = t.indices[r.index..r.index + w * h]
+    for y in 0..h {
+        let first = p.planes[plane].at(e.x * 4, e.y * 4 + y)
+        for x in 0..w { p.planes[plane].data[first + x] = colors[(map[y * w + x] & 7).to_u64()] }
+    }
+    // U and V share their map.
+    if plane != 1 { r.index += w * h }
+}
+
+/// Enters the block into the maps of the filters.
+@overflow(wrap)
+priv fn Rebuild.trace(mut r: Rebuild, mut p: Band, f: Frame, b: Block, e: Footprint) {
+    if !b.skip {
+        for y in e.y / 2..(e.y + e.in_h + 1) / 2 {
+            let row = p.coded_row(f, y)
+            std.slice.fill(mut p.coded[row + e.x / 2..row + (e.x + e.in_w + 1) / 2], 1)
+        }
+    }
+    if p.edges[0].cols == 0 { return }
+    r.find_levels(f, b)
+    let inner = !(b.inter && b.skip)
+    if b.inter && b.split0 != 0 {
+        let d = b.tx.to_u64() * 8 & 255
+        let (w, h) = (TX_DIM[d].to_u64(), TX_DIM[d + 1].to_u64())
+        for row in 0..(e.in_h + h - 1) / h {
+            for col in 0..(e.in_w + w - 1) / w { r.trace_tree(mut p, f, b, b.tx.to_u64(), 0, col, row, e.x + col * w, e.y + row * h) }
+        }
+    } else {
+        p.edges[0].mark(e.x, e.y, e.w, e.h, b.tx.to_u64(), inner, r.levels[0])
+    }
+    if b.has_chroma {
+        let c = b.extent(f, f.ss_x, f.ss_y)
+        p.edges[1].mark(c.x, c.y, c.w, c.h, b.uv_tx.to_u64(), inner, r.levels[1])
+    }
+}
+
+priv fn Rebuild.trace_tree(r: Rebuild, mut p: Band, f: Frame, b: Block, tx: u64, depth: u64, col: u64, row: u64, x: u64, y: u64) {
+    let d = tx * 8 & 255
+    let (w, h) = (TX_DIM[d].to_u64(), TX_DIM[d + 1].to_u64())
+    if !b.splits(depth, col, row) { return p.edges[0].mark(x, y, w, h, tx, false, r.levels[0]) }
+    let sub = TX_DIM[d + 6].to_u64()
+    let (step_x, step_y) = (TX_DIM[sub * 8 & 255].to_u64(), TX_DIM[(sub * 8 & 255) + 1].to_u64())
+    for j in 0..(if h >= w { 2u64 } else { 1 }) {
+        for i in 0..(if w >= h { 2u64 } else { 1 }) {
+            let (sub_x, sub_y) = (x + i * step_x, y + j * step_y)
+            if sub_x < f.cols && sub_y < f.rows { r.trace_tree(mut p, f, b, sub, depth + 1, col * 2 + i, row * 2 + j, sub_x, sub_y) }
+        }
+    }
+}
+
+/// Filter levels of a block (AV1 section 7.14.4), packed as `EdgeMap` holds them.
+priv fn Rebuild.find_levels(mut r: Rebuild, f: Frame, b: Block) {
+    let d = b.delta_lf
+    let key = b.segment.to_u64() << 32 | std.bytes.load_u32_le([d[0].to_u8(), d[1].to_u8(), d[2].to_u8(), d[3].to_u8()], 0).to_u64()
+    key |= r.reference << 40 | (if r.moves { 1u64 } else { 0 }) << 48
+    if key == r.levels_of { return }
+    r.levels_of = key
+    let h = f.header
+    let level = [0u32; 4]
+    for i in 0..4 {
+        if i >= 2 && h.lf.level[i] == 0 { continue }
+        let change = d[if h.delta.lf_multi { i } else { 0 }].to_i64()
+        let base = std.num.clamp(h.lf.level[i].to_i64() + change, 0, 63)
+        base = std.num.clamp(base + h.seg.delta_lf[(b.segment & 7).to_u64()][i], 0, 63)
+        if h.lf.delta_enabled {
+            let scale: i64 = if base >= 32 { 2 } else { 1 }
+            let more = if r.reference > 0 { h.lf.mode_delta[if r.moves { 1 } else { 0 }] } else { 0 }
+            base = std.num.clamp(base + (h.lf.ref_delta[r.reference & 7] + more) * scale, 0, 63)
+        }
+        level[i] = base.to_u32()
+    }
+    r.levels = [level[0] << EDGE_LEVEL_0 | level[1] << EDGE_LEVEL_1, level[2] << EDGE_LEVEL_0 | level[3] << EDGE_LEVEL_1]
+}

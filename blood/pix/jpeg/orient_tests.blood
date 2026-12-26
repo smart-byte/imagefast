@@ -1,0 +1,34 @@
+namespace pix.jpeg
+
+/// EXIF data with one tag, whose value takes four bytes.
+fn exif_with(order: [u8], tag: [u8], value: [u8]) -> Vec<u8> {
+    let out = b"Exif\0\0".to_vec()
+    for part in [order, tag, value, [0u8, 0, 0, 0]] { out.push_bytes(part) }
+    out
+}
+
+test "a picture turns by one byte of its EXIF data, or by a block of its own" {
+    let plain = file_start(0xc0, 16, 8, [0x11], plain_dc(), annex_k_luma_ac())
+    let other = exif_with(b"MM\0\x2a\0\0\0\x08\0\x01", b"\x01\x0f\0\x03\0\0\0\x01", [0, 7, 0, 0])
+    let big = exif_with(b"MM\0\x2a\0\0\0\x08\0\x01", b"\x01\x12\0\x03\0\0\0\x01", [0, 1, 0, 0])
+    let little = exif_with(b"II\x2a\0\x08\0\0\0\x01\0", b"\x12\x01\x04\0\x01\0\0\0", [3, 0, 0, 0])
+    // The first block with the tag counts, as in browsers.
+    let cases: Vec<(Vec<Vec<u8>>, pix.Orientation, u64)> = [
+        ([], .Up, 36),
+        ([other.clone()], .Up, 36),
+        ([big.clone()], .Up, 0),
+        ([other, little, big], .Rotate180, 0),
+    ]
+    for (blocks, before, grows) in cases {
+        let file = plain[0..2].to_vec()
+        for b in blocks { segment(mut file, 0xe1, b) }
+        file.push_bytes(plain.view_of()[2..])
+        assert probe(file)? == pix.Info { w: 16, h: 8, orientation: before }
+        assert with_orientation(file, before)? == file
+        let turned = with_orientation(file, .Rotate90)?
+        assert turned.len() == file.len() + grows
+        assert probe(turned)? == pix.Info { w: 16, h: 8, orientation: .Rotate90 }
+        assert probe(with_orientation(turned, .Up)?)? == pix.Info { w: 16, h: 8, orientation: .Up }
+    }
+    assert (try with_orientation(b"\xff\xd8\xff\xd9", .Up)) is .Err(.Malformed)
+}

@@ -1,0 +1,325 @@
+/// Finds out where in a scan's data its blocks begin, on all cores.
+///
+/// A Huffman decoder that starts at a wrong bit falls into step with the real codes after a few hundred bytes. So
+/// the data is cut into pieces, each one is decoded from a little before its start, and a piece is right when its
+/// first block starts where the piece before it ended. The few others are read again from there.
+namespace pix.jpeg
+
+/// Coded data without markers, and the blocks that it should hold.
+@derive(Copy)
+priv struct Span { pub from: u64, pub to: u64, pub first: u64, pub count: u64 }
+
+/// The parts of a scan's data that restart markers separate, and where the scan ends.
+///
+/// `found` are all markers of the file, `interval` and `total` count blocks.
+@overflow(wrap)
+priv fn spans(bytes: [u8], start: u64, found: [u64], interval: u64, total: u64) -> (Vec<Span>, u64) {
+    let out: Vec<Span> = []
+    let from = start
+    let first: u64 = 0
+    for at in found[found.partition_point { at => at < start }..found.len()] {
+        let count = std.num.min(interval, total - std.num.min(first, total))
+        if count > 0 { out.push(Span { from, to: at, first, count }) }
+        let code = bytes[at + 1]
+        if code & 0xf8 != 0xd0 { return (out, at) }
+        // Markers count from 0 to 7. One that is a little ahead means that some before it got lost.
+        let ahead = (code.to_u64() - first / interval) & 7
+        first += interval * if ahead < 4 { ahead + 1 } else { 1 }
+        from = at + 2
+    }
+    let count = std.num.min(interval, total - std.num.min(first, total))
+    if count > 0 { out.push(Span { from, to: bytes.len(), first, count }) }
+    (out, bytes.len())
+}
+
+/// The start of a block: a place in the file and the block's place in its MCU.
+@derive(Copy, Eq)
+priv struct Place { pub byte: u64, pub bit: u64, pub turn: u64 }
+
+/// A state inside a piece from which decoding can go on.
+@derive(Copy)
+pub struct Point {
+    /// Position in the piece's bytes without stuffing.
+    pub bit: u32,
+    pub k: u16,
+    pub turn: u8,
+    /// Whether a block starts here.
+    pub whole: bool,
+    /// Blocks of the piece in front of the current one, and the DC sums up to here.
+    pub block: u32,
+    pub dc: [i16; 4],
+}
+
+pub struct Piece {
+    pub span: Span,
+    /// It holds the blocks that start at or behind `from` and before `to`.
+    pub from: u64,
+    pub to: u64,
+    /// Where its first block starts, once that is known.
+    pub start: Option<Place>,
+    pub end: Place = Place { byte: 0, bit: 0, turn: 0 },
+    /// File offset of its first byte in memory, and which bytes there follow a removed 00.
+    pub origin: u64 = 0,
+    pub drops: Vec<u32> = [],
+    pub points: Vec<Point> = [],
+    /// If the coder notes them, the DC values of its blocks, counted from its start for each component.
+    pub values: Vec<i16> = [],
+    pub total: Tally = Tally {},
+    /// Blocks and DC sums in front of the piece.
+    pub before: Tally = Tally {},
+}
+
+/// A span that nobody has to look into.
+pub fn Piece.whole(s: Span) -> Piece {
+    let start = Place { byte: s.from, bit: 0, turn: 0 }
+    Piece {
+        span: s, from: s.from, to: s.to, start: .Some(start), origin: s.from,
+        points: [Point { bit: 0, k: 0, turn: 0, whole: true, block: 0, dc: [0; 4] }],
+        total: Tally { blocks: s.count }, before: Tally { blocks: s.first },
+    }
+}
+
+/// Buffers that a worker needs for one part of the work and leaves to whoever does the next.
+priv struct Scratch {
+    pub clean: Clean = Clean {},
+    pub drops: Vec<u32> = [],
+    /// All zero between uses.
+    pub coef: Vec<i16> = [],
+    pub canvas: Vec<u8> = [],
+    /// Of all segments that were decoded with these buffers, for [[fixes]].
+    pub joints: Vec<Joint> = [],
+}
+
+pub struct Pool { spare: std.sync.Mutex<Vec<Scratch>> }
+
+pub fn Pool.new() -> Pool { Pool { spare: std.sync.Mutex.new([]) } }
+pub fn Pool.take(p: Pool) -> Scratch { p.spare.with { mut all => all.pop() catch { std.NotFound => Scratch {} } } }
+pub fn Pool.put(p: Pool, move s: Scratch) { p.spare.with { mut all => all.push(move s) } }
+/// Takes the joints out of all buffers.
+pub fn Pool.joints(p: Pool) -> Vec<Joint> {
+    p.spare.with { mut all =>
+        let out: Vec<Joint> = []
+        for s in mut all { out.append_move(std.mem.take(mut s.joints)) }
+        out
+    }
+}
+
+pub fn Pool.close(move p: Pool) { let _ = std.sync.Mutex.into_inner(move p.spare) }
+
+/// Bytes decoded in front of a piece to fall into step.
+priv const WARM: u64 = 2048
+/// More than any block and the kernels' look ahead need.
+priv const SLACK: u64 = 384
+
+/// File offset of the piece's byte number `at`.
+@overflow(wrap)
+pub fn Piece.offset(p: view Piece, at: u64) -> u64 { p.origin + at + p.drops.view_of().partition_point { n => n.to_u64() <= at } }
+
+/// Number of the byte that lies at file offset `offset`.
+@overflow(wrap)
+pub fn Piece.index(p: view Piece, offset: u64) -> u64 {
+    let raw = offset - p.origin
+    let (lo, hi) = (0u64, p.drops.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if p.drops[mid].to_u64() + mid < raw { lo = mid + 1 } else { hi = mid }
+    }
+    raw - lo
+}
+
+/// The first place at or behind `at` that is not a stuffed 00.
+priv fn past_stuffing(bytes: [u8], at: u64) -> u64 { if at > 0 && bytes[at - 1] == 0xff { at + 1 } else { at } }
+
+/// Decodes up to four neighbouring pieces side by side.
+@overflow(wrap)
+priv fn scan(c: view Coder, bytes: [u8], mut pieces: [Piece], mut clean: Clean) requires pieces.len > 0 && pieces.len <= 4 {
+    clean.used = 0
+    let base: [u64; 4] = [0; 4]
+    let limit: [u64; 4] = [0; 4]
+    let lanes: [Lane; 4] = [Lane {}; 4]
+    let warm: [bool; 4] = [false; 4]
+    for i in 0..pieces.len() {
+        let (from, to, span, known) = (pieces[i].from, pieces[i].to, pieces[i].span, pieces[i].start)
+        warm[i] = known is .None
+        let place = known ?? Place { byte: past_stuffing(bytes, std.num.max(from.saturating_sub(WARM), span.from)), bit: 0, turn: 0 }
+        pieces[i].origin = place.byte
+        base[i] = clean.add(bytes[place.byte..std.num.min(to + SLACK * 2, span.to)], mut pieces[i].drops)
+        limit[i] = (base[i] + pieces[i].index(if warm[i] { from } else { to })) * 8
+        lanes[i] = c.skipping.lane(base[i], place.bit, 0, c.skipping.start(place.turn, c.count))
+    }
+    let tally: [Tally; 4] = [Tally {}; 4]
+    let notes: [i16; 1024] = [0; 1024]
+    let active = [true; 4]
+    for i in pieces.len()..4 { active[i] = false }
+    loop {
+        // As many rounds as no lane can reach its limit in: the longest symbols take 96 bits.
+        let rounds: u64 = ROUNDS
+        for i in 0..pieces.len() {
+            while active[i] {
+                let left = limit[i].saturating_sub(lanes[i].position()) / 96
+                if left > 0 {
+                    rounds = std.num.min(rounds, left)
+                    break
+                }
+                // The end is too close for a round, but the second look needs a point even in the shortest piece.
+                if !warm[i] && pieces[i].points.is_empty() { pieces[i].points.push(Point.of(lanes[i], base[i], tally[i])) }
+                c.walk(clean.bytes[0..clean.used], mut lanes[i], limit[i], mut pieces[i].values)
+                if !c.noting { tally[i].take(mut lanes[i]) }
+                let bit = lanes[i].position() - base[i] * 8
+                let place = Place { byte: pieces[i].offset(bit >> 3), bit: bit & 7, turn: (lanes[i].state >> 9) & 15 }
+                if warm[i] {
+                    pieces[i].start = .Some(place)
+                    pieces[i].values.clear()
+                    tally[i] = Tally {}
+                    warm[i] = false
+                    limit[i] = (base[i] + pieces[i].index(pieces[i].to)) * 8
+                } else {
+                    pieces[i].end = place
+                    pieces[i].total = if c.noting { pieces[i].add_up(c) } else { tally[i] }
+                    lanes[i] = Lane {}
+                    active[i] = false
+                }
+            }
+        }
+        if !(active[0] || active[1] || active[2] || active[3]) { break }
+        for i in 0..pieces.len() {
+            if active[i] && !warm[i] && !c.noting { pieces[i].points.push(Point.of(lanes[i], base[i], tally[i])) }
+        }
+        c.skip(clean.bytes[0..clean.used], rounds, mut lanes, mut notes)
+        for i in 0..4u64 {
+            if !c.noting {
+                tally[i].take(mut lanes[i])
+                continue
+            }
+            if active[i] && !warm[i] { pieces[i].take_notes(notes[i * NOTES..i * NOTES + NOTES], (lanes[i].sum & 255).to_u64()) }
+            lanes[i].sum = 0
+        }
+    }
+}
+
+/// Adds the DC values of `count` blocks from their running sums, which start behind a zero.
+@overflow(wrap)
+priv fn Piece.take_notes(mut p: Piece, notes: [i16], count: u64) requires notes.len == NOTES {
+    let last: i16 = 0
+    for i in 1..=count {
+        let sum = notes[i & 255]
+        p.values.push(sum - last)
+        last = sum
+    }
+}
+
+/// Turns differences into values for each component.
+@overflow(wrap)
+priv fn Piece.add_up(mut p: Piece, c: view Coder) -> Tally {
+    let t = Tally { blocks: p.values.len() }
+    let turn: u64 = if p.start is .Some(place) { place.turn } else { 0 }
+    for v in mut p.values {
+        let comp = c.turns[turn & 15].comp & 3
+        t.dc[comp] += v
+        v = t.dc[comp]
+        turn += 1
+        if turn == c.count { turn = 0 }
+    }
+    t
+}
+
+/// Rounds between two points. Each round begins up to three blocks, and [[Tally]] has room for 255.
+priv const ROUNDS: u64 = 64
+
+@overflow(wrap)
+pub fn Point.of(l: Lane, base: u64, t: Tally) -> Point {
+    let whole = (l.state & AT_DC) != 0
+    Point {
+        bit: (l.position() - base * 8).to_u32(), k: l.k.to_u16(), turn: ((l.state >> 9) & 15).to_u8(), whole,
+        block: (if whole { t.blocks } else { t.blocks - 1 }).to_u32(), dc: t.dc,
+    }
+}
+
+/// Finds points in all of `spans` from which decoding can start. Spans of up to `short` blocks need none but their own.
+priv fn plan(c: view Coder, bytes: [u8], spans: [Span], short: u64, width: u64, pool: Pool) -> Vec<Piece> needs { std.tasks.Tasks } {
+    let longest: u64 = 0
+    for s in spans { longest = std.num.max(longest, s.count) }
+    if longest <= short && !c.noting { return [Piece.whole(s) for s in spans] }
+    let total: u64 = 0
+    for s in spans { total += s.to - s.from }
+    // Three groups of four pieces for each core, but no pieces that consist of little more than their start.
+    let size = std.num.max(total / (width * 12) + 1, WARM * 8)
+    let pieces: Vec<Piece> = []
+    for s in spans {
+        let count = std.num.max((s.to - s.from) / size, 1)
+        for i in 0..count {
+            // The byte in front of the span belongs to a header and may well be FF.
+            let from = if i == 0 { s.from } else { past_stuffing(bytes, s.from + (s.to - s.from) * i / count) }
+            let to = if i + 1 == count { s.to } else { past_stuffing(bytes, s.from + (s.to - s.from) * (i + 1) / count) }
+            let start: Option<Place> = if i == 0 { .Some(Place { byte: s.from, bit: 0, turn: 0 }) } else { .None }
+            pieces.push(Piece { span: s, from, to, start })
+        }
+    }
+    std.tasks.par_for_chunks_mut(mut pieces, 4) { _, mut group =>
+        let s = pool.take()
+        scan(c, bytes, mut group, mut s.clean)
+        pool.put(move s)
+    }
+    link(c, bytes, mut pieces)
+    pieces
+}
+
+@overflow(wrap)
+pub fn Tally.plus(a: Tally, b: Tally) -> Tally {
+    Tally { blocks: a.blocks + b.blocks, dc: [a.dc[0] + b.dc[0], a.dc[1] + b.dc[1], a.dc[2] + b.dc[2], a.dc[3] + b.dc[3]] }
+}
+
+/// Whether all blocks of an MCU use the same tables but belong to different components, as in most RGB and CMYK files.
+/// A piece then falls into step with the codes, but nothing tells it whose turn it is.
+@overflow(wrap)
+priv fn Coder.alike(c: view Coder) -> bool {
+    let seen: u64 = 0
+    for i in 0..c.count {
+        let t = c.turns[i & 15]
+        if t.dc != c.turns[0].dc || t.ac != c.turns[0].ac || seen >> t.comp & 1 == 1 { return false }
+        seen |= 1 << t.comp
+    }
+    true
+}
+
+/// The sums when every block belongs to the component `by` turns later. Only right for a coder that is `alike`.
+@overflow(wrap)
+priv fn Coder.shifted(c: view Coder, dc: [i16; 4], by: u64) -> [i16; 4] {
+    let out = dc
+    for i in 0..c.count { out[c.turns[(i + by) % c.count & 15].comp & 3] = dc[c.turns[i & 15].comp & 3] }
+    out
+}
+
+@overflow(wrap)
+pub fn Piece.shift(mut p: Piece, c: view Coder, by: u64) {
+    if p.start is .Some(s) { p.start = .Some(Place { turn: (s.turn + by) % c.count, ..s }) }
+    p.end.turn = (p.end.turn + by) % c.count
+    p.total.dc = c.shifted(p.total.dc, by)
+    for point in mut p.points {
+        point.turn = ((point.turn.to_u64() + by) % c.count).to_u8()
+        point.dc = c.shifted(point.dc, by)
+    }
+}
+
+/// Numbers the blocks, and repeats what did not fall into step.
+@overflow(wrap)
+priv fn link(c: view Coder, bytes: [u8], mut pieces: Vec<Piece>) {
+    let clean = Clean {}
+    let alike = c.alike()
+    for i in 0..pieces.len() {
+        if pieces[i].from == pieces[i].span.from {
+            pieces[i].before = Tally { blocks: pieces[i].span.first }
+            continue
+        }
+        let end = pieces[i - 1].end
+        if alike && pieces[i].start is .Some(s) && s.byte == end.byte && s.bit == end.bit && s.turn != end.turn {
+            pieces[i].shift(c, end.turn + c.count - s.turn)
+        }
+        if pieces[i].start != .Some(end) {
+            let again = [Piece { span: pieces[i].span, from: pieces[i].from, to: pieces[i].to, start: .Some(end) }]
+            scan(c, bytes, mut again, mut clean)
+            std.mem.swap(mut pieces[i], mut again[0])
+        }
+        pieces[i].before = pieces[i - 1].before.plus(pieces[i - 1].total)
+    }
+}

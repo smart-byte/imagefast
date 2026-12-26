@@ -1,0 +1,94 @@
+/// Which package reads which file.
+namespace imagefast
+
+@derive(Eq, Show, Copy)
+pub enum Format { Jpeg, Png, Gif, Webp, Bmp, Ico, Qoi, Pnm, Tga, Tiff, Psd, Heic, Avif, Jxl, Raw }
+
+pub fn Format.name(f: Format) -> str {
+    match f {
+        .Jpeg => "JPEG",
+        .Png => "PNG",
+        .Gif => "GIF",
+        .Webp => "WebP",
+        .Bmp => "BMP",
+        .Ico => "ICO",
+        .Qoi => "QOI",
+        .Pnm => "PNM",
+        .Tga => "TGA",
+        .Tiff => "TIFF",
+        .Psd => "PSD",
+        .Heic => "HEIC",
+        .Avif => "AVIF",
+        .Jxl => "JPEG XL",
+        .Raw => "RAW",
+    }
+}
+
+/// Finds the format from the first bytes; file names are never consulted.
+pub fn detect(bytes: [u8]) -> Option<Format> {
+    if pix.jpeg.sniff(bytes) { return .Some(.Jpeg) }
+    if pix.png.sniff(bytes) { return .Some(.Png) }
+    if pix.webp.sniff(bytes) { return .Some(.Webp) }
+    if pix.gif.sniff(bytes) { return .Some(.Gif) }
+    if pix.psd.sniff(bytes) { return .Some(.Psd) }
+    if pix.jxl.sniff(bytes) { return .Some(.Jxl) }
+    if pix.avif.sniff(bytes) { return .Some(.Avif) }
+    if pix.heic.sniff(bytes) { return .Some(.Heic) }
+    // Most RAW files are TIFF files too, so they come first.
+    if pix.raw.sniff(bytes) { return .Some(.Raw) }
+    if pix.tiff.sniff(bytes) { return .Some(.Tiff) }
+    if pix.basic.bmp.sniff(bytes) { return .Some(.Bmp) }
+    if pix.basic.qoi.sniff(bytes) { return .Some(.Qoi) }
+    if pix.basic.pnm.sniff(bytes) { return .Some(.Pnm) }
+    if pix.basic.ico.sniff(bytes) { return .Some(.Ico) }
+    // TGA has no signature, only a plausible header.
+    if pix.basic.tga.sniff(bytes) { return .Some(.Tga) }
+    .None
+}
+
+/// Stored size, orientation and transparency from the header alone.
+pub fn probe(bytes: [u8]) -> pix.Info fails { pix.Error } {
+    let .Some(format) = detect(bytes) else { fail .Unsupported }
+    match format {
+        .Jpeg => pix.jpeg.probe(bytes)?,
+        .Png => pix.png.probe(bytes)?,
+        .Gif => pix.gif.probe(bytes)?,
+        .Webp => pix.webp.probe(bytes)?,
+        .Bmp => pix.basic.bmp.probe(bytes)?,
+        .Ico => pix.basic.ico.probe(bytes)?,
+        .Qoi => pix.basic.qoi.probe(bytes)?,
+        .Pnm => pix.basic.pnm.probe(bytes)?,
+        .Tga => pix.basic.tga.probe(bytes)?,
+        .Tiff => pix.tiff.probe(bytes)?,
+        .Psd => pix.psd.probe(bytes)?,
+        .Heic => pix.heic.probe(bytes)?,
+        .Avif => pix.avif.probe(bytes)?,
+        .Jxl => pix.jxl.probe(bytes)?,
+        .Raw => pix.raw.probe(bytes)?,
+    }
+}
+
+/// Reads any supported file. The pixels are as stored: see `pix.Image.orientation`.
+pub fn decode(bytes: [u8], options: pix.Options) -> pix.Image needs { std.tasks.Tasks } fails { pix.Error } {
+    let .Some(format) = detect(bytes) else { fail .Unsupported }
+    match format {
+        .Jpeg => pix.jpeg.decode(bytes, options)?,
+        .Png => pix.png.decode(bytes, options)?,
+        .Gif => pix.gif.decode(bytes, options)?,
+        .Webp => pix.webp.decode(bytes, options)?,
+        .Bmp => pix.basic.bmp.decode(bytes, options)?,
+        .Ico => match pix.basic.ico.png_payload(bytes) {
+            .Some(png) => pix.png.decode(png, options)?,
+            .None => pix.basic.ico.decode(bytes, options)?,
+        },
+        .Qoi => pix.basic.qoi.decode(bytes, options)?,
+        .Pnm => pix.basic.pnm.decode(bytes, options)?,
+        .Tga => pix.basic.tga.decode(bytes, options)?,
+        .Tiff => pix.tiff.decode(bytes, options)?,
+        .Psd => pix.psd.decode(bytes, options)?,
+        .Heic => pix.heic.decode(bytes, options)?,
+        .Avif => pix.avif.decode(bytes, options)?,
+        .Jxl => pix.jxl.decode(bytes, options)?,
+        .Raw => pix.raw.decode(bytes, options)?,
+    }
+}

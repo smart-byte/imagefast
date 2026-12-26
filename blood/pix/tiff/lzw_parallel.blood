@@ -1,0 +1,97 @@
+/// One large LZW strip on all cores. The coder empties its table whenever that is full, so the data falls into stretches that
+/// need nothing from each other. Finding their borders takes only the widths of the codes, which follow from their number.
+namespace pix.tiff
+
+/// Shorter data is not worth the search.
+priv const LZW_WORTH: u64 = 262144
+
+/// Codes behind a clear code with 9, 10 and 11 bits. All others have 12.
+priv const LZW_PHASES: [(u64, u64); 3] = [(9, 254), (10, 512), (11, 1024)]
+
+/// Where the stretches end: in bits, each behind a clear or end code. The last one may lack it.
+@overflow(wrap)
+priv fn lzw_borders(src: [u8]) -> Vec<u64> {
+    let ends: Vec<u64> = []
+    let bit: u64 = 0
+    loop {
+        let found: Option<u64> = .None
+        for phase in LZW_PHASES {
+            found = lzw_seek(src, mut bit, phase.0, phase.1)
+            if found is .Some(_) { break }
+        }
+        if found is .None { found = lzw_seek(src, mut bit, 12, std.u64.MAX) }
+        ends.push(bit)
+        if found != .Some(LZW_CLEAR) { return ends }
+    }
+}
+
+/// Goes behind the next clear or end code among `count` codes and returns it. Without one, `bit` ends up behind them all.
+@inline(never) @overflow(wrap)
+priv fn lzw_seek(src: [u8], mut bit: u64, width: u64, count: u64) -> Option<u64> {
+    let (at, left) = (bit, count)
+    // Four codes side by side. Without their lowest bit both special ones are 256, and subtracting 1 from a field reaches its
+    // highest bit only if it is 0 after taking that away.
+    let ones = 1u64 | 1u64 << width | 1u64 << (width * 2) | 1u64 << (width * 3)
+    while left >= 4 && (at >> 3) + 8 <= src.len() {
+        let window = std.bytes.load_u64_be(src, at >> 3) << (at & 7) >> (64 - width * 4)
+        let rest = (window ^ (ones << 8)) & ~ones
+        if (rest - ones) & ~rest & (ones << (width - 1)) != 0 { break }
+        at += width * 4
+        left -= 4
+    }
+    while left > 0 && lzw_code(src, src.len() * 8, at, width, false) is .Some(code) {
+        at += width
+        left -= 1
+        if code >> 1 == 128 {
+            bit = at
+            return .Some(code)
+        }
+    }
+    bit = at
+    .None
+}
+
+/// Decompresses the stretches of a large strip, some at a time. Each part of the result is a piece of the output; `None` if
+/// there is nothing to share.
+priv fn unlzw_parts(src: [u8], size: u64) -> Option<Vec<Vec<u8>>> needs { std.tasks.Tasks } {
+    let width = std.tasks.Tasks.width()
+    if width == 1 || src.len() < LZW_WORTH || (src[0] == 0 && src[1] & 1 == 1) { return .None }
+    let ends = lzw_borders(src)
+    if ends.len() < 4 { return .None }
+    // The first border at or behind each even share of the data.
+    let cuts: Vec<u64> = [0]
+    let total = ends[ends.len() - 1]
+    for e in ends { if e * (width * 4) >= total * cuts.len() && e > cuts[cuts.len() - 1] { cuts.push(e) } }
+    let found = std.tasks.run_workers<(Vec<u8>, bool)>(cuts.len() - 1) { i =>
+        let (from, end) = (cuts[i], cuts[i + 1])
+        let table = LzwTable.new()
+        // Twice what an even share would be, and more if that does not do.
+        let room = std.num.min((size / total + 1) * (end - from) * 2 + 65536, size)
+        loop {
+            let part = Vec.filled<u8>(room, 0)
+            let (n, broken) = unlzw_part(src, from, end, false, mut table, mut part)
+            if n < room || room == size {
+                part.truncate(n)
+                break (part, broken)
+            }
+            room = std.num.min(room * 4, size)
+        }
+    }
+    let parts: Vec<Vec<u8>> = []
+    for (part, broken) in move found {
+        parts.push(move part)
+        // One core alone would not get beyond a wrong code either.
+        if broken { break }
+    }
+    .Some(parts)
+}
+
+/// Copies the bytes from `from` on out of the row of parts.
+priv fn gather(parts: Vec<Vec<u8>>, starts: Vec<u64>, from: u64, mut out: [u8]) {
+    for i in 0..parts.len() {
+        let end = starts[i] + parts[i].len()
+        if end <= from || starts[i] >= from + out.len() { continue }
+        let (a, b) = (std.num.max(starts[i], from), std.num.min(end, from + out.len()))
+        std.slice.copy_bytes(mut out[a - from..b - from], parts[i][a - starts[i]..b - starts[i]])
+    }
+}

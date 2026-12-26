@@ -1,0 +1,60 @@
+namespace pix.avif.encode
+
+/// A slope along both axes.
+priv fn plane(w: u32, h: u32, stride: u64, from: u64) -> pix.Plane {
+    pix.Plane { w, h, stride, data: [(from + i % stride + i / stride).to_u8() for i in 0..stride * h.to_u64()] }
+}
+
+priv fn small(layout: pix.Layout) -> pix.Pixels {
+    let data: Vec<u8> = [(i % 200 + 20).to_u8() for i in 0..30 * 20 * layout.channels()]
+    .Packed(pix.Raster { w: 30, h: 20, layout, data })
+}
+
+test "size, orientation, profile and alpha are in the file" {
+    provide { std.tasks.PoolTasks } {
+        for tag in 1..9u64 {
+            for layout in [pix.Layout.Gray, .GrayAlpha, .Rgb, .Rgba] {
+                let orientation = pix.Orientation.from_exif(tag)
+                let icc: Vec<u8> = if tag % 2 == 0 { [5, 6, 7] } else { [] }
+                let file = encode(small(layout), Options { icc: icc.clone(), orientation })?
+                let has_alpha = layout.channels() % 2 == 0
+                assert pix.avif.probe(file)? == (pix.Info { w: 30, h: 20, has_alpha, orientation })
+                let image = pix.avif.decode(file, pix.Options {})?
+                assert image.orientation == orientation
+                assert image.icc == icc
+            }
+        }
+    }
+}
+
+test "planes keep their matrix, their range and nearly their samples" {
+    provide { std.tasks.PoolTasks } {
+        for matrix in [pix.Matrix.Bt601, .Bt709, .Bt2020] {
+            for full_range in [false, true] {
+                let yuv = pix.Yuv {
+                    w: 41, h: 27, y: plane(41, 27, 48, 40), cb: plane(21, 14, 21, 90), cr: plane(21, 14, 30, 130),
+                    alpha: .Some(plane(41, 27, 41, 60)), matrix, full_range,
+                }
+                let image = pix.avif.decode(encode(.Planar(yuv.clone()), Options { quality: 98 })?, pix.Options {})?
+                let .Planar(back) = image.pixels else { fail pix.Error.Unsupported }
+                assert back.matrix == matrix && back.full_range == full_range
+                assert furthest(back.y, yuv.y) <= 3
+                assert furthest(back.cb, yuv.cb) <= 3
+                assert furthest(back.cr, yuv.cr) <= 3
+                let (.Some(a), .Some(b)) = (back.alpha, yuv.alpha) else { fail pix.Error.Malformed }
+                assert furthest(a, b) <= 3
+            }
+        }
+    }
+}
+
+priv fn furthest(a: pix.Plane, b: pix.Plane) -> i64 {
+    let most: i64 = if a.w == b.w && a.h == b.h { 0 } else { 255 }
+    if most > 0 { return most }
+    for y in 0..a.h.to_u64() {
+        for x in 0..a.w.to_u64() {
+            most = std.num.max(most, (a.data[y * a.stride + x].to_i64() - b.data[y * b.stride + x].to_i64()).abs())
+        }
+    }
+    most
+}

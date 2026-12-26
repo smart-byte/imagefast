@@ -1,0 +1,47 @@
+/// Reduced-size files (sNEF): pictures that the camera has demosaiced, balanced and sent through the curve of sRGB. They
+/// hold the YCbCr of JPEG in 12 bits, with chroma for every other pixel. Comparing files of a D810 and a D4S with
+/// full-size ones of the same scenes gave the scale: 65535 times the light is what a sensor of 14 bits counts above black.
+namespace pix.raw.nikon
+
+/// Rows that a task takes at a time.
+priv const REDUCED_BAND: u64 = 16
+
+/// The highest count of the sensor, black included.
+priv const REDUCED_WHITE: u16 = 16383
+
+/// Red, green and blue as counts of light.
+priv fn read_reduced(data: [u8], w: u64, h: u64) -> Vec<u16> needs { std.tasks.Tasks } fails { pix.Error } {
+    let row = w * 3
+    if data.len() < row * h { fail .Malformed }
+    let light = [light_of(i.to_f64() / 4095.0) for i in 0..4096]
+    let out = Vec.filled<u16>(row * h, 0)
+    std.tasks.par_for_chunks_mut<u16>(mut out.view_of_mut(), row * REDUCED_BAND) { band, mut chunk =>
+        // For two pixels: both values of luma, then blue and red chroma.
+        let pairs = Vec.filled<u16>(w * 2, 0)
+        for i in 0..chunk.len() / row {
+            let at = (band * REDUCED_BAND + i) * row
+            pix.raw.packed.unpack_row(.Low(12), data[at..at + row], mut pairs.view_of_mut())
+            rgb_row(pairs, light, mut chunk[i * row..(i + 1) * row])
+        }
+    }
+    out
+}
+
+/// The inverse of the curve of sRGB.
+priv fn light_of(v: f64) -> u16 {
+    ((if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }) * 65535.0).round().to_u16()
+}
+
+@inline(never) @overflow(wrap)
+priv fn rgb_row(pairs: [u16], light: [u16], mut out: [u16]) requires pairs.len * 3 == out.len * 2 && light.len == 4096 {
+    for x in 0..out.len() / 3 {
+        let k = x / 2 * 4
+        // The chroma of a pair is that of its first pixel. The second one lies between two pairs.
+        let next = if x % 2 == 1 && k + 4 < pairs.len() { k + 4 } else { k }
+        let y = pairs[k + x % 2].to_f32()
+        let blue = (pairs[k + 2].to_f32() + pairs[next + 2].to_f32()) * 0.5 - 2048.0
+        let red = (pairs[k + 3].to_f32() + pairs[next + 3].to_f32()) * 0.5 - 2048.0
+        let rgb: [f32; 3] = [y + 1.402 * red, y - 0.344136 * blue - 0.714136 * red, y + 1.772 * blue]
+        for c in 0..3u64 { out[x * 3 + c] = light[(rgb[c] + 0.5).clamp(0.0, 4095.0).to_u64()] }
+    }
+}

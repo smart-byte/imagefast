@@ -1,0 +1,121 @@
+/// WebP encoder: lossy VP8 with a lossless alpha channel, or lossless VP8L, in a RIFF container with optional ICC
+/// profile and EXIF orientation.
+namespace pix.webp.encode
+
+/// Largest side of a lossless picture. Lossy ones end one pixel earlier.
+priv const MAX_SIDE: u32 = 16_384
+
+/// What to encode and how.
+pub struct Options {
+    /// Writes VP8L, which keeps every pixel.
+    pub lossless: bool = false,
+    /// Lossy quality from 0 to 100, on libwebp's scale.
+    pub quality: u32 = 75,
+    /// 0 is fastest. Lossless output from 1 on looks for the best predictors. Lossy output searches harder from
+    /// 2, 3 and 5 on; 5 adds trellis quantisation and 6 also uses it during the search.
+    pub effort: u32 = 4,
+    /// Embedded ICC profile; empty writes none.
+    pub icc: Vec<u8> = [],
+    /// Written as EXIF orientation when it is not `Up`.
+    pub orientation: pix.Orientation = pix.Orientation.Up,
+    /// Loop filter strength of lossy output, 0 to 100.
+    pub filter_strength: u32 = 60,
+    /// Loop filter sharpness of lossy output, 0 (softest) to 7.
+    pub filter_sharpness: u32 = 0,
+}
+
+/// Encodes pixels as a WebP file. Alpha is kept losslessly in both modes; an opaque alpha channel is left out.
+pub fn encode(pixels: pix.Pixels, options: Options) -> Vec<u8> needs { std.tasks.Tasks } fails { pix.Error } {
+    if options.lossless { encode_lossless(pixels, options)? } else {
+        let (bytes, _) = encode_lossy(pixels, options, false)?
+        bytes
+    }
+}
+
+/// Lossy encoding. With `keep_pixels` the frame's planes before the loop filter come along, for testing.
+pub fn encode_lossy(pixels: pix.Pixels, options: Options, keep_pixels: bool) -> (Vec<u8>, Option<Planes>) needs { std.tasks.Tasks } fails { pix.Error } {
+    let (w, h) = pixels.size()?
+    if w >= MAX_SIDE || h >= MAX_SIDE { fail .TooLarge { w, h } }
+    if pixels is .Planar(yuv) && !keeps_planes(yuv) {
+        return encode_lossy(.Packed(pix.color.yuv_to_rgba(yuv)), options, keep_pixels)?
+    }
+    let source = Source.of(pixels)
+    let frame = encode_frame(source, std.num.min(options.quality, 100), options, keep_pixels, MAX_MODES)?
+    let alpha: Option<Vec<u8>> = if frame.opaque { .None } else { source.alpha() }
+    let chunk: Vec<u8> = if alpha is .Some(a) { alpha_chunk(a, w.to_u64(), h.to_u64()) } else { [] }
+    (riff("VP8 ", frame.pieces, move chunk, w, h, alpha is .Some(_), options), move frame.planes)
+}
+
+priv fn push_le(mut out: Vec<u8>, value: u64, n: u64) {
+    for k in 0..n { out.push(((value >> (k * 8).to_u32()) & 255).to_u8()) }
+}
+
+/// A chunk whose payload is in pieces.
+priv fn push_chunk(mut out: Vec<u8>, tag: str, pieces: [Vec<u8>]) {
+    let size: u64 = 0
+    for p in pieces { size += p.len() }
+    for k in 0..4 { out.push(tag.byte(k)) }
+    push_le(mut out, size, 4)
+    for p in pieces { out.append_copy(p) }
+    if size % 2 == 1 { out.push(0) }
+}
+
+/// A minimal EXIF block (little-endian TIFF with the orientation tag) for the given orientation.
+priv fn exif_block(o: pix.Orientation) -> Vec<u8> {
+    let value: u64 = match o {
+        .Up => 1,
+        .FlipX => 2,
+        .Rotate180 => 3,
+        .FlipY => 4,
+        .Transpose => 5,
+        .Rotate90 => 6,
+        .Transverse => 7,
+        .Rotate270 => 8,
+    }
+    let out: Vec<u8> = Vec.with_capacity(26)
+    out.push(73)
+    out.push(73)
+    out.push(42)
+    out.push(0)
+    push_le(mut out, 8, 4)
+    push_le(mut out, 1, 2)
+    push_le(mut out, 0x0112, 2)
+    push_le(mut out, 3, 2)
+    push_le(mut out, 1, 4)
+    push_le(mut out, value, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 0, 4)
+    out
+}
+
+/// The RIFF/WEBP file. Metadata and separate alpha need the extended VP8X chunk; a plain file is just the image chunk.
+priv fn riff(tag: str, stream: [Vec<u8>], move alpha: Vec<u8>, w: u32, h: u32, has_alpha: bool, options: Options) -> Vec<u8> {
+    let has_icc = options.icc.len() > 0
+    let exif = if options.orientation == pix.Orientation.Up { Vec.with_capacity<u8>(0) } else { exif_block(options.orientation) }
+    let has_exif = exif.len() > 0
+    let size: u64 = alpha.len() + options.icc.len() + 256
+    for p in stream { size += p.len() }
+    let out: Vec<u8> = Vec.with_capacity(size)
+    for k in 0..4 { out.push("RIFF".byte(k)) }
+    push_le(mut out, 0, 4)
+    for k in 0..4 { out.push("WEBP".byte(k)) }
+    if has_icc || has_exif || alpha.len() > 0 {
+        let flags: u8 = 0
+        if has_icc { flags |= 0x20 }
+        if has_alpha { flags |= 0x10 }
+        if has_exif { flags |= 0x08 }
+        let canvas: Vec<u8> = Vec.with_capacity(10)
+        canvas.push(flags)
+        push_le(mut canvas, 0, 3)
+        push_le(mut canvas, (w - 1).to_u64(), 3)
+        push_le(mut canvas, (h - 1).to_u64(), 3)
+        push_chunk(mut out, "VP8X", [canvas])
+        if has_icc { push_chunk(mut out, "ICCP", [options.icc.clone()]) }
+    }
+    if alpha.len() > 0 { push_chunk(mut out, "ALPH", [move alpha]) }
+    push_chunk(mut out, tag, stream)
+    if has_exif { push_chunk(mut out, "EXIF", [exif]) }
+    let body = out.len() - 8
+    for k in 0..4 { out[4 + k] = (body >> (8 * k)).to_u8() }
+    out
+}

@@ -1,0 +1,43 @@
+/// HEIC entry points: sniffing, probing and decoding the primary picture.
+namespace pix.heic
+
+/// Whether the file's brands name HEVC pictures, or HEIF pictures without naming another codec.
+pub fn sniff(bytes: [u8]) -> bool { pix.heif.sniff(bytes) }
+
+/// Size, orientation and alpha of the primary picture, or of the first picture of a sequence. Reads boxes only.
+pub fn probe(bytes: [u8]) -> pix.Info fails { pix.Error } {
+    if !sniff(bytes) { fail .Malformed }
+    pix.heif.info_of(bytes, try pix.heif.open(bytes))?
+}
+
+/// Decodes the primary picture, or the first picture of a sequence. A thumbnail or pyramid level that satisfies
+/// `long_edge` is decoded instead of the full picture.
+pub fn decode(bytes: [u8], options: pix.Options) -> pix.Image needs { std.tasks.Tasks } fails { pix.Error } {
+    render(bytes, open(bytes)?, options)?
+}
+
+/// Like `decode`, for the item with the given id.
+pub fn decode_item(bytes: [u8], id: u32, options: pix.Options) -> pix.Image needs { std.tasks.Tasks } fails { pix.Error } {
+    if !sniff(bytes) { fail .Malformed }
+    render(bytes, pix.heif.open_item(bytes, id)?, options)?
+}
+
+priv fn open(bytes: [u8]) -> pix.heif.Plan fails { pix.Error } {
+    if !sniff(bytes) { fail .Malformed }
+    pix.heif.open(bytes)?
+}
+
+priv fn render(bytes: [u8], plan: pix.heif.Plan, options: pix.Options) -> pix.Image needs { std.tasks.Tasks } fails { pix.Error } {
+    pix.heif.render_with(bytes, plan, options) { parts, m, options => try decode_parts(parts, m, options) }?
+}
+
+priv fn decode_parts(parts: [pix.heif.Coded], m: pix.heif.Mosaic, options: pix.Options) -> Vec<pix.Yuv>
+    needs { std.tasks.Tasks } fails { pix.Error }
+{
+    let items: Vec<pix.hevc.Item> = []
+    for c in parts {
+        if c.config is .Av1(_) { fail .Unsupported }
+        items.push(pix.hevc.Item { hvcc: c.record, data: c.data, max_pixels: c.max_pixels(options) })
+    }
+    pix.hevc.decode_tiles(items, m.cols, m.w, m.h, options)?
+}

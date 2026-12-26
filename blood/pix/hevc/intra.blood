@@ -1,0 +1,374 @@
+/// Intra prediction (H.265 section 8.4.4.2): reference samples, their smoothing, and the 35 modes.
+namespace pix.hevc
+
+/// The reference samples of a block lie in one line: from the lowest one on the left, up to the corner, then to the
+/// right along the top. The corner sits here; the left sample of row y at `CORNER - 1 - y`, the top one of column x at
+/// `CORNER + 1 + x`. Vector loads may read past the 129 samples in use.
+priv const CORNER: u64 = 64
+priv const LINE: u64 = 160
+
+/// Which reference samples exist: how many past the ends of the left side and the top side, and `sides`, made of
+/// `SIDE_LEFT`, `SIDE_CORNER` and `SIDE_TOP`.
+@derive(Copy, Eq, Show)
+priv struct Around {
+    below: u64,
+    sides: u8,
+    right: u64,
+}
+
+/// How the references may be smoothed. Subsampled chroma has no smoothing, and the strong kind is for luma.
+@derive(Copy, Eq, Show)
+priv enum LineFilter { Off, Plain, Strong }
+
+/// Whether the first row and column are corrected towards the references: after the mean, and after prediction straight
+/// from one side.
+@derive(Copy)
+priv struct Edges {
+    mean: bool,
+    sides: bool,
+}
+
+/// Products of samples with up to this many bits and weights up to 32 fit 16 bits.
+priv const NARROW_DEPTH: u64 = 10
+
+/// Slope of the angular modes 2 to 34.
+priv const ANGLES: [i32; 35] = [
+    0, 0, 32, 26, 21, 17, 13, 9, 5, 2, 0, -2, -5, -9, -13, -17, -21, -26, -32, -26, -21, -17, -13, -9, -5, -2, 0, 2, 5, 9, 13,
+    17, 21, 26, 32,
+]
+/// 8192 divided by the slope, for the modes 11 to 25 that also need references of the other side.
+priv const INVERSE_ANGLES: [i32; 15] = [
+    -4096, -1638, -910, -630, -482, -390, -315, -256, -315, -390, -482, -630, -910, -1638, -4096,
+]
+
+/// Predicts the `1 << log2` square block at `at`.
+@overflow(wrap)
+priv fn predict_block(mut plane: [i16], at: u64, stride: u64, log2: u64, mode: u64, a: Around, filter: LineFilter, edges: Edges, depth: u64) {
+    let n = 1u64 << log2
+    let line: [i16; 160] = [0; 160]
+    if n > 4 && a.sides & 7 == 7 { gather_whole(plane, at, stride, n, a, mut line) } else { gather(plane, at, stride, n, a, depth, mut line) }
+    if filter != LineFilter.Off && smooths(mode, log2) {
+        let soft: [i16; 160] = [0; 160]
+        if filter == LineFilter.Strong && log2 == 5 && is_even(line, depth) { interpolate(line, mut soft) } else { smooth(line, mut soft, n) }
+        predict_from(mut plane, at, stride, log2, mode, soft, edges, depth)
+    } else {
+        predict_from(mut plane, at, stride, log2, mode, line, edges, depth)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn predict_from(mut plane: [i16], at: u64, stride: u64, log2: u64, mode: u64, line: [i16; 160], edges: Edges, depth: u64) {
+    match mode {
+        0 => if depth > NARROW_DEPTH { planar_deep(mut plane, at, stride, log2, line) } else { planar(mut plane, at, stride, log2, line) },
+        1 => average(mut plane, at, stride, log2, line, edges.mean),
+        _ => angular(mut plane, at, stride, log2, mode, line, edges.sides, depth),
+    }
+}
+
+/// `gather` for blocks of at least 8 samples whose sides are there in full, apart from what lies past their ends.
+@inline(always) @overflow(wrap)
+priv fn gather_whole(plane: [i16], at: u64, stride: u64, n: u64, a: Around, mut line: [i16; 160]) {
+    let x: u64 = 0
+    let above = at - stride - 1
+    // Whole vectors: what they copy beyond the last sample is replaced below.
+    while x < n + a.right {
+        std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(plane, above + 1 + x), mut line, (CORNER + 1 + x) & 127)
+        x += 8
+    }
+    line[CORNER] = plane[above]
+    let beside = plane[at - 1..][0..(n + a.below - 1) * stride + 1]
+    for y in 0..n + a.below { line[(CORNER - 1 - y) & 127] = beside[y * stride] }
+    let v = std.simd.i16x8.splat(line[(CORNER + n + a.right) & 127])
+    x = n + a.right
+    while x < 2 * n {
+        std.simd.i16x8.store_slice(v, mut line, (CORNER + 1 + x) & 127)
+        x += 8
+    }
+    let low = line[(CORNER - n - a.below) & 127]
+    for y in n + a.below..2 * n { line[(CORNER - 1 - y) & 127] = low }
+}
+
+/// Collects the reference samples and fills the missing ones from their nearest neighbour towards the lower left.
+@inline(always) @overflow(wrap)
+priv fn gather(plane: [i16], at: u64, stride: u64, n: u64, a: Around, depth: u64, mut line: [i16; 160]) {
+    let left = a.sides & SIDE_LEFT != 0
+    let corner = a.sides & SIDE_CORNER != 0
+    let topped = a.sides & SIDE_TOP != 0
+    let rows = if left { n + a.below } else { 0 }
+    if rows > 0 {
+        let from = at - 1
+        for y in 0..rows { line[(CORNER - 1 - y) & 127] = plane[from + y * stride] }
+    }
+    if corner { line[CORNER] = plane[at - stride - 1] }
+    if topped {
+        let count = n + a.right
+        let above = at - stride
+        std.slice.copy_from(mut line[CORNER + 1..CORNER + 1 + count], plane[above..above + count])
+    } else if a.right > 0 {
+        let above = at - stride + n
+        std.slice.copy_from(mut line[CORNER + 1 + n..CORNER + 1 + n + a.right], plane[above..above + a.right])
+    }
+    if left && corner && topped && a.below == n && a.right == n { return }
+
+    let first = if left { line[(CORNER - rows) & 127] }
+        else if corner { line[CORNER] }
+        else if topped { line[CORNER + 1] }
+        else if a.right > 0 { line[CORNER + 1 + n] }
+        else { 1i16 << (depth - 1).to_i16() }
+    std.slice.fill(mut line[CORNER - 2 * n..CORNER - rows], first)
+    if !corner { line[CORNER] = line[CORNER - 1] }
+    if !topped {
+        let v = line[CORNER]
+        std.slice.fill(mut line[CORNER + 1..CORNER + 1 + n], v)
+    }
+    if a.right < n {
+        let v = line[CORNER + n + a.right]
+        std.slice.fill(mut line[CORNER + 1 + n + a.right..CORNER + 1 + 2 * n], v)
+    }
+}
+
+/// Whether a luma block smooths its references: modes far enough from horizontal and vertical, more so in large blocks.
+@inline(always) @overflow(wrap)
+priv fn smooths(mode: u64, log2: u64) -> bool {
+    if mode == 1 || log2 == 2 { return false }
+    if mode == 0 { return true }
+    let m = mode.to_i32()
+    let off = std.num.min((m - 26).abs(), (m - 10).abs())
+    off > if log2 == 3 { 7 } else if log2 == 4 { 1 } else { 0 }
+}
+
+@inline(always) @overflow(wrap)
+priv fn smooth(line: [i16; 160], mut out: [i16; 160], n: u64) {
+    let from = CORNER - 2 * n
+    let to = CORNER + 2 * n
+    let two = std.simd.i16x8.splat(2)
+    let i = from + 1
+    while i < to {
+        let v = std.simd.i16x8.load_slice(line, (i - 1) & 127) + std.simd.i16x8.load_slice(line, (i + 1) & 127)
+        let c = std.simd.i16x8.load_slice(line, i & 127)
+        std.simd.i16x8.store_slice((v + c + c + two) >> two, mut out, i & 127)
+        i += 8
+    }
+    out[from & 127] = line[from & 127]
+    out[to & 255] = line[to & 255]
+}
+
+/// Whether both sides of a 32x32 block are so even that two ramps can replace them.
+@inline(always) @overflow(wrap)
+priv fn is_even(line: [i16; 160], depth: u64) -> bool {
+    let c = line[64].to_i32()
+    let limit = 1i32 << (depth - 5).to_i32()
+    let top = (c + line[128].to_i32() - 2 * line[96].to_i32()).abs()
+    let left = (c + line[0].to_i32() - 2 * line[32].to_i32()).abs()
+    top < limit && left < limit
+}
+
+@inline(always) @overflow(wrap)
+priv fn interpolate(line: [i16; 160], mut out: [i16; 160]) {
+    let (low, c, high) = (line[0].to_i32(), line[64].to_i32(), line[128].to_i32())
+    for i in 0..64u64 {
+        let k = i.to_i32()
+        out[i] = (((64 - k) * low + k * c + 32) >> 6).to_i16()
+        out[64 + i] = (((64 - k) * c + k * high + 32) >> 6).to_i16()
+    }
+    out[128] = line[128]
+}
+
+/// Stores the first `n` lanes, 4 or 8.
+@inline(always)
+priv fn store_lanes(mut plane: [i16], at: u64, v: simd<i16, 8>, n: u64) {
+    if n >= 8 {
+        std.simd.i16x8.store_slice(v, mut plane, at)
+    } else {
+        let _ = std.slice.copy_from(mut plane[at..at + 4], v.to_array()[0..4])
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn planar(mut plane: [i16], at: u64, stride: u64, log2: u64, line: [i16; 160]) {
+    let n = 1u64 << log2
+    let right = line[(CORNER + 1 + n) & 127].to_i32()
+    let low = line[(CORNER - 1 - n) & 127].to_i32()
+    let size = n.to_i32()
+    for y in 0..n {
+        let k = y.to_i32()
+        let left = line[(CORNER - 1 - y) & 127].to_i32()
+        // Sums stay below 1 << 16, so they are right as unsigned 16-bit numbers.
+        let weight = std.simd.u16x16.splat((size - 1 - k).to_u16())
+        let slope = right - left
+        let start = size * left + (k + 1) * low + size + slope
+        let steps = std.simd.u16x16.from_array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+        let ramp = std.simd.u16x16.splat(start.to_u16()) + std.simd.u16x16.splat(slope.to_u16()) * steps
+        let x: u64 = 0
+        while x < n {
+            let t = std.simd.i16x16.load_slice(line, (CORNER + 1 + x) & 127).to_array()
+            let top = std.simd.u16x16.from_array([
+                t[0].to_u16(), t[1].to_u16(), t[2].to_u16(), t[3].to_u16(), t[4].to_u16(), t[5].to_u16(), t[6].to_u16(),
+                t[7].to_u16(), t[8].to_u16(), t[9].to_u16(), t[10].to_u16(), t[11].to_u16(), t[12].to_u16(), t[13].to_u16(),
+                t[14].to_u16(), t[15].to_u16(),
+            ])
+            let v = ((ramp + top * weight) >> std.simd.u16x16.splat((log2 + 1).to_u16())).to_array()
+            let row = std.simd.i16x16.from_array([
+                v[0].to_i16(), v[1].to_i16(), v[2].to_i16(), v[3].to_i16(), v[4].to_i16(), v[5].to_i16(), v[6].to_i16(),
+                v[7].to_i16(), v[8].to_i16(), v[9].to_i16(), v[10].to_i16(), v[11].to_i16(), v[12].to_i16(), v[13].to_i16(),
+                v[14].to_i16(), v[15].to_i16(),
+            ])
+            if n >= 16 {
+                std.simd.i16x16.store_slice(row, mut plane, at + y * stride + x)
+            } else {
+                store_lanes(mut plane, at + y * stride, pix.simd.split(row).0, n)
+            }
+            ramp = ramp + std.simd.u16x16.splat((slope * 16).to_u16())
+            x += 16
+        }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn average(mut plane: [i16], at: u64, stride: u64, log2: u64, line: [i16; 160], edges: bool) {
+    let n = 1u64 << log2
+    let sum = n.to_i32()
+    for i in 0..n { sum += line[(CORNER + 1 + i) & 127].to_i32() + line[(CORNER - 1 - i) & 127].to_i32() }
+    let dc = sum >> (log2 + 1).to_i32()
+    let v = std.simd.i16x8.splat(dc.to_i16())
+    for y in 0..n {
+        let x: u64 = 0
+        while x < n {
+            store_lanes(mut plane, at + y * stride + x, v, n)
+            x += 8
+        }
+    }
+    if !edges { return }
+    for x in 1..n { plane[at + x] = ((line[(CORNER + 1 + x) & 127].to_i32() + 3 * dc + 2) >> 2).to_i16() }
+    for y in 1..n { plane[at + y * stride] = ((line[(CORNER - 1 - y) & 127].to_i32() + 3 * dc + 2) >> 2).to_i16() }
+    plane[at] = ((line[CORNER - 1].to_i32() + 2 * dc + line[CORNER + 1].to_i32() + 2) >> 2).to_i16()
+}
+
+/// Modes 2 to 34. Modes below 18 predict from the left side: they are computed as if the picture were mirrored at its
+/// diagonal, then turned back.
+@inline(always) @overflow(wrap)
+priv fn angular(mut plane: [i16], at: u64, stride: u64, log2: u64, mode: u64, line: [i16; 160], edges: bool, depth: u64) {
+    let n = 1u64 << log2
+    let steep = mode >= 18
+    let angle = ANGLES[mode % 35]
+    // `refs[32]` is the corner, and the main side follows it.
+    let refs: [i16; 112] = [0; 112]
+    let reach = if angle < 0 { n } else { 2 * n }
+    if steep {
+        std.slice.copy_from(mut refs[32..33 + reach], line[CORNER..CORNER + 1 + reach])
+    } else {
+        for i in 0..reach + 1 { refs[32 + i] = line[(CORNER - i) & 127] }
+    }
+    if angle < 0 {
+        let inverse = INVERSE_ANGLES[(mode - 11) % 15]
+        let count = -((n.to_i32() * angle) >> 5)
+        for i in 1..count + 1 {
+            let k = ((128 - i * inverse) >> 8).to_u64()
+            refs[(32 - i.to_u64()) & 31] = if steep { line[(CORNER - k) & 127] } else { line[(CORNER + k) & 127] }
+        }
+    }
+    if steep {
+        if depth > NARROW_DEPTH { slant_deep(mut plane, at, stride, n, angle, refs) } else { slant(mut plane, at, stride, n, angle, refs) }
+        if angle == 0 && edges { bend_column(mut plane, at, stride, n, line, depth) }
+        return
+    }
+    if angle == 0 {
+        for y in 0..n {
+            let v = std.simd.i16x8.splat(line[(CORNER - 1 - y) & 127])
+            let x: u64 = 0
+            while x < n {
+                store_lanes(mut plane, at + y * stride + x, v, n)
+                x += 8
+            }
+        }
+        if edges { bend_row(mut plane, at, n, line, depth) }
+        return
+    }
+    if n == 4 {
+        let turned: [i16; 16] = [0; 16]
+        if depth > NARROW_DEPTH { slant_deep(mut turned, 0, 4, 4, angle, refs) } else { slant(mut turned, 0, 4, 4, angle, refs) }
+        for y in 0..4u64 {
+            std.slice.copy_from(mut plane[at + y * stride..at + y * stride + 4], [turned[y], turned[4 + y], turned[8 + y], turned[12 + y]])
+        }
+        return
+    }
+    if depth > NARROW_DEPTH {
+        let turned: [i16; 1024] = [0; 1024]
+        slant_deep(mut turned, 0, n, n, angle, refs)
+        for y in 0..n {
+            for x in 0..n { plane[at + y * stride + x] = turned[(x * n + y) & 1023] }
+        }
+        return
+    }
+    lean(mut plane, at, stride, n, angle, refs)
+}
+
+/// Fills columns from a reference line that shifts by `angle` / 32 samples per column, in squares of 8 samples.
+@inline(always) @overflow(wrap)
+priv fn lean(mut plane: [i16], at: u64, stride: u64, n: u64, angle: i32, refs: [i16; 112]) {
+    let half = std.simd.i16x8.splat(16)
+    let five = std.simd.i16x8.splat(5)
+    let x: u64 = 0
+    while x < n {
+        let y: u64 = 0
+        while y < n {
+            let columns = [std.simd.i16x8.splat(0); 8]
+            for i in 0..8u64 {
+                let move_by = ((x + i).to_i32() + 1) * angle
+                let from = std.num.min((33 + (move_by >> 5)).to_u64() + y, 103)
+                let part = (move_by & 31).to_i16()
+                let a = std.simd.i16x8.load_slice(refs, from)
+                let b = std.simd.i16x8.load_slice(refs, from + 1)
+                columns[i] = (a * std.simd.i16x8.splat(32 - part) + b * std.simd.i16x8.splat(part) + half) >> five
+            }
+            let rows = pix.simd.transpose8(columns)
+            for i in 0..8u64 { std.simd.i16x8.store_slice(rows[i], mut plane, at + (y + i) * stride + x) }
+            y += 8
+        }
+        x += 8
+    }
+}
+
+/// Fills rows from a reference line that shifts by `angle` / 32 samples per row.
+@inline(always) @overflow(wrap)
+priv fn slant(mut out: [i16], at: u64, stride: u64, n: u64, angle: i32, refs: [i16; 112]) {
+    let half = std.simd.i16x8.splat(16)
+    let five = std.simd.i16x8.splat(5)
+    for y in 0..n {
+        let move_by = (y.to_i32() + 1) * angle
+        let from = (33 + (move_by >> 5)).to_u64()
+        let part = (move_by & 31).to_i16()
+        let near = std.simd.i16x8.splat(32 - part)
+        let far = std.simd.i16x8.splat(part)
+        let x: u64 = 0
+        while x < n {
+            let i = std.num.min(from + x, 103)
+            let a = std.simd.i16x8.load_slice(refs, i)
+            let b = std.simd.i16x8.load_slice(refs, i + 1)
+            store_lanes(mut out, at + y * stride + x, (a * near + b * far + half) >> five, n)
+            x += 8
+        }
+    }
+}
+
+/// Vertical prediction: the first column follows the left side.
+@inline(always) @overflow(wrap)
+priv fn bend_column(mut plane: [i16], at: u64, stride: u64, n: u64, line: [i16; 160], depth: u64) {
+    let c = line[CORNER].to_i32()
+    let top = line[CORNER + 1].to_i32()
+    for y in 0..n {
+        let v = top + ((line[(CORNER - 1 - y) & 127].to_i32() - c) >> 1)
+        plane[at + y * stride] = std.num.clamp(v, 0, (1 << depth.to_i32()) - 1).to_i16()
+    }
+}
+
+/// Horizontal prediction: the first row follows the top side.
+@inline(always) @overflow(wrap)
+priv fn bend_row(mut plane: [i16], at: u64, n: u64, line: [i16; 160], depth: u64) {
+    let c = line[CORNER].to_i32()
+    let left = line[CORNER - 1].to_i32()
+    for x in 0..n {
+        let v = left + ((line[(CORNER + 1 + x) & 127].to_i32() - c) >> 1)
+        plane[at + x] = std.num.clamp(v, 0, (1 << depth.to_i32()) - 1).to_i16()
+    }
+}

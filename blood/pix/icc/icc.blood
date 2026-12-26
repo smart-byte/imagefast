@@ -1,0 +1,32 @@
+/// ICC profiles to sRGB: `to_srgb` for gray and RGB pixels, `cmyk_to_srgb` and `cmyk_to_srgb_default` for CMYK.
+/// `Transform` keeps a prepared conversion for several rasters.
+namespace pix.icc
+
+/// Converts gray or RGB pixels from their profile to sRGB in place. Alpha stays as it is.
+pub fn to_srgb(mut raster: pix.Raster, profile: [u8]) needs { std.tasks.Tasks } fails { pix.Error } {
+    Transform.new(profile)?.apply(mut raster)?
+}
+
+/// Converts CMYK pixels, held in the four channels of an `Rgba` raster, to opaque sRGB in place. A byte of 255 is full
+/// ink, or no ink if `inverted`, as Photoshop writes it.
+pub fn cmyk_to_srgb(mut raster: pix.Raster, profile: [u8], inverted: bool) needs { std.tasks.Tasks } fails { pix.Error } {
+    Transform.new(profile)?.apply_cmyk(mut raster, inverted)?
+}
+
+/// The same for pixels without a profile, with the colours of offset printing on coated paper.
+pub fn cmyk_to_srgb_default(mut raster: pix.Raster, inverted: bool) needs { std.tasks.Tasks } fails { pix.Error } {
+    Transform.offset_print()?.apply_cmyk(mut raster, inverted)?
+}
+
+/// Converts L*a*b* under D50, as image files store it, to sRGB.
+pub struct LabToSrgb { priv matrix: Mat3, priv encoder: Encoder }
+
+pub fn LabToSrgb.new() -> LabToSrgb fails { pix.Error } { LabToSrgb { matrix: xyz_to_srgb()?, encoder: Encoder.new() } }
+
+/// `l` from 0 to 100, `a` and `b` around 0. Colours outside of sRGB are clipped.
+pub fn LabToSrgb.convert(t: LabToSrgb, l: f64, a: f64, b: f64) -> [u8; 3] {
+    let v = t.matrix.apply(lab_to_xyz(l, a, b))
+    let out: [u8; 3] = [0; 3]
+    for i in 0..3u64 { out[i] = (t.encoder.encode(v[i]) * 255.0 + 0.5).to_u8() }
+    out
+}

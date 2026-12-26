@@ -1,0 +1,23 @@
+/// Camera RAW files of every maker: which package reads them, and when the camera's own preview is enough.
+Package {
+    name: "pix.raw"
+    caps: []
+    test_caps: [.Scheduler]
+    test_deps: [Dep { name: "pix.jpeg.encode" }]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.icc" }
+        Dep { name: "pix.jpeg" }
+        Dep { name: "pix.jxl" }
+        Dep { name: "pix.raw.canon" }
+        Dep { name: "pix.raw.crw" }
+        Dep { name: "pix.raw.develop" }
+        Dep { name: "pix.raw.dng" }
+        Dep { name: "pix.raw.fuji" }
+        Dep { name: "pix.raw.misc" }
+        Dep { name: "pix.raw.nikon" }
+        Dep { name: "pix.raw.sensor" }
+        Dep { name: "pix.raw.sigma" }
+        Dep { name: "pix.raw.sony" }
+    ]
+}

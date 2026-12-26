@@ -1,0 +1,25 @@
+/// Which directory of the file to decode.
+namespace pix.tiff
+
+/// The smallest overview of the picture in `main`, which `p` describes, that is large enough for `options`, or `None` if
+/// `main` itself has to do.
+priv fn overview(main: pix.ifd.Directory, p: view Page, options: pix.Options) -> Option<(pix.ifd.Directory, Page)> {
+    let (w, h) = (p.w, p.h)
+    if options.reduction(w.to_u32(), h.to_u32()) < 2 { return .None }
+    let best: Option<(pix.ifd.Directory, Page)> = .None
+    let least = std.num.max(w, h)
+    for d in main.tiff.directories() {
+        let .Ok((dw, dh)) = try size_of(d) else { continue }
+        // The first bit marks a smaller version of another picture.
+        let kind = number_or(d, TAG_SUBFILE, 0)
+        let edge = std.num.max(dw, dh)
+        if kind & 1 == 0 || kind & 4 != 0 || edge >= least || edge < options.long_edge.to_u64() { continue }
+        // Rounding may change the shorter side by a pixel.
+        if std.num.max(dw * h, dh * w) - std.num.min(dw * h, dh * w) > std.num.max(w, h) * 2 { continue }
+        let .Ok(q) = try Page.read(d) else { continue }
+        if p.space != q.space || p.alpha.is_some() != q.alpha.is_some() { continue }
+        best = .Some((d, move q))
+        least = edge
+    }
+    best
+}

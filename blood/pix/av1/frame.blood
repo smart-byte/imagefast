@@ -1,0 +1,123 @@
+/// Everything about a frame that its tiles share and only read.
+namespace pix.av1
+
+pub struct Frame {
+    pub seq: Sequence,
+    pub header: FrameHeader,
+    /// Size in units of four pixels, rounded up to whole blocks of eight.
+    pub cols: u64,
+    pub rows: u64,
+    pub ss_x: u64,
+    pub ss_y: u64,
+    /// 0 without chroma, 1 for 4:2:0, 2 for 4:2:2, 3 for 4:4:4.
+    pub layout: u64,
+    /// An inter frame, whose blocks may refer to others.
+    has_refs: bool,
+    /// All scans; `scan_at` gives the start for each transform size. An entry holds the position in bits 0 to 9, the first level
+    /// context of that position in bits 10 to 14, and in bit 15 whether it is neither the first position nor next to it.
+    /// On the heap, because frames travel by value and the threads of a host program may have little stack.
+    pub scans: Box<[u16; 8192]>,
+    pub scan_at: [u16; 32],
+    /// Quantiser matrices of each plane at the offsets of `scan_at`, or nothing if all are flat.
+    pub matrices: Vec<u8>,
+}
+
+pub fn Frame.new(move seq: Sequence, move header: FrameHeader) -> Frame {
+    let c = seq.color
+    let ss_x: u64 = if c.mono || c.ss_x { 1 } else { 0 }
+    let ss_y: u64 = if c.mono || c.ss_y { 1 } else { 0 }
+    let f = Frame {
+        cols: header.cols(),
+        rows: header.rows(),
+        seq,
+        header,
+        ss_x,
+        ss_y,
+        layout: if c.mono { 0 } else { 3 - ss_x - ss_y },
+        has_refs: false,
+        scans: Box.new([0; 8192]),
+        scan_at: [0; 32],
+        matrices: [],
+    }
+    f.has_refs = f.header.inter is .Some(_)
+    f.fill_scans()
+    f.fill_matrices()
+    f
+}
+
+/// Width and height of the coded coefficients of a transform; those beyond 32 are zero.
+priv fn coded_size(tx: u64) -> (u64, u64) {
+    let w = TX_DIM[tx * 8].to_u64() * 4
+    let h = TX_DIM[tx * 8 + 1].to_u64() * 4
+    (std.num.min(w, 32), std.num.min(h, 32))
+}
+
+/// Positions are `column * height + row`. Tall blocks run up each diagonal, wide ones down, square ones alternate.
+priv fn Frame.fill_scans(mut f: Frame) {
+    let scans = f.scans.view_of_mut()
+    let n: u64 = 0
+    for tx in 0..19 {
+        let (w, h) = coded_size(tx)
+        f.scan_at[tx] = n.to_u16()
+        let shape: u64 = if tx < 5 { 0 } else if tx % 2 == 0 { 1 } else { 2 }
+        for d in 0..w + h - 1 {
+            let first = if d >= h { d - h + 1 } else { 0 }
+            let last = std.num.min(d, w - 1)
+            let from_left = if w == h { d % 2 == 0 } else { w > h }
+            for i in 0..last - first + 1 {
+                let x = if from_left { first + i } else { last - i }
+                let y = d - x
+                let ctx = LEVEL_CTX[shape * 64 + std.num.min(y, 4) * 8 + std.num.min(x, 4)].to_u64()
+                let far: u64 = if x > 1 || y > 1 { 1 } else { 0 }
+                scans[0][n] = (x * h + y | ctx << 10 | far << 15).to_u16()
+                n += 1
+            }
+        }
+    }
+}
+
+priv fn Frame.fill_matrices(mut f: Frame) {
+    let levels = f.header.quant.matrix
+    if levels.all(|l| l == 15) { return }
+    f.matrices = Vec.filled(3 * 8192, 32)
+    for plane in 0..3 {
+        if levels[plane] == 15 { continue }
+        let set = levels[plane] * 2 + (if plane == 0 { 0 } else { 1 })
+        for tx in 0..19 {
+            let (w, h) = coded_size(tx)
+            let at = plane * 8192 + f.scan_at[tx].to_u64()
+            for x in 0..w { for y in 0..h { f.matrices[at + x * h + y] = matrix_weight(set, w, h, x, y) } }
+        }
+    }
+}
+
+/// All matrices are samples of a square one and of a tall one, or of that turned on its side.
+priv fn matrix_weight(set: u64, w: u64, h: u64, x: u64, y: u64) -> u8 {
+    if w == h {
+        let offset: u64 = if w == 4 { 3 } else if w == 8 { 1 } else { 0 }
+        let a = x * (32 / w) + offset
+        let b = y * (32 / w) + offset
+        let (lo, hi) = if a < b { (a, b) } else { (b, a) }
+        return QM_SQUARE[set * 528 + hi * (hi + 1) / 2 + lo]
+    }
+    let (short, long, i, k) = if w < h { (w, h, x, y) } else { (h, w, y, x) }
+    let i0: u64 = if short == 4 { 1 } else { 0 }
+    let k0: u64 = if long == 8 { 1 } else { 0 }
+    QM_TALL[set * 512 + (k * (32 / long) + k0) * 16 + i * (16 / short) + i0]
+}
+
+/// Quantiser steps for a superblock's quantiser index: [segment * 8 + plane * 2 + (0 for DC, 1 for AC)].
+pub fn Frame.steps(f: Frame, qidx: u64) -> [u32; 64] {
+    let out: [u32; 64] = [0; 64]
+    let depth: u64 = (f.seq.color.bit_depth.to_u64() - 8) / 2
+    let d = f.header.quant.delta
+    let deltas = [d[0], 0, d[1], d[2], d[3], d[4]]
+    for s in 0..8 {
+        let ac = std.num.clamp(qidx.to_i64() + f.header.seg.delta_q[s], 0, 255)
+        for i in 0..6 {
+            let q = std.num.clamp(ac + deltas[i], 0, 255).to_u64()
+            out[s * 8 + i] = DQ[depth * 512 + q * 2 + (i & 1)].to_u32()
+        }
+    }
+    out
+}

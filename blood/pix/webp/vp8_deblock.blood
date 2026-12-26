@@ -1,0 +1,162 @@
+/// The loop filter on one macroblock at a time. Two macroblocks lie side by side in a small window, in
+/// alternating halves, below the last four rows of the macroblocks above them. Filtering a macroblock still
+/// changes the three columns to its left and the three rows above, so it leaves the window one step later.
+namespace pix.webp
+
+/// Luma: 20 rows of two 16-sample halves. Chroma: 12 rows of Cb and then 12 of Cr, each of two halves of 8.
+priv struct Vp8Window {
+    y: [u8; 640],
+    c: [u8; 384],
+}
+
+/// Where Cr starts in the chroma window.
+priv const VP8_WINDOW_CR: u64 = 192
+
+@inline(always)
+priv fn load_pair(b: [u8], u: u64, v: u64) -> simd<u8, 16> {
+    let t: [u8; 16] = [0; 16]
+    std.bytes.store_u64_le_slice(mut t, 0, std.bytes.load_u64_le(b, u))
+    std.bytes.store_u64_le_slice(mut t, 8, std.bytes.load_u64_le(b, v))
+    std.simd.u8x16.load(t, 0)
+}
+
+@inline(always)
+priv fn store_pair(p: simd<u8, 16>, mut b: [u8], u: u64, v: u64) {
+    let t: [u8; 16] = [0; 16]
+    std.simd.u8x16.store(p, mut t, 0)
+    std.bytes.store_u64_le_slice(mut b, u, std.bytes.load_u64_le(t, 0))
+    std.bytes.store_u64_le_slice(mut b, v, std.bytes.load_u64_le(t, 8))
+}
+
+/// Only the instructions for the last column remain of the transpose.
+@inline(always)
+priv fn last_column(r: [simd<u8, 16>; 16]) -> simd<u8, 16> { transpose16(r)[15] }
+
+/// Filters the luma block into the half of the window at column `half` (0 or 16) and returns its last
+/// column from before the filter. `inside` asks for the edges between its sub-blocks too.
+@inline(never) @overflow(wrap)
+priv fn vp8_deblock_luma(
+    mut w: [u8; 640], block: [simd<u8, 16>; 16], half: u64, k: Vp8Edge, simple: bool, inside: bool, have_above: bool, have_left: bool,
+) -> simd<u8, 16> {
+    let r = block
+    let edge = std.simd.u8x16.splat(0)
+    if k.limit != 0 && (inside || have_left) {
+        let c = transpose16(r)
+        edge = c[15]
+        if have_left {
+            let side = 128 + ((half ^ 16) & 16) + 12
+            let l = load_columns4(w, side, side + 256, 32)
+            if simple {
+                let o = filter_simple([l[2], l[3], c[0], c[1]], k.limit + 4)
+                l[3] = o[1]
+                c[0] = o[2]
+            } else {
+                let o = filter_wide([l[0], l[1], l[2], l[3], c[0], c[1], c[2], c[3]], k.limit + 4, k)
+                l = [l[0], o[0], o[1], o[2]]
+                c[0] = o[3]
+                c[1] = o[4]
+                c[2] = o[5]
+            }
+            store_columns4(l, mut w, side, side + 256, 32)
+        }
+        if inside { c = filter_inside16(c, k, simple) }
+        r = transpose16(c)
+    } else {
+        edge = last_column(r)
+    }
+    let at = half & 16
+    if k.limit != 0 {
+        if have_above {
+            let a0 = std.simd.u8x16.load(w, at)
+            let a1 = std.simd.u8x16.load(w, 32 + at)
+            let a2 = std.simd.u8x16.load(w, 64 + at)
+            let a3 = std.simd.u8x16.load(w, 96 + at)
+            if simple {
+                let o = filter_simple([a2, a3, r[0], r[1]], k.limit + 4)
+                a3 = o[1]
+                r[0] = o[2]
+            } else {
+                let o = filter_wide([a0, a1, a2, a3, r[0], r[1], r[2], r[3]], k.limit + 4, k)
+                a1 = o[0]
+                a2 = o[1]
+                a3 = o[2]
+                r[0] = o[3]
+                r[1] = o[4]
+                r[2] = o[5]
+            }
+            std.simd.u8x16.store(a1, mut w, 32 + at)
+            std.simd.u8x16.store(a2, mut w, 64 + at)
+            std.simd.u8x16.store(a3, mut w, 96 + at)
+        }
+        if inside { r = filter_inside16(r, k, simple) }
+    }
+    for i in 0..16 { std.simd.u8x16.store(r[i], mut w, 128 + 32 * i + at) }
+    edge
+}
+
+/// The edges at 4, 8 and 12.
+@inline(always) @overflow(wrap)
+priv fn filter_inside16(rows: [simd<u8, 16>; 16], k: Vp8Edge, simple: bool) -> [simd<u8, 16>; 16] {
+    let v = rows
+    for e in 1..4 {
+        let i = 4 * e
+        let o = if simple {
+            filter_simple([v[i - 2], v[i - 1], v[i], v[i + 1]], k.limit)
+        } else {
+            filter_narrow([v[i - 4], v[i - 3], v[i - 2], v[i - 1], v[i], v[i + 1], v[i + 2], v[i + 3]], k)
+        }
+        v[i - 2] = o[0]
+        v[i - 1] = o[1]
+        v[i] = o[2]
+        v[i + 1] = o[3]
+    }
+    v
+}
+
+@inline(always) @overflow(wrap)
+priv fn filter_inside8(v: [simd<u8, 16>; 8], k: Vp8Edge) -> [simd<u8, 16>; 8] {
+    let o = filter_narrow(v, k)
+    [v[0], v[1], o[0], o[1], o[2], o[3], v[6], v[7]]
+}
+
+/// `vp8_deblock_luma` for both chroma blocks; `half` is 0 or 8. The simple filter leaves chroma alone.
+@inline(never) @overflow(wrap)
+priv fn vp8_deblock_chroma(
+    mut w: [u8; 384], block: [simd<u8, 16>; 8], half: u64, k: Vp8Edge, simple: bool, inside: bool, have_above: bool, have_left: bool,
+) -> simd<u8, 16> {
+    let c = transpose_halves(block)
+    let edge = c[7]
+    let r = block
+    let at = half & 8
+    if k.limit != 0 && !simple {
+        if inside || have_left {
+            if have_left {
+                let side = 64 + (at ^ 8) + 4
+                let l = load_columns4(w, side, VP8_WINDOW_CR + side, 16)
+                let o = filter_wide([l[0], l[1], l[2], l[3], c[0], c[1], c[2], c[3]], k.limit + 4, k)
+                store_columns4([l[0], o[0], o[1], o[2]], mut w, side, VP8_WINDOW_CR + side, 16)
+                c[0] = o[3]
+                c[1] = o[4]
+                c[2] = o[5]
+            }
+            if inside { c = filter_inside8(c, k) }
+            r = transpose_halves(c)
+        }
+        if have_above {
+            let a0 = load_pair(w, at, VP8_WINDOW_CR + at)
+            let a1 = load_pair(w, 16 + at, VP8_WINDOW_CR + 16 + at)
+            let a2 = load_pair(w, 32 + at, VP8_WINDOW_CR + 32 + at)
+            let a3 = load_pair(w, 48 + at, VP8_WINDOW_CR + 48 + at)
+            let o = filter_wide([a0, a1, a2, a3, r[0], r[1], r[2], r[3]], k.limit + 4, k)
+            store_pair(o[0], mut w, 16 + at, VP8_WINDOW_CR + 16 + at)
+            store_pair(o[1], mut w, 32 + at, VP8_WINDOW_CR + 32 + at)
+            store_pair(o[2], mut w, 48 + at, VP8_WINDOW_CR + 48 + at)
+            r[0] = o[3]
+            r[1] = o[4]
+            r[2] = o[5]
+        }
+        if inside { r = filter_inside8(r, k) }
+    }
+    for i in 0..8 { store_pair(r[i], mut w, 64 + 16 * i + at, VP8_WINDOW_CR + 64 + 16 * i + at) }
+    edge
+}

@@ -1,0 +1,157 @@
+/// The two passes over the samples, first along the rows and then down the columns.
+///
+/// Both read cells: 16 lanes of four samples that follow each other on the axis which is filtered. In the first pass the
+/// lanes are four rows of RGBA or 16 rows of a plane, in the second 16 samples of a row. `sdot` multiplies the samples of
+/// four lanes by four weights and adds them up, so a cell and two outputs take eight of these. The samples are signed,
+/// which moves all of them by 128, and as the weights add up to the same everywhere, only the end has to know.
+namespace pix.resize
+
+priv const CELL: u64 = 64
+
+/// One of four groups of weights for every lane.
+@inline(always)
+priv fn every(w: simd<i32, 4>, i: u64) -> simd<i8, 16> {
+    let x = w.to_array()
+    let t: [u8; 16] = [0; 16]
+    std.simd.i32x4.store(std.simd.i32x4.from_array([x[i], x[i], x[i], x[i]]), mut t, 0)
+    std.simd.i8x16.load(t, 0)
+}
+
+/// Adds a cell to the sums of two outputs.
+@inline(always) @overflow(wrap)
+priv fn add(sums: [simd<i32, 4>; 8], cells: [u8], at: u64, p: simd<i8, 16>, q: simd<i8, 16>) -> [simd<i32, 4>; 8] {
+    let a = std.simd.i8x16.load(cells, at)
+    let b = std.simd.i8x16.load(cells, at + 16)
+    let c = std.simd.i8x16.load(cells, at + 32)
+    let d = std.simd.i8x16.load(cells, at + 48)
+    [
+        dot(sums[0], a, p), dot(sums[1], b, p), dot(sums[2], c, p), dot(sums[3], d, p),
+        dot(sums[4], a, q), dot(sums[5], b, q), dot(sums[6], c, q), dot(sums[7], d, q),
+    ]
+}
+
+/// `sdot`. WebAssembly has none, but one for pairs of 16-bit lanes, and by way of that it is twice as fast.
+@inline(always) @overflow(wrap)
+priv fn dot(sums: simd<i32, 4>, v: simd<i8, 16>, w: simd<i8, 16>) -> simd<i32, 4> {
+    if !(std.os.target() is .Wasm) { return std.simd.i8x16.sdot(sums, v, w) }
+    let x = std.simd.i16x16.madd(std.simd.i16x16.widen_i8(v), std.simd.i16x16.widen_i8(w)).to_array()
+    sums + std.simd.i32x4.from_array([x[0], x[2], x[4], x[6]]) + std.simd.i32x4.from_array([x[1], x[3], x[5], x[7]])
+}
+
+/// The sums of two outputs before the first cell. `scale` holds what belongs to them.
+@inline(always)
+priv fn halves_of(scale: [i32]) -> [simd<i32, 4>; 8] requires scale.len == 4 {
+    let (a, b) = (std.simd.i32x4.splat(scale[1]), std.simd.i32x4.splat(scale[3]))
+    [a, a, a, a, b, b, b, b]
+}
+
+/// Signed samples from the sums of an output.
+@inline(always) @overflow(wrap)
+priv fn settle(a: simd<i32, 4>, b: simd<i32, 4>, c: simd<i32, 4>, d: simd<i32, 4>, factor: i32) -> simd<u8, 16> {
+    let f = std.simd.i32x4.splat(factor)
+    pix.simd.unsigned(pix.simd.saturate_i8(high_halves(a * f, b * f, c * f, d * f) >> std.simd.i16x16.splat(6)))
+}
+
+/// The upper 16 bits of each lane.
+@inline(always)
+priv fn high_halves(a: simd<i32, 4>, b: simd<i32, 4>, c: simd<i32, 4>, d: simd<i32, 4>) -> simd<i16, 16> {
+    let (x, y) = (halves(a, b), halves(c, d))
+    std.simd.i16x16.from_array([x[1], x[3], x[5], x[7], x[9], x[11], x[13], x[15], y[1], y[3], y[5], y[7], y[9], y[11], y[13], y[15]])
+}
+
+@inline(always)
+priv fn halves(a: simd<i32, 4>, b: simd<i32, 4>) -> [i16; 16] {
+    let t: [u8; 32] = [0; 32]
+    std.simd.i32x4.store(a, mut t, 0)
+    std.simd.i32x4.store(b, mut t, 16)
+    std.simd.i16x16.load(t, 0).to_array()
+}
+
+/// Two outputs of all 16 lanes, from the cells that the pair reads.
+@inline(always) @overflow(wrap)
+priv fn both(cells: [u8], weight: [i32], scale: [i32]) -> (simd<u8, 16>, simd<u8, 16>) requires scale.len == 4 {
+    let sums = halves_of(scale)
+    // Slices that get shorter, for then the loop needs no other checks than its own condition.
+    let (left, by) = (cells, weight)
+    while left.len() >= 2 * CELL && by.len() >= 4 {
+        let w = std.simd.i32x4.load_slice(by, 0)
+        sums = add(sums, left, 0, every(w, 0), every(w, 1))
+        sums = add(sums, left, CELL, every(w, 2), every(w, 3))
+        left = left[2 * CELL..]
+        by = by[4..]
+    }
+    if left.len() >= CELL && by.len() >= 4 {
+        let w = std.simd.i32x4.load_slice(by, 0)
+        sums = add(sums, left, 0, every(w, 0), every(w, 1))
+    }
+    (settle(sums[0], sums[1], sums[2], sums[3], scale[0]), settle(sums[4], sums[5], sums[6], sums[7], scale[2]))
+}
+
+/// Pair `p` of the first pass.
+@inline(always) @overflow(wrap)
+priv fn Pairs.across(pairs: Pairs, groups: u64, cells: [u8], p: u64) -> (simd<u8, 16>, simd<u8, 16>) requires groups == pairs.groups {
+    let from = pairs.first[p].to_u64() * CELL
+    let stride = (groups + 1) / 2 * 4
+    both(cells[from..from + groups * CELL], pairs.weight[p * stride..(p + 1) * stride], pairs.scale[p * 4..p * 4 + 4])
+}
+
+/// Four rows of RGBA to one group of rows, in which the samples of a column lie side by side.
+priv fn across_pixels(cells: [u8], pairs: Pairs, mut out: [u8]) {
+    if pairs.groups == 2 { across_by(cells, pairs, 2, mut out) } else { across_by(cells, pairs, pairs.groups, mut out) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn across_by(cells: [u8], pairs: Pairs, groups: u64, mut out: [u8]) requires groups == pairs.groups {
+    let order = std.simd.u8x16.from_array([0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15])
+    for p in 0..pairs.first.len() {
+        let (a, b) = pairs.across(groups, cells, p)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(a, order), mut out, p * 32)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(b, order), mut out, p * 32 + 16)
+    }
+}
+
+/// Sixteen rows of a plane to four groups of rows, `span` bytes each.
+@overflow(wrap)
+priv fn across_plane(cells: [u8], pairs: Pairs, span: u64, mut out: [u8]) {
+    for i in 0..pairs.first.len() / 2 {
+        let (a, b) = pairs.across(pairs.groups, cells, i * 2)
+        let (c, d) = pairs.across(pairs.groups, cells, i * 2 + 1)
+        store_apart(pix.simd.transpose4([a, b, c, d]), span, mut out[i * 16..i * 16 + 3 * span + 16])
+    }
+}
+
+/// Stores vectors `step` bytes apart.
+@inline(always) @overflow(wrap)
+priv fn store_apart(v: [simd<u8, 16>; 4], step: u64, mut out: [u8]) requires out.len == 3 * step + 16 {
+    for k in 0..4 { std.simd.u8x16.store(v[k], mut out, k * step) }
+}
+
+/// Two output rows from groups of rows, each of which starts at its place in `ring` and has four times their length.
+priv fn down(ring: [u8], places: [u64], weight: [i32], scale: [i32], mut upper: [u8], mut lower: [u8]) {
+    // Two groups are all that it takes to enlarge a picture. Then the weights stay in registers.
+    if places.len() == 2 { down_by(ring, places, 2, weight, scale, mut upper, mut lower) }
+    else { down_by(ring, places, places.len(), weight, scale, mut upper, mut lower) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn down_by(ring: [u8], places: [u64], count: u64, weight: [i32], scale: [i32], mut upper: [u8], mut lower: [u8])
+    requires lower.len == upper.len && scale.len == 4 && places.len == count
+{
+    let flip = std.simd.u8x16.splat(128)
+    let start = halves_of(scale)
+    for i in 0..upper.len() / 16 {
+        let sums = start
+        for g in 0..count / 2 {
+            let w = std.simd.i32x4.load_slice(weight, g * 4)
+            sums = add(sums, ring[places[g * 2] + i * CELL..places[g * 2] + i * CELL + CELL], 0, every(w, 0), every(w, 1))
+            sums = add(sums, ring[places[g * 2 + 1] + i * CELL..places[g * 2 + 1] + i * CELL + CELL], 0, every(w, 2), every(w, 3))
+        }
+        if count % 2 == 1 {
+            let last = count - 1
+            let w = std.simd.i32x4.load_slice(weight, last * 2)
+            sums = add(sums, ring[places[last] + i * CELL..places[last] + i * CELL + CELL], 0, every(w, 0), every(w, 1))
+        }
+        std.simd.u8x16.store(settle(sums[0], sums[1], sums[2], sums[3], scale[0]) ^ flip, mut upper, i * 16)
+        std.simd.u8x16.store(settle(sums[4], sums[5], sums[6], sums[7], scale[2]) ^ flip, mut lower, i * 16)
+    }
+}

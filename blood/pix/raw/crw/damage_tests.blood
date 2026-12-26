@@ -1,0 +1,81 @@
+namespace pix.raw.crw
+
+/// Whether the reader ends, whatever it says, and agrees with itself where it finds a picture.
+priv fn survives(bytes: [u8]) -> bool needs { std.tasks.Tasks } {
+    let _ = sniff(bytes)
+    let _ = camera(bytes)
+    for (from, to) in previews(bytes) { if from > to || to > bytes.len() { return false } }
+    let f = try probe(bytes)
+    match try read(bytes) {
+        .Ok(s) => f is .Ok(g) && g.w == s.w.to_u64() && g.crop == s.crop && s.samples.len() >= g.w * g.h,
+        .Err(_) => true,
+    }
+}
+
+test "damaged files end in a value or an error" {
+    let d = Dice { state: 2468 }
+    provide { std.tasks.PoolTasks } {
+        for (w, h, deep, model) in [(64u64, 16u64, true, "Canon EOS D30"), (512, 128, false, "Canon PowerShot G1"), (512, 512, true, "Canon EOS 10D")] {
+            let whole = crw(picture(w, h, 1023, w), w, 0, deep, model, [item(JPEG, [0xff, 0xd8, 0xff, 0xd9])])
+            if w == 64 { for n in 0..whole.len() { assert survives(whole[..n]) } }
+            for _ in 0..50 {
+                let bad = whole.clone()
+                for _ in 0..=roll(mut d, 3) {
+                    // The records are at the end.
+                    let at = bad.len() - 1 - roll(mut d, if roll(mut d, 2) == 0 { std.num.min(400, bad.len()) } else { bad.len() })
+                    let v = [0u8, 255, 16, roll(mut d, 256).to_u8()][roll(mut d, 4)]
+                    for i in at..std.num.min(at + 1 + roll(mut d, 2) * 40, bad.len()) { bad[i] = v }
+                }
+                assert survives(bad)
+            }
+        }
+    }
+}
+
+test "a stream that ends too early is an error" {
+    let whole = samples_item(picture(512, 128, 1023, 6), 512, 0, false)
+    let about = heap_of([shorts(SENSOR, 17, [(1, 512), (2, 128), (7, 511), (8, 127)]), shorts(CODING, 4, [])], true)
+    provide { std.tasks.PoolTasks } {
+        for i in 0..200u64 {
+            // Lengths from all over the record, then many close to its end.
+            let n = if i < 100 { whole.data.len() * i / 100 } else { whole.data.len() - (i - 100) * 5 }
+            let file = file_of([item(SAMPLES, whole.data[..n].to_vec()), item(0x300a, about)])
+            // Zeros stand in for what is missing of the last block.
+            let r = try read(file)
+            assert if n + 216 < whole.data.len() { r is .Err(.Malformed) } else { r.is_ok() || n < whole.data.len() }
+        }
+    }
+}
+
+test "streams that repeat read the same with all threads" {
+    // Readers of such a stream may never fall into step, so that a unit cannot meet the next one.
+    let (w, h) = (1024u64, 512u64)
+    let about = heap_of([shorts(SENSOR, 17, [(1, w), (2, h), (7, w - 1), (8, h - 1)]), shorts(CODING, 4, [])], true)
+    let periods: [Vec<u8>; 2] = [[0xeb], [0xdb, 0x9b, 0xf9]]
+    for period in periods {
+        let data = Vec.filled<u8>(w * h / 4 + LEAD, 0)
+        for i in 0..600000u64 { data.push(period[i % period.len()]) }
+        let file = file_of([item(SAMPLES, data), item(0x300a, about)])
+        let one = provide { std.tasks.Tasks.Deterministic } { try read(file) }
+        let many = provide { std.tasks.PoolTasks } { try read(file) }
+        assert match one {
+            .Ok(a) => many is .Ok(b) && a.samples == b.samples,
+            .Err(_) => many is .Err(_),
+        }
+    }
+}
+
+test "a directory that leads in circles ends" {
+    // Every record of the heap is the heap itself.
+    let file: Vec<u8> = []
+    file.push_bytes(HEADER)
+    for _ in 0..12 { file.push(0) }
+    put_little(mut file, 127, 2)
+    for _ in 0..127 {
+        put_little(mut file, 0x2800, 2)
+        put_little(mut file, 2 + 127 * 10 + 4, 4)
+        put_little(mut file, 0, 4)
+    }
+    put_little(mut file, 0, 4)
+    assert records_of(file) is .None
+}

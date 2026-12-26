@@ -1,0 +1,126 @@
+/// Nikon NEF and NRW: TIFF files whose sensor data is Huffman coded or packed.
+///
+/// The High Efficiency compression of the Z series, film scans and the cameras whose filters are not red, green and blue are
+/// not supported.
+namespace pix.raw.nikon
+
+/// Whether the file is a TIFF file whose Make tag names this maker.
+pub fn sniff(bytes: [u8]) -> bool {
+    if pix.ifd.Directory.first(bytes) is .Some(d) { d.text(TAG_MAKE).starts_with("NIKON") } else { false }
+}
+
+/// Size, picture and orientation, from headers alone.
+pub fn probe(bytes: [u8]) -> pix.raw.sensor.Frame fails { pix.Error } { open(bytes)?.frame }
+
+/// Where a preview is that only the notes lead to.
+pub fn previews(bytes: [u8]) -> Vec<(u64, u64)> { if preview_in(bytes) is .Some(p) { [p] } else { [] } }
+
+priv const NOTE_PREVIEW: u16 = 0x11
+priv const TAG_JPEG: u16 = 513
+priv const TAG_JPEG_BYTES: u16 = 514
+
+priv fn preview_in(bytes: [u8]) -> Option<(u64, u64)> {
+    let main = pix.ifd.Directory.first(bytes)?
+    let e = main.maker_note()?
+    // Notes that are a TIFF file of their own.
+    if !main.tiff.bytes(e).starts_with(b"Nikon\0\x02") { return .None }
+    let p = find_notes(main)?.child(NOTE_PREVIEW)?
+    let from = e.at + 10 + p.number(TAG_JPEG)?
+    .Some((from, from + p.number(TAG_JPEG_BYTES)?))
+}
+
+priv const NOTE_COLOR_SPACE: u16 = 0x1e
+
+/// Whether the camera was set to Adobe RGB, `.None` if the notes do not say.
+pub fn is_adobe_rgb(bytes: [u8]) -> Option<bool> {
+    if !sniff(bytes) { return .None }
+    .Some(find_notes(pix.ifd.Directory.first(bytes)?)?.number(NOTE_COLOR_SPACE)? == 2)
+}
+
+/// Decodes the sensor data. The samples are as the camera stored them, after the curve of lossy files.
+pub fn read(bytes: [u8]) -> pix.raw.sensor.Sensor needs { std.tasks.Tasks } fails { pix.Error } {
+    if !sniff(bytes) { fail .Malformed }
+    let s = open(bytes)?
+    let (w, h) = (s.frame.w, s.frame.h)
+    pix.raw.sensor.admit(w, h)?
+    let copy: Vec<u8> = if s.strips.follow { [] } else { joined(s.raw.dir)? }
+    let data = if s.strips.follow { bytes[s.strips.at..] } else { copy.view_of() }
+    let from_xyz = (pix.raw.matrix.find("Nikon ${s.model}") ?? pix.raw.matrix.typical()).from_xyz
+    let samples = match s.coding {
+        .Stream => decoded(s, data)?,
+        .Packed(rows) => pix.raw.packed.unpack(data, rows, w, h)?,
+        .Reduced => {
+            let black = s.black ?? { fail .Unsupported }
+            return pix.raw.sensor.Sensor {
+                w: w.to_u32(), h: h.to_u32(), samples: read_reduced(data, w, h)?, mosaic: .Full, crop: s.frame.crop, black: [0; 4],
+                white: REDUCED_WHITE - std.num.min(black[1], REDUCED_WHITE), gains: [1.0; 3], from_xyz, orientation: s.frame.orientation,
+            }
+        },
+    }
+    let bits = s.raw.bits.to_u16()
+    let gains: Option<[f32; 3]> = if s.notes is .Some(n) { balance(n, s.model) } else { .None }
+    pix.raw.sensor.Sensor {
+        w: w.to_u32(),
+        h: h.to_u32(),
+        samples,
+        // The directory of this model has the colours of another one.
+        mosaic: .Bayer(if s.model == "COOLPIX P6000" { [0, 1, 1, 2] } else { s.raw.tile }),
+        crop: s.frame.crop,
+        black: s.black ?? [model_of(s.model).black << (bits - 12); 4],
+        white: if s.model == "D5100" && bits == 14 { 0x3de6 } else { (1u16 << bits) - 1 },
+        gains: gains ?? [1.0; 3],
+        from_xyz,
+        orientation: s.frame.orientation,
+    }
+}
+
+/// Huffman coded samples.
+priv fn decoded(s: Nef, data: [u8]) -> Vec<u16> needs { std.tasks.Tasks } fails { pix.Error } {
+    let notes = s.notes ?? { fail .Unsupported }
+    let l = linearisation(notes, s.raw.bits)?
+    let tables: Vec<(u64, pix.raw.stream.Table)> = []
+    for (until, code) in l.codes { tables.push((until, pix.raw.stream.Table.of(words_of(code))?)) }
+    // The rows below the picture are missing from the data.
+    let missing = std.num.min(model_of(s.model).cut_h.to_u64(), s.frame.h - 1)
+    let chain: pix.raw.stream.Chain = if l.curve.is_empty() { .Limited } else { .Curved(l.curve) }
+    pix.raw.stream.Stream { data, claimed: s.strips.len, w: s.frame.w, h: s.frame.h - missing, missing, chain, start: l.start }.decode(tables)?
+}
+
+/// How the samples are stored and how many a row has. The files name compressed what is only packed, so the number of bytes
+/// decides.
+priv fn coding_of(raw: Raw, claimed: u64, model: str) -> (u64, Coding) fails { pix.Error } {
+    let (w, h) = (raw.w, raw.h)
+    let tight = w * raw.bits / 8
+    if raw.compression == 1 {
+        if raw.bits == 14 || claimed == w * h * 2 {
+            return (w, .Packed(pix.raw.packed.Rows { packing: pix.raw.packed.plain(raw.dir.tiff.big_endian) }))
+        }
+        let words = model.starts_with("COOLPIX B") || model.starts_with("COOLPIX P")
+        let fields = model == "E5400" || model == "E8400" || model == "E8700" || model == "E8800"
+        let odd: Option<u64> = if fields { .Some((h + 1) / 2 * tight) } else { .None }
+        return (w, .Packed(pix.raw.packed.Rows { packing: if words { .HighWords(12) } else { .High(12) }, odd }))
+    }
+    if raw.compression != COMPRESSED { fail .Unsupported }
+    let padded = (tight + 15) & ~15
+    if claimed == tight * h || claimed == padded * h {
+        let stride = if claimed == tight * h { tight } else { padded }
+        let high = raw.bits == 12 && model.starts_with("COOLPIX")
+        return (w, .Packed(pix.raw.packed.Rows { packing: if high { .High(12) } else { .Low(raw.bits) }, stride }))
+    }
+    if raw.bits != 12 { return (w, .Stream) }
+    if claimed == w * h * 2 { return (w, .Packed(pix.raw.packed.Rows { packing: .Big(4) })) }
+    if claimed == w * h * 3 && w % 2 == 0 { return (w, .Reduced) }
+    // The D100 leaves out six columns in the directory.
+    let groups = (w + 9) / 10
+    if claimed == groups * 16 * h { (groups * 10, .Packed(pix.raw.packed.Rows { packing: .High12Filled })) } else { (w, .Stream) }
+}
+
+/// Tag 0x3d: 14-bit levels of red, the green next to it, the green next to blue, and blue.
+priv fn black_levels(d: pix.ifd.Directory, bits: u64, tile: [u8; 4]) -> Option<[u16; 4]> {
+    let e = d.find(0x3d)?
+    if e.count != 4 { return .None }
+    let red: u64 = if tile[0] == 0 { 0 } else if tile[1] == 0 { 1 } else if tile[2] == 0 { 2 } else { 3 }
+    let out: [u16; 4] = [0; 4]
+    for i in 0..4u64 { out[i ^ red] = (d.tiff.uint(e, i)? >> (14 - bits)).to_u16() }
+    if out == [0, 0, 0, 0] { .None } else { .Some(out) }
+}

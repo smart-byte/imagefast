@@ -1,0 +1,297 @@
+/// One directory of a TIFF file, read into what decoding needs: geometry, sample format, colour space, compression.
+namespace pix.tiff
+
+/// Values of the compression tag.
+priv const NONE: u64 = 1
+priv const FAX_RLE: u64 = 2
+priv const FAX_G3: u64 = 3
+priv const FAX_G4: u64 = 4
+priv const LZW: u64 = 5
+priv const OLD_JPEG: u64 = 6
+priv const JPEG: u64 = 7
+priv const DEFLATE: u64 = 8
+priv const FAX_RLE_WORDS: u64 = 32771
+priv const PACK_BITS: u64 = 32773
+priv const OLD_DEFLATE: u64 = 32946
+priv const ZSTD: u64 = 50000
+priv const WEBP: u64 = 50001
+
+/// More samples per pixel than any sensor has bands.
+priv const MAX_SAMPLES: u64 = 1024
+
+@derive(Eq, Show, Copy)
+pub enum Format { Unsigned, Signed, Real }
+
+@derive(Eq, Show, Copy)
+priv enum Space {
+    /// Gray where 0 is white.
+    White,
+    Black,
+    Rgb,
+    Palette,
+    Inks,
+    Ycc,
+    /// L*a*b* with signed a* and b*.
+    Lab,
+    /// L*a*b* as ICC profiles store it.
+    LabOffset,
+}
+
+/// A block is a strip or a tile. `across` and `down` count the blocks of one plane; with `planar` each sample has a plane
+/// of its own, and its blocks follow those of the plane before.
+pub struct Page {
+    pub w: u64,
+    pub h: u64,
+    pub bits: u64,
+    pub format: Format,
+    pub samples: u64,
+    pub space: Space,
+    /// The sample that holds alpha, and whether the colours are multiplied by it.
+    pub alpha: Option<u64>,
+    pub premultiplied: bool,
+    pub compression: u64,
+    pub predictor: u64,
+    /// The first pixel of a byte is in its lowest bit.
+    pub reversed: bool,
+    pub fax_options: u64,
+    pub big_endian: bool,
+    pub planar: bool,
+    pub tiled: bool,
+    pub block_w: u64,
+    pub block_h: u64,
+    pub across: u64,
+    pub down: u64,
+    /// Where the blocks are in the file. Lists that are too short leave the last blocks empty.
+    pub offsets: Vec<u64>,
+    pub counts: Vec<u64>,
+    /// Luma samples per chroma sample along x and y.
+    pub sub_x: u64,
+    pub sub_y: u64,
+    /// Quantisation and Huffman tables that all blocks share.
+    pub jpeg_tables: Vec<u8>,
+}
+
+/// Colour samples per pixel that a colour space needs.
+priv fn colour_samples(s: Space) -> u64 {
+    match s {
+        .White | .Black | .Palette => 1,
+        .Rgb | .Ycc | .Lab | .LabOffset => 3,
+        .Inks => 4,
+    }
+}
+
+priv fn space_of(dir: pix.ifd.Directory, compression: u64, samples: u64) -> Space fails { pix.Error } {
+    let fax = compression == FAX_RLE || compression == FAX_G3 || compression == FAX_G4 || compression == FAX_RLE_WORDS
+    // Without the tag, guess as libtiff does.
+    let guess: u64 = if samples >= 3 { 2 } else if fax { 0 } else { 1 }
+    match number_of(dir, TAG_PHOTOMETRIC, guess)? {
+        0 => .White,
+        1 => .Black,
+        2 => .Rgb,
+        3 => .Palette,
+        5 => if number_of(dir, TAG_INK_SET, 1)? == 1 { .Inks } else { fail .Unsupported },
+        6 => .Ycc,
+        8 => .Lab,
+        9 => .LabOffset,
+        _ => fail .Unsupported,
+    }
+}
+
+/// Bits per sample, which must agree for all samples.
+priv fn bits_of(dir: pix.ifd.Directory, samples: u64) -> u64 fails { pix.Error } {
+    let .Some(e) = dir.find(TAG_BITS) else { return 1 }
+    if e.count == 0 { return 1 }
+    let bits = number(dir.tiff, e, 0)?
+    for i in 1..std.num.min(samples, e.count) {
+        if number(dir.tiff, e, i)? != bits { fail .Unsupported }
+    }
+    if bits == 0 { fail .Malformed }
+    bits
+}
+
+priv fn format_of(dir: pix.ifd.Directory) -> Format fails { pix.Error } {
+    match number_of(dir, TAG_FORMAT, 1)? {
+        1 | 4 => .Unsigned,
+        2 => .Signed,
+        3 => .Real,
+        _ => fail .Unsupported,
+    }
+}
+
+/// The sample that holds alpha, and whether the colours are multiplied by it. Extra samples of unknown meaning are not alpha.
+priv fn alpha_of(dir: pix.ifd.Directory, space: Space, samples: u64) -> (Option<u64>, bool) fails { pix.Error } {
+    let colours = colour_samples(space)
+    if samples <= colours { return (.None, false) }
+    let .Some(e) = dir.find(TAG_EXTRA_SAMPLES) else {
+        // Some writers of RGBA forget the tag.
+        return (if space == .Rgb && samples == 4 { .Some(3) } else { .None }, false)
+    }
+    let count = std.num.min(e.count, samples - colours)
+    for i in 0..count {
+        let kind = number(dir.tiff, e, i)?
+        if kind == 1 || kind == 2 { return (.Some(samples - count + i), kind == 1) }
+    }
+    (.None, false)
+}
+
+pub fn Page.read(dir: pix.ifd.Directory) -> Page fails { pix.Error } {
+    let (w, h) = size_of(dir)?
+    let compression = number_of(dir, TAG_COMPRESSION, 1)?
+    let photo = number_of(dir, TAG_PHOTOMETRIC, 1)?
+    let samples = number_of(dir, TAG_SAMPLES, if photo == 2 || photo == 6 { 3 } else { 1 })?
+    if samples == 0 { fail .Malformed }
+    if samples > MAX_SAMPLES { fail .Unsupported }
+    let space = space_of(dir, compression, samples)?
+    if samples < colour_samples(space) { fail .Malformed }
+    let (alpha, premultiplied) = alpha_of(dir, space, samples)?
+    let tiled = dir.find(TAG_TILE_WIDTH).is_some()
+    let block_w = if tiled { number_of(dir, TAG_TILE_WIDTH, 0)? } else { w }
+    let rows = number_of(dir, if tiled { TAG_TILE_HEIGHT } else { TAG_ROWS_PER_STRIP }, if tiled { 0 } else { h })?
+    let block_h = if tiled { rows } else if rows == 0 { h } else { std.num.min(rows, h) }
+    if block_w == 0 || block_h == 0 { fail .Malformed }
+    if block_w > 0xffff_ffff || block_h > 0xffff_ffff { fail .Malformed }
+    let across = (w + block_w - 1) / block_w
+    let down = (h + block_h - 1) / block_h
+    let planar = samples > 1 && number_of(dir, TAG_PLANAR, 1)? == 2
+    // Saturating, as `probe` comes here with any size.
+    let blocks = (across * down).saturating_mul(if planar { samples } else { 1 })
+    let (sub_x, sub_y): (u64, u64) = if space == .Ycc { subsampling_of(dir)? } else { (1, 1) }
+    let offsets = list_of(dir, if tiled { TAG_TILE_OFFSETS } else { TAG_STRIP_OFFSETS }, blocks)?
+    // Some writers put the lists of tiles into the tags of strips.
+    if tiled && offsets.is_empty() { offsets = list_of(dir, TAG_STRIP_OFFSETS, blocks)? }
+    let counts = list_of(dir, if tiled { TAG_TILE_COUNTS } else { TAG_STRIP_COUNTS }, blocks)?
+    if tiled && counts.is_empty() { counts = list_of(dir, TAG_STRIP_COUNTS, blocks)? }
+    let p = Page {
+        w, h, bits: bits_of(dir, samples)?, format: format_of(dir)?, samples, space, alpha, premultiplied, compression,
+        // The tag means nothing for other compressions.
+        predictor: match compression { LZW | DEFLATE | OLD_DEFLATE | ZSTD => number_of(dir, TAG_PREDICTOR, 1)?, _ => 1 },
+        // These define their own order of bits.
+        reversed: number_of(dir, TAG_FILL_ORDER, 1)? == 2 && compression != JPEG && compression != OLD_JPEG && compression != WEBP,
+        fax_options: number_of(dir, TAG_T4_OPTIONS, 0)?,
+        big_endian: dir.tiff.big_endian, planar, tiled, block_w, block_h, across, down, offsets, counts, sub_x, sub_y,
+        jpeg_tables: bytes_of(dir, TAG_JPEG_TABLES).to_vec(),
+    }
+    p.check()?
+    p
+}
+
+/// Width and height.
+priv fn size_of(dir: pix.ifd.Directory) -> (u64, u64) fails { pix.Error } {
+    let (w, h) = (number_of(dir, TAG_WIDTH, 0)?, number_of(dir, TAG_HEIGHT, 0)?)
+    if w == 0 || h == 0 || w > 0xffff_ffff || h > 0xffff_ffff { fail .Malformed }
+    (w, h)
+}
+
+priv fn subsampling_of(dir: pix.ifd.Directory) -> (u64, u64) fails { pix.Error } {
+    let .Some(e) = dir.find(TAG_YCC_SUBSAMPLING) else { return (2, 2) }
+    if e.count < 2 { return (2, 2) }
+    let (x, y) = (number(dir.tiff, e, 0)?, number(dir.tiff, e, 1)?)
+    if (x != 1 && x != 2 && x != 4) || (y != 1 && y != 2 && y != 4) { fail .Malformed }
+    (x, y)
+}
+
+/// Refuses combinations that nothing here can decode.
+priv fn Page.check(p: view Page) fails { pix.Error } {
+    let ok = match p.format {
+        .Real => p.bits == 16 || p.bits == 24 || p.bits == 32 || p.bits == 64,
+        .Unsigned | .Signed => p.bits <= 32 || p.bits == 64,
+    }
+    if !ok { fail .Unsupported }
+    match p.compression {
+        NONE | LZW | DEFLATE | OLD_DEFLATE | PACK_BITS | ZSTD => {},
+        FAX_RLE | FAX_G3 | FAX_G4 | FAX_RLE_WORDS => if p.bits != 1 || (p.samples > 1 && !p.planar) { fail .Unsupported },
+        OLD_JPEG => if p.planar { fail .Unsupported },
+        JPEG => if p.bits != 8 && p.bits != 12 { fail .Unsupported },
+        WEBP => if p.bits != 8 || p.planar || (p.samples != 3 && p.samples != 4) { fail .Unsupported },
+        _ => fail .Unsupported,
+    }
+    if p.space == .Palette && (p.bits > 16 || p.format != .Unsigned) { fail .Unsupported }
+    if (p.space == .Lab || p.space == .LabOffset) && ((p.bits != 8 && p.bits != 16) || p.format == .Real) { fail .Unsupported }
+    let inside = p.compression == JPEG || p.compression == OLD_JPEG
+    if !inside && (p.sub_x > 1 || p.sub_y > 1) && (p.bits != 8 || p.planar || p.samples != 3) { fail .Unsupported }
+    if p.predictor == 1 { return }
+    if p.sub_x > 1 || p.sub_y > 1 { fail .Unsupported }
+    if p.predictor == 3 && p.format != .Real { fail .Malformed }
+    if p.predictor != 2 && p.predictor != 3 { fail .Unsupported }
+    if p.predictor == 2 && (p.bits & 7 != 0) { fail .Unsupported }
+}
+
+/// Samples per pixel in one block.
+@inline
+pub fn Page.chunk_samples(p: view Page) -> u64 { if p.planar { 1 } else { p.samples } }
+
+/// Bytes of one row of a block. Subsampled rows have to be counted by `block_bytes`.
+@inline
+pub fn Page.stride(p: view Page) -> u64 { (p.block_w * p.chunk_samples() * p.bits + 7) / 8 }
+
+@inline
+pub fn Page.subsampled(p: view Page) -> bool { p.sub_x > 1 || p.sub_y > 1 }
+
+/// Bytes of one row of a block, or of one row of units with chroma for each.
+@inline
+pub fn Page.line_bytes(p: view Page) -> u64 {
+    if p.subsampled() { (p.block_w + p.sub_x - 1) / p.sub_x * (p.sub_x * p.sub_y + 2) } else { p.stride() }
+}
+
+/// Bytes of the first `rows` rows of a block after decompression. It saturates: tiles can claim any size, and `sound`
+/// refuses what is too much.
+pub fn Page.block_bytes(p: view Page, rows: u64) -> u64 { p.line_bytes().saturating_mul((rows + p.sub_y - 1) / p.sub_y) }
+
+/// Whether the file holds the samples as they are.
+pub fn Page.stored_plain(p: view Page) -> bool { p.compression == NONE && !p.reversed }
+
+/// Rows of the picture that the blocks of row `band` cover.
+@inline
+pub fn Page.band_rows(p: view Page, band: u64) -> u64 { std.num.min(p.block_h, p.h - band * p.block_h) }
+
+/// The stored bytes of block `i`, or nothing if they lie outside the file. No more than a block of this size can take, since
+/// every block may claim the whole file.
+pub fn Page.stored(p: view Page, data: [u8], i: u64) -> [u8] {
+    if i >= p.offsets.len() { return data[0..0] }
+    let at = p.offsets[i]
+    if at >= data.len() { return data[0..0] }
+    let room = data.len() - at
+    // Sizes are missing in some files. Uncompressed data and lone blocks do not need them.
+    let count = if i < p.counts.len() { p.counts[i] } else { 0 }
+    let lone = p.across * p.down == 1 && !p.planar
+    let free = count == 0 && (lone || p.counts.is_empty() || p.compression == NONE)
+    let take = if free { room } else { std.num.min(count, room) }
+    if p.compression != NONE && !lone {
+        let headers: u64 = if p.compression == JPEG || p.compression == OLD_JPEG { 65536 } else { 1024 }
+        take = std.num.min(take, p.block_bytes(p.block_h).saturating_mul(32).saturating_add(headers))
+    }
+    data[at..at + take]
+}
+
+/// Cuts tall strips of uncompressed data into lower ones, so that there is work for all cores.
+pub fn Page.cut_strips(mut p: Page, wanted: u64) {
+    if p.tiled || !p.stored_plain() || p.down >= wanted { return }
+    let rows = if p.down == 1 {
+        let even = (p.h + wanted - 1) / wanted
+        (even + p.sub_y - 1) / p.sub_y * p.sub_y
+    } else {
+        let parts = (wanted + p.down - 1) / p.down
+        while parts > 1 && (p.block_h % parts != 0 || p.block_h / parts % p.sub_y != 0) { parts -= 1 }
+        p.block_h / parts
+    }
+    if rows >= p.block_h { return }
+    let step = p.block_bytes(rows)
+    let down = (p.h + rows - 1) / rows
+    let per_strip = if p.down == 1 { down } else { p.block_h / rows }
+    let blocks = down * (if p.planar { p.samples } else { 1 })
+    let (offsets, counts) = (Vec.with_capacity<u64>(blocks), Vec.with_capacity<u64>(blocks))
+    for plane in 0..(if p.planar { p.samples } else { 1 }) {
+        for i in 0..down {
+            let strip = plane * p.down + i / per_strip
+            let (skip, size) = (i % per_strip * step, if strip < p.counts.len() { p.counts[strip] } else { 0 })
+            // A strip that is too short has nothing for its last rows.
+            let there = strip < p.offsets.len() && (size == 0 || size > skip)
+            offsets.push(if there { p.offsets[strip].saturating_add(skip) } else { std.u64.MAX })
+            counts.push(if there && size > 0 { size - skip } else { 0 })
+        }
+    }
+    p.offsets = move offsets
+    p.counts = move counts
+    p.block_h = rows
+    p.down = down
+}

@@ -1,0 +1,67 @@
+/// The filtered rows, strip by strip: from a stream that is inflated on the way, or from one that was inflated in pieces.
+namespace pix.png
+
+/// No deflate stream grows to more than this many times its size.
+priv const MOST_RATIO: u64 = 1032
+/// Room in front of a strip for the bytes that a stream refers to.
+priv const LEAD: u64 = pix.flate.HISTORY
+
+/// A stream between two strips.
+priv struct Flow {
+    z: pix.flate.Unzlib,
+    /// The last bytes of the strips so far, and then those of the next strip that are there already.
+    kept: Vec<u8>,
+    /// How many bytes of `kept` belong to the strips so far.
+    history: u64,
+}
+
+priv struct Source {
+    packed: [u8],
+    pieces: Option<pix.flate.Strand>,
+    /// Always one, but for the time that somebody reads from it.
+    flow: std.sync.Mutex<Vec<Flow>>,
+}
+
+/// Prepares to read `len` bytes from a zlib stream.
+priv fn open_source(packed: [u8], len: u64) -> Source needs { std.tasks.Tasks } fails { pix.Error } {
+    let z = pix.flate.Unzlib.new(packed)?
+    let pieces = pix.flate.unzlib_strand(packed, len)?
+    if pieces is .Some(p) && p.len < len { fail .Malformed }
+    let flow = Vec.new<Flow>()
+    flow.push(Flow { z: move z, kept: [], history: 0 })
+    Source { packed, pieces: move pieces, flow: std.sync.Mutex.new(move flow) }
+}
+
+priv fn close_source(move s: Source) {
+    let Source { packed: _, pieces: _, flow } = move s
+    let _ = std.sync.Mutex.into_inner(move flow)
+}
+
+/// Whether strips have to be read one after the other.
+@inline
+priv fn in_order(s: Source) -> bool { s.pieces.is_none() }
+
+/// Puts bytes `from..to` of the output at `raw[LEAD]`.
+priv fn read_pieces(s: Source, from: u64, to: u64, mut raw: [u8]) { if s.pieces is .Some(p) { p.fill(from, mut raw[LEAD..LEAD + to - from]) } }
+
+/// Whoever has the stream reads from it; the others get nothing.
+priv fn take_flow(s: Source) -> Option<Flow> { s.flow.with { mut v => v.try_pop() } }
+
+priv fn give_flow(s: Source, move f: Flow) { s.flow.with { mut v => v.push(move f) } }
+
+/// Puts the next `len` bytes at `raw[LEAD]`.
+priv fn read_flow(s: Source, mut f: Flow, len: u64, mut raw: [u8]) fails { pix.Error } {
+    let start = LEAD - f.history
+    let have = f.kept.len() - f.history
+    std.slice.copy_bytes(mut raw[start..LEAD + have], f.kept)
+    let end = LEAD + have
+    if have < len {
+        let size = raw.len()
+        end = start + f.z.run(s.packed, mut raw[start..size], f.history + have, f.history + len)?
+    }
+    let done = LEAD + len
+    if end < done { fail .Malformed }
+    f.history = std.num.min(LEAD, f.history + len)
+    f.kept.clear()
+    f.kept.push_bytes(raw[done - f.history..end])
+}

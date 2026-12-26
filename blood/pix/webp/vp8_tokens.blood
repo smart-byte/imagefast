@@ -1,0 +1,194 @@
+/// Coefficient tokens of one macroblock (RFC 6386 section 13), adapted from libwebp's GetCoeffs and
+/// ParseResiduals. Blocks without coefficients take no room in the output.
+namespace pix.webp
+
+priv const VP8_ZIGZAG: [u8; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15]
+
+/// Room for the coefficients of one macroblock: 16 luma and 8 chroma blocks, and one block of slack.
+priv const VP8_MB_COEFS: u64 = 384
+
+/// Lays the probabilities out by token type, scan position and context, 16 bytes for each context.
+priv fn vp8_token_table(probs: [u8]) -> [u8; 4096] {
+    let out: [u8; 4096] = [0; 4096]
+    for t in 0..4 {
+        for n in 0..16 {
+            for ctx in 0..3 {
+                let from = ((t * 8 + VP8_BANDS[n].to_u64()) * 3 + ctx) * 11
+                for k in 0..11 { out[t * 1024 + n * 64 + ctx * 16 + k] = probs[from + k] }
+            }
+        }
+    }
+    out
+}
+
+/// The value of a token of at least 2 (DCT_2 .. DCT_CAT6), RFC 6386 section 13.2.
+@inline(always) @overflow(wrap)
+priv fn vp8_large_value(mut r: BoolReader, data: [u8], probs: [u8; 4096], p: u64) -> i32 {
+    if !bool_bit(mut r, data, probs[(p + 3) & 4095].to_u64()) {
+        if !bool_bit(mut r, data, probs[(p + 4) & 4095].to_u64()) { return 2 }
+        return if bool_bit(mut r, data, probs[(p + 5) & 4095].to_u64()) { 4 } else { 3 }
+    }
+    if !bool_bit(mut r, data, probs[(p + 6) & 4095].to_u64()) {
+        if !bool_bit(mut r, data, probs[(p + 7) & 4095].to_u64()) {
+            return if bool_bit(mut r, data, 159) { 6 } else { 5 }
+        }
+        let high = if bool_bit(mut r, data, 165) { 9 } else { 7 }
+        return high + (if bool_bit(mut r, data, 145) { 1 } else { 0 })
+    }
+    let bit1: u64 = if bool_bit(mut r, data, probs[(p + 8) & 4095].to_u64()) { 1 } else { 0 }
+    let bit0: u64 = if bool_bit(mut r, data, probs[(p + 9 + bit1) & 4095].to_u64()) { 1 } else { 0 }
+    let cat = 2 * bit1 + bit0
+    let v: i32 = 0
+    let k = cat * 12
+    loop {
+        let prob = VP8_CAT3456[k % 48].to_u64()
+        if prob == 0 { break }
+        v = v * 2 + (if bool_bit(mut r, data, prob) { 1 } else { 0 })
+        k += 1
+    }
+    v + 3 + (8 << cat.to_i32())
+}
+
+/// Reads one 4x4 block from scan position `first` on into the zeroed `out`, dequantized and in raster
+/// order. `table` selects the token type. Returns the position after the last coefficient.
+@inline(always) @overflow(wrap)
+priv fn vp8_block(mut r: BoolReader, data: [u8], probs: [u8; 4096], table: u64, ctx: u64, dc_q: i32, ac_q: i32, first: u64, mut out: [i16; 16]) -> u64 {
+    let p = table + first * 64 + ctx * 16
+    if !bool_bit(mut r, data, probs[p & 4095].to_u64()) { return first }
+    let n = first
+    loop {
+        while !bool_bit(mut r, data, probs[(p + 1) & 4095].to_u64()) {
+            n += 1
+            if n == 16 { return 16 }
+            p = table + n * 64
+        }
+        let q = if n > 0 { ac_q } else { dc_q }
+        let at = VP8_ZIGZAG[n & 15].to_u64()
+        n += 1
+        let v: i32 = 1
+        let next = table + n * 64 + 16
+        if bool_bit(mut r, data, probs[(p + 2) & 4095].to_u64()) {
+            v = vp8_large_value(mut r, data, probs, p)
+            next += 16
+        }
+        out[at & 15] = (bool_sign(mut r, data, v) * q).to_i16()
+        if n == 16 { return 16 }
+        p = next
+        if !bool_bit(mut r, data, probs[p & 4095].to_u64()) { return n }
+    }
+}
+
+/// How much of the transform a block needs: 0 nothing, 1 only its first coefficient, 2 or 3 all.
+@inline(always)
+priv fn vp8_nz_code(end: u64, dc: i16) -> u32 {
+    if end > 3 { 3 } else if end > 1 { 2 } else if dc != 0 { 1 } else { 0 }
+}
+
+/// The inverse Walsh-Hadamard transform, whose outputs are the first coefficients of the 16 luma
+/// blocks (RFC 6386 section 14.3).
+@overflow(wrap)
+priv fn vp8_wht(c: [i16; 16]) -> [i16; 16] {
+    let tmp: [i32; 16] = [0; 16]
+    for i in 0..4 {
+        let a0 = c[i].to_i32() + c[12 + i].to_i32()
+        let a1 = c[4 + i].to_i32() + c[8 + i].to_i32()
+        let a2 = c[4 + i].to_i32() - c[8 + i].to_i32()
+        let a3 = c[i].to_i32() - c[12 + i].to_i32()
+        tmp[i] = a0 + a1
+        tmp[8 + i] = a0 - a1
+        tmp[4 + i] = a3 + a2
+        tmp[12 + i] = a3 - a2
+    }
+    let out: [i16; 16] = [0; 16]
+    for i in 0..4 {
+        let dc = tmp[i * 4] + 3
+        let a0 = dc + tmp[i * 4 + 3]
+        let a1 = tmp[i * 4 + 1] + tmp[i * 4 + 2]
+        let a2 = tmp[i * 4 + 1] - tmp[i * 4 + 2]
+        let a3 = dc - tmp[i * 4 + 3]
+        out[4 * i] = ((a0 + a1) >> 3).to_i16()
+        out[4 * i + 1] = ((a3 + a2) >> 3).to_i16()
+        out[4 * i + 2] = ((a0 - a1) >> 3).to_i16()
+        out[4 * i + 3] = ((a3 - a2) >> 3).to_i16()
+    }
+    out
+}
+
+/// Which blocks along one side of a macroblock had coefficients: bits 0..=3 luma, 4 and 5 Cb, 6 and 7 Cr,
+/// 8 the block of luma averages.
+priv const VP8_NZ_AVERAGES: u64 = 256
+
+/// Reads the tokens of one macroblock and appends its non-empty blocks to `coefs` at `used`. `top` and
+/// `left` tell which neighbouring blocks had coefficients; `left` is updated, the new `top` returned.
+@inline(always) @overflow(wrap)
+priv fn vp8_residuals(mut r: BoolReader, data: [u8], probs: [u8; 4096], q: [i32; 6], mut mb: Vp8Mb, top: u64, mut left: u64, mut coefs: [i16], mut used: u64) -> u64 {
+    let averages: [i16; 16] = [0; 16]
+    let first: u64 = 0
+    let table: u64 = 3 * 1024
+    let new_top = top & VP8_NZ_AVERAGES
+    let new_left = left & VP8_NZ_AVERAGES
+    if !mb.i4 {
+        let ctx = (top >> 8) + (left >> 8)
+        let dc: [i16; 16] = [0; 16]
+        let end = vp8_block(mut r, data, probs, 1024, ctx, q[2], q[3], 0, mut dc)
+        if end > 1 {
+            averages = vp8_wht(dc)
+        } else {
+            averages = [((dc[0].to_i32() + 3) >> 3).to_i16(); 16]
+        }
+        new_top = if end > 0 { VP8_NZ_AVERAGES } else { 0 }
+        new_left = new_top
+        first = 1
+        table = 0
+    }
+    let codes: u32 = 0
+    let row = top & 15
+    for y in 0..4 {
+        let l = (left >> y) & 1
+        let above = row
+        row = 0
+        for x in 0..4 {
+            let block: [i16; 16] = [0; 16]
+            let end = vp8_block(mut r, data, probs, table, l + ((above >> x) & 1), q[0], q[1], first, mut block)
+            l = if end > first { 1 } else { 0 }
+            row |= l << x
+            if first == 1 { block[0] = averages[(y * 4 + x) & 15] }
+            let code = vp8_nz_code(end, block[0])
+            codes = (codes << 2) | code
+            if code != 0 {
+                std.simd.i16x16.store_slice(std.simd.i16x16.from_array(block), mut coefs, used)
+                used += 16
+            }
+        }
+        new_left |= l << y
+    }
+    new_top |= row
+    mb.nz_y = codes
+    codes = 0
+    for plane in 0..2 {
+        let at = 4 + plane * 2
+        let across = (top >> at) & 3
+        for y in 0..2 {
+            let l = (left >> (at + y)) & 1
+            let above = across
+            across = 0
+            for x in 0..2 {
+                let block: [i16; 16] = [0; 16]
+                let end = vp8_block(mut r, data, probs, 2048, l + ((above >> x) & 1), q[4], q[5], 0, mut block)
+                l = if end > 0 { 1 } else { 0 }
+                across |= l << x
+                let code = vp8_nz_code(end, block[0])
+                codes = (codes << 2) | code
+                if code != 0 {
+                    std.simd.i16x16.store_slice(std.simd.i16x16.from_array(block), mut coefs, used)
+                    used += 16
+                }
+            }
+            new_left |= l << (at + y)
+        }
+        new_top |= across << at
+    }
+    mb.nz_uv = codes
+    left = new_left
+    new_top
+}

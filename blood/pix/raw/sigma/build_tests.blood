@@ -1,0 +1,270 @@
+/// Small files with samples in every packing and settings in every one of theirs. The writers here only know the plainest
+/// codes, which the readers have to follow all the same.
+namespace pix.raw.sigma
+
+/// Little-endian numbers and bits, the first bit on top.
+priv struct Writer { out: Vec<u8>, bits: u64, held: u64 }
+
+priv fn writer() -> Writer { Writer { out: [], bits: 0, held: 0 } }
+
+priv fn Writer.put(mut w: Writer, v: u64, bytes: u64) { for i in 0..bytes { w.out.push((v >> (i * 8) & 255).to_u8()) } }
+
+priv fn Writer.code(mut w: Writer, v: u64, n: u64) {
+    for i in 0..n {
+        w.bits = w.bits << 1 | (v >> (n - 1 - i) & 1)
+        w.held += 1
+        if w.held == 8 { w.out.push(w.bits.to_u8()); w.bits = 0; w.held = 0 }
+    }
+}
+
+/// Fills up with zeros to a multiple of `n` bytes.
+priv fn Writer.align(mut w: Writer, n: u64) {
+    while w.held != 0 { w.code(0, 1) }
+    while w.out.len() % n != 0 { w.out.push(0) }
+}
+
+/// A difference behind the number of its bits, which has 4 bits itself.
+priv fn Writer.difference(mut w: Writer, d: i64) {
+    let size: u64 = 0
+    while d.abs() >> size.to_i64() != 0 { size += 1 }
+    w.code(size, 4)
+    w.code((if d < 0 { d + (1i64 << size.to_i64()) - 1 } else { d }).to_u64(), size)
+}
+
+/// The list of the codes that `difference` uses: for up to 14 bits, each code 4 bits long.
+priv fn Writer.words(mut w: Writer) {
+    for size in 0..15u64 { w.put(4, 1); w.put(size << 4, 1) }
+    w.put(0, 2)
+}
+
+/// A setting: a table of whole numbers or fractions, or a list.
+priv enum Setting { Whole(str, [u64; 3], Vec<u64>), Parts(str, [u64; 3], Vec<f64>), Pairs(str, Vec<(str, str)>) }
+
+priv fn put_text(mut out: Vec<u8>, text: str) -> u64 {
+    let at = out.len()
+    for i in 0..text.len() { out.push(text.byte(i)) }
+    out.push(0)
+    at
+}
+
+priv fn table(name: str, kind: u64, sizes: [u64; 3], values: [u64]) -> Vec<u8> {
+    let dims: u64 = if sizes[2] > 1 { 3 } else if sizes[1] > 1 { 2 } else { 1 }
+    let w = writer()
+    for v in [0x4d624d43u64, 4, 56 + 32 + values.len() * 4, 20, 52, kind, dims, 88] { w.put(v, 4) }
+    // The name lies in front of the numbers.
+    w.out.truncate(20)
+    let _ = put_text(mut w.out, name)
+    w.align(4)
+    while w.out.len() < 52 { w.out.push(0) }
+    for v in [kind, dims, 100u64] { w.put(v, 4) }
+    for i in 0..3u64 { w.put(sizes[i], 4); w.put(0, 4); w.put(0, 4) }
+    assert w.out.len() == 100
+    for v in values { w.put(v, 4) }
+    let len = w.out.len()
+    for i in 0..4u64 { w.out[8 + i] = (len >> (i * 8) & 255).to_u8() }
+    w.out
+}
+
+priv fn pairs(name: str, of: [(str, str)]) -> Vec<u8> {
+    let texts: Vec<u8> = []
+    let places: Vec<(u64, u64)> = []
+    for (k, v) in of {
+        let first = put_text(mut texts, k)
+        places.push((first, put_text(mut texts, v)))
+    }
+    let w = writer()
+    for v in [0x50624d43u64, 4, 0, 20, 60] { w.put(v, 4) }
+    let _ = put_text(mut w.out, name)
+    while w.out.len() < 60 { w.out.push(0) }
+    w.put(of.len(), 4)
+    w.put(48 + of.len() * 8 + 20, 4)
+    for (a, b) in places { w.put(a, 4); w.put(b, 4) }
+    w.out.push_bytes(texts)
+    let len = w.out.len()
+    for i in 0..4u64 { w.out[8 + i] = (len >> (i * 8) & 255).to_u8() }
+    w.out
+}
+
+/// The settings that a file with lower layers of `wide` by `high` needs to be developed, `more` behind them. The sensor
+/// has two shielded rows above and below.
+priv fn settings_for(kind: Kind, wide: u64, high: u64, more: [Setting]) -> Vec<u8> {
+    let (w, h) = if kind == .Sized { (wide * 2, high * 2) } else { (wide, high) }
+    let unit: Vec<f64> = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    let all: Vec<Setting> = [
+        .Pairs("WhiteBalanceColorCorrections", [("Sunlight", "Colors")]),
+        .Pairs("WhiteBalanceGains", [("Sunlight", "Gains")]),
+        .Parts("Colors", [3, 3, 1], unit),
+        .Parts("Gains", [3, 1, 1], [2.0, 1.0, 0.5]),
+        .Whole("ImageDepth", [1, 1, 1], [12]),
+        .Whole("KeepImageArea", [4, 1, 1], [0, 0, w - 1, h - 1]),
+        .Whole("ActiveImageArea", [4, 1, 1], [2, 4, w - 3, h - 5]),
+        .Whole("DarkShieldTop", [4, 1, 1], [0, 0, w - 1, 1]),
+        .Whole("DarkShieldBottom", [4, 1, 1], [0, h - 2, w - 1, h - 1]),
+    ]
+    let out = settings_of(all)
+    out.push_bytes(settings_of(more))
+    out
+}
+
+priv fn settings_of(list: [Setting]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for s in list {
+        out.push_bytes(match s {
+            .Whole(name, sizes, values) => table(name, 1, sizes, values),
+            .Parts(name, sizes, values) => table(name, 3, sizes, [std.f32.to_bits(v.to_f32()).to_u64() for v in values]),
+            .Pairs(name, of) => pairs(name, of),
+        })
+    }
+    out
+}
+
+/// A section of settings of type 2, 4 or 5.
+priv fn packed(data: [u8], kind: u64) -> Vec<u8> {
+    let w = writer()
+    for v in [0x63434553u64, 0x40000, kind, data.len(), 7, 6, 12345] { w.put(v, 4) }
+    if kind == 2 {
+        w.out.push_bytes(data)
+        // What hides the bytes also shows them.
+        let hidden = plain(w.out)
+        w.out.truncate(28)
+        w.out.push_bytes(hidden)
+        return w.out
+    }
+    w.words()
+    assert w.out.len() == 60
+    if kind == 5 {
+        let last: i64 = 7
+        for v in data { w.difference(v.to_i64() - last); last = v.to_i64() }
+        w.align(1)
+        return w.out
+    }
+    let numbers: Vec<i64> = []
+    let whole = data.to_vec()
+    while whole.len() % 3 != 0 { whole.push(0) }
+    for i in 0..whole.len() / 3 {
+        let (a, b, c) = (whole[i * 3].to_i64(), whole[i * 3 + 1].to_i64(), whole[i * 3 + 2].to_i64())
+        numbers.push(a << 4 | b >> 4)
+        numbers.push((b & 15) << 8 | c)
+    }
+    for i in 0..numbers.len() { w.difference(numbers[i] - (if i % 6 >= 2 { numbers[i - 2] } else if i >= 12 { numbers[i - 12] } else { 7 })) }
+    w.align(1)
+    w.out
+}
+
+/// How a test picture is stored.
+@derive(Copy, Eq, Show)
+priv enum Kind { Codes, Words, Streams, SizedSame, Sized }
+
+priv struct Layer { w: u64, h: u64, of: Vec<u16> }
+
+/// The section behind its header. The top layer of a sized one can have columns that show nothing.
+priv fn samples_of(kind: Kind, layers: [Layer]) -> Vec<u8> {
+    let w = writer()
+    let (wide, high) = (layers[0].w, layers[0].h)
+    if kind == .Codes || kind == .Words {
+        for i in 0..1024u64 { w.put(i.wrapping_sub(512) & 0xffff, 2) }
+        // Half of the codes have 10 bits. The rest have 14, more than a look into the table tells, and are in no order.
+        if kind == .Codes { for i in 0..1024u64 { w.put(if i >= 512 { 10u64 << 27 | (i - 512) } else { 14u64 << 27 | 1 << 13 | i ^ 341 }, 4) } }
+        let begins: Vec<u64> = []
+        for y in 0..high {
+            begins.push(w.out.len() - (if kind == .Codes { 6144 } else { 0 }))
+            let last: [i64; 3] = [0; 3]
+            for x in 0..wide {
+                let word: u64 = 0
+                for c in 0..3u64 {
+                    let v = layers[c].of[y * wide + x].to_i64()
+                    let i = (v - last[c] + 512).to_u64()
+                    last[c] = v
+                    if kind == .Words { word |= i << (20 - c * 10) } else if i >= 512 { w.code(i - 512, 10) } else { w.code(1 << 13 | i ^ 341, 14) }
+                }
+                if kind == .Words { w.put(word, 4) }
+            }
+            w.align(4)
+        }
+        if kind == .Codes { for v in begins { w.put(v, 4) } }
+        return w.out
+    }
+    if kind != .Streams { for l in layers { w.put(l.w, 2); w.put(l.h, 2) } }
+    for _ in 0..4u64 { w.put(9, 2) }
+    w.words()
+    if kind != .Streams { w.put(0, 4) }
+    let sizes = w.out.len()
+    for _ in 0..3u64 { w.put(0, 4) }
+    for c in 0..3u64 {
+        let l = layers[c]
+        let coded = writer()
+        for y in 0..l.h {
+            for x in 0..l.w {
+                let before = if x >= 2 { l.of[y * l.w + x - 2] } else if y >= 2 { l.of[(y - 2) * l.w + x] } else { 9u16 }
+                coded.difference(l.of[y * l.w + x].to_i64() - before.to_i64())
+            }
+        }
+        coded.align(1)
+        for i in 0..4u64 { w.out[sizes + c * 4 + i] = (coded.out.len() >> (i * 8) & 255).to_u8() }
+        coded.align(16)
+        w.out.push_bytes(coded.out)
+    }
+    w.out
+}
+
+/// A whole file: header, samples, preview, settings and directory.
+priv fn file_of(kind: Kind, layers: [Layer], settings: [u8], preview: [u8]) -> Vec<u8> { closed(front_of(kind, layers, preview), settings) }
+
+/// A file without settings and directory yet, and where its sections begin and end.
+priv struct Front { bytes: Vec<u8>, sections: Vec<(u64, u64)> }
+
+priv fn front_of(kind: Kind, layers: [Layer], preview: [u8]) -> Front {
+    let w = writer()
+    w.put(0x62564f46, 4)
+    w.put(0x20003, 4)
+    while w.out.len() < 36 { w.out.push(0) }
+    w.put(90, 4)
+    let _ = put_text(mut w.out, "Sunlight")
+    while w.out.len() < 264 { w.out.push(0) }
+    let code: u64 = match kind { .Codes => 0x30006, .Words => 0x30005, .Streams => 0x3001e, _ => 0x10023 }
+    let sections: Vec<(u64, u64)> = []
+    let begin = w.out.len()
+    for v in [0x69434553u64, 0x20000, code >> 16, code & 0xffff, layers[0].w, layers[0].h, if kind == .Words { layers[0].w * 4 } else { 0 }] { w.put(v, 4) }
+    w.out.push_bytes(samples_of(kind, layers))
+    sections.push((begin, w.out.len()))
+    if !preview.is_empty() {
+        begin = w.out.len()
+        for v in [0x69434553u64, 0x20000, 2, 0x12, 600, 400, 0] { w.put(v, 4) }
+        w.out.push_bytes(preview)
+        sections.push((begin, w.out.len()))
+    }
+    Front { bytes: w.out, sections }
+}
+
+/// The whole file.
+priv fn closed(front: Front, settings: [u8]) -> Vec<u8> {
+    let w = Writer { out: front.bytes.clone(), ..writer() }
+    let sections = front.sections.clone()
+    sections.push((w.out.len(), w.out.len() + settings.len()))
+    w.out.push_bytes(settings)
+    let begin = w.out.len()
+    for v in [0x64434553u64, 0x20000, sections.len()] { w.put(v, 4) }
+    for (from, to) in sections { w.put(from, 4); w.put(to - from, 4); w.put(0, 4) }
+    w.put(begin, 4)
+    w.out
+}
+
+/// A picture with a slope, a texture and, from `edge` on, a step. `black` in the shielded rows.
+priv fn scene(w: u64, h: u64, shown_w: u64, scale: u64, light: u64, black: u16) -> Layer {
+    let of: Vec<u16> = []
+    for y in 0..h {
+        for x in 0..w {
+            let (sx, sy) = (x / scale, y / scale)
+            let dark = sy < 2 || sy >= h / scale - 2 || x >= shown_w
+            let value = light + sx * 2 + sy + (sx * 7 + sy * 3) % 5 + (if sx > w / scale / 2 { light / 2 } else { 0 })
+            of.push(if dark { black } else { black + value.to_u16() })
+        }
+    }
+    Layer { w, h, of }
+}
+
+/// The layers of a scene of `w` by `h` in the shape that `kind` has them.
+priv fn layers_for(kind: Kind, w: u64, h: u64) -> Vec<Layer> {
+    let (scale, more): (u64, u64) = if kind == .Sized { (2, 6) } else { (1, 0) }
+    [scene(w, h, w, 1, 60, 20), scene(w, h, w, 1, 120, 25), scene(w * scale + more, h * scale, w * scale, scale, 240, 30)]
+}

@@ -1,0 +1,37 @@
+/// The record of the samples: the two lowest bits of all of them, unless the camera has only ten, then 514 bytes that say
+/// nothing new, then the codes.
+namespace pix.raw.crw
+
+/// Where the codes are and what they make.
+@derive(Copy)
+priv struct Stream {
+    /// Every FF has a 00 behind it that does not count. An FF with anything else ends the stream.
+    data: [u8],
+    w: u64,
+    h: u64,
+    /// The two lowest bits of all samples, four in a byte, or nothing.
+    low: [u8],
+}
+
+priv const LEAD: u64 = 514
+/// Bytes behind it that tell codes from lowest bits.
+priv const LOOK: u64 = 15844
+
+priv fn stream_of(record: [u8], w: u64, h: u64) -> Stream fails { pix.Error } {
+    let low = if has_low_bits(record) { w * h / 4 } else { 0 }
+    if record.len() <= low + LEAD { fail .Malformed }
+    Stream { data: record[low + LEAD..], w, h, low: record[..low] }
+}
+
+/// Nothing says whether the lowest bits are there. In a stream of codes a 00 follows every FF, and there are some.
+priv fn has_low_bits(record: [u8]) -> bool {
+    let seen = false
+    let look = record[std.num.min(LEAD, record.len())..std.num.min(LEAD + LOOK, record.len())]
+    for i in 1..look.len() {
+        if look[i - 1] == 0xff {
+            if look[i] != 0 { return true }
+            seen = true
+        }
+    }
+    !seen
+}

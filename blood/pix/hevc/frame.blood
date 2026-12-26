@@ -1,0 +1,113 @@
+/// The picture being decoded: its shape, the notes that the in-loop filters need, and the bands it is built in.
+namespace pix.hevc
+
+/// Everything the parameter sets say about a picture.
+pub struct Setup {
+    sps: Sps,
+    pps: Pps,
+    tiles: Tiles,
+    /// Scaling weights in use; empty when every weight is 16.
+    weights: Vec<u8>,
+}
+
+pub fn Setup.of(sps: Sps, pps: Pps) -> Setup fails { pix.Error } {
+    let tiles = Tiles.of(sps, pps)?
+    let (s, p) = (sps.clone(), pps.clone())
+    // One set of weights is enough: a grid can have tens of thousands of pictures.
+    let (general, better) = (std.mem.take(mut s.scaling), std.mem.take(mut p.scaling))
+    let weights: Vec<u8> = []
+    if move general is .Some(own) { weights = if move better is .Some(b) { move b.weights } else { move own.weights } }
+    Setup { sps: move s, pps: move p, tiles, weights }
+}
+
+/// Sample adaptive offset of one tree block and plane.
+@derive(Copy, Eq, Show)
+priv struct Offsets {
+    /// 0 is off, 1 works on value bands, 2 on edges.
+    kind: u8 = 0,
+    /// First band, or the direction of the edges.
+    place: u8 = 0,
+    values: [i16; 4] = [0; 4],
+}
+
+/// Filter settings of one slice.
+@derive(Copy)
+priv struct Filters {
+    beta_offset: i32,
+    tc_offset: i32,
+    across: bool,
+}
+
+/// The left side of the 8x8 cell is a transform edge that gets filtered.
+priv const MARK_LEFT: u8 = 1
+/// The same for its top side.
+priv const MARK_TOP: u8 = 2
+/// Neither filter may change the cell.
+priv const MARK_KEEP: u8 = 4
+
+/// Sizes that every stage needs.
+@derive(Copy)
+pub struct Shape {
+    /// Size in luma samples, before the conformance window is applied.
+    w: u64,
+    h: u64,
+    /// Width of the chroma planes; 0 without chroma.
+    cw: u64,
+    /// By how many bits a luma position is shifted to give the chroma column and row.
+    right: u64,
+    down: u64,
+    /// 8x8 luma cells per row.
+    cells: u64,
+    /// Edge of a tree block, as a power of two.
+    block: u64,
+}
+
+pub fn Shape.of(s: Sps) -> Shape {
+    let w = s.w.to_u64()
+    let (right, down) = s.shifts()
+    Shape {
+        w,
+        h: s.h.to_u64(),
+        cw: if s.chroma == 0 { 0 } else { w >> right },
+        right,
+        down,
+        cells: (w + 7) / 8,
+        block: s.log2_ctb.to_u64(),
+    }
+}
+
+/// What turns a luma position into a column and row of plane `c`: shifts to the right.
+@inline(always)
+pub fn Shape.shifts(p: Shape, c: u64) -> (u64, u64) { if c == 0 { (0, 0) } else { (p.right, p.down) } }
+
+/// Width in samples of plane `c`, which is also its stride.
+@inline(always)
+pub fn Shape.stride(p: Shape, c: u64) -> u64 { if c == 0 { p.w } else { p.cw } }
+
+/// Sample rows of plane `c` in row `y` of tree blocks.
+@inline(always)
+pub fn Shape.rows_of(p: Shape, y: u64, c: u64) -> u64 {
+    std.num.min(1u64 << p.block, p.h - (y << p.block)) >> p.shifts(c).1
+}
+
+/// One row of tree blocks on its way from prediction to output.
+pub struct Band {
+    /// Samples of each plane in rows as long as the plane is wide: first the row above the band, then the band, and at
+    /// last the row below it. While the band is predicted, the row above has not been filtered; for the sample adaptive
+    /// offsets both have been deblocked.
+    planes: [Vec<i16>; 3],
+    /// Per 8x8 cell.
+    qp: Vec<i8>,
+    marks: Vec<u8>,
+}
+
+pub fn Band.of(p: Shape) -> Band {
+    let edge = 1u64 << p.block
+    let small = ((edge >> p.down) + 2) * p.cw
+    let cells = p.cells * (edge >> 3)
+    Band {
+        planes: [Vec.filled<i16>((edge + 2) * p.w, 0), Vec.filled<i16>(small, 0), Vec.filled<i16>(small, 0)],
+        qp: Vec.filled(cells, 0),
+        marks: Vec.filled(cells, 0),
+    }
+}

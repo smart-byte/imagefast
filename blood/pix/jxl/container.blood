@@ -1,0 +1,70 @@
+/// Finds the codestream in a file: either the file itself, or the jxlc or jxlp boxes of an ISO box container. Other boxes
+/// do not matter for the pixels: the orientation in the codestream holds, not that of an Exif box.
+namespace pix.jxl
+
+/// Box type `jxlc`: a whole codestream in one box.
+priv fn box_jxlc() -> u32 { 0x6A786C63 }
+
+/// Box type `jxlp`: a codestream part, preceded by a four-byte index.
+priv fn box_jxlp() -> u32 { 0x6A786C70 }
+
+/// The first 12 bytes of a container: a size of 12, the type "JXL ", then CR LF, 0x87 and LF.
+priv fn container_signature() -> [u8; 12] { [0, 0, 0, 12, 0x4A, 0x58, 0x4C, 0x20, 0x0D, 0x0A, 0x87, 0x0A] }
+
+/// Whether the file starts with a bare codestream signature (0xFF 0x0A).
+priv fn is_bare(file: [u8]) -> bool { file.len() >= 2 && file[0..2] == [0xFF, 0x0A] }
+
+/// Whether the file starts with a box container signature.
+pub fn is_container(file: [u8]) -> bool { file.len() >= 12 && file[0..12] == container_signature() }
+
+/// The boxes behind the signature. One that is longer than the file counts as far as that goes: the beginning of a file is
+/// enough for `probe`.
+priv fn boxes_of(file: [u8]) -> Vec<pix.bmff.Section> {
+    let out: Vec<pix.bmff.Section> = []
+    let at: u64 = 12
+    while pix.bmff.read_start(file, at, file.len()) is .Some((s, _)) {
+        out.push(s)
+        at = s.to
+    }
+    out
+}
+
+/// The codestream of `file` if it lies there in one piece: a bare file as it is, or the content of a jxlc box.
+/// `.None` if it is cut into jxlp boxes.
+priv fn whole_stream(file: [u8]) -> Option<[u8]> from { file } fails { pix.Error } {
+    if is_bare(file) { return .Some(file) }
+    if !is_container(file) { fail .Malformed }
+    let boxes = boxes_of(file)
+    let Some(i) = boxes.find_index { s => s.kind == box_jxlc() || s.kind == box_jxlp() } else { fail .Malformed }
+    let found = boxes[i]
+    if found.kind == box_jxlp() { return .None }
+    for s in boxes[i + 1..] { if s.kind == box_jxlc() || s.kind == box_jxlp() { fail .Malformed } }
+    .Some(file[found.from..found.to])
+}
+
+/// Joins the jxlp boxes of a container by their numbers. The highest bit of a number marks the last part.
+priv fn join_parts(file: [u8]) -> Vec<u8> fails { pix.Error } {
+    let boxes = boxes_of(file)
+    let parts: Vec<(u64, u64)> = []
+    let end: Option<u64> = .None
+    for i in 0..boxes.len() {
+        let s = boxes[i]
+        if s.kind == box_jxlc() { fail .Malformed }
+        if s.kind != box_jxlp() { continue }
+        if s.to - s.from < 4 { fail .Malformed }
+        let number = std.bytes.load_u32_be(file, s.from).to_u64()
+        if number >> 31 == 1 {
+            if end.is_some() { fail .Malformed }
+            end = .Some(number & 0x7FFFFFFF)
+        }
+        parts.push((number & 0x7FFFFFFF, i))
+    }
+    parts.sort()
+    let out: Vec<u8> = []
+    for i in 0..parts.len() {
+        let (number, at) = parts[i]
+        if number != i || number > (end ?? number) { fail .Malformed }
+        for v in file[boxes[at].from + 4..boxes[at].to] { out.push(v) }
+    }
+    out
+}

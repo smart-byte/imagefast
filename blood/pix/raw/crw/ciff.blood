@@ -1,0 +1,73 @@
+/// The container: heaps, which hold records and more heaps. A directory at the end of each heap says where they are.
+namespace pix.raw.crw
+
+/// Byte order, length of this header, and a mark.
+priv const HEADER: [u8; 14] = b"II\x1a\x00\x00\x00HEAPCCDR"
+
+/// Kinds of records, without the two bits that say where their bytes are.
+priv const NAMES: u16 = 0x080a
+priv const PICTURE: u16 = 0x1810
+priv const SENSOR: u16 = 0x1031
+priv const CODING: u16 = 0x1835
+priv const SAMPLES: u16 = 0x2005
+priv const JPEG: u16 = 0x2007
+priv const THUMBNAIL: u16 = 0x2008
+priv const SHOT: u16 = 0x102a
+priv const BALANCE_EOS: u16 = 0x10a9
+priv const BALANCE_OLD: u16 = 0x102c
+priv const BALANCE_KEYED: u16 = 0x0032
+
+/// `at` is its place in the file.
+@derive(Copy)
+priv struct Record { kind: u16, at: u64, data: [u8] }
+
+/// More than any camera writes; damaged directories may lead in circles.
+priv const HEAPS_MAX: u64 = 32
+priv const RECORDS_MAX: u64 = 127
+
+/// All records of a file, `.None` if it has another form.
+priv fn records_of(bytes: [u8]) -> Option<Vec<Record>> {
+    if !bytes.starts_with(HEADER) { return .None }
+    let out: Vec<Record> = []
+    let heaps: Vec<(u64, u64)> = [(HEADER.len + 12, bytes.len())]
+    let next: u64 = 0
+    while next < std.num.min(heaps.len(), HEAPS_MAX) {
+        let (from, to) = heaps[next]
+        next += 1
+        add_records(bytes, from, to, mut out, mut heaps)
+    }
+    if out.is_empty() { .None } else { .Some(move out) }
+}
+
+priv fn add_records(bytes: [u8], from: u64, to: u64, mut out: Vec<Record>, mut heaps: Vec<(u64, u64)>) {
+    if to < from + 6 { return }
+    let heap = bytes[from..to]
+    let list = std.bytes.load_u32_le(heap, heap.len() - 4).to_u64()
+    if list + 2 > heap.len() { return }
+    let count = std.bytes.load_u16_le(heap, list).to_u64()
+    if count > RECORDS_MAX { return }
+    for i in 0..count {
+        let e = list + 2 + i * 10
+        if e + 10 > heap.len() { return }
+        let kind = std.bytes.load_u16_le(heap, e)
+        // Up to eight bytes stand in the directory itself.
+        let (len, at) = if kind & 0x4000 != 0 { (8u64, e + 2) } else { (std.bytes.load_u32_le(heap, e + 2).to_u64(), std.bytes.load_u32_le(heap, e + 6).to_u64()) }
+        if at > heap.len() || len > heap.len() - at { continue }
+        match kind & 0x3800 {
+            0x2800 | 0x3000 => heaps.push((from + at, from + at + len)),
+            _ => out.push(Record { kind: kind & 0x3fff, at: from + at, data: heap[at..at + len] }),
+        }
+    }
+}
+
+/// The bytes of the first record of a kind, none if there is no such record.
+priv fn bytes_of(records: Vec<Record>, kind: u16) -> [u8] {
+    for r in records { if r.kind == kind { return r.data } }
+    []
+}
+
+/// The 16-bit number `i` of a record, 0 behind its end.
+priv fn short(data: [u8], i: u64) -> u64 { if 2 * i + 2 <= data.len() { std.bytes.load_u16_le(data, 2 * i).to_u64() } else { 0 } }
+
+/// The 32-bit number `i` of a record, 0 behind its end.
+priv fn wide(data: [u8], i: u64) -> u64 { short(data, 2 * i) | short(data, 2 * i + 1) << 16 }

@@ -1,0 +1,9 @@
+/// The C interface of the library and the exports of its WebAssembly module.
+Package {
+    name: "imagefast.cabi"
+    caps: [.Scheduler]
+    deps: [
+        Dep { name: "imagefast" }
+    ]
+    ffi: Ffi { symbols: ["imagefast_*"] }
+}

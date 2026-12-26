@@ -1,0 +1,53 @@
+/// The LSB-first bit reader of VP8L for headers and code lengths; the pixel loops keep the same state in
+/// registers (WebP lossless specification, section 3).
+namespace pix.webp
+
+/// `buf` holds the next bits from its lowest bit up. `nbits` of them are counted; the ones above are either zero
+/// or already equal to what follows in the stream, so that a refill may set them again. Past the end the reader
+/// yields zeros; `lbits_overrun` says whether the stream ended early.
+@derive(Copy)
+priv struct LBits {
+    data: [u8],
+    pos: u64,
+    buf: u64,
+    nbits: u64,
+}
+
+priv fn lbits(data: [u8]) -> LBits {
+    LBits { data: data, pos: 0, buf: 0, nbits: 0 }
+}
+
+/// Fills up to at least 56 bits.
+@inline(never) @overflow(wrap)
+priv fn lbits_fill(mut r: LBits) {
+    if r.data.len() >= 8 && r.pos <= r.data.len() - 8 {
+        r.buf |= std.bytes.load_u64_le(r.data, r.pos) << r.nbits
+        r.pos += (63 - r.nbits) >> 3
+        r.nbits |= 56
+        return
+    }
+    while r.nbits <= 56 {
+        let byte: u64 = if r.pos < r.data.len() { r.data[r.pos].to_u64() } else { 0 }
+        r.buf |= byte << r.nbits
+        r.pos += 1
+        r.nbits += 8
+    }
+}
+
+/// Reads `n` bits, 0 to 32.
+@overflow(wrap)
+priv fn lbits_read(mut r: LBits, n: u32) -> u32 {
+    let count = n.to_u64()
+    if r.nbits < count { lbits_fill(mut r) }
+    let v = (r.buf & ((1u64 << count) - 1)).to_u32()
+    r.buf >>= count
+    r.nbits -= count
+    v
+}
+
+priv fn lbits_flag(mut r: LBits) -> bool { lbits_read(mut r, 1) == 1 }
+
+/// True once more bits were consumed than the stream holds.
+priv fn lbits_overrun(r: LBits) -> bool {
+    r.pos * 8 - r.nbits > r.data.len() * 8
+}

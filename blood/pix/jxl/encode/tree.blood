@@ -1,0 +1,162 @@
+/// The decision tree: which code a sample gets, by what it belongs to and by how much the samples around it differ.
+///
+/// The class of a sample is the bit count, up to 7, of the largest of three differences: west to north-west, north-west to
+/// north, and north to north-east. Classes next to each other that are better off with one code are joined.
+namespace pix.jxl.encode
+
+priv const CLASSES: u64 = 8
+
+/// What a class of its own costs at least, in bits: the decisions that lead to it and the description of its code.
+priv const NEW_CLASS: f32 = 80.0
+priv const PER_TOKEN: f32 = 5.0
+
+/// Samples that are predicted in the same way: those of a channel, or some of it. They have `classes` contexts from
+/// `base` on, one for each class or a single one. A sample belongs to the parts behind this one if its property number
+/// `property` is above `limit`.
+@derive(Copy)
+priv struct Part { pub base: u64, pub classes: u64 = CLASSES, pub predictor: u16 = GRADIENT, pub property: u64 = CHANNEL, pub limit: u64 = 0 }
+
+/// `map` has the cluster of each context, or 0 for those of no part.
+pub struct Tree { pub map: Vec<u8>, nodes: Vec<u16>, leaves: Vec<u8> }
+
+/// Classes from `from` on that are coded together.
+priv struct Group { from: u64, sum: [u32; 64], bits: f32 }
+
+@overflow(wrap)
+priv fn size_of(sum: [u32; 64]) -> f32 {
+    let total: u32 = 0
+    for n in sum { total += n }
+    if total == 0 { return 0.0 }
+    let (bits, all) = (NEW_CLASS, total.to_f32().log2())
+    for n in sum { if n > 0 { bits += n.to_f32() * (all - n.to_f32().log2()) + PER_TOKEN } }
+    bits
+}
+
+@overflow(wrap)
+priv fn joined(a: Group, b: Group) -> Group {
+    let g = a.clone()
+    for i in 0..TOKENS { g.sum[i] += b.sum[i] }
+    g.bits = size_of(g.sum)
+    g
+}
+
+/// Joins the classes of a part as long as that saves bits.
+priv fn groups_of(tokens: [u32], p: Part) -> Vec<Group> {
+    let groups: Vec<Group> = []
+    for c in 0..p.classes {
+        let g = Group { from: c, sum: [0; 64], bits: 0.0 }
+        add_tokens(tokens, p.base + c, mut g.sum)
+        g.bits = size_of(g.sum)
+        groups.push(move g)
+    }
+    while groups.len() > 1 {
+        let at: u64 = 0
+        let most: f32 = -1.0
+        for i in 0..groups.len() - 1 {
+            let saved = groups[i].bits + groups[i + 1].bits - joined(groups[i], groups[i + 1]).bits
+            if saved > most {
+                most = saved
+                at = i
+            }
+        }
+        if most < 0.0 { break }
+        groups[at] = joined(groups[at], groups[at + 1])
+        for i in at + 1..groups.len() - 1 { groups[i] = groups[i + 1].clone() }
+        groups.truncate(groups.len() - 1)
+    }
+    groups
+}
+
+/// A place in the tree: parts that are still to be told apart, or the next of six comparisons that tell whether a
+/// sample is in `group` or in one below.
+@derive(Copy)
+priv struct Spot { low: u64, high: u64, group: u64 = 0, turn: u64 = 0, leaf: bool = false }
+
+/// Clusters of the numbers that describe a tree. The last ones, offset and factor, are always zero here.
+priv const THRESHOLD: u16 = 0
+priv const PROPERTY: u16 = 1
+priv const PREDICTOR: u16 = 2
+priv const ZERO: u16 = 3
+priv const TREE_MAP: [u8; 6] = [0, 1, 2, 3, 3, 3]
+
+/// Properties as the format counts them, and its predictors.
+priv const CHANNEL: u64 = 0
+priv const STREAM: u64 = 1
+priv const ROW: u64 = 2
+priv const WEST: u64 = 7
+priv const WEST_NORTHWEST: u64 = 10
+priv const BY_ZERO: u16 = 0
+priv const BY_WEST: u16 = 1
+priv const GRADIENT: u16 = 5
+
+/// Where to divide the parts from `low` to `high`: streams are told apart first, then channels, rows and samples.
+priv fn split_of(parts: [Part], low: u64, high: u64) -> u64 {
+    let middle = (low + high) / 2
+    for property in [STREAM, CHANNEL, ROW, WEST] {
+        for d in 0..high - low {
+            if middle >= low + d && parts[middle - d].property == property { return middle - d }
+            if middle + d < high && parts[middle + d].property == property { return middle + d }
+        }
+    }
+    middle
+}
+
+/// The tree for symbols that occur as often as `counts` says.
+pub fn Tree.new(counts: [u32], parts: [Part]) -> Tree {
+    let contexts: u64 = 0
+    for p in parts { contexts = std.num.max(contexts, p.base + p.classes) }
+    let t = Tree { map: Vec.filled(contexts, 0), nodes: [], leaves: [] }
+    let tokens = tokens_of(counts)
+    let groups: Vec<Vec<Group>> = [groups_of(tokens, p) for p in parts]
+    let first: Vec<u64> = []
+    let clusters: u64 = 0
+    for k in 0..parts.len() {
+        let own = groups[k].view_of()
+        first.push(clusters)
+        for i in 0..own.len() {
+            let end = if i + 1 < own.len() { own[i + 1].from } else { parts[k].classes }
+            for c in own[i].from..end { t.map[parts[k].base + c] = (clusters + i).to_u8() }
+        }
+        clusters += own.len()
+    }
+    let queue: Vec<Spot> = [start_of(groups, 0, parts.len() - 1)]
+    let at: u64 = 0
+    while at < queue.len() {
+        let s = queue[at]
+        at += 1
+        if s.leaf {
+            t.nodes.append_copy([PROPERTY, PREDICTOR | parts[s.low].predictor << 6, ZERO, ZERO, ZERO])
+            t.leaves.push((first[s.low] + s.group).to_u8())
+            continue
+        }
+        if s.low < s.high {
+            let middle = split_of(parts, s.low, s.high)
+            t.nodes.push(PROPERTY | ((parts[middle].property + 1) << 6).to_u16())
+            // Wide pictures have so many streams that this number needs more than one symbol.
+            push_number_in(mut t.nodes, 2 * parts[middle].limit, THRESHOLD.to_u64())
+            queue.push(start_of(groups, middle + 1, s.high))
+            queue.push(start_of(groups, s.low, middle))
+            continue
+        }
+        // The group begins one above this difference. Odd comparisons look for differences below its negative.
+        let limit = (1u64 << (groups[s.low][s.group].from - 1)) - 1
+        let next = if s.turn < 5 { Spot { turn: s.turn + 1, ..s } } else { start_at(s.low, s.group - 1) }
+        let found = Spot { leaf: true, ..s }
+        t.nodes.append_copy([PROPERTY | ((WEST_NORTHWEST + s.turn / 2 + 1) << 6).to_u16(), THRESHOLD | ((2 * limit + s.turn % 2) << 6).to_u16()])
+        queue.push(if s.turn % 2 == 0 { found } else { next })
+        queue.push(if s.turn % 2 == 0 { next } else { found })
+    }
+    t
+}
+
+priv fn start_of(groups: [Vec<Group>], low: u64, high: u64) -> Spot {
+    if low < high { Spot { low, high } } else { start_at(low, groups[low].len() - 1) }
+}
+
+priv fn start_at(part: u64, group: u64) -> Spot { Spot { low: part, high: part, group, leaf: group == 0 } }
+
+/// The tree and the codes of its leaves.
+pub fn Tree.write(t: Tree, mut b: Bits, codes: Codes) {
+    write_symbols(mut b, t.nodes, TREE_MAP)
+    codes.write(mut b, t.leaves)
+}

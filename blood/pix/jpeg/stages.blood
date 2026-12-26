@@ -1,0 +1,329 @@
+/// Progressive AC scans side by side.
+///
+/// The scans of a component build on each other, but only block by block. So each scan is a stage of a pipeline: slabs
+/// of a few rows of blocks go from one to the next, and all stages work at the same time.
+namespace pix.jpeg
+
+/// One step of a component's way from data to pixels, and how far it has come.
+pub struct Stage {
+    comp: u64,
+    /// The scan to read. A component's last stage has none: it draws.
+    pass: Option<u64> = .None,
+    /// What it draws to.
+    pixels: Vec<u8> = [],
+    stride: u64 = 0,
+    /// The span that it reads, without stuffing once it is `open`.
+    span: u64 = 0,
+    open: bool = false,
+    clean: Clean = Clean {},
+    lane: Lane = Lane {},
+    /// Blocks to come that the last symbol declared empty.
+    run: u64 = 0,
+    /// Entries for several symbols at once, if this is the first look at its coefficients.
+    steps: Vec<u64> = [],
+    slab: Option<Slab> = .None,
+}
+
+/// All that the kernels need to know about a scan's place in the blocks.
+@derive(Copy)
+priv struct Band { from: u64, to: u64, low: i64, size: u64, wide: u64, own_wide: u64 }
+
+/// Reads all AC scans and draws every component. The DC values must be complete.
+@overflow(wrap)
+priv fn run_stages(passes: [Pass], bytes: [u8], fields: [Field], dc: [Vec<i16>], quant: [[i16; 64]; 4], side: u64, mut planes: Vec<pix.Plane>)
+    needs { std.tasks.Tasks }
+{
+    let stages: Vec<Stage> = []
+    for comp in 0..fields.len() {
+        for i in 0..passes.len() {
+            if passes[i].scan.from == 0 || passes[i].scan.parts[0].comp.to_u64() != comp { continue }
+            let entries = passes[i].ac[0].entries.view()
+            let steps: Vec<u64> = if passes[i].scan.high == 0 { [decoding_entry(.None, entries, w, true) for w in 0..2048u64] } else { [] }
+            stages.push(Stage { comp, pass: .Some(i), steps })
+        }
+    }
+    for comp in 0..fields.len() { stages.push(Stage { comp, stride: planes[comp].stride, pixels: std.mem.take(mut planes[comp].data) }) }
+    let where = slots(side)
+    let next = Vec.filled<u64>(fields.len(), 0)
+    loop {
+        // The slabs move up, and new ones follow.
+        let busy = false
+        for comp in 0..fields.len() {
+            let f = fields[comp]
+            let rows = std.num.min(f.high / 24 + 1, f.high - next[comp])
+            let moving: Option<Slab> = if rows > 0 { .Some(Slab.new(f, side, next[comp], rows)) } else { .None }
+            next[comp] += rows
+            for s in mut stages {
+                if s.comp != comp { continue }
+                std.mem.swap(mut s.slab, mut moving)
+                busy = busy || s.slab is .Some(_)
+            }
+        }
+        if !busy { break }
+        std.tasks.par_for_chunks_mut(mut stages, 1) { _, mut some =>
+            let f = fields[some[0].comp]
+            if some[0].pass is .Some(i) {
+                some[0].read(passes[i], bytes, f, where, room(side))
+            } else if std.mem.take(mut some[0].slab) is .Some(slab) {
+                let w = some[0].stride
+                slab.draw(0, slab.rows, f, dc[some[0].comp], quant[some[0].comp & 3], side, mut some[0].pixels[slab.first * side * w..], w)
+            }
+        }
+    }
+    for s in mut stages { if s.pass is .None { planes[s.comp].data = std.mem.take(mut s.pixels) } }
+}
+
+/// Reads what the scan has for the slab.
+@overflow(wrap)
+pub fn Stage.read(mut s: Stage, p: view Pass, bytes: [u8], f: Field, slots: [u8; 256], size: u64) {
+    let .Some(slab) = std.mem.take(mut s.slab) else { return }
+    let band = Band {
+        from: p.scan.from.to_u64(), to: p.scan.to.to_u64(), low: p.scan.low.to_i64(), size, wide: f.wide, own_wide: f.own_wide,
+    }
+    let n = slab.first * f.own_wide
+    let end = std.num.min(slab.first + slab.rows, f.own_high) * f.own_wide
+    let base = slab.first * f.wide
+    while n < end {
+        while s.span < p.spans.len() && p.spans[s.span].first + p.spans[s.span].count <= n {
+            s.span += 1
+            s.open = false
+        }
+        if s.span == p.spans.len() { break }
+        let span = p.spans[s.span]
+        if span.first > n {
+            n = span.first
+            continue
+        }
+        if !s.open {
+            let drops: Vec<u32> = []
+            s.clean.used = 0
+            let _ = s.clean.add(bytes[span.from..span.to], mut drops)
+            s.lane = Lane {}
+            s.run = 0
+            s.open = true
+        }
+        let stop = std.num.min(end, span.first + span.count)
+        let src = s.clean.bytes[0..s.clean.used]
+        let (lane, run) = if p.scan.high == 0 {
+            first_blocks(p.ac[0].entries.view(), s.steps, src, s.lane.apart(), s.run, band, slots, n, stop, base, mut slab.ac, mut slab.seen)
+        } else {
+            refined_blocks(p.ac[0].entries.view(), src, s.lane.apart(), s.run, band, slots, n, stop, base, mut slab.ac, mut slab.seen)
+        }
+        s.lane = lane
+        s.run = run
+        n = stop
+    }
+    s.slab = .Some(slab)
+}
+
+/// The first look at the coefficients of blocks `from..to`. The first block in memory has number `base` there.
+///
+/// Positions are counted so that the band ends at 63, like a whole block. Then the entries of [[decoding_entry]] fit.
+@inline(never) @overflow(wrap)
+priv fn first_blocks(
+    entries: [u16; 6144], steps: [u64], src: [u8], lane: Lane, empty: u64, band: Band, slots: [u8; 256],
+    from: u64, to: u64, base: u64, mut ac: [i16], mut seen: [u64],
+) -> (Lane, u64) requires steps.len == 2048 {
+    let (l, run) = (lane, empty)
+    let last = src.len() - SLACK
+    let ahead = 63 - band.to
+    let start = ahead + band.from - 1
+    // Zeros behind the band go to the place of the DC value, which nobody reads.
+    let places: [u8; 256] = [0; 256]
+    for k in band.from..band.to + 1 { places[k + ahead] = slots[k] }
+    let n = from
+    while n < to {
+        if run > 0 {
+            let some = std.num.min(run, to - n)
+            run -= some
+            n += some
+            continue
+        }
+        // Blocks up to the end of the row follow each other in memory.
+        let x = n % band.own_wide
+        let at = n / band.own_wide * band.wide + x - base
+        let stop = at + std.num.min(band.own_wide - x, to - n)
+        let begin = at
+        let k = start
+        while at < stop && run == 0 {
+            if l.at > last { return (l, 0) }
+            l.refill(src)
+            for _ in 0..3 {
+                if at == stop { break }
+                let block = at * band.size
+                let e = steps[l.bits >> 53]
+                let next = k + (e >> 56)
+                if (next & RARE) != 0 {
+                    // One symbol of any kind.
+                    l.refill(src)
+                    let s = symbol_at(entries, l.bits)
+                    let (zeros, bits) = ((s >> 4) & 15, s & 15)
+                    l.bits <<= (s >> 8) & 63
+                    if bits != 0 {
+                        k = std.num.min(k + zeros + 1, 63)
+                        ac[block + places[k].to_u64()] = (value_at(l.bits, bits) << band.low).to_i16()
+                        l.bits <<= bits
+                        seen[at] |= 1 << (k - ahead)
+                    } else if zeros == 15 {
+                        k += 16
+                    } else {
+                        run = (1 << zeros) - 1 + l.take(zeros)
+                        k = 63
+                    }
+                    l.refill(src)
+                    if k >= 63 {
+                        k = start
+                        at += 1
+                    }
+                    if run > 0 { break }
+                    continue
+                }
+                let (p, q) = ((k + (e >> 18)) & 255, (k + (e >> 26)) & 255)
+                let v = (((l.bits << ((e >> 6) & 63)) >> ((e >> 12) & 63)) - ((e >> 34) & 2047)).to_i64()
+                let w = (e << 8).to_i64() >> 53
+                ac[block + places[p].to_u64()] = (v << band.low).to_i16()
+                ac[block + places[q].to_u64()] = (w << band.low).to_i16()
+                // Without a second value both have the same place, and the one from the table counts.
+                seen[at] |= (if p != q { 1u64 } else { 0 }) << ((p - ahead) & 63) | (if w != 0 { 1u64 } else { 0 }) << ((q - ahead) & 63)
+                l.bits <<= e & 63
+                k = if next >= 63 { start } else { next }
+                at += if next >= 63 { 1 } else { 0 }
+            }
+        }
+        n += at - begin
+    }
+    (l, run)
+}
+
+/// The places of the bits that are set in a byte, and how many there are.
+priv const PLACES: [u64; 256] = places_in_bytes()
+priv const COUNTS: [u8; 256] = counts_in_bytes()
+
+@overflow(wrap)
+priv fn places_in_bytes() -> [u64; 256] {
+    let out: [u64; 256] = [0; 256]
+    for b in 0..256u64 {
+        let n: u64 = 0
+        for i in 0..8u64 {
+            if (b >> i) & 1 != 0 {
+                out[b] |= i << (n * 8)
+                n += 1
+            }
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn counts_in_bytes() -> [u8; 256] {
+    let out: [u8; 256] = [0; 256]
+    for b in 0..256u64 { for i in 0..8u64 { out[b] += ((b >> i) & 1).to_u8() } }
+    out
+}
+
+/// Lists the bits that are set in `mask`, and goes on with 64, 65 and so on.
+@inline(always) @overflow(wrap)
+priv fn list(mask: u64, mut out: [u8; 88]) {
+    let (n, base) = (0u64, 0u64)
+    for i in 0..8u64 {
+        let b = (mask >> (i * 8)) & 255
+        std.bytes.store_u64_le_slice(mut out, n, PLACES[b] + base)
+        n += COUNTS[b].to_u64()
+        base += 0x0808080808080808
+    }
+    std.bytes.store_u64_le_slice(mut out, n, 0x4746454443424140)
+    std.bytes.store_u64_le_slice(mut out, n + 8, 0x4f4e4d4c4b4a4948)
+}
+
+/// One more bit for each coefficient that is there already, and new ones of size 1.
+@inline(never) @overflow(wrap)
+priv fn refined_blocks(
+    entries: [u16; 6144], src: [u8], lane: Lane, empty: u64, band: Band, slots: [u8; 256],
+    from: u64, to: u64, base: u64, mut ac: [i16], mut seen: [u64],
+) -> (Lane, u64) {
+    let (l, run) = (lane, empty)
+    let last = src.len() - SLACK
+    let below = (1u64 << band.from) - 1
+    let inside = ((2u64 << band.to) - 1) & ~below
+    let kept: u64 = if band.size == 64 { std.u64.MAX } else if band.size == 32 { (1 << 25) - 1 } else { 31 }
+    let free: [u8; 88] = [0; 88]
+    let one = 1i16 << band.low.to_i16()
+    // A new lane has no bits yet, which `need` cannot tell.
+    l.refill(src)
+    for n in from..to {
+        if l.at > last { break }
+        let at = n / band.own_wide * band.wide + n % band.own_wide - base
+        let block = at * band.size
+        let old = seen[at] & inside
+        let total = old.popcount()
+        // Bits for the old coefficients, in their order.
+        let (corrections, taken) = (0u64, 0u64)
+        if run == 0 {
+            // Places behind the band count as free, so a step that leaves it passes all old coefficients.
+            list(~(old | below), mut free)
+            let marks: u64 = 0
+            // Number of the free place that is next.
+            let j: u64 = 0
+            loop {
+                l.need(src)
+                let s = symbol_at(entries, l.bits)
+                let (zeros, bits) = ((s >> 4) & 15, s & 15)
+                l.bits <<= (s >> 8) & 63
+                if bits == 0 && zeros < 15 {
+                    run = (1 << zeros) + l.take(zeros)
+                    break
+                }
+                let sign = (l.bits.to_i64() >> 63).to_i16()
+                l.bits <<= if bits != 0 { 1 } else { 0 }
+                j += zeros
+                let place = free[j].to_u64()
+                let passed = place - j - band.from
+                l.pass(src, passed - taken, mut corrections)
+                taken = passed
+                if bits != 0 && place <= band.to {
+                    ac[block + slots[place].to_u64()] = ((one ^ ~sign) - ~sign)
+                    marks |= 1 << place
+                }
+                if place >= band.to { break }
+                j += 1
+            }
+            seen[at] |= marks
+        }
+        if run > 0 {
+            l.need(src)
+            l.pass(src, total - taken, mut corrections)
+            taken = total
+            run -= 1
+        }
+        if corrections == 0 { continue }
+        let left = corrections << (64 - taken)
+        let todo = old & kept
+        while todo != 0 {
+            let place = block + slots[todo.trailing_zeros()].to_u64()
+            let step = ((ac[place] >> 15) | 1) << band.low.to_i16()
+            ac[place] += step & (left.to_i64() >> 63).to_i16()
+            left <<= 1
+            todo &= todo - 1
+        }
+    }
+    (l, run)
+}
+
+/// Makes sure that 39 bits are there. That is enough for a symbol, its sign and 22 bits more.
+@inline(always) @overflow(wrap)
+pub fn Lane.need(mut l: Lane, src: [u8]) { if l.bits.trailing_zeros() > 24 { l.refill(src) } }
+
+/// Reads `n` correction bits, at most 63, of which 22 are there already.
+@inline(always) @overflow(wrap)
+pub fn Lane.pass(mut l: Lane, src: [u8], n: u64, mut corrections: u64) {
+    let rest = n
+    if n > 22 {
+        l.refill(src)
+        if n > 56 {
+            corrections = corrections << 32 | l.take(32)
+            l.refill(src)
+            rest -= 32
+        }
+    }
+    corrections = corrections << rest | l.take(rest)
+}

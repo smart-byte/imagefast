@@ -1,0 +1,172 @@
+/// Decodes small files that use the container's features, and damaged copies of them.
+namespace pix.avif
+
+priv fn load(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("pix/avif/fixtures/${name}.avif")?
+}
+
+/// FNV-1a over bytes, continued from an earlier hash.
+priv fn hashed(from: u64, bytes: [u8]) -> u64 {
+    let h = from
+    for b in bytes { h = (h ^ b.to_u64()).wrapping_mul(0x100_0000_01b3) }
+    h
+}
+
+priv const START: u64 = 0xcbf2_9ce4_8422_2325
+
+/// The planes in the order luma, Cb, Cr, alpha.
+priv fn hash_of(y: pix.Yuv) -> u64 {
+    let h = hashed(hashed(hashed(START, y.y.data), y.cb.data), y.cr.data)
+    match y.alpha { .Some(a) => hashed(h, a.data), .None => h }
+}
+
+priv fn planes(image: pix.Image) -> view pix.Yuv from { image } fails { pix.Error } {
+    let .Planar(y) = image.pixels else { fail .Unsupported }
+    y
+}
+
+/// Writes matrix and range into every `nclx` description of a file.
+priv fn with_matrix(file: [u8], matrix: u8, full_range: bool) -> Vec<u8> {
+    let out = file.to_vec()
+    for i in 0..file.len() - 11 {
+        if file[i..i + 4] == b"nclx" {
+            out[i + 9] = matrix
+            out[i + 10] = if full_range { 0x80 } else { 0 }
+        }
+    }
+    out
+}
+
+test "alpha without a size of its own has that of the picture" {
+    let file = provide { std.sys.SystemFs } { load("alpha_no_size")? }
+    assert sniff(file)
+    assert probe(file)? == (pix.Info { w: 80, h: 80, has_alpha: true })
+    provide { std.tasks.PoolTasks } {
+        let image = decode(file, pix.Options {})?
+        let y = planes(image)?
+        assert hash_of(y) == 0x9bb2_e369_c3f7_20c6
+        // Known from the sequence header only.
+        assert y.matrix == .Bt601 && y.full_range
+        assert image.icc.len() == 0
+    }
+}
+
+test "the beginning of a file is enough to know its size" {
+    for name in ["alpha_no_size", "turned", "layers"] {
+        let file = provide { std.sys.SystemFs } { load(name)? }
+        let whole = probe(file)?
+        let .Some(meta) = pix.bmff.find(file, 0, file.len(), pix.bmff.code(b"meta")) else { fail pix.Error.Malformed }
+        for n in meta.to..file.len() { assert probe(file[0..n])? == whole }
+        assert (try probe(file[0..meta.to - 1])) is .Err(.Malformed)
+    }
+}
+
+test "the alpha pictures of tiles are joined like the tiles" {
+    let file = provide { std.sys.SystemFs } { load("grid_tile_alpha")? }
+    assert probe(file)? == (pix.Info { w: 80, h: 80, has_alpha: true })
+    provide { std.tasks.PoolTasks } { assert hash_of(planes(decode(file, pix.Options {})?)?) == 0xa4e4_9dd3_8062_f448 }
+}
+
+test "crop, rotation and mirror" {
+    let file = provide { std.sys.SystemFs } { load("turned")? }
+    assert probe(file)? == (pix.Info { w: 8, h: 10, has_alpha: true, orientation: .Transverse })
+    provide { std.tasks.PoolTasks } {
+        let image = decode(file, pix.Options {})?
+        assert (image.full_w, image.full_h, image.orientation) == (8, 10, .Transverse)
+        assert hash_of(planes(image)?) == 0x6177_2ae4_e615_42a1
+    }
+}
+
+test "of several layers the last one counts" {
+    let file = provide { std.sys.SystemFs } { load("layers")? }
+    provide { std.tasks.PoolTasks } { assert hash_of(planes(decode(file, pix.Options {})?)?) == 0x37cb_5359_968c_6779 }
+}
+
+test "a sequence without a primary item gives the first samples of its colour and alpha tracks" {
+    let file = provide { std.sys.SystemFs } { load("sequence")? }
+    assert probe(file)? == (pix.Info { w: 64, h: 64, has_alpha: true })
+    provide { std.tasks.PoolTasks } {
+        // The colours are divided by alpha, so they are no planes any more.
+        let .Packed(r) = decode(file, pix.Options {})?.pixels else { fail pix.Error.Unsupported }
+        assert (r.w, r.h, r.layout) == (64, 64, .Rgba)
+        assert hashed(START, r.data) == 0xf315_f577_d4df_2325
+    }
+}
+
+test "matrices and ranges that the planes cannot name are replaced or refused" {
+    let file = provide { std.sys.SystemFs } { load("grid_tile_alpha")? }
+    provide { std.tasks.PoolTasks } {
+        for (code, matrix) in [(0u8, pix.Matrix.Identity), (1, .Bt709), (2, .Bt601), (7, .Bt709), (8, .YCgCo), (9, .Bt2020), (12, .Bt709)] {
+            let image = decode(with_matrix(file, code, true), pix.Options {})?
+            let y = planes(image)?
+            assert y.matrix == matrix && y.full_range
+            assert hash_of(y) == 0xa4e4_9dd3_8062_f448
+        }
+        for code in [0u8, 6, 8] {
+            let image = decode(with_matrix(file, code, false), pix.Options {})?
+            let y = planes(image)?
+            assert !y.full_range
+            assert hash_of(y) == 0xa4e4_9dd3_8062_f448
+        }
+        for code in [10u8, 14, 16] { assert (try decode(with_matrix(file, code, true), pix.Options {})) is .Err(.Unsupported) }
+    }
+}
+
+test "a small version of a grid has the size that the reduction asks for" {
+    let file = provide { std.sys.SystemFs } { load("grid_tile_alpha")? }
+    // Pictures with alpha come out in full size, so the items must no longer be known as that.
+    for i in 0..file.len() - 4 { if file[i..i + 4] == b"auxl" { file[i] = 0 } }
+    provide { std.tasks.PoolTasks } {
+        let full = decode(file, pix.Options {})?
+        let edge = std.num.max(full.full_w, full.full_h)
+        let small = decode(file, pix.Options { long_edge: edge / 2 })?
+        assert (small.full_w, small.full_h) == (full.full_w, full.full_h)
+        let (a, b) = (planes(small)?, planes(full)?)
+        assert (a.w, a.h) == ((b.w + 1) / 2, (b.h + 1) / 2)
+        for y in 0..a.h.to_u64() - 1 {
+            for x in 0..a.w.to_u64() - 1 {
+                let at = 2 * (y * b.y.stride + x)
+                let sum = b.y.data[at].to_i64() + b.y.data[at + 1].to_i64() + b.y.data[at + b.y.stride].to_i64() + b.y.data[at + b.y.stride + 1].to_i64()
+                assert (4 * a.y.data[y * a.y.stride + x].to_i64() - sum).abs() <= 32
+            }
+        }
+    }
+}
+
+test "the pixel limit holds" {
+    let file = provide { std.sys.SystemFs } { load("alpha_no_size")? }
+    provide { std.tasks.PoolTasks } {
+        assert (try decode(file, pix.Options { max_pixels: 6399 })) is .Err(.TooLarge { w: 80, h: 80 })
+    }
+}
+
+test "other files are refused" {
+    assert !sniff([])
+    assert !sniff(b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00heicmif1")
+    assert sniff(b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00mif1avif")
+    // The minor version is no brand.
+    assert !sniff(b"\x00\x00\x00\x14ftypmif1avifmif1")
+    assert (try probe(Vec.filled<u8>(64, 0))) is .Err(.Malformed)
+}
+
+test "every shorter length and damaged copies end in a picture or an error" {
+    let seed: u64 = 5
+    provide { std.tasks.PoolTasks } {
+        for name in ["alpha_no_size", "grid_tile_alpha", "turned", "layers", "sequence"] {
+            let good = provide { std.sys.SystemFs } { load(name)? }
+            // The boxes end at any byte, the picture data at some.
+            for n in 0..good.len() { if n < 512 || n % 16 == 0 { let _ = try decode(good[0..n], pix.Options {}) } }
+            for round in 0..120 {
+                let bad = good.clone()
+                for _ in 0..1 + round % 4 {
+                    seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f)
+                    let at = (seed >> 33) % bad.len()
+                    bad[at] = if round % 3 == 0 { (seed >> 20).to_u8() } else { bad[at] ^ (1u8 << ((seed >> 29) & 7).to_u8()) }
+                }
+                let _ = try probe(bad)
+                let _ = try exif(bad)
+                let _ = try decode(bad, pix.Options { max_pixels: 1_000_000, long_edge: (round * 7 % 100).to_u32() })
+            }
+        }
+    }
+}

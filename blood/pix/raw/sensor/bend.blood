@@ -1,0 +1,50 @@
+/// Where a lens put the light. Few lenses draw straight lines straight, and many leave that to the software.
+namespace pix.raw.sensor
+
+/// How a lens bent the picture. `pix.raw.develop` refuses one that is not `is_sound`, or whose `lit` does not hold the crop.
+pub struct Bend {
+    /// The samples that have seen light. A picture can show what lies outside of its crop but not outside of these.
+    pub lit: Area,
+    /// Column and row of the optical centre, from the middle of the first sample, and the distance from it that counts as 1.
+    pub x: f64,
+    pub y: f64,
+    pub unit: f64,
+    /// For red, green and blue, or one for all of them.
+    pub colors: Vec<Ray>,
+}
+
+/// The bend of one colour. What belongs at (x, y) in the straight picture, counted from the centre, lies in the samples at
+///
+///     (x f(r) + 2 x y s + (r + 2 x x) t, y f(r) + 2 x y t + (r + 2 y y) s)    with r = x x + y y
+pub struct Ray {
+    /// `f` for `r` from 0 to 1 in even steps, two or more; it goes on in a line.
+    pub factors: Vec<f32>,
+    /// `s` and `t`: a lens that does not sit quite straight.
+    pub tilt: (f64, f64),
+}
+
+/// `f` in the description of `Ray`.
+pub fn Ray.factor(ray: Ray, r: f64) -> f64 {
+    let last = ray.factors.len() - 1
+    let at = r * last.to_f64()
+    let cell = std.num.min(at.to_u64(), last - 1)
+    let (a, b) = (ray.factors[cell].to_f64(), ray.factors[cell + 1].to_f64())
+    a + (b - a) * (at - cell.to_f64())
+}
+
+/// Where the light for a point of the straight picture lies.
+pub fn Ray.source(ray: Ray, x: f64, y: f64) -> (f64, f64) {
+    let r = x * x + y * y
+    let f = ray.factor(r)
+    let (s, t) = ray.tilt
+    (x * f + 2.0 * x * y * s + (r + 2.0 * x * x) * t, y * f + 2.0 * x * y * t + (r + 2.0 * y * y) * s)
+}
+
+/// Whether all its numbers are such that places in the picture stay numbers, too.
+pub fn Bend.is_sound(b: Bend) -> bool {
+    if b.colors.is_empty() || !(b.x.abs() < 1e12 && b.y.abs() < 1e12 && b.unit >= 1e-3 && b.unit < 1e12) { return false }
+    b.colors.all({ c => c.factors.len() >= 2 && c.factors.all({ f => f.abs() < 1e6 }) && c.tilt.0.abs() < 1e6 && c.tilt.1.abs() < 1e6 })
+}
+
+/// The bend of red, green or blue: 0, 1 or 2.
+pub fn Bend.ray(b: Bend, color: u64) -> view Ray { b.colors[std.num.min(color, b.colors.len() - 1)] }

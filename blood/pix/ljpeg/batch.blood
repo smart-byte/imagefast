@@ -1,0 +1,184 @@
+/// Lossless JPEG: many small streams on one core, such as the tiles of a DNG. Each lane has a stream of its
+/// own, so none has to start blindly before the last ones are cut in two.
+namespace pix.ljpeg
+
+/// Bytes that are worth decoding together: enough to keep the lanes busy, few enough for the cache.
+priv const BATCH_BYTES: u64 = 1 << 20
+priv const BATCH_PARTS: u64 = 32
+
+/// A stream that holds a rectangle of a picture. Its samples fill rows of `row`, whatever the frame calls a row.
+/// Of those the first `h` rows and `w` samples of each go to the picture, from sample `at` on.
+@derive(Copy)
+pub struct Part { pub bytes: [u8], pub at: u64, pub row: u64, pub w: u64, pub h: u64 }
+
+/// One restart interval of a part, or all of it: its first row, its bytes, and the first of its tables.
+@derive(Copy)
+priv struct Interval { part: u64, y: u64, from: u64, to: u64, base: u64 }
+
+/// Parts that the lanes decode with the same steps.
+priv struct Batch {
+    scans: Vec<Scan>,
+    work: Vec<Interval>,
+    /// The components of a part share a table.
+    single: bool,
+    /// All parts use the same tables.
+    shared: bool,
+    /// Bytes and samples of all parts.
+    bytes: u64,
+    samples: u64,
+}
+
+/// Decodes rectangles of a picture whose rows are `stride` samples apart, on this core.
+pub fn decode_parts_into(parts: [Part], mut out: [u16], stride: u64, dialect: Dialect = Dialect {}) fails { pix.Error } {
+    let units: Vec<Unit> = [unit_empty()]
+    let tables = tables_empty()
+    tables.wide = dialect.wide_category_16
+    let done: u64 = 0
+    while done < parts.len() { done += decode_batch(mut units, mut tables, parts[done..], mut out, stride)? }
+}
+
+/// Decodes the first parts, as many as fit into a batch, and returns their number.
+priv fn decode_batch(mut units: Vec<Unit>, mut t: Tables, parts: [Part], mut out: [u16], stride: u64) -> u64 fails { pix.Error } {
+    let b = open_batch(mut t, parts, out.len(), stride)?
+    let pattern = pattern_of(table_order(b), b.bytes * 8 / b.samples)
+    t.several = pattern.unit > 1
+    // The longest streams first, so that the lanes finish at about the same time.
+    b.work.sort_by { v, w => (w.to - w.from).cmp(v.to - v.from) }
+    run_batch(mut units[0], mut t, b, pattern, parts)
+
+    // The samples of parts whose rows do not go to the picture as they come.
+    let whole: Vec<Vec<u16>> = Vec.from_fn(b.scans.len()) { _ => Vec.new<u16>() }
+    for i in 0..b.work.len() {
+        let v = b.work[i]
+        let scan = b.scans[v.part]
+        let part = parts[v.part]
+        let shape = shape_of(scan, v.y)
+        let rows = interval_rows(mut units, t, pattern, shape, i)?
+        if in_place(scan, part) {
+            if v.y >= part.h { continue }
+            let target = Target { stride, h: part.h - v.y, count: 0, width: 0, last: part.row, keep: part.w }
+            rows_write(rows, units, [], target, mut out[part.at + v.y * stride..])
+        } else {
+            let size = scan.header.row() * scan.header.rows()
+            if whole[v.part].is_empty() { whole[v.part] = Vec.filled<u16>(size, 0) }
+            let to = whole[v.part].view_of_mut()
+            rows_write(rows, units, [], target_plain(shape, shape.row), mut to[v.y * shape.row..size])
+        }
+    }
+    for i in 0..b.scans.len() {
+        let part = parts[i]
+        if !in_place(b.scans[i], part) {
+            place_run(whole[i].view_of()[0..part.row * part.h], 0, part.row, part.w, stride, 0, mut out[part.at..])
+        }
+        let shift = b.scans[i].shift
+        if shift > 0 {
+            for y in 0..part.h { for x in part.at + y * stride..part.at + y * stride + part.w { out[x] = out[x] << shift } }
+        }
+    }
+    b.scans.len()
+}
+
+/// Reads the headers of the first parts, as far as they are alike, and puts their tables into `t.plain`. The picture has
+/// room for `len` samples.
+priv fn open_batch(mut t: Tables, parts: [Part], len: u64, stride: u64) -> Batch fails { pix.Error } {
+    let b = Batch { scans: [], work: [], single: true, shared: true, bytes: 0, samples: 0 }
+    t.plain.clear()
+    t.placed = [NONE; 32]
+    while b.scans.len() < std.num.min(parts.len(), BATCH_PARTS) && b.bytes < BATCH_BYTES {
+        let i = b.scans.len()
+        let scan = open(parts[i].bytes)?
+        check_part(scan.header, parts[i], len, stride)?
+        let same = one_table(scan.tables)
+        if i == 0 {
+            b.single = same
+        } else if scan.header.components != b.scans[0].header.components || scan.header.lumas != b.scans[0].header.lumas || b.single && !same {
+            break
+        }
+        let base = table_run(mut t, scan.tables.view_of()[0..if b.single { 1 } else { scan.tables.len() }])
+        if base > 0 { b.shared = false }
+        push_intervals(mut b.work, scan, parts[i], i, base)?
+        b.bytes += parts[i].bytes.len()
+        b.samples += scan.header.row() * scan.header.rows()
+        b.scans.push(move scan)
+    }
+    b
+}
+
+/// The table of each sample of an MCU, counted from the first one of its part.
+priv fn table_order(b: Batch) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for c in 0..b.scans[0].tables.len() {
+        for _ in 0..(if c == 0 { b.scans[0].header.lumas } else { 1 }) { order.push(if b.single { 0 } else { c }) }
+    }
+    order
+}
+
+/// Decodes the intervals in their order. Lane `i` of the unit starts as interval `i`.
+priv fn run_batch(mut u: Unit, mut t: Tables, b: Batch, c: Pattern, parts: [Part]) {
+    unit_clear(mut u)
+    unit_reserve(mut u, b.bytes, b.work.len())
+    for v in b.work { unit_add(mut u, parts[v.part].bytes[v.from..v.to], 0, v.to - v.from, 0) }
+    let (n, set) = if b.single { (1u64, 1u64) } else { (b.scans[0].tables.len(), SET) }
+    if b.shared { place_tables(mut t, 0, n, 0) }
+    let slots: [u64; 8] = [NONE; 8]
+    let waiting: u64 = 0
+    loop {
+        for k in 0..LANES {
+            if slots[k] != NONE || waiting == b.work.len() { continue }
+            // Lanes bring their tables along. No lane but the one before used these places, as lanes are not
+            // cut in two while others wait.
+            if !b.shared {
+                u.lanes[waiting].place = k * set
+                place_tables(mut t, b.work[waiting].base, n, k * set)
+            }
+            slots[k] = waiting
+            waiting += 1
+        }
+        if !run_round(mut u, t, c, mut slots, waiting == b.work.len()) { break }
+    }
+    finish(mut u, t, c, slots)
+}
+
+/// The rows of interval `i`, which lane `i` of the only unit and those cut off from it have decoded.
+priv fn interval_rows(mut units: Vec<Unit>, t: Tables, c: Pattern, shape: Shape, i: u64) -> Rows fails { pix.Error } {
+    let rows = rows_new(shape)
+    let lane = units[0].lanes[i]
+    rows_push(mut rows, 0, Piece { fixed: false, from: lane.out, len: lane.count })
+    if lane.next != NONE && !lane.ends {
+        units[0].rest.clear()
+        settle_rest(mut units[0], t, c, i, Place { bit: lane.pos, phase: lane.count % c.unit, ends: false })
+        for piece in units[0].rest { rows_push(mut rows, 0, piece) }
+    }
+    rows_start(mut rows, units, [])
+    if rows.rows < shape.down { fail .Malformed }
+    rows
+}
+
+priv fn one_table(tables: Vec<Table>) -> bool {
+    for i in 1..tables.len() { if tables[i] != tables[0] { return false } }
+    true
+}
+
+priv fn check_part(head: Header, part: Part, len: u64, stride: u64) fails { pix.Error } {
+    if part.w == 0 || part.h == 0 || part.w > part.row || part.row * part.h > head.row() * head.rows() { fail .Malformed }
+    if part.at + (part.h - 1) * stride + part.w > len || (part.h > 1 && part.w > stride) { fail .Malformed }
+}
+
+/// True when the samples can go to the picture row by row. Otherwise the part is decoded as a whole first.
+priv fn in_place(scan: Scan, part: Part) -> bool {
+    let h = scan.header
+    if scan.predictor == 1 && h.lumas == 1 { h.row() == part.row || scan.interval >= h.rows() } else { h.row() == part.row && part.row == part.w }
+}
+
+priv fn push_intervals(mut work: Vec<Interval>, scan: Scan, part: Part, i: u64, base: u64) fails { pix.Error } {
+    let rows = scan.header.rows()
+    let from = scan.start
+    let y: u64 = 0
+    while y < rows {
+        let down = std.num.min(scan.interval, rows - y)
+        let (to, next) = interval_at(part.bytes, from, y + down < rows)?
+        work.push(Interval { part: i, y, from, to, base })
+        y += down
+        from = next
+    }
+}

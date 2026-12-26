@@ -1,0 +1,202 @@
+namespace pix
+
+priv fn tiff_header(big_endian: bool) -> std.bytes.Writer {
+    let w = std.bytes.Writer.new()
+    if big_endian { w.push_bytes(b"MM"); w.push_u16_be(42); w.push_u32_be(8) } else { w.push_bytes(b"II"); w.push_u16_le(42); w.push_u32_le(8) }
+    w
+}
+
+test "every orientation has its EXIF value" {
+    for value in 1..9u64 { assert pix.Orientation.from_exif(value).to_exif().to_u64() == value }
+}
+
+test "orientation is read from both byte orders" {
+    let le = tiff_header(false)
+    le.push_u16_le(1); le.push_u16_le(274); le.push_u16_le(3); le.push_u32_le(1); le.push_u32_le(6); le.push_u32_le(0)
+    let be = tiff_header(true)
+    be.push_u16_be(1); be.push_u16_be(274); be.push_u16_be(3); be.push_u32_be(1); be.push_u16_be(8); be.push_u16_be(0); be.push_u32_be(0)
+    assert Orientation.from_tiff(le.view_of()) == .Rotate90
+    assert Orientation.from_tiff(be.view_of()) == .Rotate270
+    assert Orientation.from_tiff(b"II*") == .Up
+}
+
+test "a field whose values lie outside the file or have an unknown type is not an entry" {
+    let w = tiff_header(false)
+    w.push_u16_le(3)
+    w.push_u16_le(273); w.push_u16_le(99); w.push_u32_le(0xffff_ffff); w.push_u32_le(8)
+    w.push_u16_le(256); w.push_u16_le(4); w.push_u32_le(0x4000_0000); w.push_u32_le(8)
+    w.push_u16_le(257); w.push_u16_le(4); w.push_u32_le(1); w.push_u32_le(77)
+    w.push_u32_le(0)
+    let .Some(t) = ifd.Tiff.open(w.view_of()) else { assert false; return }
+    let .Some(d) = t.directory(t.first) else { assert false; return }
+    assert d.find(273) is .None
+    assert d.find(256) is .None
+    let .Some(e) = d.find(257) else { assert false; return }
+    assert t.uint(e, 0) == .Some(77)
+    assert t.uint(e, 1) is .None
+    assert t.directory(t.data.len()) is .None
+    assert t.directory(std.u64.MAX) is .None
+}
+
+test "every prefix of a directory is safe to read" {
+    let w = tiff_header(true)
+    w.push_u16_be(1); w.push_u16_be(282); w.push_u16_be(5); w.push_u32_be(1); w.push_u32_be(26); w.push_u32_be(0)
+    w.push_u32_be(3); w.push_u32_be(2)
+    let all = w.view_of()
+    for n in 0..all.len() { let _ = Orientation.from_tiff(all[0..n]) }
+    let .Some(t) = ifd.Tiff.open(all) else { assert false; return }
+    let .Some(d) = t.directory(8) else { assert false; return }
+    let .Some(e) = d.find(282) else { assert false; return }
+    assert t.real(e, 0) == .Some(1.5)
+}
+
+/// A big-endian BigTIFF file with one directory: `fields` are tag, type, count and the eight bytes of the value.
+priv fn big_tiff(fields: [(u16, u16, u64, u64)]) -> std.bytes.Writer {
+    let w = std.bytes.Writer.new()
+    w.push_bytes(b"MM"); w.push_u16_be(43); w.push_u16_be(8); w.push_u16_be(0); w.push_u64_be(16)
+    w.push_u64_be(fields.len())
+    for (tag, kind, count, value) in fields { w.push_u16_be(tag); w.push_u16_be(kind); w.push_u64_be(count); w.push_u64_be(value) }
+    w.push_u64_be(0)
+    w
+}
+
+test "BigTIFF has longer counts, offsets and inline values" {
+    let w = big_tiff([(256, 3, 4, 0x0001_0002_0003_0004), (273, 16, 2, 112), (65000, 17, 1, std.u64.MAX - 4), (65001, 16, 1 << 61, 8)])
+    for v in [0u32, 7, 9, 1] { w.push_u32_be(v) }
+    let .Some(t) = ifd.Tiff.open(w.view_of()) else { assert false; return }
+    let .Some(d) = t.directory(t.first) else { assert false; return }
+    let .Some(e) = d.find(256) else { assert false; return }
+    assert t.uint(e, 3) == .Some(4) && t.uint(e, 4) is .None
+    let .Some(e) = d.find(273) else { assert false; return }
+    assert t.uint(e, 1) == .Some((9 << 32) + 1)
+    let .Some(e) = d.find(65000) else { assert false; return }
+    assert t.real(e, 0) == .Some(-5.0) && t.uint(e, 0) is .None
+    assert d.find(65001) is .None
+}
+
+test "a directory with more entries than tags is refused" {
+    let sizes: [(u64, bool)] = [(65536, true), (65537, false)]
+    for (count, good) in sizes {
+        let w = big_tiff([])
+        w.push_u64_be(count)
+        w.push_bytes(Vec.zeroed_u8(count * 20))
+        let .Some(t) = ifd.Tiff.open(w.view_of()) else { assert false; return }
+        assert t.directory(32).is_some() == good
+    }
+}
+
+test "directories come with their children, and circles end" {
+    let w = std.bytes.Writer.new()
+    // The first one, at 8, lists one at 26 and one outside the file. The next one, at 32, leads back to it.
+    w.push_bytes(b"MM\0\x2a\0\0\0\x08")
+    w.push_u16_be(1); w.push_u16_be(330); w.push_u16_be(4); w.push_u32_be(2); w.push_u32_be(38); w.push_u32_be(32)
+    w.push_u16_be(0); w.push_u32_be(0)
+    w.push_u16_be(0); w.push_u32_be(8)
+    w.push_u32_be(26); w.push_u32_be(999)
+    let .Some(t) = ifd.Tiff.open(w.view_of()) else { assert false; return }
+    let all = t.directories()
+    assert [d.at for d in all[0..5]] == [10, 28, 34, 10, 28]
+    assert all.len() < 64
+}
+
+test "a directory gives numbers, names, the directories below it and the maker's note" {
+    let w = tiff_header(false)
+    // Four fields, then the EXIF directory at 62 with one, then the texts.
+    w.push_u16_le(4)
+    for (tag, kind, count, value) in [(271u16, 2u16, 9u32, 80u32), (274, 3, 1, 6), (33434, 4, 1, std.u32.MAX), (34665, 4, 1, 62)] {
+        w.push_u16_le(tag); w.push_u16_le(kind); w.push_u32_le(count); w.push_u32_le(value)
+    }
+    w.push_u32_le(0)
+    w.push_u16_le(1); w.push_u16_le(37500); w.push_u16_le(7); w.push_u32_le(4); w.push_bytes(b"note"); w.push_u32_le(0)
+    w.push_bytes(b" Maker \0x")
+    let .Some(d) = ifd.Directory.first(w.view_of()) else { assert false; return }
+    assert d.text(271) == "Maker" && d.text(272) == ""
+    assert d.number(33434) == .Some(0xffff_ffff) && d.number(271) is .None && d.number_at(274, 1) is .None
+    assert d.orientation() is .Rotate90 && d.child(272) is .None
+    let .Some(note) = d.maker_note() else { assert false; return }
+    assert d.tiff.bytes(note) == b"note"
+    let big = big_tiff([(256, 16, 1, std.u64.MAX)])
+    let .Some(d) = ifd.Directory.first(big.view_of()) else { assert false; return }
+    assert d.number(256) == .Some(0xffff_ffff)
+    // Only the start of a long text counts.
+    let long = tiff_header(false)
+    long.push_u16_le(1); long.push_u16_le(271); long.push_u16_le(2); long.push_u32_le(99); long.push_u32_le(26); long.push_u32_le(0)
+    for _ in 0..99 { long.push_bytes(b"M") }
+    let .Some(d) = ifd.Directory.first(long.view_of()) else { assert false; return }
+    assert d.text(271).len == 64
+    assert ifd.Directory.first(b"II") is .None
+}
+
+test "boxes stop at a size that leaves the file" {
+    let w = std.bytes.Writer.new()
+    w.push_u32_be(12); w.push_bytes(b"ftyp"); w.push_u32_be(1)
+    w.push_u32_be(1); w.push_bytes(b"meta"); w.push_u64_be(18); w.push_u16_be(7)
+    w.push_u32_be(99); w.push_bytes(b"mdat")
+    let data = w.view_of()
+    let all = bmff.list(data, 0, data.len())
+    assert all.len() == 2
+    assert all[1] == bmff.Section { kind: bmff.code(b"meta"), from: 28, to: 30 }
+    assert bmff.find(data, 0, data.len(), bmff.code(b"mdat")) is .None
+    let file = bmff.Section { kind: 0, from: 0, to: data.len() }
+    assert bmff.inside(data, file, [b"meta"]) == .Some(all[1]) && bmff.inside(data, file, [b"meta", b"iloc"]) is .None
+}
+
+test "options bound size and reduction" {
+    let o = Options { long_edge: 500, max_pixels: 4000 * 3000 }
+    assert (try o.admit(4000, 3000)).ok() == .Some(12_000_000)
+    assert (try o.admit(4001, 3000)).err() == .Some(Error.TooLarge { w: 4001, h: 3000 })
+    assert (try o.admit(0, 5)).err() == .Some(Error.Malformed)
+    assert o.reduction(4000, 3000) == 8
+    assert o.reduction(3999, 3000) == 7
+    assert o.reduction(400, 300) == 1
+    assert Options {}.reduction(9000, 9000) == 1
+}
+
+test "a row waits for the one above until it has come far enough or something failed" {
+    provide { std.tasks.PoolTasks } {
+        let (rows, steps): (u64, u64) = (6, 500)
+        let t = track.Track.of(rows)
+        let (next, early, failed) = (std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))
+        let never = std.sync.WaitFlag.new()
+        let _ = std.tasks.run_workers<bool>(4) { _ =>
+            loop {
+                let row = next.fetch_add(1, .Relaxed)
+                if row >= rows { break }
+                for step in 1..=steps {
+                    if row > 0 && t.wait(row - 1, step, failed, never) < step { let _ = early.fetch_add(1, .Relaxed) }
+                    t.publish(row, step)
+                }
+            }
+            true
+        }
+        assert early.load(.Relaxed) == 0 && t.reached(rows - 1) == steps
+        failed.store(1, .Relaxed)
+        assert t.wait(0, steps + 1, failed, never) == 0 && t.wait(0, steps, failed, never) == steps
+    }
+    let v: [i16; 4] = [-32768, 32767, -1, 5]
+    assert track.unpack(track.pack(v[0], v[1], v[2], v[3])) == v
+}
+
+priv fn packed(w: u32, h: u32, len: u64) -> Pixels { .Packed(Raster { w, h, layout: .Rgb, data: Vec.filled<u8>(len, 0) }) }
+
+priv fn plane(w: u32, h: u32, stride: u64, len: u64) -> Plane { Plane { w, h, stride, data: Vec.filled<u8>(len, 0) } }
+
+test "a picture has a size only if all its samples are there" {
+    assert (try packed(5, 4, 60).size()) == .Ok((5, 4))
+    for (w, h, len) in [(5u32, 4u32, 59u64), (5, 4, 61), (5, 4, 75), (0, 4, 0), (4, 0, 0), (std.u32.MAX, std.u32.MAX, 0)] {
+        assert (try packed(w, h, len).size()) == .Err(.Malformed)
+    }
+    // The last row needs no padding.
+    assert plane(3, 2, 8, 11).is_whole() && plane(3, 1, std.u64.MAX, 3).is_whole()
+    for (w, h, stride, len) in [
+        (3u32, 2u32, 8u64, 10u64), (3, 2, 2, 11), (0, 2, 8, 11), (3, 0, 8, 11), (3, 3, 1 << 63, 11), (std.u32.MAX, std.u32.MAX, std.u64.MAX, 11),
+    ] { assert !plane(w, h, stride, len).is_whole() }
+    let whole = Yuv { w: 4, h: 4, y: plane(4, 4, 4, 16), cb: plane(2, 2, 2, 4), cr: plane(2, 2, 2, 4) }
+    assert (try Pixels.Planar(whole.clone()).size()) == .Ok((4, 4))
+    assert (try Pixels.Planar(Yuv { alpha: .Some(plane(4, 4, 6, 22)), ..whole.clone() }).size()) == .Ok((4, 4))
+    let bad = [
+        Yuv { w: 5, ..whole.clone() }, Yuv { cb: plane(2, 2, 2, 3), ..whole.clone() }, Yuv { cr: plane(0, 0, 0, 0), ..whole.clone() },
+        Yuv { alpha: .Some(plane(4, 3, 4, 12)), ..whole.clone() }, Yuv { alpha: .Some(plane(4, 4, 4, 15)), ..whole.clone() },
+    ]
+    for yuv in move bad { assert (try Pixels.Planar(move yuv).size()) == .Err(.Malformed) }
+}

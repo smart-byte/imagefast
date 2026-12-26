@@ -1,0 +1,166 @@
+/// The samples of the first cameras: indices of 10 bits into a table of differences.
+namespace pix.raw.sigma
+
+priv const INDICES: u64 = 1024
+/// Behind the table of differences and, for prefix codes, the one of the codes.
+priv const WORDS_AT: u64 = INDICES * 2
+priv const CODES_AT: u64 = INDICES * 6
+
+/// Bits that select an entry. Longer codes are rare and searched for.
+priv const LOOK: u64 = 12
+priv const LOOKS: u64 = 4096
+
+/// Codes of up to 27 bits, each for a difference.
+priv struct Book {
+    /// The difference in the upper half, the length of the code in the lower one; 0 for longer codes.
+    at: Box<[u32; 4096]>,
+    /// The longer codes in ascending order: aligned to the top of 32 bits, length and difference.
+    long: Vec<(u32, u32, u32)>,
+    /// Fewest bits of a code.
+    least: u64,
+}
+
+/// The table has a word for each difference: the length of the code above the lowest 27 bits, which hold the code.
+@overflow(wrap)
+priv fn book_of(b: [u8]) -> Book fails { pix.Error } {
+    let t = Book { at: Box.new([0; 4096]), long: [], least: 32 }
+    let at = t.at.view_of_mut()
+    for i in 0..INDICES {
+        let word = u32_at(b, WORDS_AT + i * 4)
+        let (len, code) = (word >> 27, word & 0x7ff_ffff)
+        if word == 0 { continue }
+        if len == 0 || len > 27 || code >> len != 0 { fail .Malformed }
+        let difference = u16_at(b, i * 2)
+        t.least = std.num.min(t.least, len.to_u64())
+        if len.to_u64() > LOOK { t.long.push((code << (32 - len), len, difference)); continue }
+        let from = (code << (LOOK.to_u32() - len)).to_u64()
+        for k in from..from + (1u64 << (LOOK - len.to_u64())) { at[0][k & (LOOKS - 1)] = difference << 16 | len }
+    }
+    if t.least == 32 { fail .Malformed }
+    t.long.sort_by { a, b => a.0.cmp(b.0) }
+    t
+}
+
+/// The difference and the length of the code at the top of `bits`, no difference for bits that start no code.
+priv fn Book.search(t: view Book, bits: u64) -> u32 {
+    let top = (bits >> 32).to_u32()
+    // Of the codes that are not above these bits only the last one can be their begin.
+    let (from, to) = (0u64, t.long.len())
+    while from < to {
+        let middle = (from + to) / 2
+        if t.long[middle].0 <= top { from = middle + 1 } else { to = middle }
+    }
+    if from == 0 { return 1 }
+    let (code, len, difference) = t.long[from - 1]
+    if (top ^ code) >> (32 - len) == 0 { difference << 16 | len } else { 1 }
+}
+
+/// Samples of all three layers, three per pixel.
+priv fn indexed(b: [u8], p: Plate) -> Vec<u16> needs { std.tasks.Tasks } fails { pix.Error } {
+    if b.len() < CODES_AT { fail .Malformed }
+    let row = p.w * 3
+    let out: Vec<u16> = []
+    if p.stride != 0 {
+        let data = b[WORDS_AT..]
+        if p.stride < p.w * 4 || p.stride > data.len() / p.h { fail .Malformed }
+        out = Vec.filled<u16>(row * p.h, 0)
+        std.tasks.par_for_chunks_mut<u16>(mut out, row * ROWS) { i, mut part =>
+            for k in 0..part.len() / row { word_row(b, data[(i * ROWS + k) * p.stride..], mut part[k * row..k * row + row]) }
+        }
+    } else {
+        let book = book_of(b)?
+        let data = b[CODES_AT..]
+        // At the end of the section is a list of where the rows begin.
+        if p.h > data.len() / 4 || row > data.len() * 8 / book.least / p.h { fail .Malformed }
+        let places = data[data.len() - p.h * 4..]
+        for y in 0..p.h { if u32_at(places, y * 4).to_u64() >= data.len() { fail .Malformed } }
+        out = Vec.filled<u16>(row * p.h, 0)
+        std.tasks.par_for_chunks_mut<u16>(mut out, row * ROWS) { i, mut part =>
+            let y = i * ROWS
+            let count = part.len() / row
+            let begins: [u64; 4] = [0; 4]
+            for k in 0..ROWS { begins[k] = u32_at(places, (y + std.num.min(k, count - 1)) * 4).to_u64() * 8 }
+            if count == ROWS { book.rows(data, begins, row, mut part); return }
+            let more = Vec.filled<u16>(row * ROWS, 0)
+            book.rows(data, begins, row, mut more)
+            let _ = std.slice.copy_from(mut part, more[..part.len()])
+        }
+    }
+    raise(mut out, row * ROWS)
+    out
+}
+
+/// Rows that a thread reads at once.
+priv const ROWS: u64 = 4
+
+/// The samples of some files start so low that dark ones are negative. All are raised together then.
+@overflow(wrap)
+priv fn raise(mut samples: [u16], chunk: u64) needs { std.tasks.Tasks } {
+    let numbers = [i for i in 0..(samples.len() + chunk - 1) / chunk]
+    let lows = std.tasks.par_map_dynamic<u64, i16>(numbers, 1) { i =>
+        let low: i16 = 0
+        for v in samples[i * chunk..std.num.min((i + 1) * chunk, samples.len())] { low = std.num.min(low, v.to_i16()) }
+        low
+    }
+    let least: i16 = 0
+    for v in lows { least = std.num.min(least, v) }
+    if least == 0 { return }
+    std.tasks.par_for_chunks_mut<u16>(mut samples, chunk) { _, mut part => for v in mut part { v -= least.to_u16() } }
+}
+
+/// Four rows at once, so that one is read on while the table answers for the others. Row `i` begins at bit `from[i]`. The
+/// first differences count from 0, the others from the sample of the same layer before.
+@inline(never) @overflow(wrap)
+priv fn Book.rows(t: view Book, data: [u8], from: [u64; 4], row: u64, mut out: [u16]) requires out.len == row * 4 {
+    let at = t.at.view()
+    let sums: [[u32; 3]; 4] = [[0; 3]; 4]
+    let pos = from
+    for x in 0..row / 3 {
+        for i in 0..4u64 {
+            let bits = pix.raw.stream.bits_at(data, pos[i])
+            let a = at[bits >> (64 - LOOK)]
+            let rest = bits << (a & 31).to_u64()
+            let b = at[rest >> (64 - LOOK)]
+            let last = rest << (b & 31).to_u64()
+            let c = at[last >> (64 - LOOK)]
+            let used = (a & 31) + (b & 31) + (c & 31)
+            if a == 0 || b == 0 || c == 0 {
+                let next = pos[i]
+                a = t.entry(data, mut next)
+                b = t.entry(data, mut next)
+                c = t.entry(data, mut next)
+                used = (next - pos[i]).to_u32()
+            }
+            sums[i][0] += a >> 16
+            sums[i][1] += b >> 16
+            sums[i][2] += c >> 16
+            out[i * row + x * 3] = sums[i][0].to_u16()
+            out[i * row + x * 3 + 1] = sums[i][1].to_u16()
+            out[i * row + x * 3 + 2] = sums[i][2].to_u16()
+            pos[i] += used.to_u64()
+        }
+    }
+}
+
+/// The entry for the code at `pos`, however long.
+@cold @overflow(wrap)
+priv fn Book.entry(t: view Book, data: [u8], mut pos: u64) -> u32 {
+    let bits = pix.raw.stream.bits_at(data, pos)
+    let e = t.at.view()[bits >> (64 - LOOK)]
+    if e == 0 { e = t.search(bits) }
+    pos += (e & 31).to_u64()
+    e
+}
+
+/// One row of words that hold three indices, that of the top layer lowest. Negative sums read as 0.
+@overflow(wrap)
+priv fn word_row(b: [u8], data: [u8], mut out: [u16]) {
+    let sums: [u32; 3] = [0; 3]
+    for x in 0..out.len() / 3 {
+        let word = u32_at(data, x * 4)
+        for c in 0..3u64 {
+            sums[c] += u16_at(b, (word >> (20 - c * 10).to_u32() & 1023).to_u64() * 2)
+            out[x * 3 + c] = std.num.max(sums[c].to_i16(), 0).to_u16()
+        }
+    }
+}

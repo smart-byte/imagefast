@@ -1,0 +1,189 @@
+// Kernel: dense shuffles the bytes of eight samples into 32-bit lanes, moves each to the top of its lane and down again.
+// Reference: pix/raw/packed/packed.blood#sample
+// Test: pix/raw/packed/packed_tests.blood#every packing gives the samples that were stored
+/// Samples that are not compressed, in the ways cameras pack them.
+namespace pix.raw.packed
+
+@derive(Eq, Show, Copy)
+pub enum Packing {
+    /// Samples of 2 to 16 bits without gaps, the first one in the high bits of the first byte.
+    High(u64),
+    /// The same for 12 or 14 bits, but the bytes of each 32-bit word are in reverse order.
+    HighWords(u64),
+    /// Samples of 2 to 16 bits without gaps, the first one in the low bits of the first byte.
+    Low(u64),
+    /// 12 bits each, with a filler byte after every ten samples.
+    High12Filled,
+    Low12Filled,
+    /// 16-bit values, high byte first, shifted right by so many bits.
+    Big(u16),
+    /// 16-bit values, low byte first, shifted right by so many bits.
+    Little(u16),
+}
+
+/// Samples of 16 bits in the byte order of the file.
+pub fn plain(big_endian: bool) -> Packing { if big_endian { .Big(0) } else { .Little(0) } }
+
+/// Bytes that `w` samples take, `.None` if they end inside a byte, a word or a group.
+pub fn Packing.bytes(p: Packing, w: u64) -> Option<u64> {
+    let (bits, unit): (u64, u64) = match p {
+        .High(bits) | .Low(bits) => (w * bits, 8),
+        .HighWords(bits) => (w * bits, 32),
+        .High12Filled | .Low12Filled => (w * 64 / 5, 128),
+        .Big(_) | .Little(_) => (w * 16, 8),
+    }
+    if bits % unit == 0 { .Some(bits / 8) } else { .None }
+}
+
+/// How rows of samples follow each other.
+@derive(Eq, Show, Copy)
+pub struct Rows {
+    pub packing: Packing,
+    /// Bytes from one row to the next, 0 if nothing lies between them.
+    pub stride: u64 = 0,
+    /// Where the odd rows start, if all even ones come first.
+    pub odd: Option<u64> = .None,
+}
+
+/// Rows that a task unpacks at a time.
+priv const BAND: u64 = 32
+
+/// Unpacks `h` rows of `w` samples. Fails with `Unsupported` if a row would end where this packing cannot, and with
+/// `Malformed` if the data ends before the last row.
+pub fn unpack(data: [u8], rows: Rows, w: u64, h: u64) -> Vec<u16> needs { std.tasks.Tasks } fails { pix.Error } {
+    let packing = rows.packing
+    let used = packing.bytes(w) ?? { fail .Unsupported }
+    let stride = if rows.stride == 0 { used } else { rows.stride }
+    if w == 0 || stride < used { fail .Unsupported }
+    let (odd, fields) = (rows.odd ?? 0, rows.odd.is_some())
+    if odd > data.len() || (fields && !holds(data.len() - odd, h / 2, stride, used)) { fail .Malformed }
+    if !holds(data.len(), if fields { (h + 1) / 2 } else { h }, stride, used) { fail .Malformed }
+    let out = Vec.filled<u16>(w * h, 0)
+    std.tasks.par_for_chunks_mut<u16>(mut out.view_of_mut(), w * BAND) { band, mut chunk =>
+        for i in 0..chunk.len() / w {
+            let y = band * BAND + i
+            let from = if fields { y / 2 * stride + y % 2 * odd } else { y * stride }
+            unpack_row(packing, data[from..from + used], mut chunk[i * w..(i + 1) * w])
+        }
+    }
+    out
+}
+
+/// Whether `n` rows lie within `len` bytes. The last one needs no more than its samples.
+priv fn holds(len: u64, n: u64, stride: u64, used: u64) -> bool { n == 0 || (len >= used && (len - used) / stride >= n - 1) }
+
+/// Unpacks as many samples as `out` takes, for which `row` must have enough bytes.
+pub fn unpack_row(p: Packing, row: [u8], mut out: [u16]) {
+    match p {
+        .High12Filled => dense(.High(12), without_filler(row), mut out),
+        .Low12Filled => dense(.Low(12), without_filler(row), mut out),
+        .High(8) | .Low(8) => single(row, mut out),
+        .Big(shift) => words(row, true, shift, mut out),
+        .Little(shift) => words(row, false, shift, mut out),
+        _ => dense(p, row, mut out),
+    }
+}
+
+/// The first 15 of every 16 bytes.
+@overflow(wrap)
+priv fn without_filler(row: [u8]) -> Vec<u8> {
+    let out = Vec.filled<u8>(row.len() / 16 * 15 + 16, 0)
+    for i in 0..row.len() / 16 { std.simd.u8x16.store(std.simd.u8x16.load(row, i * 16), mut out, i * 15) }
+    out
+}
+
+@inline(never) @overflow(wrap)
+priv fn single(row: [u8], mut out: [u16]) requires row.len >= out.len {
+    for i in 0..out.len() { out[i] = row[i].to_u16() }
+}
+
+@inline(never) @overflow(wrap)
+priv fn words(row: [u8], big_endian: bool, shift: u16, mut out: [u16]) {
+    let (eight, by) = (std.simd.u16x16.splat(8), std.simd.u16x16.splat(shift))
+    let i: u64 = 0
+    while i + 16 <= out.len() {
+        let v = std.simd.u16x16.load(row, i * 2)
+        std.simd.u16x16.store_slice((if big_endian { (v << eight) | (v >> eight) } else { v }) >> by, mut out, i)
+        i += 16
+    }
+    while i < out.len() {
+        out[i] = (if big_endian { std.bytes.load_u16_be(row, i * 2) } else { std.bytes.load_u16_le(row, i * 2) }) >> shift
+        i += 1
+    }
+}
+
+/// Bits of a sample, whether its first bit is the highest, and what turns the number of a byte into its place.
+priv fn order_of(p: Packing) -> (u64, bool, u64) {
+    match p {
+        .Low(bits) => (bits, false, 0),
+        .High(bits) => (bits, true, 0),
+        .HighWords(bits) => (bits, true, 3),
+        _ => (16, false, 0),
+    }
+}
+
+/// Sample `i` of those without gaps.
+@overflow(wrap)
+priv fn sample(p: Packing, row: [u8], i: u64) -> u16 {
+    let (bits, high, swap) = order_of(p)
+    let v: u32 = 0
+    for k in 0..3u64 {
+        let at = (i * bits / 8 + k) ^ swap
+        let byte: u32 = if at < row.len() { row[at].to_u32() } else { 0 }
+        v |= byte << (if high { 16 - k * 8 } else { k * 8 }).to_u32()
+    }
+    let below = if high { 24 - bits - i * bits % 8 } else { i * bits % 8 }
+    ((v >> below.to_u32()) & ((1u32 << bits.to_u32()) - 1)).to_u16()
+}
+
+/// How to get eight samples out of 16 bytes: which three bytes go into each lane, lowest first, and the factor that moves
+/// the first bit to the top.
+priv struct Pick { from: u64, low: simd<u8, 16>, high: simd<u8, 16>, lift: simd<u32, 8> }
+
+priv fn pick_of(p: Packing, first: u64) -> Pick {
+    let (bits, high, swap) = order_of(p)
+    // Reversed words are taken from their start.
+    let from = first * bits / 8 - (first * bits / 8 & swap)
+    // Any place beyond the 16 bytes gives a zero.
+    let bytes: [[u8; 16]; 2] = [[255; 16]; 2]
+    let lift: [u32; 8] = [0; 8]
+    for i in 0..8u64 {
+        let bit = (first + i) * bits - from * 8
+        for k in 0..3u64 {
+            let at = bit / 8 + k
+            if at < 16 { bytes[i / 4][i % 4 * 4 + (if high { 3 - k } else { k })] = (at ^ swap).to_u8() }
+        }
+        lift[i] = 1u32 << (if high { bit % 8 } else { 32 - bits - bit % 8 }).to_u32()
+    }
+    Pick { from, low: std.simd.u8x16.from_array(bytes[0]), high: std.simd.u8x16.from_array(bytes[1]), lift: std.simd.u32x8.from_array(lift) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn Pick.eight(p: Pick, row: [u8], at: u64, down: simd<u32, 8>) -> [u32; 8] {
+    let v = std.simd.u8x16.load(row, at + p.from)
+    let lanes: [u8; 32] = [0; 32]
+    std.simd.u8x16.store(std.simd.u8x16.swizzle(v, p.low), mut lanes, 0)
+    std.simd.u8x16.store(std.simd.u8x16.swizzle(v, p.high), mut lanes, 16)
+    ((std.simd.u32x8.load(lanes, 0) * p.lift) >> down).to_array()
+}
+
+@inline(never) @overflow(wrap)
+priv fn dense(p: Packing, row: [u8], mut out: [u16]) {
+    let bits = order_of(p).0
+    let (first, second) = (pick_of(p, 0), pick_of(p, 8))
+    let down = std.simd.u32x8.splat((32 - bits).to_u32())
+    let i: u64 = 0
+    while i + 16 <= out.len() && i / 8 * bits + second.from + 16 <= row.len() {
+        let (a, b) = (first.eight(row, i / 8 * bits, down), second.eight(row, i / 8 * bits, down))
+        let v = std.simd.u16x16.from_array([
+            a[0].to_u16(), a[1].to_u16(), a[2].to_u16(), a[3].to_u16(), a[4].to_u16(), a[5].to_u16(), a[6].to_u16(), a[7].to_u16(),
+            b[0].to_u16(), b[1].to_u16(), b[2].to_u16(), b[3].to_u16(), b[4].to_u16(), b[5].to_u16(), b[6].to_u16(), b[7].to_u16(),
+        ])
+        std.simd.u16x16.store_slice(v, mut out, i)
+        i += 16
+    }
+    while i < out.len() {
+        out[i] = sample(p, row, i)
+        i += 1
+    }
+}

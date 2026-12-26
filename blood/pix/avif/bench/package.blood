@@ -1,0 +1,14 @@
+/// Times the AVIF decoder against the reference tools and writes pictures for comparison.
+Package {
+    name: "pix.avif.bench"
+    entry: "pix.avif.bench.main"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.color" }
+        Dep { name: "pix.avif" }
+        Dep { name: "pix.icc" }
+        Dep { name: "pix.resize" }
+        Dep { name: "pix.harness", caps: [.Fs, .Stdio, .Scheduler] }
+    ]
+}

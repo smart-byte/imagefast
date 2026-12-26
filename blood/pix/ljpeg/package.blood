@@ -1,0 +1,7 @@
+/// Lossless JPEG (ITU-T T.81 SOF3): the codec inside DNG tiles and some camera raw files.
+Package {
+    name: "pix.ljpeg"
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [Dep { name: "pix" }]
+}

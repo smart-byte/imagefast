@@ -1,0 +1,224 @@
+/// The codestream's image header: sizes, sample depth, extra channels, colour encoding, tone mapping and
+/// the custom transform data. Field order follows libjxl's headers.cc and image_metadata.cc (BSD-3).
+namespace pix.jxl
+
+/// Everything that is said about the picture before its frames.
+pub struct Header {
+    pub w: u32,
+    pub h: u32,
+    /// EXIF number, 1 for upright.
+    pub orientation: u64 = 1,
+    pub preview: Option<(u64, u64)> = .None,
+    pub animation: Option<Animation> = .None,
+    pub depth: Depth = Depth {},
+    pub extras: Vec<Extra> = [],
+    pub xyb: bool = true,
+    pub color: Color = Color {},
+    pub tone: Tone = Tone {},
+    pub transform: Transform = Transform {},
+    pub icc: Vec<u8> = [],
+}
+
+@derive(Copy, Eq, Show)
+priv struct Animation { pub ticks: u64, pub per: u64, pub loops: u64, pub timecodes: bool }
+
+/// Sample format: integers of `bits` bits, or floats when `exponent` is not zero.
+@derive(Copy, Eq, Show)
+priv struct Depth { pub bits: u64 = 8, pub exponent: u64 = 0 }
+
+@derive(Copy, Eq, Show)
+priv enum ExtraKind { Alpha, Depth, Spot, Mask, Black, Cfa, Thermal, Other }
+
+/// An extra channel, stored at `1 / (1 << shift)` of the image size.
+@derive(Copy)
+priv struct Extra {
+    pub kind: ExtraKind = .Alpha,
+    pub depth: Depth = Depth {},
+    pub shift: u64 = 0,
+    pub premultiplied: bool = false,
+    /// Red, green, blue and solidity of a spot colour.
+    pub spot: [f32; 4] = [0.0, 0.0, 0.0, 0.0],
+}
+
+/// Luminance range of the picture in nits.
+@derive(Copy)
+priv struct Tone {
+    pub intensity: f32 = 255.0,
+    pub min_nits: f32 = 0.0,
+    pub relative: bool = false,
+    pub linear_below: f32 = 0.0,
+}
+
+/// What turns XYB into linear RGB, the biases of dequantisation, and the upsampling kernels.
+priv struct Transform {
+    pub opsin: [f32; 9] = [
+        11.031566901960783, -9.866943921568629, -0.16462299647058826,
+        -3.254147380392157, 4.418770392156863, -0.16462299647058826,
+        -3.6588512862745097, 2.7129230470588235, 1.9459282392156863,
+    ],
+    pub bias: [f32; 3] = [-0.0037930732552754493, -0.0037930732552754493, -0.0037930732552754493],
+    pub quant_bias: [f32; 4] = [0.94534992669284599, 0.92994550108251407, 0.950064896662656345, 0.145],
+    pub upsample2: Vec<f32> = [],
+    pub upsample4: Vec<f32> = [],
+    pub upsample8: Vec<f32> = [],
+}
+
+pub fn Header.has_alpha(h: Header) -> bool { h.alpha().is_some() }
+
+/// The first alpha channel among the extra channels.
+pub fn Header.alpha(h: Header) -> Option<u64> { h.extras.find_index { e => e.kind == .Alpha } }
+
+/// Whether the colours are cyan, magenta and yellow, for a profile of printing inks.
+pub fn Header.inks(h: Header) -> bool { !h.xyb && !h.gray() && h.icc.len() >= 20 && h.icc[16..20] == std.bytes.of_str("CMYK")[0..] }
+
+/// Whether the colour planes are a single gray one.
+pub fn Header.gray(h: Header) -> bool { h.color.space == .Gray }
+
+priv fn read_dimension(mut r: Bits) -> u64 fails { pix.Error } {
+    r.u32(.Bits { n: 9, offset: 1 }, .Bits { n: 13, offset: 1 }, .Bits { n: 18, offset: 1 }, .Bits { n: 30, offset: 1 })?
+}
+
+/// Width for the aspect ratios 1 to 7.
+priv fn ratio_width(ratio: u64, h: u64) -> u64 {
+    match ratio {
+        1 => h,
+        2 => h * 12 / 10,
+        3 => h * 4 / 3,
+        4 => h * 3 / 2,
+        5 => h * 16 / 9,
+        6 => h * 5 / 4,
+        _ => h * 2,
+    }
+}
+
+/// Height, then an aspect ratio or a width.
+priv fn read_size(mut r: Bits) -> (u64, u64) fails { pix.Error } {
+    let by_8 = r.flag()?
+    let h = if by_8 { 8 * (1 + r.take(5)?) } else { read_dimension(mut r)? }
+    let ratio = r.take(3)?
+    let w = if ratio != 0 { ratio_width(ratio, h) } else if by_8 { 8 * (1 + r.take(5)?) } else { read_dimension(mut r)? }
+    (w, h)
+}
+
+priv fn read_preview(mut r: Bits) -> (u64, u64) fails { pix.Error } {
+    let by_8 = r.flag()?
+    let h = read_preview_side(mut r, by_8)?
+    let ratio = r.take(3)?
+    let w = if ratio != 0 { ratio_width(ratio, h) } else { read_preview_side(mut r, by_8)? }
+    if w > 4096 || h > 4096 { fail .Malformed }
+    (w, h)
+}
+
+priv fn read_preview_side(mut r: Bits, by_8: bool) -> u64 fails { pix.Error } {
+    if by_8 { return 8 * r.u32(.Const(16), .Const(32), .Bits { n: 5, offset: 1 }, .Bits { n: 9, offset: 33 })? }
+    r.u32(.Bits { n: 6, offset: 1 }, .Bits { n: 8, offset: 65 }, .Bits { n: 10, offset: 321 }, .Bits { n: 12, offset: 1345 })?
+}
+
+priv fn read_animation(mut r: Bits) -> Animation fails { pix.Error } {
+    Animation {
+        ticks: r.u32(.Const(100), .Const(1000), .Bits { n: 10, offset: 1 }, .Bits { n: 30, offset: 1 })?,
+        per: r.u32(.Const(1), .Const(1001), .Bits { n: 8, offset: 1 }, .Bits { n: 10, offset: 1 })?,
+        loops: r.u32(.Const(0), .Bits { n: 3, offset: 0 }, .Bits { n: 16, offset: 0 }, .Bits { n: 32, offset: 0 })?,
+        timecodes: r.flag()?,
+    }
+}
+
+priv fn read_depth(mut r: Bits) -> Depth fails { pix.Error } {
+    if !r.flag()? {
+        let bits = r.u32(.Const(8), .Const(10), .Const(12), .Bits { n: 6, offset: 1 })?
+        if bits > 31 { fail .Malformed }
+        return Depth { bits }
+    }
+    let bits = r.u32(.Const(32), .Const(16), .Const(24), .Bits { n: 6, offset: 1 })?
+    let exponent = r.take(4)? + 1
+    if exponent < 2 || exponent > 8 || bits < exponent + 3 || bits > exponent + 24 { fail .Malformed }
+    Depth { bits, exponent }
+}
+
+priv fn read_extra(mut r: Bits) -> Extra fails { pix.Error } {
+    if r.flag()? { return Extra {} }
+    let kind: ExtraKind = match r.enum_value()? {
+        0 => .Alpha,
+        1 => .Depth,
+        2 => .Spot,
+        3 => .Mask,
+        4 => .Black,
+        5 => .Cfa,
+        6 => .Thermal,
+        16 => .Other,
+        _ => fail .Malformed,
+    }
+    let e = Extra { kind, depth: read_depth(mut r)? }
+    e.shift = r.u32(.Const(0), .Const(3), .Const(4), .Bits { n: 3, offset: 1 })?
+    if e.shift > 3 { fail .Malformed }
+    r.skip_name()?
+    if kind == .Alpha { e.premultiplied = r.flag()? }
+    if kind == .Spot { for i in 0..4 { e.spot[i] = r.f16()? } }
+    if kind == .Cfa { r.u32(.Const(1), .Bits { n: 2, offset: 0 }, .Bits { n: 4, offset: 3 }, .Bits { n: 8, offset: 19 })? }
+    e
+}
+
+priv fn read_tone(mut r: Bits) -> Tone fails { pix.Error } {
+    if r.flag()? { return Tone {} }
+    let t = Tone { intensity: r.f16()?, min_nits: r.f16()?, relative: r.flag()?, linear_below: r.f16()? }
+    if t.intensity <= 0.0 || t.min_nits < 0.0 || t.min_nits > t.intensity { fail .Malformed }
+    if t.linear_below < 0.0 || (t.relative && t.linear_below > 1.0) { fail .Malformed }
+    t
+}
+
+priv fn read_transform(mut r: Bits, xyb: bool) -> Transform fails { pix.Error } {
+    let t = Transform { upsample2: UPSAMPLE_2.to_vec(), upsample4: UPSAMPLE_4.to_vec(), upsample8: UPSAMPLE_8.to_vec() }
+    if r.flag()? { return t }
+    if xyb && !r.flag()? {
+        for i in 0..9 { t.opsin[i] = r.f16()? }
+        for i in 0..3 { t.bias[i] = r.f16()? }
+        for i in 0..4 { t.quant_bias[i] = r.f16()? }
+    }
+    let custom = r.take(3)?
+    if custom & 1 != 0 { for i in 0..15 { t.upsample2[i] = r.f16()? } }
+    if custom & 2 != 0 { for i in 0..55 { t.upsample4[i] = r.f16()? } }
+    if custom & 4 != 0 { for i in 0..210 { t.upsample8[i] = r.f16()? } }
+    t
+}
+
+/// Reads the fields that `probe` needs, up to the extra channels. Returns whether the fields after them
+/// have their default values, and whether tone mapping is among them.
+priv fn read_basics(mut r: Bits) -> (Header, bool, bool) fails { pix.Error } {
+    if r.take(16)? != 0x0AFF { fail .Malformed }
+    let (w, h) = read_size(mut r)?
+    let head = Header { w: w.to_u32(), h: h.to_u32() }
+    if r.flag()? { return (head, true, false) }
+    let more = r.flag()?
+    if more {
+        head.orientation = r.take(3)? + 1
+        if r.flag()? { read_size(mut r)? }
+        if r.flag()? { head.preview = .Some(read_preview(mut r)?) }
+        if r.flag()? { head.animation = .Some(read_animation(mut r)?) }
+    }
+    head.depth = read_depth(mut r)?
+    r.flag()?
+    let extras = r.u32(.Const(0), .Const(1), .Bits { n: 4, offset: 2 }, .Bits { n: 12, offset: 1 })?
+    for _i in 0..extras { head.extras.push(read_extra(mut r)?) }
+    (head, false, more)
+}
+
+pub fn Header.basics(data: [u8]) -> Header fails { pix.Error } {
+    let r = Bits { data }
+    let (head, _default, _more) = read_basics(mut r)?
+    head
+}
+
+/// Reads the whole header, with the ICC profile, and moves `r` to the first frame.
+pub fn Header.read(mut r: Bits) -> Header fails { pix.Error } {
+    let (head, default, more) = read_basics(mut r)?
+    if !default {
+        head.xyb = r.flag()?
+        head.color = read_color(mut r)?
+        if more { head.tone = read_tone(mut r)? }
+        r.skip_extensions()?
+    }
+    head.transform = read_transform(mut r, head.xyb)?
+    if head.color.profile { head.icc = read_icc(mut r)? }
+    r.align()?
+    head
+}

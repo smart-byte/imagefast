@@ -1,0 +1,144 @@
+/// The loops for channels whose samples all have the same leaf. They keep the reader in local variables and
+/// know runs, but no copies from afar.
+namespace pix.jxl
+
+/// Decodes a channel whose samples all have the same leaf, with codes that have no copies but runs.
+priv fn decode_uniform(codes: Codes, leaf: Leaf, mut s: Source, w: u64, mut out: [i32]) {
+    let plain = leaf.offset == 0 && leaf.scale == 1
+    let above: Vec<i32> = Vec.filled(w + 2, 0)
+    let above2: Vec<i32> = Vec.filled(w + 2, 0)
+    for y in 0..out.len() / w {
+        let row_from = y * w
+        if leaf.predictor == PREDICT_GRADIENT && plain && y > 0 {
+            if codes.prefix { uniform_gradient(codes, leaf, mut s, above.view_of(), mut out[row_from..row_from + w], true) }
+            else { uniform_gradient(codes, leaf, mut s, above.view_of(), mut out[row_from..row_from + w], false) }
+        } else {
+            if codes.prefix { residuals(codes, leaf, mut s, mut out[row_from..row_from + w], true) }
+            else { residuals(codes, leaf, mut s, mut out[row_from..row_from + w], false) }
+            if leaf.predictor != PREDICT_ZERO { predict_row(leaf.predictor, y, above.view_of(), above2.view_of(), mut out[row_from..row_from + w]) }
+        }
+        std.mem.swap(mut above, mut above2)
+        std.slice.copy_from(mut above[0..w], out[row_from..row_from + w])
+        above[w] = above[w - 1]
+        above[w + 1] = above[w - 1]
+    }
+}
+
+/// Reads a value for the loops below when its entry is a special one: a run or a rare form.
+@inline(never)
+priv fn special_value(codes: Codes, cluster: u64, e: u64, mut s: Source) -> u32 {
+    let token = token_of(e, codes.prefix)
+    if codes.copies is .Some(c) {
+        if token >= c.first {
+            s.start_copy(codes, c, token)
+            s.copy_left -= 1
+            return s.last
+        }
+    }
+    s.last = token_value(codes.configs[cluster], token, mut s.bits)
+    s.last
+}
+
+/// Reads one row of differences to the predictions.
+@inline(always) @overflow(wrap)
+priv fn residuals(codes: Codes, leaf: Leaf, mut s: Source, mut out: [i32], prefix: bool) {
+    let c = view_codes(codes)
+    let root = root_of(c, prefix, leaf.cluster.to_u64())
+    let r = s.bits
+    let state = s.state
+    let v = s.last
+    let run = s.copy_left
+    for x in 0..out.len() {
+        if run > 0 {
+            run -= 1
+        } else {
+            r.refill()
+            let e = read_entry(c, prefix, root, mut state, mut r)
+            if is_special(e) {
+                s.keep_position(r.pos, r.buf, r.cnt, state)
+                s.last = v
+                v = special_value(codes, leaf.cluster.to_u64(), e, mut s)
+                r = s.bits
+                state = s.state
+                run = s.copy_left
+            } else {
+                v = entry_value(e, prefix, mut r)
+            }
+        }
+        out[x] = sample(v, leaf, 0)
+    }
+    s.keep_position(r.pos, r.buf, r.cnt, state)
+    s.last = v
+    s.copy_left = run
+}
+
+/// Reads one row and adds the clamped gradient in the same pass.
+@inline(always) @overflow(wrap)
+priv fn uniform_gradient(codes: Codes, leaf: Leaf, mut s: Source, above: [i32], mut out: [i32], prefix: bool) {
+    let c = view_codes(codes)
+    let root = root_of(c, prefix, leaf.cluster.to_u64())
+    let r = s.bits
+    let state = s.state
+    let v = s.last
+    let run = s.copy_left
+    let (nw, west) = (above[0], above[0])
+    for x in 0..out.len() {
+        if run > 0 {
+            run -= 1
+        } else {
+            r.refill()
+            let e = read_entry(c, prefix, root, mut state, mut r)
+            if is_special(e) {
+                s.keep_position(r.pos, r.buf, r.cnt, state)
+                s.last = v
+                v = special_value(codes, leaf.cluster.to_u64(), e, mut s)
+                r = s.bits
+                state = s.state
+                run = s.copy_left
+            } else {
+                v = entry_value(e, prefix, mut r)
+            }
+        }
+        let n = above[x]
+        west = unpack_signed(v) + gradient32(n, west, nw)
+        nw = n
+        out[x] = west
+    }
+    s.keep_position(r.pos, r.buf, r.cnt, state)
+    s.last = v
+    s.copy_left = run
+}
+
+/// The clamped gradient. Its middle case cannot overflow, and the others do not use the sum.
+@inline(always) @overflow(wrap)
+priv fn gradient32(n: i32, w: i32, nw: i32) -> i32 {
+    let low = std.num.min(n, w)
+    let high = std.num.max(n, w)
+    let v = n + w - nw
+    let a = if nw > high { low } else { v }
+    if nw < low { high } else { a }
+}
+
+/// Adds the predictions to a row of differences.
+@overflow(wrap)
+priv fn predict_row(predictor: u32, y: u64, above: [i32], above2: [i32], mut out: [i32]) {
+    let w = out.len()
+    let west: i64 = if y > 0 { above[0].to_i64() } else { 0 }
+    let (nw, ww) = (west, west)
+    for x in 0..w {
+        let (n, ne, nn, nee) = (west, west, west, west)
+        if y > 0 {
+            n = above[x].to_i64()
+            ne = above[x + 1].to_i64()
+            nee = if x + 2 < w { above[x + 2].to_i64() } else { ne }
+            nn = if y > 1 { above2[x].to_i64() } else { n }
+        } else {
+            nw = west
+        }
+        let v = (out[x].to_i64() + guess_from(predictor, Around { n, w: west, nw, ne, nn, ww, nee }, 0)).to_i32()
+        out[x] = v
+        ww = if x == 0 { v.to_i64() } else { west }
+        west = v.to_i64()
+        nw = n
+    }
+}

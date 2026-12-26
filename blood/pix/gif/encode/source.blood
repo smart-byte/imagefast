@@ -1,0 +1,114 @@
+/// Pixels as little-endian numbers: opaque RGBA, or 0 where a frame shows nothing of its own.
+namespace pix.gif.encode
+
+@derive(Copy)
+priv struct Area { x: u64, y: u64, w: u64, h: u64 }
+
+priv const NOTHING: Area = Area { x: 0, y: 0, w: 0, h: 0 }
+
+/// The smallest area that covers both.
+priv fn both(a: Area, b: Area) -> Area {
+    if a.w == 0 { return b }
+    if b.w == 0 { return a }
+    let (x, y) = (std.num.min(a.x, b.x), std.num.min(a.y, b.y))
+    Area { x, y, w: std.num.max(a.x + a.w, b.x + b.w) - x, h: std.num.max(a.y + a.h, b.y + b.h) - y }
+}
+
+/// How a frame is stored: its area, whether pixels are left out that are the same in the frame before, the area that
+/// was cleared before it, where none may be left out, and whether its own area is cleared after it.
+priv struct Shot { area: Area, hide: bool, wiped: Area, clear: bool }
+
+/// The pixels that a frame stores; those that it leaves out count as holes.
+pub struct Source { now: view pix.Raster, before: view pix.Raster, hide: bool, wiped: Area, area: Area }
+
+/// Reads pixels of row `y` from column `x` on into `out`.
+@inline(never) @overflow(wrap)
+priv fn read_row(r: pix.Raster, x: u64, y: u64, mut out: [u32]) {
+    let channels = r.layout.channels()
+    let from = (y * r.w.to_u64() + x) * channels
+    let n = out.len()
+    let row = r.data.view_of()[from..from + n * channels]
+    let opaque = std.simd.u32x4.splat(0xff00_0000)
+    match r.layout {
+        .Rgba => {
+            let i: u64 = 0
+            let sign = std.simd.u32x4.splat(31)
+            while i + 4 <= n {
+                let v = std.simd.u32x4.load(row, i * 4)
+                let seen = std.simd.u32x4.splat(0) - (v >> sign)
+                std.simd.u32x4.store_slice((v | opaque) & seen, mut out, i)
+                i += 4
+            }
+            while i < n {
+                let v = std.bytes.load_u32_le(row, i * 4)
+                out[i] = if v >> 31 == 0 { 0 } else { v | 0xff00_0000 }
+                i += 1
+            }
+        },
+        .Rgb => {
+            for i in 0..n { out[i] = 0xff00_0000 | std.bytes.load_u24_le(row, i * 3) }
+        },
+        .Gray => {
+            for i in 0..n { out[i] = 0xff00_0000 | (row[i].to_u32() * 0x01_0101) }
+        },
+        .GrayAlpha => {
+            for i in 0..n { out[i] = if row[i * 2 + 1] < 128 { 0 } else { 0xff00_0000 | (row[i * 2].to_u32() * 0x01_0101) } }
+        },
+    }
+}
+
+/// Reads row `y` of the area into `out`, whose second half is scratch space.
+pub fn Source.row(s: Source, y: u64, mut out: [u32]) {
+    let w = s.area.w
+    read_row(s.now, s.area.x, s.area.y + y, mut out[0..w])
+    if !s.hide { return }
+    read_row(s.before, s.area.x, s.area.y + y, mut out[w..2 * w])
+    let (from, to) = if s.area.y + y >= s.wiped.y && s.area.y + y < s.wiped.y + s.wiped.h { (s.wiped.x - s.area.x, s.wiped.x + s.wiped.w - s.area.x) } else { (w, w) }
+    for i in 0..from { if out[i] == out[w + i] { out[i] = 0 } }
+    for i in to..w { if out[i] == out[w + i] { out[i] = 0 } }
+}
+
+/// The area that changed between two pictures, and the one where pixels became transparent.
+@derive(Copy)
+priv struct Change { all: Area, vanished: Area }
+
+priv fn change(before: pix.Raster, now: pix.Raster) -> Change {
+    let w = now.w.to_u64()
+    let c = Change { all: NOTHING, vanished: NOTHING }
+    let (a, b) = (Vec.filled<u32>(w, 0), Vec.filled<u32>(w, 0))
+    let (old, new) = (before.stride(), now.stride())
+    let alike = before.layout == now.layout
+    for y in 0..now.h.to_u64() {
+        if alike && before.data.view_of()[y * old..(y + 1) * old] == now.data.view_of()[y * new..(y + 1) * new] { continue }
+        read_row(before, 0, y, mut a.view_of_mut())
+        read_row(now, 0, y, mut b.view_of_mut())
+        let first: u64 = 0
+        while first < w && a[first] == b[first] { first += 1 }
+        if first == w { continue }
+        let end = w
+        while a[end - 1] == b[end - 1] { end -= 1 }
+        c.all = both(c.all, Area { x: first, y, w: end - first, h: 1 })
+        let gone = NOTHING
+        for x in first..end { if b[x] == 0 && a[x] != 0 { gone = both(gone, Area { x, y, w: 1, h: 1 }) } }
+        c.vanished = both(c.vanished, gone)
+    }
+    c
+}
+
+/// Decides for each frame what to store. A pixel can only turn transparent if the frame before clears it, so that
+/// frame's area has to cover it, and the next one has to bring back what else was there.
+priv fn plan(frames: [pix.Raster]) -> Vec<Shot> needs { std.tasks.Tasks } {
+    let later: Vec<u64> = [i for i in 1..frames.len()]
+    let changes = std.tasks.par_map_dynamic(later, 1) { i => change(frames[i - 1], frames[i]) }
+    let shots: Vec<Shot> = []
+    let wiped = NOTHING
+    for i in 0..frames.len() {
+        let gone = if i + 1 < frames.len() { changes[i].vanished } else { NOTHING }
+        let area = if i == 0 { Area { x: 0, y: 0, w: frames[0].w.to_u64(), h: frames[0].h.to_u64() } } else { both(both(changes[i - 1].all, wiped), gone) }
+        // A frame without a change still takes its time.
+        if area.w == 0 { area = Area { x: 0, y: 0, w: 1, h: 1 } }
+        shots.push(Shot { area, hide: i > 0, wiped, clear: gone.w > 0 })
+        wiped = if gone.w > 0 { area } else { NOTHING }
+    }
+    shots
+}

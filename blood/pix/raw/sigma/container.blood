@@ -1,0 +1,163 @@
+/// The container: a header, sections, a directory of them at the end, and what tells of the camera.
+namespace pix.raw.sigma
+
+/// A picture of the file, its samples or a preview.
+@derive(Copy)
+priv struct Plate {
+    /// The type of the picture in the upper half, how it is packed in the lower one.
+    pub kind: u32,
+    pub w: u64,
+    pub h: u64,
+    /// Bytes per row, or of all where the rows differ in length. 0 if not told.
+    pub stride: u64,
+    /// The part of the file behind the section's own header.
+    pub from: u64,
+    pub to: u64,
+}
+
+pub struct File {
+    pub bytes: [u8],
+    pub plates: Vec<Plate>,
+    /// Parts of the file; empty where a section is missing.
+    settings: (u64, u64),
+    notes: (u64, u64),
+}
+
+priv const VERSION: u64 = 4
+/// Version 4 has a new header without the fields that follow.
+priv const VERSION_4: u32 = 0x40000
+priv const TURN: u64 = 36
+priv const VERSION_2_1: u32 = 0x20001
+priv const BALANCE: u64 = 40
+priv const BALANCE_LEN: u64 = 32
+
+/// More sections than any camera writes.
+priv const MOST_SECTIONS: u64 = 64
+
+priv const EXIF_MAKER: u16 = 0x10f
+priv const EXIF_MODEL: u16 = 0x110
+
+/// By the first bytes.
+pub fn sniff(bytes: [u8]) -> bool { bytes.starts_with(b"FOVb") }
+
+/// The number at `at`, 0 behind the end.
+priv fn u32_at(b: [u8], at: u64) -> u32 { if at < b.len() && b.len() - at >= 4 { std.bytes.load_u32_le(b, at) } else { 0 } }
+
+priv fn u16_at(b: [u8], at: u64) -> u32 { if at < b.len() && b.len() - at >= 2 { std.bytes.load_u16_le(b, at).to_u32() } else { 0 } }
+
+/// Finds the sections. Only those that lie inside the file count.
+pub fn File.open(bytes: [u8]) -> File fails { pix.Error } {
+    if !sniff(bytes) || bytes.len() < 48 { fail .Malformed }
+    let at = u32_at(bytes, bytes.len() - 4).to_u64()
+    if at >= bytes.len() || !bytes[at..].starts_with(b"SECd") { fail .Malformed }
+    let file = File { bytes, plates: [], settings: (0, 0), notes: (0, 0) }
+    for i in 0..std.num.min(u32_at(bytes, at + 8).to_u64(), MOST_SECTIONS) {
+        let from = u32_at(bytes, at + 12 + i * 12).to_u64()
+        let to = from + u32_at(bytes, at + 16 + i * 12).to_u64()
+        if to > bytes.len() || to < from + 28 { continue }
+        let part = bytes[from..to]
+        if part.starts_with(b"SECi") {
+            let kind = u32_at(part, 8) << 16 | u32_at(part, 12) & 0xffff
+            let (w, h, stride) = (u32_at(part, 16).to_u64(), u32_at(part, 20).to_u64(), u32_at(part, 24).to_u64())
+            file.plates.push(Plate { kind, w, h, stride, from: from + 28, to })
+        } else if part.starts_with(b"SECc") {
+            file.settings = (from, to)
+        } else if part.starts_with(b"SECp") {
+            file.notes = (from, to)
+        }
+    }
+    file
+}
+
+/// The embedded JPEG pictures.
+priv fn File.jpegs(f: File) -> Vec<Plate> {
+    let out: Vec<Plate> = []
+    for p in f.plates {
+        if !f.bytes[p.from..p.to].starts_with(b"\xff\xd8") { continue }
+        out.push(if p.stride > 2 && p.stride < p.to - p.from { Plate { to: p.from + p.stride, ..p } } else { p })
+    }
+    out
+}
+
+/// Where the embedded JPEG pictures are. None for other files.
+pub fn previews(bytes: [u8]) -> Vec<(u64, u64)> {
+    let .Ok(f) = try File.open(bytes) else { return [] }
+    [(p.from, p.to) for p in f.jpegs()]
+}
+
+/// The EXIF data that one of the embedded pictures has.
+priv fn File.exif(f: File) -> Option<pix.ifd.Directory> {
+    for p in f.jpegs() {
+        let b = f.bytes[p.from..p.to]
+        if b.len() < 16 || !b[6..].starts_with(b"Exif\0\0") { continue }
+        let end = std.num.min(4 + std.bytes.load_u16_be(b, 4).to_u64(), b.len())
+        if end < 16 { continue }
+        if pix.ifd.Directory.first(b[12..end]) is .Some(d) { return .Some(d) }
+    }
+    .None
+}
+
+/// The text of UTF-16 letters that starts at letter `at` of `b`.
+priv fn wide_text(b: [u8], at: u64) -> str {
+    let units: Vec<u16> = []
+    let i = at * 2
+    while i + 1 < b.len() && (b[i] != 0 || b[i + 1] != 0) && units.len() < 256 {
+        units.push(std.bytes.load_u16_le(b, i))
+        i += 2
+    }
+    // Names and values are plain ASCII.
+    let out = ""
+    for u in units { out.push_byte(if u < 128 { u.to_u8() } else { '?' }) }
+    out
+}
+
+/// A note of the camera, empty if there is none of this name. Files of version 4 have no notes.
+pub fn File.note(f: File, name: str) -> str {
+    let part = f.bytes[f.notes.0..f.notes.1]
+    let count = std.num.min(u32_at(part, 8).to_u64(), 1024)
+    if part.len() < 24 + count * 8 { return "" }
+    let letters = part[24 + count * 8..]
+    for i in 0..count {
+        if wide_text(letters, u32_at(part, 24 + i * 8).to_u64()) == name { return wide_text(letters, u32_at(part, 28 + i * 8).to_u64()) }
+    }
+    ""
+}
+
+/// Maker and model as the file has them, empty where it does not say.
+pub fn camera(bytes: [u8]) -> (str, str) {
+    let .Ok(f) = try File.open(bytes) else { return ("", "") }
+    let (maker, model) = (f.note("CAMMANUF"), f.note("CAMMODEL"))
+    if model.len() == 0 && f.exif() is .Some(d) { return (d.text(EXIF_MAKER), d.text(EXIF_MODEL)) }
+    (maker, model)
+}
+
+/// The turn that holds the picture upright: in degrees in the header, since version 4 in the preview.
+pub fn File.orientation(f: File) -> pix.Orientation {
+    if u32_at(f.bytes, VERSION) >= VERSION_4 {
+        return if f.exif() is .Some(d) { d.orientation() } else { .Up }
+    }
+    pix.Orientation.from_exif(match u32_at(f.bytes, TURN) {
+        90 => 6,
+        180 => 3,
+        270 => 8,
+        _ => 1,
+    })
+}
+
+/// The name of the white balance that was set, empty if the header does not have it.
+pub fn File.balance(f: File) -> str {
+    let version = u32_at(f.bytes, VERSION)
+    if version < VERSION_2_1 || version >= VERSION_4 || f.bytes.len() < BALANCE + BALANCE_LEN { return "" }
+    let field = f.bytes[BALANCE..BALANCE + BALANCE_LEN]
+    let end: u64 = 0
+    while end < field.len() && field[end] != 0 { end += 1 }
+    std.text.from_utf8_lossy(field[..end])
+}
+
+/// Width to height of the picture that the camera made of the samples, `.None` if it left none that is large.
+pub fn File.ratio(f: File) -> Option<f64> {
+    let best: Option<Plate> = .None
+    for p in f.jpegs() { if p.w > 320 && p.h > 320 && p.w > (if best is .Some(b) { b.w } else { 0 }) { best = .Some(p) } }
+    let p = best?
+    .Some(std.num.max(p.w, p.h).to_f64() / std.num.min(p.w, p.h).to_f64())
+}

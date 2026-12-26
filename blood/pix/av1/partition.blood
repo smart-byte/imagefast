@@ -1,0 +1,140 @@
+/// decode_partition(): splits a superblock into blocks.
+namespace pix.av1
+
+/// `level` 0 is 128x128 and 4 is 8x8. `edges` tells which of the neighbours at the top right and bottom left are decoded already.
+pub fn Tile.partition(mut t: Tile, f: Frame, data: [u8], level: u64, edges: u8) fails { pix.Error } {
+    let half = 16u64 >> level
+    let fits_x = f.cols > t.x + half
+    let fits_y = f.rows > t.y + half
+    if !fits_x && !fits_y { return t.partition(f, data, level + 1, EDGE_TOP_RIGHT | EDGE_BOTTOM_LEFT)? }
+
+    let row = t.partition_row(level)
+    let p = PART_SPLIT
+    if fits_x && fits_y {
+        p = t.m.symbol(data, mut t.cdf, row, PARTITIONS[level]).to_u8()
+        // Tall halves would give 4:2:2 chroma blocks without a transform.
+        if f.layout == 2 && (p == PART_V || p == PART_V4 || p == PART_LEFT_SPLIT || p == PART_RIGHT_SPLIT) { fail .Malformed }
+    } else if fits_x {
+        if !t.m.bool(data, t.cdf.split_across(row, level)) { p = PART_H }
+    } else {
+        if !t.m.bool(data, t.cdf.split_down(row, level)) { p = PART_V }
+        if f.layout == 2 && p == PART_V { fail .Malformed }
+    }
+
+    let at = (level * 16 + p.to_u64()) * 2
+    let first = PART_SIZES[at]
+    let second = PART_SIZES[at + 1]
+    let (x, y) = (t.x, t.y)
+    let upper = edges | EDGE_BOTTOM_LEFT
+    let lower = if level == 4 { edges & (EDGE_BOTTOM_LEFT | 4) } else { edges & EDGE_BOTTOM_LEFT }
+    let left = edges | EDGE_TOP_RIGHT
+    let right = if level == 4 { edges & (EDGE_TOP_RIGHT | 48) } else { edges & EDGE_TOP_RIGHT }
+    let all = EDGE_TOP_RIGHT | EDGE_BOTTOM_LEFT
+    match p {
+        PART_NONE => t.block(f, data, first, edges)?,
+        PART_H => {
+            t.block(f, data, first, upper)?
+            t.block_at(f, data, x, y + half, first, lower)?
+        }
+        PART_V => {
+            t.block(f, data, first, left)?
+            t.block_at(f, data, x + half, y, first, right)?
+        }
+        PART_SPLIT => if level == 4 {
+            t.block(f, data, first, all)?
+            t.block_at(f, data, x + 1, y, first, edges & EDGE_TOP_RIGHT | 16)?
+            t.block_at(f, data, x, y + 1, first, edges | 1)?
+            t.block_at(f, data, x + 1, y + 1, first, edges & (4 | 48))?
+        } else {
+            let quarters = [all, edges & EDGE_TOP_RIGHT, edges & EDGE_BOTTOM_LEFT | EDGE_TOP_RIGHT, 0]
+            for n in 0..4u64 {
+                t.x = x + (n & 1) * half
+                t.y = y + (n >> 1) * half
+                if t.x >= f.cols || t.y >= f.rows { continue }
+                t.partition(f, data, level + 1, quarters[n])?
+            }
+        },
+        PART_TOP_SPLIT => {
+            t.block(f, data, first, all)?
+            t.block_at(f, data, x + half, y, first, right)?
+            t.block_at(f, data, x, y + half, second, lower)?
+        }
+        PART_BOTTOM_SPLIT => {
+            t.block(f, data, first, upper)?
+            t.block_at(f, data, x, y + half, second, left)?
+            t.block_at(f, data, x + half, y + half, second, 0)?
+        }
+        PART_LEFT_SPLIT => {
+            t.block(f, data, first, all)?
+            t.block_at(f, data, x, y + half, first, lower)?
+            t.block_at(f, data, x + half, y, second, right)?
+        }
+        PART_RIGHT_SPLIT => {
+            t.block(f, data, first, left)?
+            t.block_at(f, data, x + half, y, second, upper)?
+            t.block_at(f, data, x + half, y + half, second, 0)?
+        }
+        PART_H4 => {
+            let second_row = EDGE_BOTTOM_LEFT | (if level == 3 { edges & 4 } else { 0 })
+            let rows = [upper, second_row, EDGE_BOTTOM_LEFT, lower]
+            for n in 0..4u64 { t.block_at(f, data, x, y + n * half / 2, first, rows[n])? }
+        }
+        _ => {
+            let second_col = EDGE_TOP_RIGHT | (if level == 3 { edges & 48 } else { 0 })
+            let cols = [left, second_col, EDGE_TOP_RIGHT, right]
+            for n in 0..4u64 { t.block_at(f, data, x + n * half / 2, y, first, cols[n])? }
+        }
+    }
+    t.x = x
+    t.y = y
+    if p != PART_SPLIT || level == 4 { t.mark_partition(level, p) }
+}
+
+/// Row of the partition symbol at the current position.
+@inline(always)
+pub fn Tile.partition_row(t: Tile, level: u64) -> u64 {
+    let ax = CTX_PARTITION + t.above() / 2
+    let ly = CTX_PARTITION + CTX_LEFT + (t.y & 31) / 2
+    let bit = 4 - level
+    let ctx = (t.ctx[ax].to_u64() >> bit) & 1 | ((t.ctx[ly].to_u64() >> bit) & 1) << 1
+    AT_PARTITION + (level * 4 + ctx) * 16
+}
+
+/// Leaves the partition `p` for the neighbours.
+@inline(always)
+pub fn Tile.mark_partition(mut t: Tile, level: u64, p: u8) {
+    let log2 = 4 - level
+    t.mark(CTX_PARTITION + t.above() / 2, log2, PART_CTX[level * 16 + p.to_u64()])
+    t.mark(CTX_PARTITION + CTX_LEFT + (t.y & 31) / 2, log2, PART_CTX[128 + level * 16 + p.to_u64()])
+}
+
+/// Partition types beyond the first at each level.
+pub const PARTITIONS: [u64; 5] = [7, 9, 9, 9, 3]
+
+/// A block of a partition. Those that start outside the picture do not exist.
+priv fn Tile.block_at(mut t: Tile, f: Frame, data: [u8], x: u64, y: u64, size: u8, edges: u8) fails { pix.Error } {
+    if x >= f.cols || y >= f.rows { return }
+    t.x = x
+    t.y = y
+    t.block(f, data, size, edges)?
+}
+
+/// Bound number `i` of the probability row at `row`.
+@inline(always)
+priv fn Cdfs.bound(c: Cdfs, row: u64, i: u8) -> u64 { c.get(row + i.to_u64()) }
+
+/// Probability that a block reaching below the picture is split: the sum over all partitions that cut it across.
+@overflow(wrap)
+pub fn Cdfs.split_across(c: Cdfs, row: u64, level: u64) -> u64 {
+    let sum = c.bound(row, PART_V - 1) - c.bound(row, PART_TOP_SPLIT) + c.bound(row, PART_LEFT_SPLIT - 1)
+    if level != 0 { sum += c.bound(row, PART_V4 - 1) - c.bound(row, PART_RIGHT_SPLIT) }
+    sum
+}
+
+/// The same for a block reaching over the right edge.
+@overflow(wrap)
+pub fn Cdfs.split_down(c: Cdfs, row: u64, level: u64) -> u64 {
+    let sum = c.bound(row, PART_H - 1) - c.bound(row, PART_H) + c.bound(row, PART_SPLIT - 1) - c.bound(row, PART_LEFT_SPLIT)
+    if level != 0 { sum += c.bound(row, PART_H4 - 1) - c.bound(row, PART_H4) }
+    sum
+}

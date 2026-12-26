@@ -1,0 +1,43 @@
+/// Image sequences without a still picture: their first sample is the picture.
+namespace pix.heif
+
+/// The first sample of the picture track, or of the video track when there is no picture track.
+priv fn first_of_sequence(bytes: [u8], moov: pix.bmff.Section) -> Picture fails { pix.Error } {
+    for kind in [b"pict", b"vide"] {
+        for trak in pix.bmff.list(bytes, moov.from, moov.to) {
+            if trak.kind != pix.bmff.code(b"trak") { continue }
+            let hdlr = pix.bmff.inside(bytes, trak, [b"mdia", b"hdlr"]) ?? { fail .Malformed }
+            if rd(bytes, hdlr.from + 8, 4)?.to_u32() == pix.bmff.code(kind) { return first_sample(bytes, trak)? }
+        }
+    }
+    fail .Unsupported
+}
+
+priv fn first_sample(bytes: [u8], trak: pix.bmff.Section) -> Picture fails { pix.Error } {
+    let stbl = pix.bmff.inside(bytes, trak, [b"mdia", b"minf", b"stbl"]) ?? { fail .Malformed }
+    let stsd = pix.bmff.inside(bytes, stbl, [b"stsd"]) ?? { fail .Malformed }
+    let .Some(entry) = pix.bmff.read(bytes, stsd.from + 8, stsd.to) else { fail .Malformed }
+    if !is_coded(entry.kind) { fail .Unsupported }
+    let w = rd(bytes, entry.from + 24, 2)?.to_u32()
+    let h = rd(bytes, entry.from + 26, 2)?.to_u32()
+    let stsz = pix.bmff.inside(bytes, stbl, [b"stsz"]) ?? { fail .Malformed }
+    let size = rd(bytes, stsz.from + 4, 4)?
+    if size == 0 { size = rd(bytes, stsz.from + 12, 4)? }
+    let at = if pix.bmff.find(bytes, stbl.from, stbl.to, pix.bmff.code(b"co64")) is .Some(co) { rd(bytes, co.from + 8, 8)? }
+        else { rd(bytes, (pix.bmff.inside(bytes, stbl, [b"stco"]) ?? { fail .Malformed }).from + 8, 4)? }
+    if w == 0 || h == 0 { fail .Malformed }
+    let item = Item { id: 0, w, h, ranges: [ByteRange { from: at, to: at.saturating_add(size) }], config: .None }
+    let nclx: Option<Nclx> = .None
+    let icc: Option<ByteRange> = .None
+    // The boxes follow the fixed fields of a visual sample entry.
+    for b in pix.bmff.list(bytes, entry.from + 78, entry.to) {
+        match read_prop(bytes, b)? {
+            .Hvcc(r) => item.config = .Some(.Hevc(r)),
+            .Av1c(r) => item.config = .Some(.Av1(r)),
+            .Nclx(n) => nclx = .Some(n),
+            .Icc(r) => icc = .Some(r),
+            _ => {},
+        }
+    }
+    Picture { shape: .Coded(move item), w, h, transform: Transform {}, nclx, icc }
+}

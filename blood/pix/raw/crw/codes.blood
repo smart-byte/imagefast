@@ -1,0 +1,95 @@
+/// Lookup of a code together with the number behind it.
+namespace pix.raw.crw
+
+/// Bits that select an entry. The few longer codes are in a table of their own.
+priv const INDEX_BITS: u64 = 13
+priv const ENTRIES: u64 = 8192
+
+/// Marks an entry that covers only a part of what it takes: a code whose number does not fit into the index, or none.
+priv const LONG: u32 = 0x8000
+
+/// Leaves out so many places that the block ends.
+priv const REST: u32 = 64 << 8
+
+/// Bits 0 to 5 of an entry count the bits it takes, and bits 8 to 14 the places it leaves out in its block. Bits 16 to 31
+/// are the number for the place behind them. If `LONG` is set, they are the size of the number, and bits 0 to 5 count
+/// those of the code alone; both are 0 for the longer codes.
+priv struct Codes {
+    /// The entries inside a block, then those for its first number.
+    at: Box<[u32; 16384]>,
+    /// Entries of the longer codes, which are all inside blocks, for the values of 16 bits from `65536 - rare.len()` on.
+    rare: Vec<u32>,
+}
+
+/// The code of one kind of file.
+priv fn codes_of(kind: u64) -> Codes {
+    let n = std.num.min(kind, 2)
+    let c = Codes { at: Box.new([0; 16384]), rare: [] }
+    let t = c.at.view_of_mut()
+    let _ = fill_entries(FIRST[n], true, mut t[0][ENTRIES..])
+    let longer = fill_entries(OTHERS[n], false, mut t[0][..ENTRIES])
+    for i in longer..ENTRIES { t[0][i] = LONG }
+    c.rare = rare_entries(OTHERS[n], (ENTRIES - longer) << (16 - INDEX_BITS))
+    c
+}
+
+/// Fills in all codes that the index covers and returns the first entry behind them. The rest, which nothing in a valid
+/// file starts with, ends the block.
+@overflow(wrap)
+priv fn fill_entries(table: [u8], first: bool, mut out: [u32]) -> u64 {
+    let at: u64 = 0
+    let next: u64 = 16
+    for len in 1..=INDEX_BITS {
+        for _ in 0..table[len - 1] {
+            let e = entry_of(table[next], len, first)
+            for _ in 0..1u64 << (INDEX_BITS - len) {
+                let whole = with_number(e, at << (64 - INDEX_BITS))
+                out[at] = if whole & 63 <= INDEX_BITS.to_u32() { whole } else { e | LONG }
+                at += 1
+            }
+            next += 1
+        }
+    }
+    for i in at..ENTRIES { out[i] = REST | INDEX_BITS.to_u32() }
+    at
+}
+
+/// Entries of the codes that are longer than the index for `count` values of 16 bits, up to the largest.
+priv fn rare_entries(table: [u8], count: u64) -> Vec<u32> {
+    let next: u64 = 16
+    for n in table[..INDEX_BITS] { next += n.to_u64() }
+    let rare: Vec<u32> = []
+    for len in INDEX_BITS + 1..=16 {
+        for _ in 0..table[len - 1] {
+            for _ in 0..1u64 << (16 - len) { rare.push(entry_of(table[next], len, false)) }
+            next += 1
+        }
+    }
+    while rare.len() < count { rare.push(REST | 16) }
+    rare
+}
+
+/// The entry of a code of `len` bits, with the size of its number in place of the number.
+priv fn entry_of(meaning: u8, len: u64, first: bool) -> u32 {
+    if meaning == 0 && !first { return REST | len.to_u32() }
+    // A single zero.
+    if meaning == 0xff { return len.to_u32() }
+    (meaning & 15).to_u32() << 16 | (meaning >> 4).to_u32() << 8 | len.to_u32()
+}
+
+/// The entry with the number itself, which follows the code at the top of `bits`. As in JPEG files, a number that starts
+/// with a zero is negative.
+@inline(always) @overflow(wrap)
+priv fn with_number(e: u32, bits: u64) -> u32 {
+    let size = (e >> 16).to_u64()
+    let rest = bits << (e & 63).to_u64()
+    let v = rest >> 1 >> (63 - size)
+    let number = if rest >> 63 == 1 { v } else { v - ((1 << size) - 1) }
+    number.to_u32() << 16 | ((e & 0xffff) + size.to_u32())
+}
+
+/// What a `LONG` entry stands for.
+@inline(never) @overflow(wrap)
+priv fn whole_entry(rare: [u32], e: u32, bits: u64) -> u32 {
+    with_number(if e == LONG { rare[(bits >> 48) - (65536 - rare.len())] } else { e & ~LONG }, bits)
+}

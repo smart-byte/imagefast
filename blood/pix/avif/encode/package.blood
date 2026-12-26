@@ -1,0 +1,11 @@
+/// AVIF files from any pixels: one AV1 picture, and a second one for alpha.
+Package {
+    name: "pix.avif.encode"
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.av1.encode" }
+    ]
+    test_deps: [Dep { name: "pix.avif" }]
+}

@@ -1,0 +1,46 @@
+/// Applies an EXIF orientation to decoded pixels, in cache-sized tiles across all cores.
+namespace pix.resize
+
+/// Source pixel for output pixel (x, y) of an image of `sw` by `sh` pixels.
+priv fn source_xy(o: pix.Orientation, sw: u64, sh: u64, x: u64, y: u64) -> (u64, u64) {
+    match o {
+        .Up => (x, y),
+        .FlipX => (sw - 1 - x, y),
+        .Rotate180 => (sw - 1 - x, sh - 1 - y),
+        .FlipY => (x, sh - 1 - y),
+        .Transpose => (y, x),
+        .Rotate90 => (y, sh - 1 - x),
+        .Transverse => (sw - 1 - y, sh - 1 - x),
+        .Rotate270 => (sw - 1 - y, x),
+    }
+}
+
+/// Output columns per tile, so that a tile's source reads stay in L1 and L2.
+priv const TILE_COLS: u64 = 32
+
+/// Rotates and flips `raster` so that it stands upright; the result has the stored size, or
+/// swapped width and height when the orientation exchanges axes.
+pub fn orient(move raster: pix.Raster, orientation: pix.Orientation) -> pix.Raster needs { std.tasks.Tasks } {
+    if orientation == .Up { return raster }
+    let (sw, sh) = (raster.w.to_u64(), raster.h.to_u64())
+    let ch = raster.layout.channels()
+    let (ow, oh) = if orientation.swaps_axes() { (sh, sw) } else { (sw, sh) }
+    let row_bytes = ow * ch
+    let data = Vec.filled<u8>(row_bytes * oh, 0)
+    if data.is_empty() { return pix.Raster { w: ow.to_u32(), h: oh.to_u32(), layout: raster.layout, data: move data } }
+    let src = raster.data.view_of()
+    let each = std.num.max(pix.rows_per_task(ow), 64)
+    std.tasks.par_for_chunks_mut<u8>(mut data.view_of_mut(), row_bytes * each) { band, mut chunk =>
+        for tile in 0..(ow + TILE_COLS - 1) / TILE_COLS {
+            let x0 = tile * TILE_COLS
+            for r in 0..chunk.len() / row_bytes {
+                for x in x0..std.num.min(x0 + TILE_COLS, ow) {
+                    let (sx, sy) = source_xy(orientation, sw, sh, x, band * each + r)
+                    let (from, to) = ((sy * sw + sx) * ch, r * row_bytes + x * ch)
+                    for c in 0..ch { chunk[to + c] = src[from + c] }
+                }
+            }
+        }
+    }
+    pix.Raster { w: ow.to_u32(), h: oh.to_u32(), layout: raster.layout, data: move data }
+}

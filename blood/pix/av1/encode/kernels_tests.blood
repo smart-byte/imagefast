@@ -1,0 +1,39 @@
+namespace pix.av1.encode
+
+/// One pass of the plain transform over the columns of a square, whose rows and columns change places.
+priv fn plain(v: Vec<i64>, side: u64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for x in 0..side {
+        for k in 0..side {
+            let sum: i64 = 0
+            for y in 0..side { sum += if (k & y).popcount() % 2 == 0 { v[y * side + x] } else { -v[y * side + x] } }
+            out.push(sum)
+        }
+    }
+    out
+}
+
+test "the Hadamard sum is that of the plain transform" {
+    let state: u64 = 5
+    let (a, b) = ([0i16; 4104], [0i16; 4104])
+    for i in 0..4104u64 {
+        a[i] = random(mut state, 256).to_i16()
+        b[i] = random(mut state, 256).to_i16()
+    }
+    for side in [4u64, 8, 16, 32] {
+        let of = std.num.min(side, 8)
+        for at in [0u64, 32 * 64 + 32] {
+            let sum: i64 = 0
+            for i in 0..side * side / (of * of) {
+                let first = i * of / side * of * 64 + i * of % side
+                let v: Vec<i64> = []
+                for k in 0..of * of {
+                    let p = first + k / of * 64 + k % of
+                    v.push(a[at + p].to_i64() - b[p].to_i64())
+                }
+                for c in plain(plain(v, of), of) { sum += c.abs() }
+            }
+            assert hadamard_sum(a, at, b, side) == sum.to_f32() / of.to_f32()
+        }
+    }
+}

@@ -1,0 +1,163 @@
+/// The weighted predictor of modular mode: four guesses mixed by how well each did nearby.
+/// Follows libjxl's context_predict.h (BSD-3).
+namespace pix.jxl
+
+/// Parameters of the guesses, and the largest weight of each.
+priv struct Weights {
+    pub a: i64 = 16,
+    pub b: i64 = 10,
+    pub c: [i64; 5] = [7, 7, 7, 0, 0],
+    pub top: [u32; 4] = [13, 12, 12, 12],
+}
+
+priv fn read_weights(mut r: Bits) -> Weights fails { pix.Error } {
+    let w = Weights {}
+    if r.flag()? { return w }
+    w.a = r.take(5)?.to_i64()
+    w.b = r.take(5)?.to_i64()
+    for i in 0..5 { w.c[i] = r.take(5)?.to_i64() }
+    for i in 0..4 { w.top[i] = r.take(4)?.to_u32() }
+    w
+}
+
+/// What the predictor remembers of the row above: `errors` has the signed error of the prediction in 1/8
+/// steps, `misses` the sizes of the four guesses' errors. Position 0 stands left of the first sample and
+/// the last one right of the last sample.
+pub struct Memory { pub errors: Vec<i32>, pub misses: Vec<[u32; 4]> }
+
+pub fn Memory.new(w: u64) -> Memory { Memory { errors: Vec.filled(w + 2, 0), misses: Vec.filled(w + 2, [0u32; 4]) } }
+
+/// Fills in the positions beside a finished row.
+pub fn Memory.close(mut m: Memory) {
+    let n = m.errors.len()
+    m.errors[0] = m.errors[1]
+    m.errors[n - 1] = m.errors[n - 2]
+    m.misses[0] = m.misses[1]
+    m.misses[n - 1] = m.misses[n - 2]
+}
+
+priv const RECIPROCALS: [u32; 64] = reciprocals()
+
+priv fn reciprocals() -> [u32; 64] {
+    let t: [u32; 64] = [0; 64]
+    for i in 0..64 { t[i] = (16777216 / (i + 1)).to_u32() }
+    t
+}
+
+@inline(always) @overflow(wrap)
+priv fn floor_log2(x: u64) -> u64 { 63 - x.leading_zeros() }
+
+/// The weight of a guess whose errors nearby add up to `misses`.
+@inline(always) @overflow(wrap)
+priv fn weigh(misses: u32, top: u32) -> u32 {
+    let wide = floor_log2(misses.to_u64() + 1)
+    let shift = if wide > 5 { (wide - 5).to_u32() } else { 0u32 }
+    4 + ((top * RECIPROCALS[((misses >> shift) & 63).to_u64()]) >> shift)
+}
+
+/// Sums of errors below this have their weights in a table.
+priv const COMMON_MISSES: u64 = 1024
+
+/// The parameters in the form that the rows need, with the weights of the four guesses for common errors.
+pub struct Mixer { a: i64, b: i64, c: [i64; 5], top: [u32; 4], weights: Box<[[u32; 4]; 1024]> }
+
+pub fn Mixer.new(k: Weights) -> Mixer {
+    let weights = Box.new([[0u32; 4]; 1024])
+    let t = weights.view_of_mut()
+    for i in 0..1024 {
+        let m = i.to_u32()
+        t[0][i] = [weigh(m, k.top[0]), weigh(m, k.top[1]), weigh(m, k.top[2]), weigh(m, k.top[3])]
+    }
+    Mixer { a: k.a, b: k.b, c: k.c, top: k.top, weights }
+}
+
+/// The predictor's state within a row. Fields named by direction belong to the current sample.
+@derive(Copy)
+pub struct Weigher {
+    misses_n: [u32; 4],
+    misses_ne: [u32; 4],
+    misses_nw: [u32; 4],
+    guesses: [i64; 4],
+    error_w: i64,
+    pub guess: i64,
+    /// The error nearby with the largest size, which is property 15.
+    pub property: i64,
+}
+
+@inline(always)
+pub fn Weigher.start(misses: [[u32; 4]]) -> Weigher {
+    let m = misses[1]
+    Weigher { misses_n: m, misses_ne: m, misses_nw: m, guesses: [0; 4], error_w: 0, guess: 0, property: 0 }
+}
+
+/// Mixes the four guesses for the sample at `x` and leaves the result, in 1/8 steps, in `p.guess`.
+/// `errors` and `misses` are the rows of `Memory`.
+@inline(always) @overflow(wrap)
+pub fn Weigher.predict(mut p: Weigher, k: Mixer, x: u64, last: bool, errors: [i32], misses: [[u32; 4]], n: i64, w: i64, ne: i64, nw: i64, nn: i64) {
+    let right = misses[x + 2]
+    let (m0, m1, m2, m3) = if last { (p.misses_n[0], p.misses_n[1], p.misses_n[2], p.misses_n[3]) } else { (right[0], right[1], right[2], right[3]) }
+    p.misses_ne = [m0, m1, m2, m3]
+    let s0 = p.misses_n[0] + (m0 + p.misses_nw[0])
+    let s1 = p.misses_n[1] + (m1 + p.misses_nw[1])
+    let s2 = p.misses_n[2] + (m2 + p.misses_nw[2])
+    let s3 = p.misses_n[3] + (m3 + p.misses_nw[3])
+    let near = errors[x..x + 3]
+    let (e_nw, e_n, e_ne, e_w) = (near[0].to_i64(), near[1].to_i64(), near[2].to_i64(), p.error_w)
+    let (n8, w8, ne8, nw8, nn8) = (n << 3, w << 3, ne << 3, nw << 3, nn << 3)
+
+    // Among errors of equal size the one that was looked at first counts: west, north, north-west, north-east.
+    let above = e_n
+    if e_nw.abs() > above.abs() { above = e_nw }
+    if e_ne.abs() > above.abs() { above = e_ne }
+    p.property = if above.abs() > e_w.abs() { above } else { e_w }
+
+    let g0 = w8 + (ne8 - n8)
+    let g1 = n8 - ((e_w * k.a + (e_n + e_ne) * k.a) >> 5)
+    let g2 = w8 - ((e_w * k.b + (e_n + e_nw) * k.b) >> 5)
+    let g3 = n8 - ((e_nw * k.c[0] + e_n * k.c[1] + e_ne * k.c[2] + (nn8 - n8) * k.c[3] + (nw8 - w8) * k.c[4]) >> 5)
+    p.guesses = [g0, g1, g2, g3]
+
+    let (w0, w1, w2, w3): (u32, u32, u32, u32) = (0, 0, 0, 0)
+    if (s0 | s1 | s2 | s3).to_u64() < COMMON_MISSES {
+        let t = k.weights.view()
+        w0 = t[(s0 & 1023).to_u64()][0]
+        w1 = t[(s1 & 1023).to_u64()][1]
+        w2 = t[(s2 & 1023).to_u64()][2]
+        w3 = t[(s3 & 1023).to_u64()][3]
+    } else {
+        w0 = weigh(s0, k.top[0])
+        w1 = weigh(s1, k.top[1])
+        w2 = weigh(s2, k.top[2])
+        w3 = weigh(s3, k.top[3])
+    }
+    let cut = (floor_log2(((w0 + w1) + (w2 + w3)).to_u64()) - 4).to_u32()
+    w0 = w0 >> cut
+    w1 = w1 >> cut
+    w2 = w2 >> cut
+    w3 = w3 >> cut
+    let total = (w0 + w1) + (w2 + w3)
+    let sum = ((total >> 1) - 1).to_i64() + (g0 * w0.to_i64() + g1 * w1.to_i64()) + (g2 * w2.to_i64() + g3 * w3.to_i64())
+    let mixed = (sum * RECIPROCALS[((total - 1) & 63).to_u64()].to_i64()) >> 24
+    // Errors of one sign all around say that the mix leans to one side; it is only kept in range otherwise.
+    let high = std.num.max(w8, std.num.max(ne8, n8))
+    let low = std.num.min(w8, std.num.min(ne8, n8))
+    let kept = std.num.max(low, std.num.min(high, mixed))
+    p.guess = if (e_n ^ e_w) | (e_n ^ e_nw) <= 0 { kept } else { mixed }
+}
+
+/// Records how far the guesses were from `value`. `errors` and `misses` are the rows for the next line.
+@inline(always) @overflow(wrap)
+pub fn Weigher.learn(mut p: Weigher, value: i64, x: u64, mut errors: [i32], mut misses: [[u32; 4]]) {
+    let v = value << 3
+    let g = p.guesses
+    let m0 = (((g[0] - v).abs() + 3) >> 3).to_u32()
+    let m1 = (((g[1] - v).abs() + 3) >> 3).to_u32()
+    let m2 = (((g[2] - v).abs() + 3) >> 3).to_u32()
+    let m3 = (((g[3] - v).abs() + 3) >> 3).to_u32()
+    p.error_w = (p.guess - v).to_i32().to_i64()
+    errors[x + 1] = p.error_w.to_i32()
+    misses[x + 1] = [m0, m1, m2, m3]
+    p.misses_nw = p.misses_n
+    let ne = p.misses_ne
+    p.misses_n = [ne[0] + m0, ne[1] + m1, ne[2] + m2, ne[3] + m3]
+}

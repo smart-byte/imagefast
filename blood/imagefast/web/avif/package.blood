@@ -1,0 +1,10 @@
+/// WebAssembly module that reads AVIF files and nothing else.
+Package {
+    name: "imagefast.web.avif"
+    caps: []
+    deps: [
+        Dep { name: "imagefast" }
+        Dep { name: "pix.avif" }
+    ]
+    ffi: Ffi { symbols: ["imagefast_*"] }
+}

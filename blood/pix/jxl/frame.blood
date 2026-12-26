@@ -1,0 +1,328 @@
+/// Frame headers. Field order and rules follow libjxl's frame_header.cc and loop_filter.cc (BSD-3).
+namespace pix.jxl
+
+@derive(Copy, Eq, Show)
+priv enum FrameKind { Regular, Dc, Reference, SkipProgressive }
+
+@derive(Copy, Eq, Show)
+priv enum BlendMode { Replace, Add, Blend, AlphaAdd, Mul }
+
+/// How a frame or one of its extra channels is put onto the canvas `source`.
+@derive(Copy, Eq, Show)
+priv struct Blending {
+    pub mode: BlendMode = .Replace,
+    pub alpha: u64 = 0,
+    pub clamp: bool = false,
+    pub source: u64 = 0,
+}
+
+/// Progressive passes: how far the coefficients of each are shifted, and which resolutions they complete.
+pub struct Passes {
+    pub count: u64 = 1,
+    pub shifts: Vec<u64> = [],
+    pub downsample: Vec<u64> = [],
+    pub last: Vec<u64> = [],
+}
+
+/// Parameters of the smoothing filters.
+priv struct Filters {
+    pub gaborish: bool = true,
+    /// Two weights each for X, Y and B.
+    pub gaborish_weights: [f32; 6] = [0.1151695248, 0.0612485918, 0.1151695248, 0.0612485918, 0.1151695248, 0.0612485918],
+    pub epf_iterations: u64 = 2,
+    pub epf_sharp: [f32; 8] = [0.0, 0.14285714285714285, 0.2857142857142857, 0.42857142857142855, 0.5714285714285714, 0.7142857142857143, 0.8571428571428571, 1.0],
+    pub epf_scale: [f32; 3] = [40.0, 5.0, 3.5],
+    pub epf_quant: f32 = 0.46,
+    pub epf_pass0: f32 = 0.9,
+    pub epf_pass2: f32 = 6.5,
+    pub epf_border: f32 = 0.6666666666666666,
+    pub epf_sigma: f32 = 1.0,
+}
+
+pub struct Frame {
+    pub kind: FrameKind = .Regular,
+    pub modular: bool = false,
+    pub flags: u64 = 0,
+    pub ycbcr: bool = false,
+    /// Horizontal and vertical subsampling shifts of the three planes in stored order.
+    pub subsampling: [(u64, u64); 3] = FULL_PLANES,
+    /// Shifts of the largest sampling factors. Blocks are padded to them, also when no plane is smaller than the frame.
+    pub mcu_shift: (u64, u64) = NO_SHIFT,
+    pub upsampling: u64 = 1,
+    /// Factor from the stored size of each extra channel to the frame size.
+    pub extra_upsampling: Vec<u64> = [],
+    pub group_shift: u64 = 1,
+    pub x_scale: u64 = 3,
+    pub b_scale: u64 = 2,
+    pub passes: Passes = Passes {},
+    pub dc_level: u64 = 0,
+    /// Whether the frame has a size or origin of its own.
+    pub cropped: bool = false,
+    pub x0: i64 = 0,
+    pub y0: i64 = 0,
+    /// Size on the canvas, and the size the samples are stored at.
+    pub full_w: u64 = 0,
+    pub full_h: u64 = 0,
+    pub w: u64 = 0,
+    pub h: u64 = 0,
+    pub blending: Blending = Blending {},
+    pub extra_blending: Vec<Blending> = [],
+    pub duration: u64 = 0,
+    pub last: bool = true,
+    pub save_as: u64 = 0,
+    pub save_before: bool = false,
+    pub filters: Filters = Filters {},
+    /// How many times the samples are halved while they are decoded.
+    pub level: u64 = 0,
+}
+
+priv const FULL_PLANES: [(u64, u64); 3] = [(0, 0), (0, 0), (0, 0)]
+priv const NO_SHIFT: (u64, u64) = (0, 0)
+priv const FLAG_NOISE: u64 = 1
+priv const FLAG_PATCHES: u64 = 2
+priv const FLAG_SPLINES: u64 = 16
+priv const FLAG_DC_FRAME: u64 = 32
+priv const FLAG_ROUGH_DC: u64 = 128
+
+pub fn Frame.has(f: Frame, flag: u64) -> bool { f.flags & flag != 0 }
+
+/// Whether later frames may refer to this one.
+pub fn Frame.referable(f: Frame) -> bool { !f.last && f.kind != .Dc && (f.duration == 0 || f.save_as != 0) }
+
+pub fn Frame.shown(f: Frame) -> bool { f.kind == .Regular || f.kind == .SkipProgressive }
+
+pub fn Frame.group_dim(f: Frame) -> u64 { 128 << f.group_shift >> f.level }
+
+/// Width and height in blocks of 8, padded to whole units of the sampling factors.
+pub fn Frame.blocks(f: Frame) -> (u64, u64) {
+    let (sx, sy) = f.mcu_shift
+    (div_up(f.w, 8 << sx) << sx, div_up(f.h, 8 << sy) << sy)
+}
+
+/// Whether all planes are as large as the frame.
+pub fn Frame.full_planes(f: Frame) -> bool {
+    let s = f.subsampling
+    s[0] == (0, 0) && s[1] == (0, 0) && s[2] == (0, 0)
+}
+
+/// Whether the extra channels are stored at the same share of their size as the colours.
+pub fn Frame.even(f: Frame) -> bool { f.extra_upsampling.find_index { u => u != f.upsampling }.is_none() }
+
+/// Columns and rows of the groups with full-size samples.
+pub fn Frame.groups(f: Frame) -> (u64, u64) { (div_up(f.w, f.group_dim()), div_up(f.h, f.group_dim())) }
+
+/// Columns and rows of the groups with samples at 1/8 of the size.
+pub fn Frame.dc_groups(f: Frame) -> (u64, u64) {
+    let (bw, bh) = f.blocks()
+    (div_up(bw, f.group_dim()), div_up(bh, f.group_dim()))
+}
+
+/// The range of shifts, smallest and largest, of the channels that `pass` completes.
+pub fn Passes.shift_range(p: Passes, pass: u64) -> (i64, i64) {
+    let (low, high): (i64, i64) = (3, 2)
+    for i in 0..pass + 1 {
+        if i > 0 { high = low - 1 }
+        for j in 0..p.last.len() {
+            if p.last[j] == i { low = bit_width(p.downsample[j]).to_i64() - 1 }
+        }
+        if i + 1 == p.count { low = 0 }
+    }
+    (low, high)
+}
+
+priv fn div_up(a: u64, b: u64) -> u64 { (a + b - 1) / b }
+
+priv fn read_blending(mut r: Bits, extras: u64, partial: bool) -> Blending fails { pix.Error } {
+    let b = Blending {}
+    b.mode = match r.u32(.Const(0), .Const(1), .Const(2), .Bits { n: 2, offset: 3 })? {
+        0 => .Replace,
+        1 => .Add,
+        2 => .Blend,
+        3 => .AlphaAdd,
+        4 => .Mul,
+        _ => fail .Malformed,
+    }
+    let by_alpha = extras > 0 && (b.mode == .Blend || b.mode == .AlphaAdd)
+    if by_alpha {
+        b.alpha = r.u32(.Const(0), .Const(1), .Const(2), .Bits { n: 3, offset: 3 })?
+        if b.alpha >= extras { fail .Malformed }
+    }
+    if by_alpha || b.mode == .Mul { b.clamp = r.flag()? }
+    if b.mode != .Replace || partial { b.source = r.take(2)? }
+    b
+}
+
+priv fn read_passes(mut r: Bits) -> Passes fails { pix.Error } {
+    let p = Passes { count: r.u32(.Const(1), .Const(2), .Const(3), .Bits { n: 3, offset: 4 })? }
+    if p.count > 1 {
+        let n = r.u32(.Const(0), .Const(1), .Const(2), .Bits { n: 1, offset: 3 })?
+        if n > p.count { fail .Malformed }
+        for _i in 0..p.count - 1 { p.shifts.push(r.take(2)?) }
+        for i in 0..n {
+            let d = 1u64 << r.take(2)?
+            if i > 0 && d >= p.downsample[i - 1] { fail .Malformed }
+            p.downsample.push(d)
+        }
+        for i in 0..n {
+            let last = r.u32(.Const(0), .Const(1), .Const(2), .Bits { n: 3, offset: 0 })?
+            if last >= p.count || (i > 0 && last <= p.last[i - 1]) { fail .Malformed }
+            p.last.push(last)
+        }
+    }
+    p.shifts.push(0)
+    p
+}
+
+priv fn read_filters(mut r: Bits, modular: bool) -> Filters fails { pix.Error } {
+    let f = Filters {}
+    if r.flag()? { return f }
+    f.gaborish = r.flag()?
+    if f.gaborish && r.flag()? {
+        for c in 0..3 {
+            let a = r.f16()?
+            let b = r.f16()?
+            if (1.0 + (a + b) * 4.0).abs() < 0.00000001 { fail .Malformed }
+            f.gaborish_weights[c * 2] = a
+            f.gaborish_weights[c * 2 + 1] = b
+        }
+    }
+    f.epf_iterations = r.take(2)?
+    if f.epf_iterations > 0 {
+        if !modular && r.flag()? { for i in 0..8 { f.epf_sharp[i] = r.f16()? } }
+        if r.flag()? {
+            for i in 0..3 { f.epf_scale[i] = r.f16()? }
+            r.skip(32)?
+        }
+        if r.flag()? {
+            if !modular { f.epf_quant = r.f16()? }
+            f.epf_pass0 = r.f16()?
+            f.epf_pass2 = r.f16()?
+            f.epf_border = r.f16()?
+        }
+        if modular {
+            f.epf_sigma = r.f16()?
+            if f.epf_sigma < 0.00000001 { fail .Malformed }
+        }
+    }
+    r.skip_extensions()?
+    f
+}
+
+priv fn read_length(mut r: Bits) -> u64 fails { pix.Error } {
+    r.u32(.Bits { n: 8, offset: 0 }, .Bits { n: 11, offset: 256 }, .Bits { n: 14, offset: 2304 }, .Bits { n: 30, offset: 18688 })?
+}
+
+priv fn read_factor(mut r: Bits) -> u64 fails { pix.Error } { 1 << r.take(2)? }
+
+/// Reads a frame header. `preview` is set for the frame that shows the preview, which has its own size.
+priv fn read_frame(mut r: Bits, head: Header, preview: Option<(u64, u64)>) -> Frame fails { pix.Error } {
+    let (image_w, image_h) = preview ?? (head.w.to_u64(), head.h.to_u64())
+    let f = Frame { full_w: image_w, full_h: image_h }
+    if r.flag()? {
+        for _e in head.extras {
+            f.extra_blending.push(Blending {})
+            f.extra_upsampling.push(1)
+        }
+        f.passes.shifts.push(0)
+    } else {
+        read_fields(mut r, head, preview.is_some(), mut f)?
+    }
+    // The image at 1/8 of the size, or less, is stored by a frame whose own full size is that.
+    f.full_w = div_up(f.full_w, 1 << (3 * f.dc_level))
+    f.full_h = div_up(f.full_h, 1 << (3 * f.dc_level))
+    f.w = div_up(f.full_w, f.upsampling)
+    f.h = div_up(f.full_h, f.upsampling)
+    f
+}
+
+priv fn read_fields(mut r: Bits, head: Header, preview: bool, mut f: Frame) fails { pix.Error } {
+    let extras = head.extras.len()
+    f.kind = match r.take(2)? {
+        0 => .Regular,
+        1 => .Dc,
+        2 => .Reference,
+        _ => .SkipProgressive,
+    }
+    if preview && f.kind != .Regular { fail .Malformed }
+    f.modular = r.flag()?
+    f.flags = r.u64()?
+    if !head.xyb { f.ycbcr = r.flag()? }
+    if !f.has(FLAG_DC_FRAME) {
+        if f.ycbcr { read_subsampling(mut r, mut f)? }
+        f.upsampling = read_factor(mut r)?
+    }
+    for e in head.extras {
+        let factor = 1u64
+        if !f.has(FLAG_DC_FRAME) {
+            factor = read_factor(mut r)? << e.shift
+            if factor < f.upsampling || factor > 8 { fail .Malformed }
+        }
+        f.extra_upsampling.push(factor)
+    }
+    f.x_scale = 2
+    if f.modular {
+        f.group_shift = r.take(2)?
+    } else if head.xyb {
+        f.x_scale = r.take(3)?
+        f.b_scale = r.take(3)?
+    }
+    if f.kind != .Reference { f.passes = read_passes(mut r)? } else { f.passes.shifts.push(0) }
+    if f.kind == .Dc { f.dc_level = r.take(2)? + 1 }
+    let partial = f.kind != .Dc && read_crop(mut r, mut f)?
+    f.last = false
+    if f.shown() {
+        f.blending = read_blending(mut r, extras, partial)?
+        let replace = f.blending.mode == .Replace
+        for _i in 0..extras {
+            let b = read_blending(mut r, extras, partial)?
+            replace = replace && b.mode == .Replace
+            f.extra_blending.push(b)
+        }
+        if preview && (!replace || f.cropped) { fail .Malformed }
+        if head.animation is .Some(a) {
+            f.duration = r.u32(.Const(0), .Const(1), .Bits { n: 8, offset: 0 }, .Bits { n: 32, offset: 0 })?
+            if a.timecodes { r.take(32)? }
+        }
+        f.last = r.flag()?
+    }
+    if f.kind != .Dc && !f.last { f.save_as = r.take(2)? }
+    if f.kind == .Dc {
+        f.save_before = true
+    } else if f.shown() && f.referable() && f.blending.mode == .Replace && !partial {
+        f.save_before = r.flag()?
+    } else if f.kind == .Reference {
+        f.save_before = r.flag()?
+        if !f.save_before && (f.full_w < head.w.to_u64() || f.full_h < head.h.to_u64()) { fail .Malformed }
+    }
+    r.skip_name()?
+    f.filters = read_filters(mut r, f.modular)?
+    r.skip_extensions()?
+}
+
+priv fn read_subsampling(mut r: Bits, mut f: Frame) fails { pix.Error } {
+    let factors: [(u64, u64); 3] = [(0, 0), (0, 0), (0, 0)]
+    let (max_x, max_y): (u64, u64) = (0, 0)
+    for c in 0..3 {
+        factors[c] = [(0u64, 0u64), (1, 1), (1, 0), (0, 1)][r.take(2)?]
+        max_x = std.num.max(max_x, factors[c].0)
+        max_y = std.num.max(max_y, factors[c].1)
+    }
+    for c in 0..3 { f.subsampling[c] = (max_x - factors[c].0, max_y - factors[c].1) }
+    f.mcu_shift = (max_x, max_y)
+}
+
+/// Reads the size and origin, if the frame has its own. Returns whether it leaves canvas uncovered.
+priv fn read_crop(mut r: Bits, mut f: Frame) -> bool fails { pix.Error } {
+    f.cropped = r.flag()?
+    if !f.cropped { return false }
+    if f.shown() {
+        f.x0 = unpack_signed(read_length(mut r)?.to_u32()).to_i64()
+        f.y0 = unpack_signed(read_length(mut r)?.to_u32()).to_i64()
+    }
+    let (w, h) = (f.full_w, f.full_h)
+    f.full_w = read_length(mut r)?
+    f.full_h = read_length(mut r)?
+    if f.full_w == 0 || f.full_h == 0 { fail .Malformed }
+    let covers = f.x0 <= 0 && f.y0 <= 0 && f.full_w.to_i64() + f.x0 >= w.to_i64() && f.full_h.to_i64() + f.y0 >= h.to_i64()
+    f.shown() && !covers
+}

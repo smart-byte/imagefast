@@ -1,0 +1,262 @@
+namespace pix.raw.nikon
+
+/// One directory entry; values of up to four bytes stand in it.
+@derive(Copy)
+priv struct Tag { id: u16, kind: u16, count: u64, value: u64 }
+
+priv fn put(mut out: Vec<u8>, v: u64, bytes: u64) {
+    for i in 0..bytes { out.push((v >> (i * 8)).to_u8()) }
+}
+
+priv fn put_directory(mut out: Vec<u8>, tags: [Tag]) {
+    put(mut out, tags.len(), 2)
+    for t in tags {
+        put(mut out, t.id.to_u64(), 2)
+        put(mut out, t.kind.to_u64(), 2)
+        put(mut out, t.count, 4)
+        put(mut out, t.value, 4)
+    }
+    put(mut out, 0, 4)
+}
+
+/// What the test files differ in.
+priv struct Shot {
+    w: u64,
+    h: u64,
+    bits: u64 = 12,
+    compression: u64 = 34713,
+    model: str = "NIKON D3S",
+    /// Version bytes of the linearisation tag, its first values and what follows them.
+    version: [u8; 2] = [0x46, 0x30],
+    start: [u16; 4] = [500, 510, 520, 530],
+    curve: Vec<u16> = [],
+    split: u64 = 0,
+    data: Vec<u8>,
+}
+
+/// A file with a raw directory, a maker note with its own header, and the data at the end.
+priv fn nef(s: view Shot) -> Vec<u8> {
+    let model = std.bytes.of_str(s.model)
+    let note: Vec<u8> = b"Nikon\x00\x02\x10\x00\x00II\x2a\x00\x08\x00\x00\x00".to_vec()
+    let table = 8 + 2 + 12 * 5 + 4
+    let size = 564 + s.curve.len() * 2
+    put_directory(mut note, [
+        Tag { id: 0x0c, kind: 5, count: 4, value: table + size },
+        Tag { id: 0x3d, kind: 3, count: 4, value: table + size + 32 },
+        Tag { id: 0x45, kind: 3, count: 4, value: table + size + 40 },
+        Tag { id: 0x93, kind: 3, count: 1, value: 3 },
+        Tag { id: 0x96, kind: 7, count: size, value: table },
+    ])
+    let at = note.len()
+    note.push(s.version[0])
+    note.push(s.version[1])
+    for v in s.start { put(mut note, v.to_u64(), 2) }
+    put(mut note, s.curve.len(), 2)
+    for v in s.curve { put(mut note, v.to_u64(), 2) }
+    while note.len() < at + 562 { note.push(0) }
+    note.truncate(at + 562)
+    put(mut note, s.split, 2)
+    while note.len() < at + size { note.push(0) }
+    for v in [512u64, 384, 256, 256] {
+        put(mut note, v, 4)
+        put(mut note, 256, 4)
+    }
+    for v in [1008u64, 1012, 1016, 1020] { put(mut note, v, 2) }
+    for v in [1u64, 2, std.num.max(s.w, 4) - 3, std.num.max(s.h, 3) - 2] { put(mut note, v, 2) }
+
+    let texts = 8 + (2 + 12 * 11 + 4) + (2 + 12 + 4)
+    let note_at = texts + 6 + model.len() + 1
+    let data_at = note_at + note.len()
+    let out: Vec<u8> = b"II\x2a\x00\x08\x00\x00\x00".to_vec()
+    put_directory(mut out, [
+        Tag { id: 256, kind: 4, count: 1, value: s.w },
+        Tag { id: 257, kind: 4, count: 1, value: s.h },
+        Tag { id: 258, kind: 3, count: 1, value: s.bits },
+        Tag { id: 259, kind: 3, count: 1, value: s.compression },
+        Tag { id: 262, kind: 3, count: 1, value: 32803 },
+        Tag { id: 271, kind: 2, count: 6, value: texts },
+        Tag { id: 272, kind: 2, count: model.len() + 1, value: texts + 6 },
+        Tag { id: 273, kind: 4, count: 1, value: data_at },
+        Tag { id: 274, kind: 3, count: 1, value: 6 },
+        Tag { id: 279, kind: 4, count: 1, value: s.data.len() },
+        Tag { id: 34665, kind: 4, count: 1, value: texts - 18 },
+    ])
+    put_directory(mut out, [Tag { id: 37500, kind: 7, count: note.len(), value: note_at }])
+    out.push_bytes(b"NIKON\x00")
+    out.push_bytes(model)
+    out.push(0)
+    out.push_bytes(note)
+    out.push_bytes(s.data)
+    out
+}
+
+/// Repeatable random numbers.
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn Dice.roll(mut d: Dice, below: u64) -> u64 {
+    d.state ^= d.state << 13
+    d.state ^= d.state >> 7
+    d.state ^= d.state << 17
+    (d.state >> 20) % below
+}
+
+priv fn noise(n: u64, seed: u64) -> Vec<u8> {
+    let d = Dice { state: seed }
+    [d.roll(256).to_u8() for _ in 0..n]
+}
+
+/// What the stream of a file holds if these are its codes and its curve.
+priv fn expected(s: view Shot, codes: [(u64, Code)], curve: Vec<u16>) -> Vec<u16> needs { std.tasks.Tasks } fails { pix.Error } {
+    let samples: Vec<u16> = Vec.with_capacity(65536)
+    for i in 0..65536u64 {
+        let v = if i >= 0x8000 { 0 } else { std.num.min(i, 0x3fff) }
+        samples.push(if v < curve.len() { curve[v] } else { v.to_u16() })
+    }
+    let tables: Vec<(u64, pix.raw.stream.Table)> = []
+    for (until, code) in codes { tables.push((until, pix.raw.stream.Table.of(words_of(code))?)) }
+    let start: [[u16; 4]; 2] = [[s.start[0], s.start[1], 0, 0], [s.start[2], s.start[3], 0, 0]]
+    pix.raw.stream.Stream { data: s.data, claimed: s.data.len(), w: s.w, h: s.h, chain: .Curved(samples), start }.decode(tables)?
+}
+
+test "a file whose Make names the maker is sniffed" {
+    let file = nef(Shot { w: 4, h: 4, data: [0u8; 8].to_vec() })
+    assert sniff(file)
+    file[8 + 142 + 18] = 'X'
+    assert !sniff(file)
+    assert !sniff(b"II*")
+}
+
+test "version and depth of the maker note tell the code" {
+    provide { std.tasks.PoolTasks } {
+        for (version, bits, code) in [
+            ([0x46u8, 0x30], 12u64, Code.Lossless12), ([0x46, 0x30], 14, .Lossless14), ([0x44, 0x10], 12, .Lossy12), ([0x44, 0x10], 14, .Lossy14),
+        ] {
+            let s = Shot { w: 37, h: 50, bits, version, data: noise(37 * 50 * 3, bits) }
+            assert read(nef(s))?.samples == expected(s, [(50, code)], [])?
+        }
+    }
+}
+
+test "a curve in steps is interpolated and the code changes at the split row" {
+    provide { std.tasks.PoolTasks } {
+        for (minor, bits) in [(0x20u8, 12u64), (0x40, 12), (0x20, 14), (0x40, 14)] {
+            let curve = [(i * i / 16 + i).to_u16() for i in 0..257u64]
+            let step = (1u64 << bits) / 256 / (if minor == 0x40 { 4 } else { 1 })
+            let whole: Vec<u16> = []
+            for i in 0..step * 256 {
+                let (a, b) = (curve[i / step].to_u64(), curve[i / step + 1].to_u64())
+                whole.push(((a * (step - i % step) + b * (i % step)) / step).to_u16())
+            }
+            whole.push(curve[256])
+            let s = Shot { w: 500, h: 600, bits, version: [0x44, minor], curve, split: 211, data: noise(890_000, bits) }
+            let (a, b) = if bits == 12 { (Code.Lossy12, Code.LossySplit12) } else { (Code.Lossy14, Code.LossySplit14) }
+            assert read(nef(s))?.samples == expected(s, [(211, a), (600, b)], whole)?
+        }
+    }
+}
+
+test "the maker note gives crop, levels and white balance" {
+    provide { std.tasks.PoolTasks } {
+        let file = nef(Shot { w: 40, h: 30, bits: 14, data: noise(4000, 5) })
+        let s = read(file)?
+        assert (s.w, s.h) == (40, 30)
+        assert s.crop == pix.raw.sensor.Area { x: 1, y: 2, w: 37, h: 28 }
+        assert probe(file)? == pix.raw.sensor.Frame { w: 40, h: 30, crop: s.crop, orientation: s.orientation }
+        assert s.mosaic == pix.raw.sensor.Mosaic.Bayer([0, 1, 1, 2])
+        assert s.black == [1008, 1012, 1016, 1020]
+        assert s.white == 16383
+        assert s.gains == [2.0, 1.0, 1.5]
+        assert s.orientation == pix.Orientation.Rotate90
+        assert s.from_xyz[0] == 0.8828
+    }
+}
+
+test "a reduced file holds a finished picture" {
+    provide { std.tasks.PoolTasks } {
+        // White and black, then two grays with a red chroma that ends at the border, and rows of the same.
+        let row: Vec<u8> = []
+        for v in [4095u64 | 2048 << 24 | 2048 << 36, 1000 | 1000 << 12 | 2048 << 24 | 2148 << 36] { put(mut row, v, 6) }
+        let data: Vec<u8> = []
+        for _ in 0..40 { data.push_bytes(row) }
+        let file = nef(Shot { w: 4, h: 40, data: move data })
+        let s = read(file)?
+        assert s.mosaic == .Full && s.black == [0; 4] && s.white == 16383 - 1012 && s.gains == [1.0, 1.0, 1.0]
+        assert probe(file)? == pix.raw.sensor.Frame { w: 4, h: 40, crop: s.crop, orientation: .Rotate90 }
+        // Black gets half of the red beside it: 70.1 above 0, and nothing below 0.
+        let first: Vec<u16> = [65535, 65535, 65535, light_of(70.0 / 4095.0), 0, 0]
+        let gray: Vec<u16> = [light_of(1140.0 / 4095.0), light_of(929.0 / 4095.0), light_of(1000.0 / 4095.0)]
+        for y in 0..40u64 {
+            assert s.samples[y * 12..y * 12 + 6] == first.view_of()
+            assert s.samples[y * 12 + 6..y * 12 + 9] == gray.view_of() && s.samples[y * 12 + 9..y * 12 + 12] == gray.view_of()
+        }
+        assert light_of(0.5) == 14027
+        assert (try read(file[..file.len() - 1])).err() == .Some(pix.Error.Malformed)
+        // Only the black levels tell how much light white stands for.
+        for i in 0..file.len() - 8 { if file[i..i + 8] == b"\x3d\0\x03\0\x04\0\0\0" { file[i] = 0x3e } }
+        for refused in [(try probe(file)).err(), (try read(file)).err()] { assert refused == .Some(pix.Error.Unsupported) }
+    }
+}
+
+test "the encrypted white balance is read with the serial number and the shutter count" {
+    // Red, green, green, blue at offset 6 of the encrypted part, as version 0204 has them.
+    let plain = Vec.filled<u8>(324, 0)
+    for (i, v) in [(6u64, 2u8), (8, 1), (10, 1), (12, 3)] { plain[i + 1] = v }
+    let note: Vec<u8> = b"II\x2a\x00\x08\x00\x00\x00".to_vec()
+    put_directory(mut note, [
+        Tag { id: 0x1d, kind: 2, count: 8, value: 50 },
+        Tag { id: 0x97, kind: 7, count: 608, value: 58 },
+        Tag { id: 0xa7, kind: 4, count: 1, value: 0x0102_0304 },
+    ])
+    note.push_bytes(b"4029827\x000204")
+    for _ in 0..280 { note.push(0) }
+    note.push_bytes(decrypt(plain, 4029827, 1 ^ 2 ^ 3 ^ 4))
+    let .Some(t) = pix.ifd.Tiff.open(note) else { fail pix.Error.Malformed }
+    let .Some(d) = t.directory(8) else { fail pix.Error.Malformed }
+    assert balance(d, "D200") == .Some([2.0, 1.0, 3.0])
+}
+
+test "more strips than a picture can have rows are refused" {
+    provide { std.tasks.PoolTasks } {
+        let file = nef(Shot { w: 4, h: 4, data: Vec.filled<u8>(70_000, 0) })
+        // 65536 bytes of the data as offsets (entry 7 of the first directory) and as lengths (entry 9).
+        for entry in [7u64, 9] {
+            let at = 10 + entry * 12 + 2
+            let field: Vec<u8> = []
+            put(mut field, 7, 2)
+            put(mut field, 65536, 4)
+            put(mut field, file.len() - 70_000, 4)
+            for i in 0..10u64 { file[at + i] = field[i] }
+        }
+        assert (try read(file)).err() == .Some(pix.Error.Malformed)
+    }
+}
+
+/// Whether reading ends in an error or in a whole image.
+priv fn survives(bytes: [u8]) -> bool needs { std.tasks.Tasks } {
+    match try read(bytes) {
+        .Ok(s) => s.samples.len() == s.w.to_u64() * s.h.to_u64() && s.crop.x + s.crop.w <= s.w && s.crop.y + s.crop.h <= s.h,
+        .Err(_) => true,
+    }
+}
+
+test "damaged files give a value or an error" {
+    provide { std.tasks.PoolTasks } {
+        let d = Dice { state: 4711 }
+        for version in [[0x46u8, 0x30], [0x44, 0x20]] {
+            let curve = [(i * 16).to_u16() for i in 0..257u64]
+            let file = nef(Shot { w: 24, h: 20, version, curve, split: 7, data: noise(700, 3) })
+            for n in 0..file.len() / 9 { assert survives(file[0..n * 9]) }
+            for _ in 0..200 {
+                let bad = file.clone()
+                for _ in 0..=d.roll(3) {
+                    // Most of the file is data, where nothing can go wrong, so half of the edits go to the front.
+                    let at = d.roll(if d.roll(2) == 0 { 260 } else { bad.len() })
+                    bad[at] = d.roll(256).to_u8()
+                }
+                assert survives(bad)
+            }
+        }
+    }
+}

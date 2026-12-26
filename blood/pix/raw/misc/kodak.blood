@@ -1,0 +1,282 @@
+/// Kodak: DCR and TIFF files of the DCS cameras, KDC files of the compact ones.
+namespace pix.raw.misc
+
+/// Kodak's own directory, in DCS files and in KDC files.
+priv const TAG_DCS_NOTES: u16 = 33424
+priv const TAG_KDC_NOTES: u16 = 65024
+/// Which balance was set, what software set instead, and red, green and blue for each setting.
+priv const TAG_DCS_SETTING: u16 = 1020
+priv const TAG_DCS_SOFTWARE: u16 = 1021
+priv const TAG_DCS_BALANCE: u16 = 2120
+/// Output for each stored value.
+priv const TAG_DCS_LINEAR: u16 = 2317
+priv const TAG_KDC_SETTING: u16 = 64013
+priv const TAG_KDC_SIZE: u16 = 64019
+/// Where the samples are, in the directory of the sensor: the second and seventh number behind the fourth one.
+priv const TAG_KDC_PLACE: u16 = 64772
+priv const TAG_KDC_TILE: u16 = 64777
+/// The value of a full photosite counted from the black level, which is the negative of the field before it.
+priv const TAG_KDC_WHITE: u16 = 64789
+priv const TAG_TRANSFER: u16 = 291
+
+priv const TAG_BITS_PER_PIXEL: u16 = 37122
+
+priv const COMPRESSION_DCS: u64 = 65000
+priv const COMPRESSION_DC50: u64 = 32867
+
+/// The tag with the gains of each setting of a compact camera.
+priv const KDC_BALANCE: [u16; 7] = [64037, 64040, 64039, 64041, 0, 0, 64042]
+
+priv fn kodak_sniff(d: pix.ifd.Directory) -> bool {
+    let maker = d.text(TAG_MAKE).ascii_lower_str()
+    (maker.starts_with("kodak") || maker.starts_with("eastman kodak")) && kodak_directory(d).is_some()
+}
+
+/// The directory of the sensor. The oldest files mark it by nothing but its place and its eight bits.
+priv fn kodak_directory(d: pix.ifd.Directory) -> Option<pix.ifd.Directory> {
+    if sensor_directory(d) is .Some(s) { return .Some(s) }
+    let subs = d.find(TAG_CHILDREN)?
+    let last = d.tiff.directory(d.tiff.uint(subs, std.num.max(subs.count, 1) - 1)?)?
+    if last.find(TAG_KDC_PLACE).is_some() { return .Some(last) }
+    if d.text(TAG_MAKE).starts_with("KODAK") && d.find(TAG_TRANSFER).is_some() && last.number(TAG_BITS) == .Some(8) { return .Some(last) }
+    .None
+}
+
+priv fn kodak_gains(d: pix.ifd.Directory) -> [f32; 3] {
+    let t = d.tiff
+    if d.child(TAG_DCS_NOTES) is .Some(notes) {
+        if notes.find(TAG_DCS_SOFTWARE) is .Some(e) && e.count == 72 {
+            return gains_from((t.u16_at(e.at + 40) ?? 0).to_f64(), (t.u16_at(e.at + 42) ?? 0).to_f64(), (t.u16_at(e.at + 44) ?? 0).to_f64())
+        }
+        if notes.find(TAG_DCS_BALANCE + std.num.min(notes.number(TAG_DCS_SETTING) ?? 0, 9).to_u16()) is .Some(e) {
+            return gains_from(t.real(e, 0) ?? 0.0, t.real(e, 1) ?? 0.0, t.real(e, 2) ?? 0.0)
+        }
+    }
+    if d.child(TAG_KDC_NOTES) is .Some(notes) {
+        let set = notes.number(TAG_KDC_SETTING) ?? 7
+        if set < 7 && notes.find(KDC_BALANCE[set]) is .Some(e) { return gains_of(t.real(e, 0) ?? 0.0, t.real(e, 1) ?? 0.0, t.real(e, 2) ?? 0.0) }
+    }
+    [1.0, 1.0, 1.0]
+}
+
+/// Gains that make these three values of a grey object equal.
+priv fn gains_from(red: f64, green: f64, blue: f64) -> [f32; 3] {
+    if !(red > 0.0 && green > 0.0 && blue > 0.0) { return [1.0, 1.0, 1.0] }
+    gains_of(1.0 / red, 1.0 / green, 1.0 / blue)
+}
+
+/// The table that a field holds, going on with its last value.
+priv fn kodak_curve(t: pix.ifd.Tiff, field: Option<pix.ifd.Entry>) -> Box<[u16; 4096]> {
+    let curve = Box.new([0u16; 4096])
+    let out = curve.view_of_mut()
+    for i in 0..4096u64 { out[0][i] = i.to_u16() }
+    if field is .Some(e) {
+        for i in 0..4096u64 {
+            if i < e.count { out[0][i] = std.num.min(t.uint(e, i) ?? 0, 65535).to_u16() } else if i > 0 { out[0][i] = out[0][i - 1] }
+        }
+    }
+    curve
+}
+
+/// Samples of 8 bits that stand for others.
+priv fn kodak_bytes(data: [u8], curve: view [u16; 4096], w: u64, h: u64) -> Vec<u16> needs { std.tasks.Tasks } fails { pix.Error } {
+    if data.len() < w * h { fail .Malformed }
+    let table: [u16; 256] = [0; 256]
+    for i in 0..256u64 { table[i] = curve[i] }
+    let out = Vec.filled<u16>(w * h, 0)
+    std.tasks.par_for_chunks_mut<u16>(mut out.view_of_mut(), w * ROW_BAND) { band, mut chunk =>
+        let from = data[band * w * ROW_BAND..band * w * ROW_BAND + chunk.len()]
+        for i in 0..chunk.len() { chunk[i] = table[from[i].to_u64()] }
+    }
+    out
+}
+
+@inline(never)
+priv fn widened_into(from: [u8], mut out: [u16]) requires from.len == out.len { for i in 0..out.len() { out[i] = from[i].to_u16() } }
+
+/// The DC120 turns each row by another number of samples.
+priv fn dc120_rows(data: [u8], w: u64, h: u64) -> Vec<u16> fails { pix.Error } {
+    if data.len() < w * h { fail .Malformed }
+    let (step, first): ([u64; 4], [u64; 4]) = ([162, 192, 187, 92], [0, 636, 424, 212])
+    let out = Vec.filled<u16>(w * h, 0)
+    for y in 0..h {
+        let turn = (y * step[y % 4] + first[y % 4]) % w
+        let row = data[y * w..(y + 1) * w]
+        widened_into(row[turn..], mut out[y * w..(y + 1) * w - turn])
+        widened_into(row[..turn], mut out[(y + 1) * w - turn..(y + 1) * w])
+    }
+    out
+}
+
+/// The compressed form of the DC120: a JPEG picture of half the height, of which every two pixels make four samples.
+/// Its bytes are swapped in pairs.
+priv fn dc120_picture(data: [u8], w: u64, h: u64) -> Vec<u16> needs { std.tasks.Tasks } fails { pix.Error } {
+    let swapped = data[..data.len() / 2 * 2].to_vec()
+    for i in 0..swapped.len() / 2 {
+        swapped[i * 2] = data[i * 2 + 1]
+        swapped[i * 2 + 1] = data[i * 2]
+    }
+    let picture = pix.jpeg.decode(swapped, pix.Options { max_pixels: w * h })?
+    if picture.full_w.to_u64() != w || picture.full_h.to_u64() * 2 != h { fail .Malformed }
+    let p = pix.color.into_rgba(move picture.pixels)
+    if p.data.len() < w * h / 2 * 4 { fail .Malformed }
+    let out = Vec.filled<u16>(w * h, 0)
+    for y in 0..h / 2 {
+        for x in 0..w / 2 {
+            let (i, at) = ((y * w + x * 2) * 4, (y * w + x) * 2)
+            out[at] = p.data[i + 1].to_u16() * 2
+            out[at + 1] = p.data[i].to_u16() + p.data[i + 4].to_u16()
+            out[at + w] = p.data[i + 2].to_u16() + p.data[i + 6].to_u16()
+            out[at + w + 1] = p.data[i + 5].to_u16() * 2
+        }
+    }
+    out
+}
+
+/// How the samples are stored.
+@derive(Copy)
+priv enum KodakCoding {
+    /// Two in three bytes, at a place that only the compact cameras name.
+    Compact,
+    /// Rows of the DC120, each turned by another number of samples.
+    Turned,
+    /// The JPEG picture of the DC120.
+    Halved,
+    Dc50,
+    /// The segments of the DCS cameras.
+    Segments,
+    LosslessJpeg,
+    /// Bytes that stand for others.
+    Bytes,
+}
+
+priv fn kodak_coding(d: pix.ifd.Directory, s: pix.ifd.Directory) -> KodakCoding fails { pix.Error } {
+    if s.find(TAG_KDC_PLACE).is_some() { return .Compact }
+    let (model, compression) = (d.text(TAG_MODEL), s.number(TAG_COMPRESSION) ?? 1)
+    if model.contains("DC120") { return if compression == 1 { .Turned } else { .Halved } }
+    if model.contains("DC50") { return if compression == COMPRESSION_DC50 { .Dc50 } else { fail .Unsupported } }
+    match compression {
+        COMPRESSION_DCS => .Segments,
+        7 => .LosslessJpeg,
+        1 if s.number(TAG_BITS) == .Some(8) => .Bytes,
+        _ => fail .Unsupported,
+    }
+}
+
+priv fn kodak_frame(d: pix.ifd.Directory) -> pix.raw.sensor.Frame fails { pix.Error } {
+    let s = kodak_directory(d) ?? { fail .Malformed }
+    let coding = kodak_coding(d, s)?
+    let turn = d.orientation()
+    if coding is .LosslessJpeg && is_refused_jpeg(samples_from(d.tiff.data, s.number(TAG_STRIP) ?? 0) ?? []) { fail .Unsupported }
+    let (w, h) = match coding {
+        .Compact => {
+            let notes = d.child(TAG_KDC_NOTES) ?? { fail .Malformed }
+            let (w, h) = sides(notes.number(TAG_KDC_SIZE), notes.number(TAG_KDC_SIZE + 1))?
+            let _ = fitted(.High(12), w)?
+            (w, h + h % 2)
+        },
+        .Turned | .Halved => (848u64, 976u64),
+        .Dc50 => (DC50_W, DC50_H),
+        _ => size_of(s)?,
+    }
+    // What the borders beside and above the picture take.
+    let (x, y, across, down): (u64, u64, u64, u64) = match coding {
+        .Compact => (8, 2, 16, 8),
+        .Turned | .Halved | .Dc50 => (0, 0, 0, 0),
+        // The frames of 14 megapixels have a wider border, those of the oldest cameras only one at the sides.
+        _ if w == 4516 => (8, 6, 16, 12),
+        .Bytes => (2, 0, 4, 0),
+        _ => (4, 4, 8, 8),
+    }
+    framed_by(pix.raw.sensor.Area.inside(w, h, x, y, w.saturating_sub(across), h.saturating_sub(down)), w, h, turn)
+}
+
+/// What a reader of samples found out.
+priv struct KodakSamples { data: Vec<u16>, tile: [u8; 4], white: u16 }
+
+/// The tile that a field gives, or the usual one.
+priv fn kodak_tile(s: pix.ifd.Directory, tag: u16) -> [u8; 4] {
+    if s.find(tag) is .Some(e) {
+        let b = s.tiff.bytes(e)
+        if b.len() == 4 && is_bayer([b[0], b[1], b[2], b[3]]) { return [b[0], b[1], b[2], b[3]] }
+    }
+    [1, 0, 2, 1]
+}
+
+/// The samples of a compact camera, which name their place in no usual tag.
+priv fn kdc_data(d: pix.ifd.Directory, s: pix.ifd.Directory) -> [u8] fails { pix.Error } {
+    let place = (s.number_at(TAG_KDC_PLACE, 4) ?? 0) + (s.number_at(TAG_KDC_PLACE, 12) ?? 0)
+    samples_from(d.tiff.data, if !kdc_is_larger(d) { place } else if place < 0x15000 { 0x15000 } else { 0x17000 })?
+}
+
+/// The larger of these cameras give a wrong place and a wrong value for full photosites.
+priv fn kdc_is_larger(d: pix.ifd.Directory) -> bool {
+    let model = d.text(TAG_MODEL)
+    model.contains("EasyShare") || model.contains("EASYSHARE")
+}
+
+priv fn kdc_white(d: pix.ifd.Directory, s: pix.ifd.Directory) -> u16 {
+    if !kdc_is_larger(d) && s.find(TAG_KDC_WHITE) is .Some(e) && s.find(TAG_KDC_WHITE - 1) is .Some(zero) {
+        let v = (d.tiff.real(e, 0) ?? 0.0) - (d.tiff.real(zero, 0) ?? 0.0)
+        if v > 2048.0 && v < 4096.0 { return v.to_u16() }
+    }
+    4095
+}
+
+priv fn kodak_samples(d: pix.ifd.Directory, s: pix.ifd.Directory, w: u64, h: u64) -> KodakSamples needs { std.tasks.Tasks } fails { pix.Error } {
+    let coding = kodak_coding(d, s)?
+    let t = d.tiff
+    let data = if coding is .Compact { kdc_data(d, s)? } else { samples_from(t.data, s.number(TAG_STRIP) ?? 0)? }
+    let tile = kodak_tile(s, if coding is .Compact { TAG_KDC_TILE } else { TAG_MOSAIC })
+    let linear: Option<pix.ifd.Entry> = if d.child(TAG_DCS_NOTES) is .Some(n) { n.find(TAG_DCS_LINEAR) } else { .None }
+    match coding {
+        .Compact => KodakSamples { data: pix.raw.packed.unpack(data, fitted(.High(12), w)?, w, h)?, tile, white: kdc_white(d, s) },
+        .Turned => KodakSamples { data: dc120_rows(data, w, h)?, tile, white: 255 },
+        .Halved => KodakSamples { data: dc120_picture(data, w, h)?, tile, white: 510 },
+        .Dc50 => {
+            let fine = if d.find(TAG_BITS_PER_PIXEL) is .Some(e) { t.u32_at(e.at) == .Some(243) } else { false }
+            KodakSamples { data: dc50_decode(data, fine)?, tile, white: 16383 }
+        },
+        .Segments => {
+            let table = kodak_curve(t, linear)
+            let curve = table.view()
+            KodakSamples { data: kodak_rows(data, curve, w, h)?, tile, white: curve[4095] }
+        },
+        .LosslessJpeg => {
+            let head = pix.ljpeg.probe(data)?
+            if head.row() != w || head.rows() != h || w * h > data.len() * 8 { fail .Malformed }
+            let out = Vec.filled<u16>(w * h, 0)
+            let _ = pix.ljpeg.decode_parallel_into(data, mut out.view_of_mut(), w)?
+            let table = kodak_curve(t, if linear.is_some() { linear } else { s.find(TAG_TRANSFER) })
+            let curve = table.view()
+            for v in mut out { v = curve[(v & 4095).to_u64()] }
+            KodakSamples { data: out, tile, white: curve[4095] }
+        },
+        .Bytes => {
+            let table = kodak_curve(t, d.find(TAG_TRANSFER))
+            let curve = table.view()
+            KodakSamples { data: kodak_bytes(data, curve, w, h)?, tile, white: curve[255] }
+        },
+    }
+}
+
+priv fn kodak_read(d: pix.ifd.Directory, f: pix.raw.sensor.Frame) -> pix.raw.sensor.Sensor needs { std.tasks.Tasks } fails { pix.Error } {
+    let s = kodak_directory(d) ?? { fail .Malformed }
+    let samples = kodak_samples(d, s, f.w, f.h)?
+    let model = d.text(TAG_MODEL)
+    let camera = camera_of("Kodak", model)
+    // The DC50 and the DC120 balance their samples themselves.
+    let gains: [f32; 3] = if model.contains("DC50") || model.contains("DC120") { [1.0; 3] } else { or_daylight(kodak_gains(d), camera.from_xyz) }
+    pix.raw.sensor.Sensor {
+        w: f.w.to_u32(),
+        h: f.h.to_u32(),
+        samples: move samples.data,
+        mosaic: .Bayer(samples.tile),
+        crop: f.crop,
+        black: camera.black,
+        white: if camera.white != 0 && camera.white < 4095 { camera.white } else { samples.white },
+        gains,
+        from_xyz: camera.from_xyz,
+        orientation: f.orientation,
+    }
+}

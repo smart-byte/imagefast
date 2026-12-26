@@ -1,0 +1,14 @@
+/// PNG encoding: picks the smallest colour type the picture allows, filters rows adaptively and
+/// deflates them with the zlib streams of `pix.flate`.
+Package {
+    name: "pix.png.encode"
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.flate" }
+        Dep { name: "pix.color" }
+        Dep { name: "pix.simd" }
+    ]
+    test_deps: [Dep { name: "pix.png" }]
+}

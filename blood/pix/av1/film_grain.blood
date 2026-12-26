@@ -1,0 +1,87 @@
+/// Film grain parameters (AV1 section 5.9.30). The grain itself is added after decoding.
+namespace pix.av1
+
+@derive(Eq, Show, Copy)
+pub struct ScalingPoint { pub value: u8 = 0, pub scaling: u8 = 0 }
+
+@derive(Eq, Show)
+pub struct FilmGrain {
+    pub seed: u64,
+    pub y_points: Vec<ScalingPoint> = [],
+    pub chroma_from_luma: bool = false,
+    pub u_points: Vec<ScalingPoint> = [],
+    pub v_points: Vec<ScalingPoint> = [],
+    pub scaling_shift: u64 = 8,
+    pub ar_lag: u64 = 0,
+    pub ar_y: Vec<i64> = [],
+    /// The last coefficient applies to the luma grain; it is absent when there are no luma points.
+    pub ar_u: Vec<i64> = [],
+    pub ar_v: Vec<i64> = [],
+    pub ar_shift: u64 = 6,
+    pub grain_scale_shift: u64 = 0,
+    /// Per chroma plane: factor of the chroma value, factor of the luma value, offset.
+    pub u_mix: [i64; 3] = [0; 3],
+    pub v_mix: [i64; 3] = [0; 3],
+    pub overlap: bool = false,
+    pub clip_to_restricted_range: bool = false,
+}
+
+priv fn read_points(mut b: Bits, limit: u64) -> Vec<ScalingPoint> fails { pix.Error } {
+    let n = b.f(4)?
+    if n > limit { fail .Malformed }
+    let out: Vec<ScalingPoint> = []
+    for i in 0..n {
+        let p = ScalingPoint { value: b.f(8)?.to_u8(), scaling: b.f(8)?.to_u8() }
+        if i > 0 && out[i - 1].value >= p.value { fail .Malformed }
+        out.push(p)
+    }
+    out
+}
+
+priv fn read_ar(mut b: Bits, n: u64) -> Vec<i64> fails { pix.Error } {
+    let out: Vec<i64> = []
+    for _ in 0..n { out.push(b.f(8)?.to_i64() - 128) }
+    out
+}
+
+priv fn read_mix(mut b: Bits) -> [i64; 3] fails { pix.Error } {
+    let chroma = b.f(8)?.to_i64() - 128
+    let luma = b.f(8)?.to_i64() - 128
+    [chroma, luma, b.f(9)?.to_i64() - 256]
+}
+
+/// Reads the fields after apply_grain of a key or intra-only frame.
+pub fn FilmGrain.parse(mut b: Bits, color: Color) -> FilmGrain fails { pix.Error } {
+    let seed = b.f(16)?
+    FilmGrain.parse_rest(mut b, color, seed)?
+}
+
+/// Reads what follows the seed.
+pub fn FilmGrain.parse_rest(mut b: Bits, color: Color, seed: u64) -> FilmGrain fails { pix.Error } {
+    let g = FilmGrain { seed }
+    g.y_points = read_points(mut b, 14)?
+    let has_y = g.y_points.len() > 0
+    let subsampled = color.ss_x && color.ss_y
+    if !color.mono { g.chroma_from_luma = b.flag()? }
+    if !(color.mono || g.chroma_from_luma || subsampled && !has_y) {
+        g.u_points = read_points(mut b, 10)?
+        g.v_points = read_points(mut b, 10)?
+        if subsampled && (g.u_points.len() > 0) != (g.v_points.len() > 0) { fail .Malformed }
+    }
+    g.scaling_shift = b.f(2)? + 8
+    g.ar_lag = b.f(2)?
+    let n = 2 * g.ar_lag * (g.ar_lag + 1)
+    let has_u = g.u_points.len() > 0
+    let has_v = g.v_points.len() > 0
+    let n_uv = if has_y { n + 1 } else { n }
+    if has_y { g.ar_y = read_ar(mut b, n)? }
+    if has_u || g.chroma_from_luma { g.ar_u = read_ar(mut b, n_uv)? }
+    if has_v || g.chroma_from_luma { g.ar_v = read_ar(mut b, n_uv)? }
+    g.ar_shift = b.f(2)? + 6
+    g.grain_scale_shift = b.f(2)?
+    if has_u { g.u_mix = read_mix(mut b)? }
+    if has_v { g.v_mix = read_mix(mut b)? }
+    g.overlap = b.flag()?
+    g.clip_to_restricted_range = b.flag()?
+    g
+}

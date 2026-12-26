@@ -1,0 +1,154 @@
+/// A plain CR3 writer for the tests: one number and one bit at a time, straight from the description of the
+/// format, and the plain way back from coefficients to samples.
+namespace pix.raw.canon
+
+/// Writes the bits of one band, the parameter and the run state being those a reader would have.
+priv struct PlainCoder { bytes: Vec<u8>, have: u64, k: u64, run: u64 }
+
+priv fn plain_coder() -> PlainCoder { PlainCoder { bytes: [], have: 0, k: 0, run: 0 } }
+
+priv fn put(mut c: PlainCoder, v: u64, n: u64) {
+    for i in 0..n {
+        if c.have % 8 == 0 { c.bytes.push(0) }
+        let last = c.bytes.len() - 1
+        if v >> (n - 1 - i) & 1 == 1 { c.bytes[last] = c.bytes[last] | (128u8 >> (c.have % 8).to_u8()) }
+        c.have += 1
+    }
+}
+
+/// A number with the current parameter. `escape` zeros announce `wide` plain bits.
+priv fn put_number(mut c: PlainCoder, v: u64, escape: u64, wide: u64) {
+    let zeros = std.num.min(v >> c.k, escape)
+    put(mut c, 1, zeros + 1)
+    if zeros == escape { put(mut c, v, wide) } else { put(mut c, v & ((1u64 << c.k) - 1), c.k) }
+}
+
+priv fn follow(mut c: PlainCoder, sum: u64, most: u64) {
+    let size = sum >> c.k
+    if size > 11 { c.k += 2 } else if size > 5 { c.k += 1 } else if size == 0 && c.k > 0 { c.k -= 1 }
+    c.k = std.num.min(c.k, most)
+}
+
+priv fn folded(v: i64) -> u64 { if v >= 0 { (2 * v).to_u64() } else { (-2 * v - 1).to_u64() } }
+
+/// A run of `n` samples, the bit that announces it included; `ends` when it reaches the end of the row.
+priv fn put_run(mut c: PlainCoder, n: u64, ends: bool) {
+    let bits: [u64; 32] = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    put(mut c, 1, 1)
+    let rest = n - 1
+    loop {
+        let chunk = 1u64 << bits[c.run]
+        if rest >= chunk {
+            put(mut c, 1, 1)
+            rest -= chunk
+            c.run = std.num.min(c.run + 1, 31)
+            if rest == 0 && ends { return }
+        } else if ends {
+            put(mut c, 1, 1)
+            return
+        } else {
+            put(mut c, 0, 1)
+            put(mut c, rest, bits[c.run])
+            c.run = c.run.saturating_sub(1)
+            return
+        }
+    }
+}
+
+/// The length of the run of `value` from `from` on.
+priv fn run_from(row: [i64], from: u64, value: i64) -> u64 {
+    let n: u64 = 0
+    while from + n < row.len() && row[from + n] == value { n += 1 }
+    n
+}
+
+priv fn plain_median(a: i64, b: i64, c: i64) -> i64 {
+    if c >= std.num.max(a, b) { std.num.min(a, b) } else if c <= std.num.min(a, b) { std.num.max(a, b) } else { a + b - c }
+}
+
+/// Codes rows of `w` values as differences to their neighbours.
+priv fn plain_predicted(v: [i64], w: u64) -> Vec<u8> {
+    let c = plain_coder()
+    for y in 0..v.len() / w {
+        let row = v[y * w..y * w + w]
+        let above = if y == 0 { row } else { v[(y - 1) * w..y * w] }
+        if y == 0 { c.k = 0; c.run = 0 }
+        let x: u64 = 0
+        while x < w {
+            let last = x + 1 == w
+            let left = if x > 0 { row[x - 1] } else if y == 0 { 0 } else { above[0] }
+            let guess = if y == 0 { left } else { plain_median(left, above[x], if x > 0 { above[x - 1] } else { above[0] }) }
+            let flat = if last { false } else if y == 0 { left == 0 } else { left == above[x] && above[x] == above[x + 1] }
+            if flat {
+                let n = run_from(row, x, left)
+                if n == 0 {
+                    put(mut c, 0, 1)
+                } else {
+                    put_run(mut c, n, x + n == w)
+                    x += n
+                    if x == w { break }
+                    // Behind a run the guess is the sample above.
+                    guess = if y == 0 { left } else { above[x] }
+                    last = x + 1 == w
+                }
+            }
+            let code = folded(row[x] - guess)
+            put_number(mut c, code, 41, 21)
+            let turn: i64 = if y == 0 || last { 0 } else { above[x + 1] - above[x] }
+            follow(mut c, if y == 0 || last { 2 * code } else { code + 2 * std.num.max(turn, -turn).to_u64() }, 15)
+            x += 1
+        }
+    }
+    c.bytes
+}
+
+/// Codes rows of `w` coefficients as they are.
+priv fn plain_scarce(v: [i64], w: u64) -> Vec<u8> {
+    let c = plain_coder()
+    let zeros: Vec<i64> = Vec.filled<i64>(w, 0)
+    let ks: Vec<u64> = Vec.filled<u64>(w + 1, 0)
+    for y in 0..v.len() / w {
+        let row = v[y * w..y * w + w]
+        let above = if y == 0 { zeros.view_of() } else { v[(y - 1) * w..y * w] }
+        let x: u64 = 0
+        while x < w {
+            let lift: u64 = 0
+            if x + 1 < w && (x == 0 || row[x - 1] == 0) && above[x] == 0 && above[x + 1] == 0 {
+                let n = run_from(row, x, 0)
+                if n == 0 {
+                    put(mut c, 0, 1)
+                } else {
+                    put_run(mut c, n, x + n == w)
+                    for i in x..x + n { ks[i] = 0 }
+                    x += n
+                    if x == w { break }
+                }
+                lift = 1
+            }
+            let code = folded(row[x]) - lift
+            put_number(mut c, code, 41, 21)
+            follow(mut c, 2 * code, 15)
+            if x + 1 < w && ks[x + 1] > c.k + 1 { c.k += 1 }
+            ks[x] = c.k
+            x += 1
+        }
+    }
+    c.bytes
+}
+
+/// Codes the numbers of the steps, `w` in a row.
+priv fn plain_steps(v: [i64], w: u64) -> Vec<u8> {
+    let c = plain_coder()
+    for i in 0..v.len() {
+        let x = i % w
+        let first = i < w
+        let up = if first { 0 } else { v[i - w] }
+        let left = if x > 0 { v[i - 1] } else if first { 4 } else { up }
+        let guess = if first { left } else { plain_median(left, up, if x > 0 { v[i - w - 1] } else { up }) }
+        let code = folded(v[i] - guess)
+        put_number(mut c, code, 23, 8)
+        let turn: i64 = if first || x + 1 == w { 0 } else { v[i - w + 1] - up }
+        follow(mut c, if first || x + 1 == w { 2 * code } else { code + 2 * std.num.max(turn, -turn).to_u64() }, 7)
+    }
+    c.bytes
+}

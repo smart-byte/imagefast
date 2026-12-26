@@ -1,0 +1,169 @@
+/// VP8L transforms: every tile picks the predictor that suits it best, then red and blue lose the green value. Pixels are
+/// four bytes each: blue, green, red, alpha.
+namespace pix.webp.encode
+
+priv const TILE_BITS: u32 = 4
+priv const TILE: u64 = 16
+priv const MODES: u64 = 14
+/// Picks per pixel the left or the upper neighbour, whichever is closer to a gradient through both.
+priv const SELECT: u64 = 11
+
+@inline(always)
+priv fn bytes(v: u8) -> simd<u8, 16> { std.simd.u8x16.splat(v) }
+
+/// `a + up - down`, clamped, where in each lane one of the two is 0.
+@inline(always) @overflow(wrap)
+priv fn shifted(a: simd<u8, 16>, up: simd<u8, 16>, down: simd<u8, 16>) -> simd<u8, 16> {
+    let sum = std.simd.u8x16.min(a, bytes(255) - up) + up
+    std.simd.u8x16.max(sum, down) - down
+}
+
+@inline(always) @overflow(wrap)
+priv fn select(l: simd<u8, 16>, t: simd<u8, 16>, tl: simd<u8, 16>) -> simd<u8, 16> {
+    let none = std.simd.u32x4.splat(0)
+    let to_left = std.simd.u8x16.udot(none, pix.simd.distance(t, tl), bytes(1))
+    let to_top = std.simd.u8x16.udot(none, pix.simd.distance(l, tl), bytes(1))
+    let memory: [u8; 16] = [0; 16]
+    std.simd.u32x4.store(std.simd.u32x4.select(to_left < to_top, std.simd.u32x4.splat(0xffff_ffff), none), mut memory, 0)
+    let left = std.simd.u8x16.load(memory, 0)
+    (l & left) | (t & (left ^ bytes(255)))
+}
+
+/// Four pixels as one of the 14 predictors sees them, from their neighbours to the left, above, and on both sides of that.
+@inline(always) @overflow(wrap)
+priv fn mode_value(mode: u64, l: simd<u8, 16>, t: simd<u8, 16>, tl: simd<u8, 16>, tr: simd<u8, 16>) -> simd<u8, 16> {
+    match mode {
+        0 => std.simd.u8x16.from_array([0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]),
+        1 => l,
+        2 => t,
+        3 => tr,
+        4 => tl,
+        5 => pix.simd.mean_down(pix.simd.mean_down(l, tr), t),
+        6 => pix.simd.mean_down(l, tl),
+        7 => pix.simd.mean_down(l, t),
+        8 => pix.simd.mean_down(tl, t),
+        9 => pix.simd.mean_down(t, tr),
+        10 => pix.simd.mean_down(pix.simd.mean_down(l, tl), pix.simd.mean_down(t, tr)),
+        SELECT => select(l, t, tl),
+        12 => {
+            let high = std.simd.u8x16.max(t, tl)
+            shifted(l, high - tl, high - t)
+        },
+        _ => {
+            let mean = pix.simd.mean_down(l, t)
+            let (high, one) = (std.simd.u8x16.max(mean, tl), bytes(1))
+            shifted(mean, (high - tl) >> one, (high - mean) >> one)
+        },
+    }
+}
+
+/// The mode with the least sum of differences over a tile. The first row and column are predicted in one way only, and the
+/// right end of narrow tiles does not count.
+@overflow(wrap)
+priv fn best_mode(px: [u8], w: u64, h: u64, x0: u64, y0: u64) -> u64 {
+    let costs: [simd<u32, 4>; 14] = [std.simd.u32x4.splat(0); 14]
+    let end = std.num.min(x0 + TILE, w)
+    let begin = std.num.max(if end - x0 < 4 { end - std.num.min(end, 4) } else { x0 }, 1)
+    for y in std.num.max(y0, 1)..std.num.min(y0 + TILE, h) {
+        let x = begin
+        while x + 4 <= end {
+            let at = 4 * (y * w + x)
+            let v = std.simd.u8x16.load(px, at)
+            let (l, t) = (std.simd.u8x16.load(px, at - 4), std.simd.u8x16.load(px, at - 4 * w))
+            let (tl, tr) = (std.simd.u8x16.load(px, at - 4 * w - 4), std.simd.u8x16.load(px, at - 4 * w + 4))
+            for m in 1..MODES {
+                let d = v - mode_value(m, l, t, tl, tr)
+                costs[m] = std.simd.u8x16.udot(costs[m], std.simd.u8x16.min(d, bytes(0) - d), bytes(1))
+            }
+            x += 4
+        }
+    }
+    let (least, best): (u32, u64) = (0xffff_ffff, SELECT)
+    for m in 1..MODES {
+        let cost = costs[m].reduce_add()
+        if cost < least { least = cost; best = m }
+    }
+    best
+}
+
+/// Pixels minus their prediction, then red and blue minus green.
+@inline(always) @overflow(wrap)
+priv fn residual(v: simd<u8, 16>, guess: simd<u8, 16>) -> simd<u8, 16> {
+    let d = v - guess
+    d - std.simd.u8x16.swizzle(d, std.simd.u8x16.from_array([1, 255, 1, 255, 5, 255, 5, 255, 9, 255, 9, 255, 13, 255, 13, 255]))
+}
+
+@inline(always)
+priv fn one_pixel(px: [u8], at: u64) -> simd<u8, 16> {
+    let four: [u8; 16] = [0; 16]
+    std.bytes.store_u32_le_slice(mut four, 0, std.bytes.load_u32_le(px, 4 * at))
+    std.simd.u8x16.load(four, 0)
+}
+
+@inline(always)
+priv fn put_pixel(v: simd<u8, 16>, mut row: [u8], x: u64) {
+    let four: [u8; 16] = [0; 16]
+    std.simd.u8x16.store(v, mut four, 0)
+    std.bytes.store_u32_le_slice(mut row, 4 * x, std.bytes.load_u32_le(four, 0))
+}
+
+@inline(always)
+priv fn tile_mode(modes: [u8], x: u64) -> u64 { modes[4 * (x / TILE) + 1].to_u64() }
+
+/// Residuals of row `y`. `modes` has the green value of a pixel per tile.
+priv fn predict_row(px: [u8], w: u64, y: u64, modes: [u8], mut row: [u8]) {
+    let start = y * w
+    let first = if y == 0 { mode_value(0, bytes(0), bytes(0), bytes(0), bytes(0)) } else { one_pixel(px, start - w) }
+    put_pixel(residual(one_pixel(px, start), first), mut row, 0)
+    let x: u64 = 1
+    // Vectors may run into the next tile, which overwrites that again.
+    while x + 4 <= w {
+        let next = (x / TILE + 1) * TILE
+        let end = std.num.min(next, w - 3)
+        predict_run(px, w, start, if y == 0 { 1 } else { tile_mode(modes, x) }, x, end, mut row)
+        x = std.num.min(x + (end - x + 3) / 4 * 4, next)
+    }
+    while x < w {
+        let at = start + x
+        let guess = if y == 0 { one_pixel(px, at - 1) } else {
+            mode_value(tile_mode(modes, x), one_pixel(px, at - 1), one_pixel(px, at - w), one_pixel(px, at - w - 1), one_pixel(px, at - w + 1))
+        }
+        put_pixel(residual(one_pixel(px, at), guess), mut row, x)
+        x += 1
+    }
+}
+
+/// Four pixels at a time while the first one is before `end`.
+@inline(always)
+priv fn predict_run(px: [u8], w: u64, start: u64, mode: u64, from: u64, end: u64, mut row: [u8]) {
+    let x = from
+    while x < end {
+        let at = 4 * (start + x)
+        let (v, l) = (std.simd.u8x16.load(px, at), std.simd.u8x16.load(px, at - 4))
+        let guess = if mode == 1 { l } else {
+            mode_value(mode, l, std.simd.u8x16.load(px, at - 4 * w), std.simd.u8x16.load(px, at - 4 * w - 4), std.simd.u8x16.load(px, at - 4 * w + 4))
+        }
+        std.simd.u8x16.store(residual(v, guess), mut row, 4 * x)
+        x += 4
+    }
+}
+
+/// Residuals of both transforms, and the image of modes (in the green channel) with its width. Without `search` every
+/// tile gets the same mode.
+priv fn transform_forward(px: [u8], w: u64, h: u64, search: bool) -> (Vec<u8>, Vec<u8>, u64) needs { std.tasks.Tasks } {
+    let across = (w + TILE - 1) / TILE
+    let modes = Vec.filled<u8>(4 * across * ((h + TILE - 1) / TILE), 0)
+    std.tasks.par_for_chunks_mut<u8>(mut modes, 4 * across) { ty, mut row =>
+        for tx in 0..across {
+            row[4 * tx + 1] = (if search { best_mode(px, w, h, tx * TILE, ty * TILE) } else { SELECT }).to_u8()
+            row[4 * tx + 3] = 255
+        }
+    }
+    let out = Vec.filled<u8>(4 * w * h, 0)
+    std.tasks.par_for_chunks_mut<u8>(mut out, 4 * w * TILE) { ty, mut rows =>
+        for i in 0..rows.len() / (4 * w) {
+            predict_row(px, w, ty * TILE + i, modes[4 * across * ty..4 * across * (ty + 1)], mut rows[4 * w * i..4 * w * (i + 1)])
+        }
+    }
+    (out, modes, across)
+}

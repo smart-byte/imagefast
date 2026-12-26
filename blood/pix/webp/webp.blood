@@ -1,0 +1,124 @@
+/// WebP decoding: `decode` returns the first frame, `probe` reads the size from headers, and `sniff`
+/// recognises the RIFF/WEBP signature.
+namespace pix.webp
+
+/// True when the bytes start with a RIFF header of form WEBP.
+pub fn sniff(bytes: [u8]) -> bool {
+    bytes.len() >= 12 && bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46
+        && bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x42 && bytes[11] == 0x50
+}
+
+/// Dimensions and alpha of a VP8 or VP8L payload, from its header alone.
+priv fn payload_size(c: Chunk) -> (u64, u64, bool) fails { pix.Error } {
+    if c.id == CHUNK_VP8L {
+        let hd = vp8l_header(c.data)?
+        return (hd.w, hd.h, hd.alpha)
+    }
+    let (w, h, _) = vp8_size(c.data)?
+    (w.to_u64(), h.to_u64(), false)
+}
+
+/// What the chunk list says about the first image: its index, the ALPH chunk before it (if any),
+/// the ICC profile, the EXIF block, and the extended header when there is one.
+@derive(Copy)
+priv struct Layout {
+    image: u64,
+    alpha: u64,
+    icc: u64,
+    exif: u64,
+    anmf: u64,
+    ext: Extended,
+    has_ext: bool,
+}
+
+priv fn layout_of(chunks: Vec<Chunk>) -> Layout fails { pix.Error } {
+    let n = chunks.len()
+    let ext = Extended { alpha: false, animated: false, width: 0, height: 0 }
+    let out = Layout { image: n, alpha: n, icc: n, exif: n, anmf: n, ext, has_ext: false }
+    for i in 0..n {
+        let c = chunks[i]
+        if c.id == CHUNK_VP8X {
+            out.ext = extended_header(c.data)?
+            out.has_ext = true
+        } else if c.id == CHUNK_ICCP {
+            if out.icc == n { out.icc = i }
+        } else if c.id == CHUNK_EXIF {
+            if out.exif == n { out.exif = i }
+        } else if c.id == CHUNK_ALPH {
+            if out.image == n { out.alpha = i }
+        } else if c.id == CHUNK_VP8 || c.id == CHUNK_VP8L {
+            if out.image == n { out.image = i }
+        } else if c.id == CHUNK_ANMF {
+            if out.anmf == n { out.anmf = i }
+        }
+    }
+    out
+}
+
+/// "Exif", as `le32` reads it.
+priv const EXIF_MARK: u32 = 0x66697845
+
+/// The orientation of the EXIF block. Some writers put the marker of a JPEG segment in front of it.
+priv fn orientation_of(chunks: Vec<Chunk>, lay: Layout) -> pix.Orientation {
+    if lay.exif == chunks.len() { return .Up }
+    let exif = chunks[lay.exif].data
+    let marked = exif.len() >= 6 && le32(exif, 0) == EXIF_MARK
+    pix.Orientation.from_tiff(if marked { exif[6..] } else { exif })
+}
+
+/// Size, alpha and orientation of the still image, from its headers. The beginning of the file is enough, but the orientation
+/// usually comes at its end.
+pub fn probe(bytes: [u8]) -> pix.Info fails { pix.Error } {
+    let chunks = webp_chunks(bytes, true)?
+    let lay = layout_of(chunks)?
+    let info = pix.Info { w: lay.ext.width, h: lay.ext.height, has_alpha: lay.ext.alpha || lay.alpha < chunks.len(), orientation: orientation_of(chunks, lay) }
+    if lay.has_ext && lay.ext.animated { return info }
+    if lay.image < chunks.len() && (try payload_size(chunks[lay.image])) is .Ok((w, h, alpha)) {
+        return pix.Info { w: w.to_u32(), h: h.to_u32(), has_alpha: info.has_alpha || alpha, ..info }
+    }
+    // The extended header knows the size of a picture that is cut off.
+    if !lay.has_ext { fail .Malformed }
+    info
+}
+
+/// Decodes one VP8 or VP8L payload of `w` by `h` pixels, VP8 with the reduction the options ask for. `alpha` is the ALPH
+/// payload if `has_alpha`.
+priv fn decode_payload(c: Chunk, w: u64, h: u64, alpha: [u8], has_alpha: bool, options: pix.Options) -> pix.Pixels needs { std.tasks.Tasks } fails { pix.Error } {
+    options.admit(w.to_u32(), h.to_u32())?
+    if c.id == CHUNK_VP8L {
+        return pix.Pixels.Packed(vp8l_rgba(c.data, std.tasks.Tasks.width())?)
+    }
+    let k = options.reduction(w.to_u32(), h.to_u32()).to_u64()
+    let workers = vp8_workers(w, h, std.tasks.Tasks.width())
+    if !has_alpha { return pix.Pixels.Planar(vp8_decode(c.data, k, workers)?) }
+    let (yuv, plane) = scope {
+        let task = fork { try alpha_reduced(alpha, w, h, k) }
+        let yuv = try vp8_decode(c.data, k, workers)
+        (move yuv, task.join_ok())
+    }
+    let yuv = move yuv?
+    yuv.alpha = .Some(move plane?)
+    pix.Pixels.Planar(yuv)
+}
+
+/// Decodes the first frame of a WebP file. Still images give planes for VP8 and RGBA for VP8L;
+/// animations give the first frame composed on a transparent canvas of the animation's size.
+pub fn decode(bytes: [u8], options: pix.Options) -> pix.Image needs { std.tasks.Tasks } fails { pix.Error } {
+    let chunks = webp_chunks(bytes, false)?
+    let lay = layout_of(chunks)?
+    let icc: Vec<u8> = if lay.icc < chunks.len() { chunks[lay.icc].data.to_vec() } else { Vec.new() }
+    if lay.has_ext && lay.ext.animated {
+        if lay.anmf == chunks.len() { fail .Malformed }
+        let image = anim_first(chunks[lay.anmf], lay.ext, move icc, options)?
+        image.orientation = orientation_of(chunks, lay)
+        return image
+    }
+    if lay.image == chunks.len() { fail .Malformed }
+    let c = chunks[lay.image]
+    let alpha_chunk = lay.alpha < chunks.len() && c.id == CHUNK_VP8
+    let (w, h, _) = payload_size(c)?
+    if lay.has_ext && (lay.ext.width.to_u64() != w || lay.ext.height.to_u64() != h) { fail .Malformed }
+    let pixels = if alpha_chunk { decode_payload(c, w, h, chunks[lay.alpha].data, true, options)? }
+        else { decode_payload(c, w, h, [], false, options)? }
+    pix.Image { pixels, full_w: w.to_u32(), full_h: h.to_u32(), orientation: orientation_of(chunks, lay), icc }
+}

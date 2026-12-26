@@ -1,0 +1,191 @@
+// Kernel: decode_fast decodes up to six literals and a match per round from a 64-bit window, with 16-byte copies.
+// Reference: pix/flate/inflate.blood#decode_careful
+// Test: pix/flate/inflate_tests.blood#the fast and the careful loop agree
+namespace pix.flate
+
+/// A position in both streams. `buf` holds the next `left` bits (below 64), lowest first, and `at` is the byte after
+/// them, so `at * 8 - left` bits are used up. `at` may run past the input, whose missing bytes read as zeros.
+@derive(Copy)
+priv struct State { at: u64, buf: u64, left: u64, pos: u64 }
+
+/// Why a decoding loop stopped.
+@derive(Copy, Eq)
+priv enum Stop {
+    /// Too close to the end of a slice for the fast loop.
+    Margin
+    BlockEnd
+    Broken
+}
+
+/// Bytes a round may read, and write including what copies write past their end.
+priv const READ_MARGIN: u64 = 32
+priv const WRITE_MARGIN: u64 = 640
+
+/// Row `d` repeats the first `d` bytes of a vector; row 0 holds the multiple of `d` that fits in 16 bytes.
+priv const REPEAT: [[u8; 16]; 16] = repeats()
+
+priv fn repeats() -> [[u8; 16]; 16] {
+    let out: [[u8; 16]; 16] = [[16; 16]; 16]
+    for d in 1..16u64 {
+        out[0][d] = (16 / d * d).to_u8()
+        for i in 0..16u64 { out[d][i] = (i % d).to_u8() }
+    }
+    out
+}
+
+/// The number of input bytes a refill takes when `left` bits are there.
+@inline(always) @overflow(wrap)
+priv fn refill_step(left: u64) -> u64 { ((left & 63) ^ 63) >> 3 }
+
+/// The base of an entry plus its extra bits, taken from the bits before the code was dropped.
+@inline(always) @overflow(wrap)
+priv fn extra_of(entry: u64, bits: u64) -> u64 { (bits & ((1 << (entry & 63)) - 1)) >> ((entry >> 8) & 31) }
+
+/// Decodes until a block ends or a slice does. On `Margin` the state is a valid position between two symbols.
+@inline(never) @overflow(wrap)
+priv fn decode_fast(input: [u8], mut out: [u8], mut s: State, t: Tables) -> Stop {
+    let lit = t.lit.view()
+    let mask = (1 << t.lit_bits) - 1
+    let read_len = input.len()
+    let write_len = out.len()
+    if mask > 4095 || read_len < READ_MARGIN || write_len < WRITE_MARGIN || read_len > 1 << 60 || write_len > 1 << 60 { return .Margin }
+    let read_end = read_len - READ_MARGIN
+    let write_end = write_len - WRITE_MARGIN
+    let at = s.at
+    let pos = s.pos
+    if at > read_end || pos > write_end { return .Margin }
+    let left = s.left & 63
+    let buf = s.buf | (std.bytes.load_u64_le(input, at) << left)
+    at += refill_step(left)
+    left |= 56
+    let e = lit[buf & mask].to_u64()
+    let stop: Stop = .Margin
+    while pos <= write_end && at <= read_end {
+        let seen = buf
+        buf >>= e & 63
+        left -= e
+        if e & LITERAL.to_u64() != 0 {
+            std.bytes.store_u16_le_slice(mut out, pos, (e >> 15).to_u16())
+            pos += 1 + ((e >> 12) & 1)
+            e = lit[buf & mask].to_u64()
+            seen = buf
+            buf >>= e & 63
+            left -= e
+            if e & LITERAL.to_u64() != 0 {
+                std.bytes.store_u16_le_slice(mut out, pos, (e >> 15).to_u16())
+                pos += 1 + ((e >> 12) & 1)
+                e = lit[buf & mask].to_u64()
+                seen = buf
+                buf >>= e & 63
+                left -= e
+                if e & LITERAL.to_u64() != 0 {
+                    std.bytes.store_u16_le_slice(mut out, pos, (e >> 15).to_u16())
+                    pos += 1 + ((e >> 12) & 1)
+                    e = lit[buf & mask].to_u64()
+                    buf |= std.bytes.load_u64_le(input, at) << (left & 63)
+                    at += refill_step(left)
+                    left |= 56
+                    continue
+                }
+            }
+        }
+        if e & EXCEPTIONAL.to_u64() != 0 {
+            if e & END.to_u64() != 0 {
+                stop = if e & INVALID.to_u64() != 0 { .Broken } else { .BlockEnd }
+                break
+            }
+            e = lit[((e >> 16) + (buf & ((1 << ((e >> 8) & 31)) - 1))) % LIT_ENTRIES].to_u64()
+            seen = buf
+            buf >>= e & 63
+            left -= e
+            if e & LITERAL.to_u64() != 0 {
+                out[pos] = (e >> 15).to_u8()
+                pos += 1
+                e = lit[buf & mask].to_u64()
+                buf |= std.bytes.load_u64_le(input, at) << (left & 63)
+                at += refill_step(left)
+                left |= 56
+                continue
+            }
+            if e & EXCEPTIONAL.to_u64() != 0 {
+                stop = if e & INVALID.to_u64() != 0 { .Broken } else { .BlockEnd }
+                break
+            }
+        }
+        // A literal in front of the length is stored even if there is none: the match overwrites it.
+        let fused = (e >> 13) & 1
+        out[pos] = (e >> 23).to_u8()
+        pos += fused
+        let length = ((e >> 16) & ((fused - 1) | 0x7f) & 0x1ff) + extra_of(e, seen)
+        let d = t.dist[buf & 255].to_u64()
+        // A distance takes up to 28 bits, and 12 more index the next literal.
+        if left & 63 < 40 {
+            buf |= std.bytes.load_u64_le(input, at) << (left & 63)
+            at += refill_step(left)
+            left |= 56
+        }
+        if d & EXCEPTIONAL.to_u64() != 0 {
+            if d & SUBTABLE.to_u64() == 0 {
+                stop = .Broken
+                break
+            }
+            buf >>= 8
+            left -= 8
+            d = t.dist[((d >> 16) + (buf & ((1 << ((d >> 8) & 31)) - 1))) % DIST_ENTRIES].to_u64()
+            if d & EXCEPTIONAL.to_u64() != 0 {
+                stop = .Broken
+                break
+            }
+        }
+        let distance = (d >> 16) + extra_of(d, buf)
+        buf >>= d & 63
+        left -= d
+        length &= 511
+        if distance > pos || pos > write_len - 600 {
+            stop = .Broken
+            break
+        }
+        e = lit[buf & mask].to_u64()
+        buf |= std.bytes.load_u64_le(input, at) << (left & 63)
+        at += refill_step(left)
+        left |= 56
+        copy_match(mut out[0..write_len], pos, distance, length)
+        pos += length
+    }
+    s = State { at, buf, left: left & 63, pos }
+    stop
+}
+
+/// Copies a match and up to 45 bytes more.
+@inline(always) @overflow(wrap)
+priv fn copy_match(mut out: [u8], pos: u64, distance: u64, length: u64)
+    requires out.len >= 600 && out.len <= 1 << 60 && pos <= out.len - 600 && distance <= pos && length <= 511
+{
+    let to = pos
+    let end = pos + length
+    let from = pos - distance
+    if distance >= 16 {
+        std.simd.u8x16.store(std.simd.u8x16.load(out, from), mut out, to)
+        std.simd.u8x16.store(std.simd.u8x16.load(out, from + 16), mut out, to + 16)
+        std.simd.u8x16.store(std.simd.u8x16.load(out, from + 32), mut out, to + 32)
+        to += 48
+        from += 48
+        while to < end && from < end {
+            std.simd.u8x16.store(std.simd.u8x16.load(out, from), mut out, to)
+            std.simd.u8x16.store(std.simd.u8x16.load(out, from + 16), mut out, to + 16)
+            to += 32
+            from += 32
+        }
+    } else {
+        let step = REPEAT[0][distance & 15].to_u64()
+        let lane = std.simd.u8x16.load(out, from).swizzle(std.simd.u8x16.from_array(REPEAT[distance & 15]))
+        std.simd.u8x16.store(lane, mut out, to)
+        to += step
+        std.simd.u8x16.store(lane, mut out, to)
+        to += step
+        while to < end {
+            std.simd.u8x16.store(lane, mut out, to)
+            to += step
+        }
+    }
+}

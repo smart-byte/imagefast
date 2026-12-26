@@ -1,0 +1,74 @@
+/// One-dimensional inverse sine transforms and the lossless transform (AV1 sections 7.13.2.6 to 7.13.2.10), eight columns at once.
+namespace pix.av1
+
+/// The clipped sum and difference.
+@inline(always) @overflow(wrap)
+priv fn sum_and_difference<V: Lanes + std.Copy>(a: V, b: V, l: Limits) -> (V, V) { (a.sum(b, l), a.difference(b, l)) }
+
+@inline(always) @overflow(wrap)
+priv fn adst8<V: Lanes + std.Copy>(v: [V; 8], l: Limits) -> [V; 8] {
+    let (a1, a0) = v[7].turn(v[0], 401, 4076)
+    let (a3, a2) = v[5].turn(v[2], 1931, 3612)
+    let (a5, a4) = v[3].turn(v[4], 3166, 2598)
+    let (a7, a6) = v[1].turn(v[6], 3920, 1189)
+    let ((t0, b4), (t1, b5)) = (sum_and_difference(a0, a4, l), sum_and_difference(a1, a5, l))
+    let ((t2, b6), (t3, b7)) = (sum_and_difference(a2, a6, l), sum_and_difference(a3, a7, l))
+    let (c5, c4) = b4.turn(b5, 1567, 3784)
+    let (c6, c7) = b7.turn(b6, 3784, 1567)
+    let ((o0, d2), (o7, d3)) = (sum_and_difference(t0, t2, l), sum_and_difference(t1, t3, l))
+    let ((o1, d6), (o6, d7)) = (sum_and_difference(c4, c6, l), sum_and_difference(c5, c7, l))
+    let (o4, o3) = eighth_turn(d2, d3)
+    let (o5, o2) = eighth_turn(d6, d7)
+    [o0, Lanes.zero<V>().less(o1), o2, Lanes.zero<V>().less(o3), o4, Lanes.zero<V>().less(o5), o6, Lanes.zero<V>().less(o7)]
+}
+
+@inline(always) @overflow(wrap)
+priv fn adst16<V: Lanes + std.Copy>(v: [V; 16], l: Limits) -> [V; 16] {
+    let (a1, a0) = v[15].turn(v[0], 201, 4091)
+    let (a3, a2) = v[13].turn(v[2], 995, 3973)
+    let (a5, a4) = v[11].turn(v[4], 1751, 3703)
+    let (a7, a6) = v[9].turn(v[6], 2440, 3290)
+    let (a9, a8) = v[7].turn(v[8], 3035, 2751)
+    let (a11, a10) = v[5].turn(v[10], 3513, 2106)
+    let (a13, a12) = v[3].turn(v[12], 3857, 1380)
+    let (a15, a14) = v[1].turn(v[14], 4052, 601)
+    let ((b0, b8), (b1, b9)) = (sum_and_difference(a0, a8, l), sum_and_difference(a1, a9, l))
+    let ((b2, b10), (b3, b11)) = (sum_and_difference(a2, a10, l), sum_and_difference(a3, a11, l))
+    let ((b4, b12), (b5, b13)) = (sum_and_difference(a4, a12, l), sum_and_difference(a5, a13, l))
+    let ((b6, b14), (b7, b15)) = (sum_and_difference(a6, a14, l), sum_and_difference(a7, a15, l))
+    let (c9, c8) = b8.turn(b9, 799, 4017)
+    let (c11, c10) = b10.turn(b11, 3406, 2276)
+    let (c12, c13) = b13.turn(b12, 4017, 799)
+    let (c14, c15) = b15.turn(b14, 2276, 3406)
+    let ((d0, d4), (d1, d5)) = (sum_and_difference(b0, b4, l), sum_and_difference(b1, b5, l))
+    let ((d2, d6), (d3, d7)) = (sum_and_difference(b2, b6, l), sum_and_difference(b3, b7, l))
+    let ((d8, d12), (d9, d13)) = (sum_and_difference(c8, c12, l), sum_and_difference(c9, c13, l))
+    let ((d10, d14), (d11, d15)) = (sum_and_difference(c10, c14, l), sum_and_difference(c11, c15, l))
+    let (e5, e4) = d4.turn(d5, 1567, 3784)
+    let (e6, e7) = d7.turn(d6, 3784, 1567)
+    let (e13, e12) = d12.turn(d13, 1567, 3784)
+    let (e14, e15) = d15.turn(d14, 3784, 1567)
+    let ((o0, f2), (o15, f3)) = (sum_and_difference(d0, d2, l), sum_and_difference(d1, d3, l))
+    let ((o3, f6), (o12, f7)) = (sum_and_difference(e4, e6, l), sum_and_difference(e5, e7, l))
+    let ((o1, f10), (o14, f11)) = (sum_and_difference(d8, d10, l), sum_and_difference(d9, d11, l))
+    let ((o2, f14), (o13, f15)) = (sum_and_difference(e12, e14, l), sum_and_difference(e13, e15, l))
+    let (o8, o7) = eighth_turn(f2, f3)
+    let (o11, o4) = eighth_turn(f6, f7)
+    let (o9, o6) = eighth_turn(f10, f11)
+    let (o10, o5) = eighth_turn(f14, f15)
+    [
+        o0, Lanes.zero<V>().less(o1), o2, Lanes.zero<V>().less(o3), o4, Lanes.zero<V>().less(o5), o6, Lanes.zero<V>().less(o7),
+        o8, Lanes.zero<V>().less(o9), o10, Lanes.zero<V>().less(o11), o12, Lanes.zero<V>().less(o13), o14, Lanes.zero<V>().less(o15),
+    ]
+}
+
+/// The transform of lossless blocks: a Walsh-Hadamard transform in whole numbers.
+@inline(always) @overflow(wrap)
+priv fn wht4(v: [simd<i32, 4>; 4]) -> [simd<i32, 4>; 4] {
+    let t0 = v[0] + v[1]
+    let t2 = v[2] - v[3]
+    let t4 = (t0 - t2) >> std.simd.i32x4.splat(1)
+    let t3 = t4 - v[3]
+    let t1 = t4 - v[1]
+    [t0 - t3, t3, t1, t2 + t1]
+}

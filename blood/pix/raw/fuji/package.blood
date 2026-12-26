@@ -1,0 +1,12 @@
+/// Fujifilm RAF: uncompressed, lossless and lossy samples of Bayer, X-Trans and Super CCD sensors.
+Package {
+    name: "pix.raw.fuji"
+    caps: []
+    test_caps: [.Fs, .Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.raw.matrix" }
+        Dep { name: "pix.raw.packed" }
+        Dep { name: "pix.raw.sensor" }
+    ]
+}

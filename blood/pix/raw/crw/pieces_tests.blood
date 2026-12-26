@@ -1,0 +1,72 @@
+namespace pix.raw.crw
+
+/// Clean bytes with zeros behind them, which the lanes may load.
+priv fn clean_of(stream: [u8]) -> (Vec<u8>, u64) {
+    let out = Vec.zeroed_u8(stream.len() + SLACK + 16)
+    let (n, _) = unstuff(stream, mut out.view_of_mut())
+    for i in n..out.len() { out[i] = 0 }
+    (move out, n)
+}
+
+/// The numbers of all pieces, one after the other, and where the last one ends.
+priv fn joined(s: Shares) -> (Vec<u16>, u64) {
+    let out: Vec<u16> = []
+    for p in s.pieces { for v in p.found.view_of()[p.skip * BLOCK..p.at] { out.push(v) } }
+    (move out, s.pieces[s.pieces.len() - 1].pos)
+}
+
+test "blocks give back their numbers wherever the pieces begin" {
+    for kind in 0..3u64 {
+        let (w, h) = (512u64, 256u64)
+        let stream = coded(numbers_of(picture(w, h, 1023, 5 + kind), w), kind)
+        let (data, n) = clean_of(stream)
+        let c = codes_of(kind)
+        let blocks = w * h / BLOCK
+        let whole = plain_numbers(data[..n], kind, blocks)
+        for (alone, per_bit) in [(true, 0.1f64), (false, 0.0f64), (false, 0.2f64)] {
+            let s = Shares { pieces: [], old: [], per_bit, left: std.u64.MAX }
+            read_bits(mut s, c, data, 0, n * 8 - 64, alone)
+            let (found, _) = joined(s)
+            assert alone == (s.pieces.len() == 1)
+            assert found.len() > whole.len() - 3 * BLOCK
+            assert found.view_of()[..std.num.min(found.len(), whole.len())] == whole.view_of()[..std.num.min(found.len(), whole.len())]
+        }
+    }
+}
+
+test "a reader without memory stops at the end of a block" {
+    let stream = coded(numbers_of(picture(512, 256, 1023, 9), 512), 0)
+    let (data, n) = clean_of(stream)
+    let whole = plain_numbers(data[..n], 0, 2048)
+    let short: u64 = 0
+    for i in 0..60u64 {
+        let s = Shares { pieces: [], old: [], per_bit: 0.0, left: 3000 + i * 6000 }
+        read_bits(mut s, codes_of(0), data, 0, n * 8 - 64, false)
+        let (found, pos) = joined(s)
+        if s.pieces[s.pieces.len() - 1].full { short += 1 } else { assert pos >= n * 8 - 64 }
+        assert found.len() % BLOCK == 0
+        let same = std.num.min(found.len(), whole.len())
+        assert found.view_of()[..same] == whole.view_of()[..same]
+    }
+    assert short > 5 && short < 60
+}
+
+test "the zeros behind FF go and other bytes there end the stream" {
+    let d = Dice { state: 77 }
+    for n in 0..200u64 {
+        let (src, want): (Vec<u8>, Vec<u8>) = ([], [])
+        for _ in 0..n {
+            let b: u8 = if roll(mut d, 5) == 0 { 255 } else { roll(mut d, 255).to_u8() }
+            src.push(b)
+            want.push(b)
+            if b == 255 { src.push(0) }
+        }
+        let out = Vec.zeroed_u8(src.len() + 40)
+        let (len, last) = unstuff(src, mut out.view_of_mut())
+        assert !last && out.view_of()[..len] == want
+        src.push_bytes([255, 0xd9])
+        for _ in 0..20 { src.push(1) }
+        let (len, last) = unstuff(src, mut out.view_of_mut())
+        assert last && out.view_of()[..len] == want
+    }
+}

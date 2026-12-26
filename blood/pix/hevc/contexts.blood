@@ -1,0 +1,109 @@
+/// Context variables of the arithmetic decoder: where each syntax element keeps its own, and their start values
+/// (H.265 section 9.3.2.2).
+namespace pix.hevc
+
+/// First context of each syntax element. Luma contexts come before chroma ones where an element has both.
+priv const CTX_SAO_MERGE: u64 = 0
+priv const CTX_SAO_TYPE: u64 = 1
+priv const CTX_SPLIT_CU: u64 = 2
+priv const CTX_LOSSLESS: u64 = 5
+priv const CTX_SKIP: u64 = 6
+priv const CTX_PRED_MODE: u64 = 9
+priv const CTX_PART_MODE: u64 = 10
+priv const CTX_INTRA_LIKELY: u64 = 14
+priv const CTX_INTRA_CHROMA: u64 = 15
+priv const CTX_MERGE_FLAG: u64 = 16
+priv const CTX_MERGE_INDEX: u64 = 17
+priv const CTX_INTER_DIR: u64 = 18
+priv const CTX_MV_DELTA: u64 = 23
+priv const CTX_REF_INDEX: u64 = 25
+priv const CTX_MV_PREDICTOR: u64 = 27
+priv const CTX_ROOT_CBF: u64 = 28
+priv const CTX_SPLIT_TB: u64 = 29
+priv const CTX_CBF_LUMA: u64 = 32
+priv const CTX_CBF_CHROMA: u64 = 34
+priv const CTX_QP_DELTA: u64 = 39
+priv const CTX_CHROMA_OFFSET: u64 = 41
+priv const CTX_CHROMA_OFFSET_INDEX: u64 = 42
+priv const CTX_NO_TRANSFORM: u64 = 43
+priv const CTX_LAST_X: u64 = 45
+priv const CTX_LAST_Y: u64 = 63
+priv const CTX_CODED_GROUP: u64 = 81
+priv const CTX_SIGNIFICANT: u64 = 85
+priv const CTX_ABOVE_ONE: u64 = 129
+priv const CTX_ABOVE_TWO: u64 = 153
+priv const CTX_COUNT: u64 = 159
+/// Contexts of the range extensions, which start with the same value in every kind of slice.
+priv const CTX_SIGNIFICANT_FLAT: u64 = 159
+priv const CTX_RDPCM: u64 = 161
+priv const CTX_RDPCM_DOWN: u64 = 163
+priv const CTX_CROSS: u64 = 165
+priv const CTX_ALL: u64 = 175
+
+/// Start values for slices without inter prediction, then for the two kinds of inter slice.
+priv const CTX_START: [[u8; 159]; 3] = [
+    [
+        153, 200, 139, 141, 157, 154, 154, 154, 154, 154, 184, 154, 154, 154, 184, 63, 154, 154, 154, 154,
+        154, 154, 154, 154, 154, 154, 154, 154, 154, 153, 138, 138, 111, 141, 94, 138, 182, 154, 154, 154,
+        154, 154, 154, 139, 139, 110, 110, 124, 125, 140, 153, 125, 127, 140, 109, 111, 143, 127, 111, 79,
+        108, 123, 63, 110, 110, 124, 125, 140, 153, 125, 127, 140, 109, 111, 143, 127, 111, 79, 108, 123,
+        63, 91, 171, 134, 141, 111, 111, 125, 110, 110, 94, 124, 108, 124, 107, 125, 141, 179, 153, 125,
+        107, 125, 141, 179, 153, 125, 107, 125, 141, 179, 153, 125, 141, 140, 139, 182, 182, 152, 136, 152,
+        136, 153, 136, 139, 111, 136, 139, 111, 111, 140, 92, 137, 138, 140, 152, 138, 139, 153, 74, 149,
+        92, 139, 107, 122, 152, 140, 179, 166, 182, 140, 227, 122, 197, 138, 153, 136, 167, 152, 152,
+    ],
+    [
+        153, 185, 107, 139, 126, 154, 197, 185, 201, 149, 154, 139, 154, 154, 154, 152, 110, 122, 95, 79,
+        63, 31, 31, 140, 198, 153, 153, 168, 79, 124, 138, 94, 153, 111, 149, 107, 167, 154, 154, 154,
+        154, 154, 154, 139, 139, 125, 110, 94, 110, 95, 79, 125, 111, 110, 78, 110, 111, 111, 95, 94,
+        108, 123, 108, 125, 110, 94, 110, 95, 79, 125, 111, 110, 78, 110, 111, 111, 95, 94, 108, 123,
+        108, 121, 140, 61, 154, 155, 154, 139, 153, 139, 123, 123, 63, 153, 166, 183, 140, 136, 153, 154,
+        166, 183, 140, 136, 153, 154, 166, 183, 140, 136, 153, 154, 140, 170, 153, 123, 123, 107, 121, 107,
+        121, 167, 151, 183, 140, 151, 183, 140, 140, 154, 196, 196, 167, 154, 152, 167, 182, 182, 134, 149,
+        136, 153, 121, 136, 137, 169, 194, 166, 167, 154, 167, 137, 182, 107, 167, 91, 122, 107, 167,
+    ],
+    [
+        153, 160, 107, 139, 126, 154, 197, 185, 201, 134, 154, 139, 154, 154, 183, 152, 154, 137, 95, 79,
+        63, 31, 31, 169, 198, 153, 153, 168, 79, 224, 167, 122, 153, 111, 149, 92, 167, 154, 154, 154,
+        154, 154, 154, 139, 139, 125, 110, 124, 110, 95, 94, 125, 111, 111, 79, 125, 126, 111, 111, 79,
+        108, 123, 93, 125, 110, 124, 110, 95, 94, 125, 111, 111, 79, 125, 126, 111, 111, 79, 108, 123,
+        93, 121, 140, 61, 154, 170, 154, 139, 153, 139, 123, 123, 63, 124, 166, 183, 140, 136, 153, 154,
+        166, 183, 140, 136, 153, 154, 166, 183, 140, 136, 153, 154, 140, 170, 153, 138, 138, 122, 121, 122,
+        121, 167, 151, 183, 140, 151, 183, 140, 140, 154, 196, 167, 167, 154, 152, 167, 182, 182, 134, 149,
+        136, 153, 121, 136, 122, 169, 208, 166, 167, 154, 152, 167, 182, 107, 167, 91, 107, 107, 167,
+    ],
+]
+
+/// Every context of a slice. A state holds the probability index times two, plus the likelier bin.
+/// The array is longer than needed so that a masked index is always inside it.
+pub struct Contexts {
+    state: [u8; 256],
+    /// How large the remainders of levels were lately: of transformed luma, other luma, and the same for chroma.
+    rice: [u8; 4],
+}
+
+/// Start value of the contexts from `CTX_COUNT` on; `intra` tells whether the slice is one.
+priv fn extension_start(i: u64, intra: bool) -> u8 {
+    if i == CTX_SIGNIFICANT_FLAT { return if intra { 141 } else { 140 } }
+    if i == CTX_SIGNIFICANT_FLAT + 1 { return if intra { 111 } else { 140 } }
+    if i < CTX_CROSS { 139 } else { 154 }
+}
+
+/// Contexts at the start of a slice, tile or, with wavefronts, row.
+pub fn Contexts.start(h: Header) -> Contexts {
+    let table: u64 = match h.kind {
+        .I => 0,
+        .P => if h.init_flag { 2 } else { 1 },
+        .B => if h.init_flag { 1 } else { 2 },
+    }
+    let qp = std.num.clamp(h.qp, 0, 51)
+    let c = Contexts { state: [0; 256], rice: [0; 4] }
+    for i in 0..CTX_ALL {
+        let start = (if i < CTX_COUNT { CTX_START[table][i] } else { extension_start(i, table == 0) }).to_i32()
+        let slope = (start >> 4) * 5 - 45
+        let offset = ((start & 15) << 3) - 16
+        let p = std.num.clamp(((slope * qp) >> 4) + offset, 1, 126)
+        c.state[i] = if p >= 64 { ((p - 64) * 2 + 1).to_u8() } else { ((63 - p) * 2).to_u8() }
+    }
+    c
+}

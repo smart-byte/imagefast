@@ -1,0 +1,139 @@
+/// Benchmark and check programs of pix.raw.
+///
+///     PROGRAM LIB decode FILE [--want N]     as an application calls it: the preview if one is large enough
+///     PROGRAM LIB sensor FILE [--want N]     always from the sensor
+///     PROGRAM LIB develop FILE [--want N]    the same without reading the samples
+///     PROGRAM LIB preview FILE [--want N]    the preview that `pix.raw.preview` picks
+///     PROGRAM LIB probe FILE                 times the look at the headers
+///     PROGRAM LIB list FILE...               what the headers say, and whether the reader finds the same
+///     PROGRAM LIB describe FILE...           everything that the reader finds, with a hash of the samples
+///     PROGRAM LIB samples FILE OUT           writes the samples as little-endian 16-bit numbers
+///     PROGRAM LIB sniff FILE...              names the files that are RAW
+///     PROGRAM LIB camera FILE...             names the cameras
+///     PROGRAM LIB cut FILE FROM TO           decodes the file cut at each of these lengths
+///     PROGRAM LIB fuzz|tags FILE COUNT [FIRST]     decodes damaged copies; `--want 1` goes to the previews
+namespace pix.raw.bench
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, pix.harness.Error } {
+    provide { std.tasks.PoolTasks } {
+        let job = pix.harness.Job.parse(std.os.args())?
+        let operation = job.args[0].clone()
+        // The harness knows these as decoders too.
+        if operation == "sensor" || operation == "preview" { job.args[0] = "decode" }
+        match operation {
+            "decode" | "fuzz" | "tags" => pix.harness.decode(job, "pix.raw") { data, options => try pix.raw.decode(data, options) }?,
+            "sensor" => pix.harness.decode(job, "pix.raw") { data, options => try from_sensor(data, options) }?,
+            "preview" => pix.harness.decode(job, "pix.raw") { data, options => try from_preview(data, options) }?,
+            "develop" => time_developing(job)?,
+            "probe" => time_probe(job)?,
+            "list" => for file in job.args[1..] { list(file)? },
+            "describe" => for file in job.args[1..] { describe(file)? },
+            "samples" => write_samples(job)?,
+            "light" => for file in job.args[1..] { light(file)? },
+            "sniff" => for file in job.args[1..] { if pix.raw.sniff(std.sys.Fs.read(file)?) { std.sys.Stdio.write_out("$file\n")? } },
+            "camera" => for file in job.args[1..] { std.sys.Stdio.write_out("$file\t${pix.raw.camera(std.sys.Fs.read(file)?)}\n")? },
+            "cut" => cut(job)?,
+            _ => fail .Usage,
+        }
+        0
+    }
+}
+
+priv fn from_sensor(data: [u8], options: pix.Options) -> pix.Image needs { std.tasks.Tasks } fails { pix.Error } {
+    let r = pix.raw.decode_sensor(data, options)?
+    let (w, h) = (r.w, r.h)
+    pix.Image { pixels: .Packed(move r), full_w: w, full_h: h }
+}
+
+priv fn from_preview(data: [u8], options: pix.Options) -> pix.Image needs { std.tasks.Tasks } fails { pix.Error } {
+    let p = pix.raw.preview(data, options.long_edge) ?? { fail .Unsupported }
+    if p.jxl { pix.jxl.decode(data[p.from..p.to], options)? } else { pix.jpeg.decode(pix.raw.jpeg_of(data, p), options)? }
+}
+
+priv fn time_developing(job: pix.harness.Job) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, pix.harness.Error } {
+    let bytes = std.sys.Fs.read(job.args[1])?
+    let sensor = pix.raw.read(bytes) catch { e => fail pix.harness.refused(e) }
+    pix.harness.run(job, "pix.raw") {
+        match try pix.raw.develop.develop(sensor, pix.Options { long_edge: job.want }) {
+            .Ok(r) => pix.harness.Output { w: r.w, h: r.h, bytes: move r.data },
+            .Err(_) => pix.harness.Output { w: 0, h: 0, bytes: [] },
+        }
+    }?
+}
+
+priv fn time_probe(job: pix.harness.Job) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(job.args[1])?
+    pix.harness.run(job, "pix.raw") {
+        let info = pix.raw.probe(bytes) ?? pix.Info { w: 0, h: 0 }
+        pix.harness.Output { w: info.w, h: info.h, bytes: [] }
+    }?
+}
+
+/// One line for a file. `DIFFERENT` marks a size that the reader of the sensor does not confirm.
+priv fn list(file: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(file)?
+    let parts = file.split("/")
+    let line = "${parts[parts.len() - 1]}\t${pix.raw.sniff(bytes)}\t"
+    let info = try pix.raw.probe(bytes)
+    if info is .Ok(i) { line.push("${i.w}x${i.h} ${i.orientation}\t") }
+    if info is .Err(e) { line.push("$e\t") }
+    match try pix.raw.read(bytes) {
+        .Ok(s) => {
+            let same = if info is .Ok(i) { i.w == s.crop.w && i.h == s.crop.h && i.orientation == s.orientation } else { false }
+            line.push(if same { "same" } else { "DIFFERENT ${s.crop.w}x${s.crop.h} ${s.orientation}" })
+        },
+        .Err(e) => line.push("$e"),
+    }
+    line.push("\t")
+    for p in pix.raw.previews(bytes) { line.push("${p.w}x${p.h}${if p.jxl { "-jxl" } else if pix.raw.is_adobe_rgb(bytes, p) { "-adobe" } else { "" }} ") }
+    std.sys.Stdio.write_out("$line\n")?
+}
+
+priv fn describe(file: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let s = match try pix.raw.read(std.sys.Fs.read(file)?) {
+        .Ok(s) => s,
+        .Err(e) => { std.sys.Stdio.write_out("$file\t$e\n")?; return },
+    }
+    let hash: u64 = 0xcbf2_9ce4_8422_2325
+    for v in s.samples { hash = (hash ^ v.to_u64()).wrapping_mul(0x100_0000_01b3) }
+    std.sys.Stdio.write_out("$file\t${s.w}x${s.h}\t${s.crop}\t${s.mosaic}\t${s.orientation}\tblack ${words(s.black)}\twhite ${s.white}\t")?
+    std.sys.Stdio.write_out("gains ${words(s.gains)}\tmatrix ${words(s.from_xyz)}\tsamples $hash\n")?
+}
+
+/// What the metering knows: the stops that a DNG file asks for, how bright its preview is and the light in it.
+priv fn light(file: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(file)?
+    let .Ok(s) = try pix.raw.read(bytes) else { return }
+    let look = pix.raw.look_of(bytes, s, pix.Options {})
+    if (try light_of(s)) is .Ok(m) { std.sys.Stdio.write_out("$file\t${look.exposure}\t${look.metering}\t${words(m.shades)}\n")? }
+}
+
+priv fn light_of(s: pix.raw.sensor.Sensor) -> pix.raw.develop.Meter fails { pix.Error } {
+    let job = pix.raw.develop.Job.of(s, s.crop)?
+    let m = pix.raw.develop.camera_to_srgb(s.from_xyz) ?? { fail .Unsupported }
+    let tones = pix.raw.develop.Tones.of(s, m, (s.crop.x.to_u64(), s.crop.y.to_u64()), pix.raw.develop.Meter.cell_size(job))?
+    pix.raw.develop.Meter.read(s, job, pix.raw.develop.lit_by(s, job)?, tones, m, 0.0)
+}
+
+priv fn words<T: Show>(values: [T]) -> str { std.text.join(["$v" for v in values], " ") }
+
+priv fn write_samples(job: pix.harness.Job) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, pix.harness.Error } {
+    if job.args.len() < 3 { fail .Usage }
+    let bytes = std.sys.Fs.read(job.args[1])?
+    let s = pix.raw.read(bytes) catch { e => fail pix.harness.refused(e) }
+    let out = Vec.with_capacity<u8>(s.samples.len() * 2)
+    for v in s.samples { out.push_bytes([v.to_u8(), (v >> 8).to_u8()]) }
+    std.sys.Fs.write_atomic(job.args[2], out)?
+}
+
+priv fn cut(job: pix.harness.Job) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, pix.harness.Error } {
+    let whole = std.sys.Fs.read(job.args[1])?
+    let (from, to) = (job.number(2)?.to_u64(), std.num.min(job.number(3)?.to_u64(), whole.len()))
+    let (good, slowest): (u64, u64) = (0, 0)
+    for n in from..=to {
+        let start = std.perf.now_ns()
+        if (try pix.raw.decode(whole[..n], pix.Options { long_edge: job.want })).is_ok() { good += 1 }
+        slowest = std.num.max(slowest, std.perf.now_ns() - start)
+    }
+    std.sys.Stdio.write_out("$good of ${to + 1 - from} lengths gave a picture, slowest ${slowest / 1_000_000} ms\n")?
+}

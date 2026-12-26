@@ -1,0 +1,90 @@
+/// Writes the codestream's bit fields: least significant bit first.
+namespace pix.jxl.encode
+
+pub struct Bits { pub out: Vec<u8> = [], acc: u64 = 0, used: u64 = 0 }
+
+/// One way to code a number: `n` bits that hold it less `offset`.
+@derive(Copy)
+priv struct Field { pub offset: u64, pub n: u64 }
+
+/// How many bits a number below `n` takes in a field.
+priv fn bits_for(n: u64) -> u64 { 64 - (n - 1).leading_zeros() }
+
+/// Appends the low `n` bits of `value`, `n <= 56`.
+@overflow(wrap)
+pub fn Bits.put(mut b: Bits, value: u64, n: u64) {
+    b.acc = b.acc | ((value & ((1u64 << n) - 1)) << b.used)
+    b.used += n
+    while b.used >= 8 {
+        b.out.push(b.acc.to_u8())
+        b.acc = b.acc >> 8
+        b.used -= 8
+    }
+}
+
+pub fn Bits.flag(mut b: Bits, value: bool) { b.put(if value { 1 } else { 0 }, 1) }
+
+/// A number in the first of four forms that can hold it. The last one must be able to.
+pub fn Bits.choose(mut b: Bits, value: u64, forms: [Field; 4]) {
+    let i: u64 = 0
+    while value < forms[i].offset || value - forms[i].offset >= 1u64 << forms[i].n { i += 1 }
+    b.put(i, 2)
+    b.put(value - forms[i].offset, forms[i].n)
+}
+
+/// A number below 1 << 60: a constant, one of two short forms, or twelve bits and groups of eight.
+pub fn Bits.number(mut b: Bits, value: u64) {
+    if value < 273 { return b.choose(value, [Field { offset: 0, n: 0 }, Field { offset: 1, n: 4 }, Field { offset: 17, n: 8 }, Field { offset: 0, n: 0 }]) }
+    b.put(3, 2)
+    b.put(value, 12)
+    let rest = value >> 12
+    while rest > 0 {
+        b.put(1, 1)
+        b.put(rest, 8)
+        rest = rest >> 8
+    }
+    b.put(0, 1)
+}
+
+/// A number below 256: a flag for zero, the bit count, then the bits below the leading one.
+pub fn Bits.small(mut b: Bits, value: u64) {
+    if value == 0 { return b.put(0, 1) }
+    let n = 63 - value.leading_zeros()
+    b.put(1 | (n << 1), 4)
+    b.put(value, n)
+}
+
+/// Fills the last byte with zeros.
+pub fn Bits.align(mut b: Bits) { b.put(0, (8 - b.used) & 7) }
+
+/// Appends the bits of `from` from bit `start` on. There must be 8 bytes behind them.
+@overflow(wrap)
+pub fn Bits.append(mut b: Bits, from: [u8], start: u64, end: u64) {
+    let (at, to) = (start, b.out.len())
+    b.out.resize_u8(to + (end - start) / 8 + 16, 0)
+    while at + 56 <= end {
+        let word = (std.bytes.load_u64_le(from, at >> 3) >> (at & 7)) & ((1 << 56) - 1)
+        std.bytes.store_u64_le_slice(mut b.out, to, b.acc | (word << b.used))
+        b.acc = word >> (56 - b.used)
+        at += 56
+        to += 7
+    }
+    b.out.truncate(to)
+    b.put(std.bytes.load_u64_le(from, at >> 3) >> (at & 7), end - at)
+}
+
+test "appended bits stand where single ones would" {
+    let from: Vec<u8> = Vec.from_fn(64) { i => (i * 73 + 41).to_u8() }
+    for start in 0..9u64 {
+        for n in [0u64, 1, 55, 56, 57, 112, 300] {
+            let (a, b) = (Bits {}, Bits {})
+            a.put(5, start % 7)
+            b.put(5, start % 7)
+            a.append(from, start, start + n)
+            for i in start..start + n { b.put(from[i / 8].to_u64() >> (i % 8), 1) }
+            a.align()
+            b.align()
+            assert a.out == b.out
+        }
+    }
+}

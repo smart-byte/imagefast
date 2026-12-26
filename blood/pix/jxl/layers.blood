@@ -1,0 +1,221 @@
+/// Frames as planes of floats: drawing into them, putting them onto each other and packing the last one. Follows libjxl's
+/// stage_blending.cc, stage_spot.cc and alpha.cc (BSD-3).
+namespace pix.jxl
+
+/// Samples from 0 to 1: always three colours, equal for gray images, then the extra channels.
+priv struct Layer { pub w: u64 = 0, pub h: u64 = 0, pub planes: Vec<Vec<f32>> = [] }
+
+/// A frame kept for later ones, and whether it was kept before its colours were converted.
+priv struct Saved { pub layer: Layer = Layer {}, pub early: bool = false }
+
+/// A part of a plane.
+@derive(Copy)
+pub struct Window { x: u64, y: u64, w: u64, h: u64 }
+
+/// How many samples a file may still make us compute. Frames, patches and strokes can cost next to no bytes.
+@derive(Copy)
+pub struct Budget { left: u64 }
+
+pub fn Budget.pay(mut b: Budget, samples: u64) fails { pix.Error } {
+    if samples > b.left { fail .Unsupported }
+    b.left -= samples
+}
+
+priv fn copy_layer(l: Layer) -> Layer {
+    let out = Layer { w: l.w, h: l.h }
+    for p in l.planes { out.planes.push(p.clone()) }
+    out
+}
+
+/// Rows that one task works on.
+priv fn band_rows(w: u64) -> u64 { std.num.max(64, pix.rows_per_task(w * 4) / 8 * 8) }
+
+/// The first rows of the bands that tasks draw a part of a layer in.
+priv fn bands_of(part: Window) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..div_up(part.h, band_rows(part.w)) { out.push(i * band_rows(part.w)) }
+    out
+}
+
+/// Distance of the planes within a row of a band.
+pub fn Window.stride(part: Window) -> u64 { div_up(part.w, 8) * 8 }
+
+priv fn whole(l: Layer) -> Window { Window { x: 0, y: 0, w: l.w, h: l.h } }
+
+/// Copies the band from row `y0` of a part on: for each row the first `n` planes, one after the other.
+priv fn take_band(l: Layer, part: Window, n: u64, y0: u64) -> Vec<f32> {
+    let (count, stride) = (std.num.min(band_rows(part.w), part.h - y0), part.stride())
+    let out: Vec<f32> = Vec.filled(count * n * stride, 0.0)
+    for y in 0..count {
+        let from = (part.y + y0 + y) * l.w + part.x
+        for c in 0..n {
+            let to = (y * n + c) * stride
+            std.slice.copy_from(mut out[to..to + part.w], l.planes[c][from..from + part.w])
+        }
+    }
+    out
+}
+
+/// Puts all bands of a part back.
+priv fn put_bands(mut l: Layer, part: Window, n: u64, bands: Vec<Vec<f32>>) needs { std.tasks.Tasks } {
+    let (w, stride) = (l.w, part.stride())
+    for c in 0..n {
+        std.tasks.par_for_chunks_mut<f32>(mut l.planes[c][part.y * w..(part.y + part.h) * w], w * band_rows(part.w)) { band, mut out =>
+            for y in 0..out.len() / w {
+                let at = (y * n + c) * stride
+                std.slice.copy_from(mut out[y * w + part.x..y * w + part.x + part.w], bands[band][at..at + part.w])
+            }
+        }
+    }
+}
+
+priv fn paint_layer(mut l: Layer, paint: Paint) needs { std.tasks.Tasks } {
+    if paint is .Plain { return }
+    let part = whole(l)
+    let line = part.stride() * 3
+    let done = std.tasks.par_map_dynamic<u64, Vec<f32>>(bands_of(part).view_of(), 1) { y0 =>
+        let rows = take_band(l, part, 3, y0)
+        for y in 0..rows.len() / line { paint.apply(mut rows[y * line..(y + 1) * line], part.stride(), part.w) }
+        rows
+    }
+    put_bands(mut l, part, 3, done)
+}
+
+/// Puts a frame onto the canvases it names and returns the whole picture. A canvas that the frame replaces is not kept.
+priv fn blend(f: Frame, over: Layer, mut saved: Vec<Saved>, head: Header, mut budget: Budget) -> Layer needs { std.tasks.Tasks } fails { pix.Error } {
+    let (w, h) = (head.w.to_u64(), head.h.to_u64())
+    let mixes: Vec<Mix> = [mix_of(f.blending)]
+    let from: Vec<u64> = [f.blending.source, f.blending.source, f.blending.source]
+    for b in f.extra_blending {
+        mixes.push(mix_of(b))
+        from.push(b.source)
+    }
+    if saved[from[0]].early && saved[from[0]].layer.w > 0 { fail .Malformed }
+    let canvas = Layer { w, h }
+    let n = from.len()
+    for c in 0..n {
+        let to_go = f.last || (f.referable() && !f.save_before && f.save_as == from[c])
+        let l = saved[from[c]].layer
+        if l.w > 0 && (l.w < w || l.h < h) { fail .Malformed }
+        let fits = l.w == w && l.h == h
+        if !fits || !to_go { budget.pay(w * h)? }
+        // A saved canvas may be larger than the picture.
+        canvas.planes.push(if l.w == 0 {
+            Vec.filled(w * h, 0.0)
+        } else if !fits {
+            cut_plane(l, c, w, h)
+        } else if to_go {
+            std.mem.take(mut saved[from[c]].layer.planes[c])
+        } else {
+            l.planes[c].clone()
+        })
+    }
+    // The part of the picture that the frame covers.
+    let (x0, x1) = (clip(f.x0, w), clip(f.x0 + over.w.to_i64(), w))
+    let (y0, y1) = (clip(f.y0, h), clip(f.y0 + over.h.to_i64(), h))
+    if x0 >= x1 || y0 >= y1 { return canvas }
+    let part = Window { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+    let (left, top) = ((x0.to_i64() - f.x0).to_u64(), (y0.to_i64() - f.y0).to_u64())
+    let line = n * part.stride()
+    let done = std.tasks.par_map_dynamic<u64, Vec<f32>>(bands_of(part).view_of(), 1) { first =>
+        let rows = take_band(canvas, part, n, first)
+        let under: Vec<f32> = Vec.filled(line, 0.0)
+        for y in 0..rows.len() / line {
+            mix_planes(over, (top + first + y) * over.w + left, mixes.view_of(), head.extras, part.w, part.stride(), mut under, mut rows[y * line..(y + 1) * line])
+        }
+        rows
+    }
+    put_bands(mut canvas, part, n, done)
+    canvas
+}
+
+priv fn cut_plane(l: Layer, c: u64, w: u64, h: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(w * h)
+    for y in 0..h { for v in l.planes[c][y * l.w..y * l.w + w] { out.push(v) } }
+    out
+}
+
+/// Mixes a row of `w` samples of `over`, which begins at `at` there, onto all planes in `rows`.
+priv fn mix_planes(over: Layer, at: u64, mixes: [Mix], extras: Vec<Extra>, w: u64, stride: u64, mut under: Vec<f32>, mut rows: [f32]) {
+    // Every channel has to see the others as they were.
+    std.slice.copy_from(mut under[0..], rows)
+    for c in 0..rows.len() / stride {
+        let m = rule_for(c, mixes, extras)
+        let a = if extras.len() > 0 { 3 + m.alpha } else { c }
+        let four = Rows4 {
+            under: under[c * stride..c * stride + w],
+            under_alpha: under[a * stride..a * stride + w],
+            over: over.planes[c][at..at + w],
+            over_alpha: over.planes[a][at..at + w],
+        }
+        mix_row(m, four, a == c, extras.len() > 0 && extras[m.alpha].premultiplied, mut rows[c * stride..c * stride + w])
+    }
+}
+
+/// Puts the patches onto `to` in order.
+priv fn draw_patches(mut to: Layer, patches: Vec<Patch>, saved: Vec<Saved>, extras: Vec<Extra>) {
+    let n = to.planes.len()
+    for p in patches {
+        // Frames in blocks of eight may have patches that reach beyond the picture.
+        let (w, h) = (std.num.min(p.w, to.w - std.num.min(p.x, to.w)), std.num.min(p.h, to.h - std.num.min(p.y, to.h)))
+        if w == 0 { continue }
+        let from = saved[p.from].layer
+        let (under, rows): (Vec<f32>, Vec<f32>) = (Vec.filled(n * w, 0.0), Vec.filled(n * w, 0.0))
+        for y in 0..h {
+            let at = (p.y + y) * to.w + p.x
+            for c in 0..n { std.slice.copy_from(mut rows[c * w..(c + 1) * w], to.planes[c][at..at + w]) }
+            mix_planes(from, (p.y0 + y) * from.w + p.x0, p.mixes.view_of(), extras, w, w, mut under, mut rows[0..])
+            for c in 0..n { std.slice.copy_from(mut to.planes[c][at..at + w], rows[c * w..(c + 1) * w]) }
+        }
+    }
+}
+
+priv fn clip(v: i64, n: u64) -> u64 { std.num.max(std.num.min(v, n.to_i64()), 0).to_u64() }
+
+/// Adds the spot colours, divides by alpha if it was multiplied, and packs the bytes.
+priv fn finish(l: Layer, head: Header, p: Packing) -> pix.Raster needs { std.tasks.Tasks } fails { pix.Error } {
+    let (line, n) = (p.w * p.n, p.colors)
+    let out: Vec<u8> = Vec.filled(line * p.h, 0)
+    let rows = band_rows(p.w)
+    let ink = head.extras.find_index { e => e.kind == .Black }
+    std.tasks.par_for_chunks_mut<u8>(mut out.view_of_mut(), line * rows) { band, mut bytes =>
+        let colors: Vec<f32> = Vec.filled(n * p.w, 0.0)
+        for y in 0..bytes.len() / line {
+            let row = band * rows + y
+            let at = row * l.w
+            for c in 0..n { std.slice.copy_from(mut colors[c * p.w..(c + 1) * p.w], l.planes[c][at..at + p.w]) }
+            for i in 0..head.extras.len() {
+                if head.extras[i].kind == .Spot { add_spot(head.extras[i].spot, l.planes[3 + i][at..at + p.w], mut colors) }
+            }
+            if p.alpha is .Some(a) { if head.extras[a].premultiplied { divide_by(l.planes[3 + a][at..at + p.w], mut colors) } }
+            for c in 0..n { put_floats(colors[c * p.w..(c + 1) * p.w], place_of(p, 0, row, c), p.n, mut bytes[y * line + c..(y + 1) * line]) }
+            let last = if p.inks { ink } else { p.alpha }
+            if last is .Some(i) { put_floats(l.planes[3 + i][at..at + p.w], place_of(p, 0, row, n), p.n, mut bytes[y * line + n..(y + 1) * line]) }
+        }
+    }
+    let raster = pix.Raster { w: p.w.to_u32(), h: p.h.to_u32(), layout: p.layout, data: out }
+    if !p.inks { return raster }
+    if ink.is_none() { for i in 0..p.w * p.h { raster.data[4 * i + 3] = 255 } }
+    from_inks(mut raster, head.icc)?
+    if p.alpha is .Some(a) {
+        for y in 0..p.h { put_floats(l.planes[3 + a][y * l.w..y * l.w + p.w], place_of(p, 0, y, 3), 4, mut raster.data[y * line + 3..(y + 1) * line]) }
+    }
+    raster
+}
+
+@overflow(wrap)
+priv fn add_spot(spot: [f32; 4], cover: [f32], mut colors: Vec<f32>) {
+    let w = cover.len()
+    for i in 0..colors.len() {
+        let mix = spot[3] * cover[i % w]
+        colors[i] = pix.simd.mla1(mix, spot[i / w], (1.0 - mix) * colors[i])
+    }
+}
+
+@overflow(wrap)
+priv fn divide_by(alpha: [f32], mut colors: Vec<f32>) {
+    let w = alpha.len()
+    for i in 0..colors.len() { colors[i] = colors[i] * (1.0 / std.num.max(alpha[i % w], SMALL_ALPHA)) }
+}
+
+priv const SMALL_ALPHA: f32 = 1.0 / 67108864.0

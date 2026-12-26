@@ -1,0 +1,525 @@
+/// The loops for channels with a tree in the form of a `Chooser`. Every sample depends on the one before, so
+/// a core spends most of its time waiting; two tiles decoded in turn, each in a lane of its own, share it.
+/// The loops look at complete rows only and handle neither copies nor very large thresholds.
+namespace pix.jxl
+
+/// How much a loop has to look at. Each kind can do the work of those before it.
+@derive(Copy, Eq)
+priv enum Kind {
+    /// The tree looks at nothing but the error of the weighted predictor, and all leaves use that one.
+    ByError,
+    /// It looks at the usual properties. Leaves use the weighted predictor or the gradient as they are.
+    Usual,
+    /// It looks at others, too.
+    Wide,
+    /// Any leaf, and prefix codes. Not for two lanes.
+    Any,
+}
+
+/// A tree made ready for the loops.
+priv struct Plan {
+    pub kind: Kind,
+    chooser: Chooser,
+    /// What a loop needs to know of each leaf, see `leaf_word`.
+    leaves: Vec<u64>,
+    /// The tables for `ByError` and `Usual`.
+    lookup: Option<Box<Lookup>>,
+    weighted: bool,
+}
+
+/// Makes a plan, if the tree has a `Chooser`.
+priv fn plan_lanes(codes: Codes, reach: Reach) -> Option<Plan> {
+    let leaves: Vec<u64> = []
+    let plain = !codes.prefix && reach.weighted
+    let only_weighted = true
+    for l in reach.leaves {
+        leaves.push(leaf_word(root_of(view_codes(codes), codes.prefix, l.cluster.to_u64()), l))
+        plain = plain && l.offset == 0 && l.scale == 1 && (l.predictor == PREDICT_GRADIENT || l.predictor == PREDICT_WEIGHTED)
+        only_weighted = only_weighted && l.predictor == PREDICT_WEIGHTED
+    }
+    if plain {
+        let made = Chooser.new(reach, false)
+        if made is .Some(c) {
+            let by_error = only_weighted && reach.only == .Some(PROPERTY_WEIGHTED) && c.depth == 1
+            let lookup = Lookup.new(c, leaves, by_error)
+            if lookup.is_some() { return .Some(Plan { kind: if by_error { .ByError } else { .Usual }, chooser: move c, leaves, lookup: move lookup, weighted: true }) }
+        }
+    }
+    let made = Chooser.new(reach, true)
+    match move made {
+        .None => .None,
+        .Some(c) => .Some(Plan { kind: if plain { .Wide } else { .Any }, chooser: move c, leaves, lookup: .None, weighted: reach.weighted }),
+    }
+}
+
+/// Whether two channels can be decoded side by side.
+priv fn plans_fit(a: Plan, b: Plan) -> bool { a.kind != .Any && b.kind != .Any && a.chooser.wide == b.chooser.wide }
+
+/// All that a lane needs to know about its channel.
+@derive(Copy)
+priv struct Channel { codes: view Codes, reach: view Reach, plan: view Plan, mixer: view Mixer }
+
+/// The memory of a lane: the row that is read, the last ones, what they say about the next one, and what the columns
+/// say. `tame` tells whether all numbers so far were within the limits of `is_tame`.
+priv struct Strip { row: Row, past: Past, ahead: Vec<Ahead>, columns: Vec<u64>, tame: bool = true }
+
+priv fn Strip.new(j: Channel, w: u64) -> Strip {
+    let s = Strip { row: Row.new(w, j.plan.weighted), past: Past.new(w, j.plan.weighted), ahead: Vec.filled(w, NOTHING_AHEAD), columns: Vec.filled(w, 0) }
+    note_columns(j.plan.chooser, mut s.ahead[0..], mut s.columns[0..])
+    s
+}
+
+/// Makes ready for row `y`, which is not the first, and for a loop of kind `kind`.
+priv fn Strip.prepare(mut s: Strip, j: Channel, y: u64, kind: Kind) {
+    let w = s.ahead.len()
+    let n = if j.plan.weighted { w + 2 } else { 0 }
+    let row = s.past.above[0..w + 2]
+    let r = Above { row, row2: if y > 1 { s.past.above2[0..w + 2] } else { row }, errors: s.past.memory.errors[0..n], misses: s.past.memory.misses[0..n] }
+    if j.plan.lookup is .Some(lookup) {
+        if kind == .ByError {
+            look_ahead_by(j.mixer, lookup.view(), r, mut s.ahead[0..], true)
+        } else {
+            look_ahead_by(j.mixer, lookup.view(), r, mut s.ahead[0..], false)
+        }
+        return
+    }
+    look_ahead(j.mixer, j.plan.chooser, y, r, s.columns.view_of(), mut s.ahead[0..], j.plan.weighted)
+}
+
+/// Reads the first row, for which the rows above are missing.
+priv fn Strip.first_row(mut s: Strip, j: Channel, mut source: Source, mut out: [i32]) {
+    if j.plan.weighted {
+        tree_row(j.codes, j.reach, (0, 0), j.mixer, [], 0, mut source, s.past, mut s.row, 0, true)
+    } else {
+        tree_row(j.codes, j.reach, (0, 0), j.mixer, [], 0, mut source, s.past, mut s.row, 0, false)
+    }
+    s.tame = s.is_tame(j)
+    s.past.take(mut s.row, mut out, j.plan.weighted)
+}
+
+priv fn Strip.is_tame(s: Strip, j: Channel) -> bool {
+    let w = s.ahead.len()
+    !j.plan.weighted || is_tame(s.row.samples[0..w], s.row.memory.errors[1..w + 1])
+}
+
+/// Reads the rows from `y` on in the way that works for all numbers.
+priv fn Strip.finish_slowly(mut s: Strip, j: Channel, mut source: Source, from: u64, mut out: [i32]) {
+    let w = s.ahead.len()
+    for y in from..out.len() / w {
+        tree_row(j.codes, j.reach, (0, 0), j.mixer, [], 0, mut source, s.past, mut s.row, y, true)
+        s.past.take(mut s.row, mut out[y * w..(y + 1) * w], true)
+    }
+}
+
+/// The tables that a loop looks things up in.
+@derive(Copy)
+priv struct Track {
+    codes: CodeView, common: view [[u32; 4]; 1024], a: i32, b: i32, c: i32, top: [u32; 4], depth: u64,
+    /// For kinds without a `Lookup`.
+    leaves: [u64], own: [Leaf], ranks: [[u16; 16]], masks: [u64], exits: [u64],
+    range: i64, start: u64, first_leaf: u64,
+}
+
+priv fn track_of(j: Channel) -> Track {
+    let c = j.plan.chooser
+    let k = j.mixer
+    Track {
+        codes: view_codes(j.codes), common: k.weights.view(), a: k.a.to_i32(), b: k.b.to_i32(), c: k.c[4].to_i32(), top: k.top, depth: c.depth,
+        leaves: j.plan.leaves.view_of(), own: j.reach.leaves.view_of(), ranks: c.ranks.view_of(), masks: c.masks.view_of(), exits: c.exits.view_of(),
+        range: c.range, start: c.start, first_leaf: c.first_leaf,
+    }
+}
+
+/// What a lane carries from sample to sample.
+@derive(Copy)
+pub struct Lane {
+    /// The next bit, and the state of the ANS decoder.
+    data: [u8], at: u64, state: u64,
+    /// How far the guesses were off for the last sample, and for the last two together.
+    misses: [u32; 4], recent: [u32; 4],
+    error: i32, west: i32, nw: i32, ww: i32, gradient: i32,
+}
+
+priv fn lane_of(s: Source, north: i32) -> Lane {
+    Lane { data: s.bits.data, at: s.bits.at(), state: s.state, misses: [0; 4], recent: [0; 4], error: 0, west: north, nw: north, ww: north, gradient: 0 }
+}
+
+/// The position of a value among the ranks of its property. Properties are 32-bit numbers that wrap.
+@inline(always) @overflow(wrap)
+priv fn rank_at(value: i32, range: i64) -> u64 { (std.num.max(std.num.min(value.to_i64(), range - 1), -range) + range).to_u64() }
+
+/// Walks a tree that looks at any property with the values of the current sample and returns the number of the leaf.
+@inline(always) @overflow(wrap)
+priv fn find_leaf(t: Track, a: Ahead, l: Lane, worst: i32, gradient: i32) -> u64 {
+    let r15 = t.ranks[rank_at(worst, t.range)][4].to_u64()
+    let r9 = t.ranks[rank_at(gradient, t.range)][0].to_u64()
+    let r10 = t.ranks[rank_at(l.west - l.nw, t.range)][1].to_u64()
+    let r5 = t.ranks[rank_at(size_of(l.west), t.range)][10].to_u64()
+    let r7 = t.ranks[rank_at(l.west, t.range)][11].to_u64()
+    let r8 = t.ranks[rank_at(l.west - l.gradient, t.range)][12].to_u64()
+    let r14 = t.ranks[rank_at(l.west - l.ww, t.range)][13].to_u64()
+    let at = t.start & 0xFFFFFFFF
+    let open = a.open
+    let block = t.start
+    for d in 0..t.depth {
+        if d > 0 {
+            at = block & 0xFFFFFFFF
+            open = (t.masks[at + a.ranks[0].to_u64()] & t.masks[at + a.ranks[1].to_u64()]) & (t.masks[at + a.ranks[2].to_u64()] & t.masks[at + a.ranks[3].to_u64()])
+            open = open & (t.masks[at + a.ranks[4].to_u64()] & t.masks[at + a.ranks[5].to_u64()]) & t.masks[at + a.ranks[6].to_u64()]
+        }
+        open = open & (t.masks[at + r9] & t.masks[at + r10]) & (t.masks[at + r15] & t.masks[at + r5]) & (t.masks[at + r7] & t.masks[at + r8]) & t.masks[at + r14]
+        block = t.exits[(block >> 32) + open.trailing_zeros()]
+    }
+    (block >> 32) - t.first_leaf
+}
+
+/// What the steps of one sample hand to each other: the prediction in 1/8 steps and the guesses it is mixed from, the
+/// error nearby with the largest size, the leaf, and the value that was read.
+@derive(Copy)
+priv struct Glance { guess: i32, guesses: [i32; 4], worst: i32, gradient: i32, leaf_at: u64, leaf: u64, v: u32 }
+
+/// First step: mixes the four guesses. The flags are constants at every call; `kind` and `weighted` are those of the plan.
+/// A lane that is alone waits for its own results, so it is calculated with single numbers there: that is the shortest
+/// way from one sample to the next. WebAssembly prefers it for two as well, as going to vectors and back takes long.
+@inline(always) @overflow(wrap)
+priv fn look(t: Track, a: Ahead, l: Lane, weighted: bool, alone: bool) -> Glance {
+    let g = Glance { guess: 0, guesses: [0; 4], worst: 0, gradient: l.west + a.sides[1] - l.nw, leaf_at: 0, leaf: 0, v: 0 }
+    if !weighted { return g }
+    let west8 = l.west << 3
+    let (sum, total): (i32, u32) = (0, 0)
+    if alone || std.os.target() is .Wasm {
+        let (w0, w1, w2, w3) = shares(t, a.misses[0] + l.recent[0], a.misses[1] + l.recent[1], a.misses[2] + l.recent[2], a.misses[3] + l.recent[3])
+        let g0 = a.base[0] + west8 - (a.pull[0] >> 5)
+        let g1 = a.base[1] - ((a.pull[1] + l.error * t.a) >> 5)
+        let g2 = a.base[2] + west8 - ((a.pull[2] + l.error * t.b) >> 5)
+        let g3 = a.base[3] - ((a.pull[3] - west8 * t.c) >> 5)
+        g.guesses = [g0, g1, g2, g3]
+        total = (w0 + w1) + (w2 + w3)
+        sum = (g0 * w0.to_i32() + g1 * w1.to_i32()) + (g2 * w2.to_i32() + g3 * w3.to_i32())
+    } else {
+        let some = shares_at_once(t.top, std.simd.u32x4.from_array(a.misses) + std.simd.u32x4.from_array(l.recent))
+        let pull = std.simd.i32x4.from_array(a.pull) + std.simd.i32x4.from_array([0, l.error, l.error, west8]) * std.simd.i32x4.from_array([0, t.a, t.b, -t.c])
+        let guesses = std.simd.i32x4.from_array(a.base) + (std.simd.i32x4.splat(west8) & std.simd.i32x4.from_array([-1, 0, -1, 0])) - (pull >> std.simd.i32x4.splat(5))
+        g.guesses = guesses.to_array()
+        total = std.simd.u32x4.reduce_add(some)
+        sum = std.simd.i32x4.reduce_add(guesses * std.simd.i32x4.from_array([some.lane(0).to_i32(), some.lane(1).to_i32(), some.lane(2).to_i32(), some.lane(3).to_i32()]))
+    }
+    sum += (total >> 1).to_i32() - 1
+    let mixed = ((sum.to_i64() * RECIPROCALS[((total - 1) & 63).to_u64()].to_i64()) >> 24).to_i32()
+    // Errors of one sign all around say that the mix leans to one side; it is only kept in range otherwise.
+    let kept = std.num.max(std.num.min(west8, a.bounds[1]), std.num.min(std.num.max(west8, a.bounds[0]), mixed))
+    g.guess = if (a.bounds[3] ^ l.error) | a.sides[0] <= 0 { kept } else { mixed }
+    // Among errors of equal size the one to the west counts.
+    g.worst = if size_of(a.bounds[2]) > size_of(l.error) { a.bounds[2] } else { l.error }
+    g
+}
+
+/// How much each guess counts, in whole numbers up to 31, given the sums of their errors nearby.
+@inline(always) @overflow(wrap)
+priv fn shares(t: Track, s0: u32, s1: u32, s2: u32, s3: u32) -> (u32, u32, u32, u32) {
+    let (w0, w1, w2, w3): (u32, u32, u32, u32) = (0, 0, 0, 0)
+    if (s0 | s1 | s2 | s3) < 1024 {
+        w0 = t.common[(s0 & 1023).to_u64()][0]
+        w1 = t.common[(s1 & 1023).to_u64()][1]
+        w2 = t.common[(s2 & 1023).to_u64()][2]
+        w3 = t.common[(s3 & 1023).to_u64()][3]
+    } else {
+        w0 = weigh(s0, t.top[0])
+        w1 = weigh(s1, t.top[1])
+        w2 = weigh(s2, t.top[2])
+        w3 = weigh(s3, t.top[3])
+    }
+    // Leaves five bits of the sum of the weights.
+    let cut = 27 - ((w0 + w1) + (w2 + w3)).leading_zeros()
+    (w0 >> cut, w1 >> cut, w2 >> cut, w3 >> cut)
+}
+
+/// The same with vectors.
+@inline(always) @overflow(wrap)
+priv fn shares_at_once(top: [u32; 4], misses: simd<u32, 4>) -> simd<u32, 4> {
+    let weights = weights_of(std.simd.u32x4.from_array(top), misses)
+    let zeros = std.simd.u32x4.reduce_add(weights).leading_zeros() & 31
+    (weights << std.simd.u32x4.splat(zeros)) >> std.simd.u32x4.splat(27)
+}
+
+/// The weights of the guesses, given the sums of their errors nearby, which are below 1 << 24: four times what `weigh`
+/// does. Halving a sum until six bits are left takes the exponent of a float, and the quotient that is looked up there
+/// comes out of a division, cut to an integer, for all 64 divisors.
+@inline(always) @overflow(wrap)
+priv fn weights_of(top: simd<u32, 4>, misses: simd<u32, 4>) -> simd<u32, 4> {
+    let one = std.simd.u32x4.splat(1)
+    let exponent = bits_of(floats_of(misses + one)) >> std.simd.u32x4.splat(23)
+    let shift = std.simd.u32x4.sat_sub(exponent, std.simd.u32x4.splat(127 + 5))
+    let quotient = std.simd.f32x4.splat(16777216.0) / floats_of((misses >> shift) + one)
+    std.simd.u32x4.splat(4) + ((top * integers_of(quotient)) >> shift)
+}
+
+@inline(always)
+priv fn floats_of(v: simd<u32, 4>) -> simd<f32, 4> {
+    let a = v.to_array()
+    std.simd.f32x4.from_array([a[0].to_i32().to_f32(), a[1].to_i32().to_f32(), a[2].to_i32().to_f32(), a[3].to_i32().to_f32()])
+}
+
+@inline(always)
+priv fn integers_of(v: simd<f32, 4>) -> simd<u32, 4> {
+    let a = v.to_array()
+    std.simd.u32x4.from_array([a[0].to_i32().to_u32(), a[1].to_i32().to_u32(), a[2].to_i32().to_u32(), a[3].to_i32().to_u32()])
+}
+
+@inline(always)
+priv fn bits_of(v: simd<f32, 4>) -> simd<u32, 4> {
+    let a = v.to_array()
+    std.simd.u32x4.from_array([a[0].to_bits(), a[1].to_bits(), a[2].to_bits(), a[3].to_bits()])
+}
+
+test "four weights at once are those of the predictor" {
+    let top: [u32; 4] = [13, 12, 0, 15]
+    let sums: Vec<u32> = []
+    for i in 0..5000u32 { sums.push(i) }
+    for i in 0..18000u32 { sums.push((i * 932 + i % 7) & 0xFFFFFF) }
+    for k in 5..25u32 { for d in 0..3u32 { sums.push((1u32 << k) - 2 + std.num.min(d, 25 - k)) } }
+    for m in sums {
+        let got = weights_of(std.simd.u32x4.from_array(top), std.simd.u32x4.splat(m)).to_array()
+        for i in 0..4 { assert got[i] == weigh(m, top[i]) }
+    }
+}
+
+/// Second step for the kinds without a `Lookup`: finds the leaf.
+@inline(always) @overflow(wrap)
+priv fn choose(t: Track, a: Ahead, mut l: Lane, mut g: Glance) {
+    g.leaf_at = find_leaf(t, a, l, g.worst, g.gradient)
+    g.leaf = t.leaves[g.leaf_at]
+    l.gradient = g.gradient
+}
+
+/// Third step: reads the difference to the prediction.
+@inline(always) @overflow(wrap)
+priv fn read_difference(t: Track, mut l: Lane, mut g: Glance, prefix: bool) { g.v = read_by(t.codes, l.data, mut l.at, mut l.state, g.leaf, prefix) }
+
+/// Reads a value with the codes of a leaf, given by its word.
+@inline(always) @overflow(wrap)
+priv fn read_by(codes: CodeView, data: [u8], mut at: u64, mut state: u64, leaf: u64, prefix: bool) -> u32 {
+    let word = bits_at(data, at)
+    let root = (leaf >> 32) & 0xFFFF
+    let (e, used): (u64, u64) = (0, 0)
+    if prefix {
+        e = codes.table[root + (word & (ROOT_SIZE - 1))]
+        if e & LINK != 0 {
+            e = codes.table[(e >> VALUE_AT) + ((word >> ROOT_BITS) & ((1u64 << (e & 15)) - 1))]
+            used = ROOT_BITS
+        }
+        used += e & 15
+    } else {
+        let (found, taken) = next_state(codes.slots, codes.log_alpha, root, mut state, word)
+        e = found
+        used = taken
+    }
+    let (n, shift, value) = ((e >> EXTRAS_AT) & 31, (e >> SHIFT_AT) & 7, token_of(e, prefix))
+    if is_special(e) {
+        let d = describe(codes.configs[(leaf >> 48) & 255], value)
+        n = d & 31
+        shift = (d >> 5) & 31
+        value = d >> 16
+    }
+    at += used + n
+    (value + (((word >> used) & ((1u64 << n) - 1)) << shift)).to_u32()
+}
+
+/// The 57 or more bits from bit `at` on, with zeros behind the end of the data.
+@inline(always) @overflow(wrap)
+priv fn bits_at(data: [u8], at: u64) -> u64 {
+    let from = at >> 3
+    if from + 8 <= data.len() { std.bytes.load_u64_le(data, from) >> (at & 7) } else { last_bits(data, at) }
+}
+
+@inline(never)
+priv fn last_bits(data: [u8], at: u64) -> u64 { bits_from(data, at).buf }
+
+/// Last step: the sample, and what the predictor learns from it.
+@inline(always) @overflow(wrap)
+priv fn settle(
+    t: Track, a: Ahead, mut l: Lane, g: Glance, nee: i32, x: u64, mut samples: [i32], mut errors: [i32], mut misses: [[u32; 4]], weighted: bool,
+    alone: bool, kind: Kind,
+) {
+    let value: i32 = 0
+    if kind == .ByError {
+        value = unpack_signed(g.v) + ((g.guess + 3) >> 3)
+    } else if kind != .Any {
+        let by_slope = gradient32(a.sides[1], l.west, l.nw)
+        value = unpack_signed(g.v) + (if g.leaf & (1 << 56) != 0 { (g.guess + 3) >> 3 } else { by_slope })
+    } else {
+        let around = Around {
+            n: a.sides[1].to_i64(), w: l.west.to_i64(), nw: l.nw.to_i64(), ne: a.sides[2].to_i64(), nn: a.sides[3].to_i64(), ww: l.ww.to_i64(),
+            nee: nee.to_i64(),
+        }
+        value = sample(g.v, t.own[g.leaf_at], guess_from(t.own[g.leaf_at].predictor, around, ((g.guess + 3) >> 3).to_i64()))
+    }
+    l.ww = if x == 0 { value } else { l.west }
+    l.west = value
+    l.nw = a.sides[1]
+    samples[x] = value
+    if !weighted { return }
+    let value8 = value << 3
+    if alone || std.os.target() is .Wasm {
+        let (m0, m1) = (miss_of(g.guesses[0] - value8), miss_of(g.guesses[1] - value8))
+        let (m2, m3) = (miss_of(g.guesses[2] - value8), miss_of(g.guesses[3] - value8))
+        l.recent = [m0 + l.misses[0], m1 + l.misses[1], m2 + l.misses[2], m3 + l.misses[3]]
+        l.misses = [m0, m1, m2, m3]
+    } else {
+        let off = std.simd.i32x4.to_array(std.simd.i32x4.from_array(g.guesses) - std.simd.i32x4.splat(value8))
+        let sizes = std.simd.u32x4.from_array([miss_of(off[0]), miss_of(off[1]), miss_of(off[2]), miss_of(off[3])])
+        l.recent = (sizes + std.simd.u32x4.from_array(l.misses)).to_array()
+        l.misses = sizes.to_array()
+    }
+    l.error = g.guess - value8
+    errors[x] = l.error
+    misses[x] = l.misses
+}
+
+/// The size of a guess's error, in whole steps.
+@inline(always) @overflow(wrap)
+priv fn miss_of(off: i32) -> u32 { (size_of(off).to_u32() + 3) >> 3 }
+
+/// There is no sample to the north-east of the last one, so the one to the north counts for it.
+@inline(always) @overflow(wrap)
+pub fn Lane.near_end(mut l: Lane) { l.recent = [l.recent[0] + l.misses[0], l.recent[1] + l.misses[1], l.recent[2] + l.misses[2], l.recent[3] + l.misses[3]] }
+
+/// A row of one tile, for the kinds without a `Lookup`.
+@inline(always) @overflow(wrap)
+priv fn one_row(j: Channel, mut s: Source, ahead: [Ahead], mut samples: [i32], mut errors: [i32], mut misses: [[u32; 4]], prefix: bool, weighted: bool, kind: Kind) {
+    let w = samples.len()
+    let t = track_of(j)
+    let l = lane_of(s, ahead[0].sides[1])
+    let notes = ahead[0..w]
+    for (from, to) in [(0u64, w - 1), (w - 1, w)] {
+        for x in from..to {
+            let g = look(t, notes[x], l, weighted, true)
+            choose(t, notes[x], mut l, mut g)
+            read_difference(t, mut l, mut g, prefix)
+            // Beyond the end the last sample is repeated.
+            let nee = if kind == .Any { notes[std.num.min(x + 2, w - 1)].sides[1] } else { 0 }
+            settle(t, notes[x], mut l, g, nee, x, mut samples, mut errors, mut misses, weighted, true, kind)
+        }
+        l.near_end()
+    }
+    let (pos, buf, cnt) = position_at(l.data, l.at)
+    s.keep_position(pos, buf, cnt, l.state)
+}
+
+@inline(never)
+priv fn any_row_ans(j: Channel, mut s: Source, ahead: [Ahead], mut row: Row, n: u64) {
+    let w = ahead.len()
+    if j.plan.weighted {
+        one_row(j, mut s, ahead, mut row.samples[0..w], mut row.memory.errors[1..n + 1], mut row.memory.misses[1..n + 1], false, true, .Any)
+    } else {
+        one_row(j, mut s, ahead, mut row.samples[0..w], mut row.memory.errors[1..n + 1], mut row.memory.misses[1..n + 1], false, false, .Any)
+    }
+}
+
+@inline(never)
+priv fn any_row_prefix(j: Channel, mut s: Source, ahead: [Ahead], mut row: Row, n: u64) {
+    let w = ahead.len()
+    if j.plan.weighted {
+        one_row(j, mut s, ahead, mut row.samples[0..w], mut row.memory.errors[1..n + 1], mut row.memory.misses[1..n + 1], true, true, .Any)
+    } else {
+        one_row(j, mut s, ahead, mut row.samples[0..w], mut row.memory.errors[1..n + 1], mut row.memory.misses[1..n + 1], true, false, .Any)
+    }
+}
+
+/// A row each of two tiles. The steps take turns because a core looks ahead less far than a whole sample.
+@inline(never) @overflow(wrap)
+priv fn two_rows(
+    ja: Channel, mut sa: Source, ahead_a: [Ahead], mut samples_a: [i32], mut errors_a: [i32], mut misses_a: [[u32; 4]], jb: Channel, mut sb: Source,
+    ahead_b: [Ahead], mut samples_b: [i32], mut errors_b: [i32], mut misses_b: [[u32; 4]],
+) {
+    let w = samples_a.len()
+    if samples_b.len() != w || errors_a.len() != w || errors_b.len() != w || misses_a.len() != w || misses_b.len() != w { return }
+    let (ta, tb) = (track_of(ja), track_of(jb))
+    let (a, b) = (lane_of(sa, ahead_a[0].sides[1]), lane_of(sb, ahead_b[0].sides[1]))
+    let (notes_a, notes_b) = (ahead_a[0..w], ahead_b[0..w])
+    for (from, to) in [(0u64, w - 1), (w - 1, w)] {
+        for x in from..to {
+            let ga = look(ta, notes_a[x], a, true, false)
+            let gb = look(tb, notes_b[x], b, true, false)
+            choose(ta, notes_a[x], mut a, mut ga)
+            choose(tb, notes_b[x], mut b, mut gb)
+            read_difference(ta, mut a, mut ga, false)
+            read_difference(tb, mut b, mut gb, false)
+            settle(ta, notes_a[x], mut a, ga, 0, x, mut samples_a, mut errors_a, mut misses_a, true, false, .Wide)
+            settle(tb, notes_b[x], mut b, gb, 0, x, mut samples_b, mut errors_b, mut misses_b, true, false, .Wide)
+        }
+        a.near_end()
+        b.near_end()
+    }
+    let (pa, pb) = (position_at(a.data, a.at), position_at(b.data, b.at))
+    sa.keep_position(pa.0, pa.1, pa.2, a.state)
+    sb.keep_position(pb.0, pb.1, pb.2, b.state)
+}
+
+/// Decodes a channel of one tile.
+priv fn decode_lane(j: Channel, mut s: Source, w: u64, mut out: [i32]) {
+    let strip = Strip.new(j, w)
+    strip.first_row(j, mut s, mut out[0..w])
+    strip.go_on(j, mut s, 1, mut out)
+}
+
+/// Decodes the rows from `from` on.
+priv fn Strip.go_on(mut strip: Strip, j: Channel, mut s: Source, from: u64, mut out: [i32]) {
+    let w = strip.ahead.len()
+    for y in from..out.len() / w {
+        if !strip.tame { return strip.finish_slowly(j, mut s, y, mut out) }
+        let before = position_of(s)
+        let n = if j.plan.weighted { w } else { 0 }
+        strip.prepare(j, y, j.plan.kind)
+        match j.plan.kind {
+            .ByError => one_lookup_row(j, mut s, strip.ahead.view_of(), mut strip.row, true),
+            .Usual => one_lookup_row(j, mut s, strip.ahead.view_of(), mut strip.row, false),
+            .Wide => one_row(
+                j, mut s, strip.ahead[0..w], mut strip.row.samples[0..w], mut strip.row.memory.errors[1..n + 1],
+                mut strip.row.memory.misses[1..n + 1], false, true, .Wide,
+            ),
+            .Any => {
+                if j.codes.prefix { any_row_prefix(j, mut s, strip.ahead[0..w], mut strip.row, n) } else { any_row_ans(j, mut s, strip.ahead[0..w], mut strip.row, n) }
+            }
+        }
+        strip.accept(j, mut s, before, y, mut out)
+    }
+}
+
+priv fn position_of(s: Source) -> (u64, u64, u64, u64) { (s.bits.pos, s.bits.buf, s.bits.cnt, s.state) }
+
+/// Keeps row `y`, unless its numbers are too large for these loops: then the reader goes back to where it began.
+priv fn Strip.accept(mut strip: Strip, j: Channel, mut s: Source, before: (u64, u64, u64, u64), y: u64, mut out: [i32]) {
+    let w = strip.ahead.len()
+    strip.tame = strip.is_tame(j)
+    if strip.tame { return strip.past.take(mut strip.row, mut out[y * w..(y + 1) * w], j.plan.weighted) }
+    s.keep_position(before.0, before.1, before.2, before.3)
+}
+
+/// Decodes a channel of two tiles of one size. Neither plan may be of kind `Any`.
+priv fn decode_two_lanes(ja: Channel, mut sa: Source, mut out_a: [i32], jb: Channel, mut sb: Source, mut out_b: [i32], w: u64) {
+    let kind: Kind = if ja.plan.kind == .Wide || jb.plan.kind == .Wide { .Wide } else if ja.plan.kind == .Usual { .Usual } else { jb.plan.kind }
+    let (a, b) = (Strip.new(ja, w), Strip.new(jb, w))
+    a.first_row(ja, mut sa, mut out_a[0..w])
+    b.first_row(jb, mut sb, mut out_b[0..w])
+    let y: u64 = 1
+    while y < out_a.len() / w && a.tame && b.tame {
+        let (before_a, before_b) = (position_of(sa), position_of(sb))
+        a.prepare(ja, y, kind)
+        b.prepare(jb, y, kind)
+        match kind {
+            .ByError => two_by_error(ja, mut sa, a.ahead.view_of(), mut a.row, jb, mut sb, b.ahead.view_of(), mut b.row),
+            .Usual => two_usual(ja, mut sa, a.ahead.view_of(), mut a.row, jb, mut sb, b.ahead.view_of(), mut b.row),
+            _ => two_rows(
+                ja, mut sa, a.ahead.view_of(), mut a.row.samples[0..w], mut a.row.memory.errors[1..w + 1], mut a.row.memory.misses[1..w + 1], jb,
+                mut sb, b.ahead.view_of(), mut b.row.samples[0..w], mut b.row.memory.errors[1..w + 1], mut b.row.memory.misses[1..w + 1],
+            ),
+        }
+        a.accept(ja, mut sa, before_a, y, mut out_a)
+        b.accept(jb, mut sb, before_b, y, mut out_b)
+        y += 1
+    }
+    // A lane that has met large numbers stands at the row before.
+    a.go_on(ja, mut sa, if a.tame { y } else { std.num.max(y, 2) - 1 }, mut out_a)
+    b.go_on(jb, mut sb, if b.tame { y } else { std.num.max(y, 2) - 1 }, mut out_b)
+}

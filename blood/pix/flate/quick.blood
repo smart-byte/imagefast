@@ -1,0 +1,127 @@
+/// The fastest level: one look at the last two positions with the same four bytes, after libdeflate's level 1. The
+/// longest matches decide what filtered image rows shrink to, so only the ends of long ones are added to the table.
+namespace pix.flate
+
+priv const QUICK_BYTES: u64 = 65535
+priv const QUICK_SEQUENCES: u64 = 8192
+priv const QUICK_NICE: u64 = 32
+
+/// Makes the position with these four bytes the next one. In this level `hash3` is a hash of all four, and `single` and
+/// `head` are the later and the older position of its pair.
+@inline(always) @overflow(wrap)
+priv fn aim_pair(bytes: u32, mut c: Cursor, m: Matcher) {
+    c.hash3 = ((bytes * 0x1e35_a7bd) >> 17).to_u64()
+    look_pair(mut c, m)
+}
+
+@inline(always) @overflow(wrap)
+priv fn look_pair(mut c: Cursor, m: Matcher) {
+    let k = 2 * c.hash3 & 65534
+    c.single = m.heads[k].to_u64()
+    c.head = m.heads[k + 1].to_u64()
+}
+
+/// Adds position `i` to its pair in `heads`; returns the two positions that were there, the later one first.
+@inline(always) @overflow(wrap)
+priv fn enter_pair(i: u64, next: u32, mut c: Cursor, mut m: Matcher) -> (u64, u64) {
+    if i - c.base == 65536 {
+        slide(false, mut m)
+        c.base += WINDOW
+        look_pair(mut c, m)
+    }
+    let k = 2 * c.hash3 & 65534
+    let later = c.single
+    let older = c.head
+    m.heads[k] = ((i - c.base) & 0xffff).to_u16()
+    m.heads[k + 1] = (later & 0xffff).to_u16()
+    aim_pair(next, mut c, m)
+    (later, older)
+}
+
+/// Adds the first and the last of the `n` positions from `i` on.
+@inline(always) @overflow(wrap)
+priv fn skip_pairs(data: [u8], end: u64, i: u64, n: u64, mut c: Cursor, mut m: Matcher) {
+    if i + n + 5 > end || data.len() < 8 || data.len() > 1 << 60 { return }
+    let last = data.len() - 8
+    let stop = i + n
+    let k = i
+    if n > 2 * SKIP_ENDS {
+        while k <= last && k < i + SKIP_ENDS {
+            enter_pair(k, std.bytes.load_u32_le(data, k + 1), mut c, mut m)
+            k += 1
+        }
+        k = stop - SKIP_ENDS
+        if k > last { return }
+        if k - c.base > 65536 {
+            slide(false, mut m)
+            c.base += WINDOW
+        }
+        aim_pair(std.bytes.load_u32_le(data, k), mut c, m)
+    }
+    while k <= last && k < stop {
+        enter_pair(k, std.bytes.load_u32_le(data, k + 1), mut c, mut m)
+        k += 1
+    }
+}
+
+@inline(never) @overflow(wrap)
+priv fn preload_pairs(data: [u8], n: u64, mut cursor: Cursor, mut m: Matcher) {
+    if n + 5 > data.len() || data.len() > 1 << 60 { return }
+    let c = cursor
+    aim_pair(std.bytes.load_u32_le(data, 0), mut c, m)
+    let k: u64 = 0
+    while k + 5 <= data.len() && k < n {
+        enter_pair(k, std.bytes.load_u32_le(data, k + 1), mut c, mut m)
+        k += 1
+    }
+    cursor = c
+}
+
+/// Parses a block like `parse_greedy`, without statistics for splitting it.
+@inline(never) @overflow(wrap)
+priv fn parse_quick(data: [u8], end: u64, from: u64, mut b: Block, mut cursor: Cursor, mut m: Matcher) -> u64 {
+    if data.len() < PAD || data.len() > 1 << 60 { return from }
+    let safe = data.len() - PAD
+    let c = cursor
+    let shortest = b.shortest
+    let stop = block_stop(end, from, QUICK_BYTES)
+    let i = from
+    while i <= safe {
+        let most = std.num.min(end - i, MAX_MATCH)
+        let best: u64 = 0
+        let distance: u64 = 0
+        if most >= 5 {
+            let (later, older) = enter_pair(i, std.bytes.load_u32_le(data, i + 1), mut c, mut m)
+            let start = std.bytes.load_u32_le(data, i)
+            let here = i - c.base
+            let reach = std.num.min(i, WINDOW - 1)
+            let back = here - later
+            if back <= reach {
+                if std.bytes.load_u32_le(data, i - back) == start {
+                    best = extend(data, i, i - back, most)
+                    distance = back
+                }
+                let back = here - older
+                if best < QUICK_NICE && back <= reach && std.bytes.load_u32_le(data, i - back) == start {
+                    let len = extend(data, i, i - back, most)
+                    if len > best {
+                        best = len
+                        distance = back
+                    }
+                }
+            }
+        }
+        if best > 0 && best >= shortest {
+            add_match(mut b, i, best, distance)
+            skip_pairs(data, end, i + 1, best - 1, mut c, mut m)
+            i += best
+        } else {
+            b.lits[data[i].to_u64()] += 1
+            i += 1
+        }
+        if i >= stop || b.count >= QUICK_SEQUENCES { break }
+    }
+    cursor = c
+    b.run = i - b.run_from
+    i
+}

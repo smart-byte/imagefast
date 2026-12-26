@@ -1,0 +1,12 @@
+/// Times the AVIF encoder; see `main.blood` for the arguments.
+Package {
+    name: "pix.avif.encode.bench"
+    entry: "pix.avif.encode.bench.main"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.jpeg" }
+        Dep { name: "pix.avif.encode" }
+        Dep { name: "pix.harness", caps: [.Fs, .Stdio, .Scheduler] }
+    ]
+}

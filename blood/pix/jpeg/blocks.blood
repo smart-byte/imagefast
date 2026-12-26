@@ -1,0 +1,84 @@
+/// Coefficients in memory: for progressive files, whose scans each add a little to every block, for arithmetic coding,
+/// and for scans too small for the tables of [[Machine]].
+namespace pix.jpeg
+
+/// Blocks of a component: whole MCUs, `wide` blocks per row.
+@derive(Copy)
+priv struct Field {
+    pub wide: u64 = 0,
+    pub high: u64 = 0,
+    /// Without the padding, which scans of a single component leave out.
+    pub own_wide: u64 = 0,
+    pub own_high: u64 = 0,
+    pub h: u64 = 1,
+    pub v: u64 = 1,
+    pub deep: bool = false,
+}
+
+pub fn Frame.fields(f: view Frame) -> Vec<Field> {
+    let (across, down) = f.mcus()
+    [Field {
+        wide: (across * c.h).to_u64(), high: (down * c.v).to_u64(),
+        own_wide: div_up(div_up(f.w * c.h, f.max_h), 8).to_u64(), own_high: div_up(div_up(f.h * c.v, f.max_v), 8).to_u64(),
+        h: c.h.to_u64(), v: c.v.to_u64(), deep: f.deep,
+    } for c in f.comps]
+}
+
+/// AC values of `rows` rows of blocks, beginning with row `first`. A block has [[room]] of them in the order of [[slots]].
+pub struct Slab {
+    pub first: u64 = 0,
+    pub rows: u64 = 0,
+    pub ac: Vec<i16> = [],
+    /// For each block its coefficients that are not zero, as bits in zigzag order. This includes those that
+    /// reduced sizes drop, because the length of later scans depends on them.
+    pub seen: Vec<u64> = [],
+}
+
+pub fn Slab.new(f: Field, side: u64, first: u64, rows: u64) -> Slab {
+    let blocks = rows * f.wide
+    Slab { first, rows, ac: Vec.filled<i16>(blocks * room(side), 0), seen: Vec.filled<u64>(blocks, 0) }
+}
+
+/// Turns `rows` rows of blocks of a slab into pixels, beginning with row `at`. Unlike the slab, `dc` has the whole component.
+/// Rows of `out` have `w` bytes.
+@overflow(wrap)
+pub fn Slab.draw(s: view Slab, at: u64, rows: u64, f: Field, dc: [i16], quant: [i16; 64], side: u64, mut out: [u8], w: u64) {
+    // Rows of blocks are drawn whole, and the plane may be narrower.
+    let stride = f.wide * side * sample_size(f.deep, side)
+    let canvas = Vec.filled<u8>(stride * side, 0)
+    let size = room(side)
+    for row in at..at + rows {
+        let from = (s.first + row) * f.wide
+        let line = dc[from..from + f.wide]
+        if !f.deep {
+            draw_row_of(side, line, s.ac, row * f.wide, quant, mut canvas, stride)
+        } else if side == 8 {
+            draw_deep_row(line, s.ac, row * f.wide, quant, mut canvas, stride)
+        } else {
+            let ac = lowered(s.ac[row * f.wide * size..(row + 1) * f.wide * size], quant, size)
+            draw_row_of(side, lowered(line, quant, 1), ac, 0, [1; 64], mut canvas, stride)
+        }
+        let to = (row - at) * side * w
+        copy_rows(canvas, Share { comp: 0, h: 1, v: 1, at: 0, rows: side, stride }, mut out[to..to + side * w], w)
+    }
+}
+
+priv fn draw_row_of(side: u64, dc: [i16], ac: [i16], first: u64, quant: [i16; 64], mut canvas: [u8], stride: u64) {
+    match side {
+        8 => draw_row(8, dc, ac, first, quant, mut canvas, stride),
+        4 => draw_row(4, dc, ac, first, quant, mut canvas, stride),
+        2 => draw_row(2, dc, ac, first, quant, mut canvas, stride),
+        _ => draw_row(1, dc, ac, first, quant, mut canvas, stride),
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn draw_row(side: u64, dc: [i16], ac: [i16], first: u64, quant: [i16; 64], mut canvas: [u8], stride: u64) {
+    let size = room(side)
+    let block: [i16; 64] = [0; 64]
+    for x in 0..dc.len() {
+        if side > 1 { let _ = std.slice.copy_from(mut block[0..side * side], ac[(first + x) * size..(first + x) * size + side * side]) }
+        block[0] = dc[x]
+        draw_block(block[0..side * side], quant, side, mut canvas[x * side..x * side + (side - 1) * stride + side], stride)
+    }
+}

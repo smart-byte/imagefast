@@ -1,0 +1,9 @@
+/// The command line of every benchmark program, equal to the one of the reference tools.
+Package {
+    name: "pix.harness"
+    caps: [.Fs, .Stdio, .Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.color" }
+    ]
+}

@@ -1,0 +1,189 @@
+/// What the readers of TIFF-like files share: tags, maker notes, strips and camera data.
+namespace pix.raw.misc
+
+priv const TAG_WIDTH: u16 = 256
+priv const TAG_HEIGHT: u16 = 257
+priv const TAG_BITS: u16 = 258
+priv const TAG_COMPRESSION: u16 = 259
+priv const TAG_PHOTOMETRIC: u16 = 262
+priv const TAG_MAKE: u16 = 271
+priv const TAG_MODEL: u16 = 272
+priv const TAG_STRIP: u16 = 273
+priv const TAG_SAMPLES_PER_PIXEL: u16 = 277
+priv const TAG_STRIP_BYTES: u16 = 279
+priv const TAG_CHILDREN: u16 = 330
+priv const TAG_MOSAIC: u16 = 33422
+priv const TAG_EXIF: u16 = 34665
+
+/// The photometric values of a sensor with colour filters and of one without.
+priv const FILTERS: u64 = 32803
+priv const LINEAR: u64 = 34892
+
+/// Four values of a field that has that many. Those below 0 become 0.
+priv fn four(d: pix.ifd.Directory, tag: u16) -> Option<[u64; 4]> {
+    let e = d.find(tag)?
+    let out: [u64; 4] = [0; 4]
+    for i in 0..4u64 { out[i] = std.num.max(d.tiff.real(e, i)?, 0.0).to_u64() }
+    .Some(out)
+}
+
+/// Width and height as a camera can have them.
+priv fn sides(w: Option<u64>, h: Option<u64>) -> (u64, u64) fails { pix.Error } {
+    let (.Some(wide), .Some(high)) = (w, h) else { fail .Malformed }
+    if wide == 0 || high == 0 || wide > 65535 || high > 65535 { fail .Malformed }
+    (wide, high)
+}
+
+/// The size that the usual tags give.
+priv fn size_of(d: pix.ifd.Directory) -> (u64, u64) fails { pix.Error } { sides(d.number(TAG_WIDTH), d.number(TAG_HEIGHT))? }
+
+/// A frame whose picture is `crop`, or all of it without one.
+priv fn framed_by(crop: Option<pix.raw.sensor.Area>, w: u64, h: u64, orientation: pix.Orientation) -> pix.raw.sensor.Frame {
+    pix.raw.sensor.Frame { w, h, crop: crop ?? pix.raw.sensor.Area.whole(w, h), orientation }
+}
+
+/// The same file with offsets that count from `base`, and maybe another byte order.
+priv fn rebased(t: pix.ifd.Tiff, base: u64, big_endian: bool) -> pix.ifd.Tiff {
+    pix.ifd.Tiff { data: t.data[base..], big_endian, magic: 42, first: 0 }
+}
+
+/// The file from `at` on, where a directory puts the samples. Fails if that is not inside the file and behind its header.
+priv fn samples_from(data: [u8], at: u64) -> [u8] fails { pix.Error } {
+    if at < 8 || at >= data.len() { fail .Malformed }
+    data[at..]
+}
+
+/// Rows that a task takes at a time.
+priv const ROW_BAND: u64 = 32
+
+/// Rows of `w` samples in this packing, one right after the other. Fails if such a row would end inside a group.
+priv fn fitted(packing: pix.raw.packed.Packing, w: u64) -> pix.raw.packed.Rows fails { pix.Error } {
+    if packing.bytes(w).is_none() { fail .Unsupported }
+    pix.raw.packed.Rows { packing }
+}
+
+/// Rows of 16-bit samples in the byte order of the file.
+priv fn plain_words(big_endian: bool) -> pix.raw.packed.Rows { pix.raw.packed.Rows { packing: pix.raw.packed.plain(big_endian) } }
+
+/// Where the first strip starts and the bytes of all of them, as the directory claims. `second` is where the strips go on
+/// after a gap, counted from the first one.
+@derive(Copy)
+priv struct Strips { at: u64, len: u64, second: Option<u64> }
+
+/// Fails if the strips do not follow each other but for one gap. They may lie outside the file.
+priv fn strips_of(d: pix.ifd.Directory) -> Strips fails { pix.Error } {
+    let (.Some(at), .Some(len)) = (d.find(TAG_STRIP), d.find(TAG_STRIP_BYTES)) else { fail .Malformed }
+    let first = d.number(TAG_STRIP) ?? 0
+    let end = first
+    let all: u64 = 0
+    let second: Option<u64> = .None
+    let n = std.num.min(at.count, len.count)
+    if n == 0 || n > 65535 { fail .Malformed }
+    for i in 0..n {
+        let (.Some(from), .Some(bytes)) = (d.tiff.uint(at, i), d.tiff.uint(len, i)) else { fail .Malformed }
+        if from != end {
+            if from < end || second.is_some() { fail .Unsupported }
+            second = .Some(from - first)
+        }
+        // No such file is that long, and the sum of 65535 of these fits into 64 bits.
+        if from > 0xffff_ffff || bytes > 0xffff_ffff { fail .Malformed }
+        end = from + bytes
+        all += bytes
+    }
+    Strips { at: first, len: all, second }
+}
+
+/// Whether `pix.ljpeg` knows the lossless JPEG there but not how to read it. What else may be wrong is for the reader to find.
+priv fn is_refused_jpeg(data: [u8]) -> bool { (try pix.ljpeg.probe(data)).err() == .Some(.Unsupported) }
+
+/// The colours of a CFAPattern field, whose first four bytes give the repeats.
+priv fn tile_of(first: pix.ifd.Directory) -> Option<[u8; 4]> {
+    let e = first.child(TAG_EXIF)?.find(41730)?
+    let b = first.tiff.bytes(e)
+    if b.len() < 8 { return .None }
+    let tile = [b[4], b[5], b[6], b[7]]
+    if is_bayer(tile) { .Some(tile) } else { .None }
+}
+
+/// Whether a tile has one red and one blue sample in opposite corners.
+priv fn is_bayer(t: [u8; 4]) -> bool {
+    let sum: u64 = 0
+    for c in t {
+        if c > 2 { return false }
+        sum += c.to_u64()
+    }
+    sum == 4 && ((t[0] == 1 && t[3] == 1) || (t[1] == 1 && t[2] == 1))
+}
+
+/// Black levels by place in the tile from those of red, green in red rows, green in blue rows and blue.
+priv fn placed(tile: [u8; 4], levels: [u64; 4]) -> [u16; 4] {
+    let out: [u16; 4] = [0; 4]
+    for i in 0..4 {
+        let level = match tile[i] {
+            0 => levels[0],
+            2 => levels[3],
+            _ => if tile[i ^ 1] == 0 { levels[1] } else { levels[2] },
+        }
+        out[i] = std.num.min(level, 65535).to_u16()
+    }
+    out
+}
+
+/// Gains of red, green and blue relative to green. Without usable ones all are 1.
+priv fn gains_of(red: f64, green: f64, blue: f64) -> [f32; 3] {
+    if !(red > 0.0 && green > 0.0 && blue > 0.0) { return [1.0, 1.0, 1.0] }
+    [(red / green).to_f32(), 1.0, (blue / green).to_f32()]
+}
+
+/// Levels and colours of the camera by the names in its file.
+priv fn camera_of(maker: str, model: str) -> pix.raw.matrix.Camera {
+    pix.raw.matrix.find("$maker $model") ?? pix.raw.matrix.typical()
+}
+
+/// The directory inside `d` that describes samples of a colour filter array.
+priv fn sensor_directory(d: pix.ifd.Directory) -> Option<pix.ifd.Directory> {
+    let subs = d.find(TAG_CHILDREN)?
+    for i in 0..std.num.min(subs.count, 16) {
+        if d.tiff.directory(d.tiff.uint(subs, i)?) is .Some(s) { if s.number(TAG_PHOTOMETRIC) == .Some(FILTERS) { return .Some(s) } }
+    }
+    .None
+}
+
+/// The matrix of the file as DNG files have it, preferably the second, which is for daylight.
+priv fn matrix_of(d: pix.ifd.Directory) -> Option<[f32; 9]> {
+    let e = if d.find(50722) is .Some(second) { second } else { d.find(50721)? }
+    let out: [f32; 9] = [0.0; 9]
+    for i in 0..9u64 { out[i] = d.tiff.real(e, i)?.to_f32() }
+    .Some(out)
+}
+
+/// The gains of a file, or those for daylight if it has none.
+priv fn or_daylight(gains: [f32; 3], from_xyz: [f32; 9]) -> [f32; 3] {
+    if gains != [1.0, 1.0, 1.0] { return gains }
+    let of_white: [f64; 3] = [0.0; 3]
+    for i in 0..3u64 { of_white[i] = from_xyz[i * 3].to_f64() * 0.95047 + from_xyz[i * 3 + 1].to_f64() + from_xyz[i * 3 + 2].to_f64() * 1.08883 }
+    if !(of_white[0] > 0.0 && of_white[1] > 0.0 && of_white[2] > 0.0) { return gains }
+    gains_of(1.0 / of_white[0], 1.0 / of_white[1], 1.0 / of_white[2])
+}
+
+/// Gains from AsShotNeutral.
+priv fn neutral_gains(d: pix.ifd.Directory) -> [f32; 3] {
+    let n: [f64; 3] = [0.0; 3]
+    if d.find(50728) is .Some(e) { for i in 0..3u64 { n[i] = d.tiff.real(e, i) ?? 0.0 } }
+    if !(n[0] > 0.0 && n[1] > 0.0 && n[2] > 0.0) { return [1.0, 1.0, 1.0] }
+    gains_of(1.0 / n[0], 1.0 / n[1], 1.0 / n[2])
+}
+
+/// The matrix that belongs to one from white balanced camera RGB to ROMM RGB, as digital backs record it.
+priv fn from_romm(numbers: [f64]) -> Option<[f32; 9]> {
+    if numbers.len() != 9 { return .None }
+    let romm = pix.icc.Mat3 { m: [0.0; 9] }
+    for i in 0..9 { romm.m[i] = numbers[i] }
+    // ROMM RGB to CIE XYZ under D50, then Bradford to D65.
+    let to_xyz = pix.icc.Mat3 { m: [0.7976749, 0.1351917, 0.0313534, 0.2880402, 0.7118741, 0.0000857, 0.0, 0.0, 0.8252100] }
+    let to_d65 = pix.icc.Mat3 { m: [0.9555766, -0.0230393, 0.0631636, -0.0282895, 1.0099416, 0.0210077, 0.0122982, -0.0204830, 1.3299098] }
+    let from_xyz = (try to_d65.mul(to_xyz).mul(romm).inverse()).ok()?
+    let out: [f32; 9] = [0.0; 9]
+    for i in 0..9u64 { out[i] = from_xyz.m[i].to_f32() }
+    .Some(out)
+}

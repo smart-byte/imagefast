@@ -1,0 +1,335 @@
+/// Turns stored pixels into RGBA. A colour is a little-endian number with red in the lowest byte.
+namespace pix.basic
+
+/// The bits of one channel in a 16-bit or 32-bit pixel: where they end, counted from bit 32 down, and which stay in the
+/// upper end of a word once they are moved there.
+@derive(Copy)
+priv struct Field { up: u32, top: u32, bits: u32 }
+
+/// How a file stores its pixels.
+@derive(Copy)
+pub enum Store {
+    Bgr
+    Rgb
+    /// Blue, green, red and a byte that does not count.
+    Bgrx
+    Bgra
+    Gray
+    GrayAlpha
+    /// One byte per pixel, or 1, 2 or 4 bits from the top of each byte on.
+    Index { bits: u64, colors: [u32; 256] }
+    /// Any bit fields, in pixels of 16 or 32 bits.
+    Fields { bytes: u64, red: Field, green: Field, blue: Field, alpha: Field }
+    /// Five bits per channel. The top bit is unused, or tells pixels to leave out.
+    Half { holes: bool }
+}
+
+pub const OPAQUE: u32 = 0xff00_0000
+
+/// The bits of a contiguous mask.
+pub fn Field.of(mask: u32) -> Field fails { pix.Error } {
+    if mask == 0 { return Field { up: 0, top: 0, bits: 0 } }
+    let bits = mask.popcount()
+    if mask >> mask.trailing_zeros() != std.u32.MAX >> (32 - bits) { fail .Unsupported }
+    Field { up: mask.leading_zeros(), top: std.u32.MAX << (32 - bits), bits }
+}
+
+/// The value of a field, with its bits repeated until they fill eight.
+@overflow(wrap)
+priv fn Field.read(f: Field, v: u32) -> u32 {
+    if f.bits == 0 { return 0 }
+    let x = (v << f.up) & f.top
+    let n = f.bits
+    while n < 8 {
+        x |= x >> n
+        n *= 2
+    }
+    x >> 24
+}
+
+/// Bytes that `n` pixels take.
+pub fn Store.size(s: Store, n: u64) -> u64 {
+    match s {
+        .Bgr | .Rgb => 3 * n,
+        .Bgrx | .Bgra => 4 * n,
+        .Gray => n,
+        .GrayAlpha | .Half => 2 * n,
+        .Index { bits, .. } => (n * bits + 7) / 8,
+        .Fields { bytes, .. } => n * bytes,
+    }
+}
+
+/// The colour of the pixel at byte `at`; for indices of less than a byte, of the first one there.
+@overflow(wrap)
+pub fn Store.color(s: Store, src: [u8], at: u64) -> u32 {
+    match s {
+        .Bgr => OPAQUE | src[at + 2].to_u32() | (src[at + 1].to_u32() << 8) | (src[at].to_u32() << 16),
+        .Rgb => OPAQUE | std.bytes.load_u24_le(src, at),
+        .Bgrx => OPAQUE | std.bytes.load_u32_le(src, at).swap_bytes() >> 8,
+        .Bgra => std.bytes.load_u32_le(src, at).swap_bytes().rotate_right(8),
+        .Gray => OPAQUE | (src[at].to_u32() * 0x01_0101),
+        .GrayAlpha => (src[at].to_u32() * 0x01_0101) | (src[at + 1].to_u32() << 24),
+        .Index { bits, colors } => colors[(src[at] >> (8 - bits).to_u8()).to_u64()],
+        .Fields { bytes, red, green, blue, alpha } => {
+            let v = if bytes == 2 { std.bytes.load_u16_le(src, at).to_u32() } else { std.bytes.load_u32_le(src, at) }
+            red.read(v) | (green.read(v) << 8) | (blue.read(v) << 16) | (if alpha.bits == 0 { 255 } else { alpha.read(v) } << 24)
+        },
+        .Half { holes } => half(std.bytes.load_u16_le(src, at).to_u32(), holes),
+    }
+}
+
+/// Five bits as `v * 255 / 31`, rounded down.
+@inline(always) @overflow(wrap)
+priv fn half(v: u32, holes: bool) -> u32 {
+    let (r, g, b) = (((v >> 10) & 31) * 2106 >> 8, ((v >> 5) & 31) * 2106 >> 8, (v & 31) * 2106 >> 8)
+    r | (g << 8) | (b << 16) | (if holes && v & 0x8000 != 0 { 0 } else { OPAQUE })
+}
+
+/// Converts as many pixels as `out` takes, which are four bytes each.
+@overflow(wrap)
+pub fn Store.row(s: Store, src: [u8], mut out: [u8]) {
+    let n = out.len() / 4
+    match s {
+        .Bgr => three(src, [2, 1, 0, 255, 5, 4, 3, 255, 8, 7, 6, 255, 11, 10, 9, 255], s, mut out),
+        .Rgb => three(src, [0, 1, 2, 255, 3, 4, 5, 255, 6, 7, 8, 255, 9, 10, 11, 255], s, mut out),
+        .Bgrx => four(src, 255, mut out),
+        .Bgra => four(src, 0, mut out),
+        .Index { bits, colors } => if bits == 8 { indexed(src, colors, mut out) } else { packed(src, bits, colors, mut out) },
+        .Fields { bytes, red, green, blue, alpha } => fields(src, bytes, red, green, blue, alpha, mut out),
+        .Half { holes } => halves(src, holes, mut out),
+        .Gray => for i in 0..n { std.bytes.store_u32_le_slice(mut out, i * 4, OPAQUE | (src[i].to_u32() * 0x01_0101)) },
+        .GrayAlpha => for i in 0..n { std.bytes.store_u32_le_slice(mut out, i * 4, (src[i * 2].to_u32() * 0x01_0101) | (src[i * 2 + 1].to_u32() << 24)) },
+    }
+}
+
+@inline(never) @overflow(wrap)
+priv fn three(src: [u8], order: [u8; 16], s: Store, mut out: [u8]) {
+    let n = out.len() / 4
+    let places = std.simd.u8x16.from_array(order)
+    let opaque = std.simd.u8x16.from_array([0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255])
+    let i: u64 = 0
+    // Sixteen bytes are read for four pixels, so the last six go one by one.
+    while i + 16 + 6 <= n {
+        shuffle(src[i * 3..i * 3 + 52], 12, places, opaque, mut out[i * 4..i * 4 + 64])
+        i += 16
+    }
+    while i < n {
+        std.bytes.store_u32_le_slice(mut out, i * 4, s.color(src, i * 3))
+        i += 1
+    }
+}
+
+/// Four times four pixels, which are `step` bytes apart.
+@inline(always) @overflow(wrap)
+priv fn shuffle(src: [u8], step: u64, places: simd<u8, 16>, more: simd<u8, 16>, mut out: [u8]) {
+    for k in 0..4u64 {
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(src, k * step), places) | more, mut out, k * 16)
+    }
+}
+
+@inline(never) @overflow(wrap)
+priv fn four(src: [u8], alpha: u8, mut out: [u8]) {
+    let n = out.len()
+    let places = std.simd.u8x16.from_array([2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15])
+    let more = std.simd.u8x16.from_array([0, 0, 0, alpha, 0, 0, 0, alpha, 0, 0, 0, alpha, 0, 0, 0, alpha])
+    let at: u64 = 0
+    while at + 64 <= n {
+        shuffle(src[at..at + 64], 16, places, more, mut out[at..at + 64])
+        at += 64
+    }
+    while at + 4 <= n {
+        let v = std.bytes.load_u32_le(src, at).swap_bytes().rotate_right(8)
+        std.bytes.store_u32_le_slice(mut out, at, v | (alpha.to_u32() << 24))
+        at += 4
+    }
+}
+
+@inline(never) @overflow(wrap)
+priv fn indexed(src: [u8], colors: [u32; 256], mut out: [u8]) {
+    let n = out.len() / 4
+    let i: u64 = 0
+    while i + 8 <= n {
+        let v = std.bytes.load_u64_le(src, i)
+        for k in 0..4u64 {
+            let two = colors[(v >> (16 * k)) & 255].to_u64() | (colors[(v >> (16 * k + 8)) & 255].to_u64() << 32)
+            std.bytes.store_u64_le_slice(mut out, i * 4 + k * 8, two)
+        }
+        i += 8
+    }
+    while i < n {
+        std.bytes.store_u32_le_slice(mut out, i * 4, colors[src[i].to_u64()])
+        i += 1
+    }
+}
+
+/// Several pixels per byte, looked up two at a time.
+@inline(never) @overflow(wrap)
+priv fn packed(src: [u8], bits: u64, colors: [u32; 256], mut out: [u8]) {
+    let pairs: [u64; 256] = [0; 256]
+    let mask = (1u64 << bits) - 1
+    for i in 0..1u64 << (2 * bits) { pairs[i] = colors[i >> bits].to_u64() | (colors[i & mask].to_u64() << 32) }
+    let n = out.len() / 4
+    let each = 8 / bits
+    let i: u64 = 0
+    let at: u64 = 0
+    while i + each <= n {
+        let v = src[at].to_u64()
+        let shift = 8 - 2 * bits
+        for k in 0..each / 2 {
+            std.bytes.store_u64_le_slice(mut out, (i + 2 * k) * 4, pairs[(v >> (shift & 7)) & (mask << bits | mask) & 255])
+            shift -= 2 * bits
+        }
+        i += each
+        at += 1
+    }
+    for k in i..n {
+        let v = src[at].to_u64() >> (8 - bits * (k - i + 1))
+        std.bytes.store_u32_le_slice(mut out, k * 4, colors[v & mask])
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn channel(v: simd<u32, 4>, f: Field, to: u32) -> simd<u32, 4> {
+    let x = (v << std.simd.u32x4.splat(f.up)) & std.simd.u32x4.splat(f.top)
+    // Three doublings fill eight bits from one; shifts past a byte add nothing.
+    if f.bits < 8 {
+        x = x | (x >> std.simd.u32x4.splat(f.bits))
+        if f.bits < 4 {
+            x = x | (x >> std.simd.u32x4.splat(2 * f.bits))
+            x = x | (x >> std.simd.u32x4.splat(4 * f.bits))
+        }
+    }
+    (x >> std.simd.u32x4.splat(24)) << std.simd.u32x4.splat(to)
+}
+
+@inline(never) @overflow(wrap)
+priv fn fields(src: [u8], bytes: u64, red: Field, green: Field, blue: Field, alpha: Field, mut out: [u8]) {
+    let n = out.len() / 4
+    let opaque = std.simd.u32x4.splat(if alpha.bits == 0 { OPAQUE } else { 0 })
+    if bytes == 2 { short_fields(src, red, green, blue, alpha, mut out) }
+    let i = if bytes == 2 { n / 8 * 8 } else { 0 }
+    while bytes == 4 && i + 4 <= n {
+        let v = std.simd.u32x4.load(src, i * 4)
+        let color = channel(v, red, 0) | channel(v, green, 8) | channel(v, blue, 16) | channel(v, alpha, 24) | opaque
+        std.simd.u32x4.store(color, mut out, i * 4)
+        i += 4
+    }
+    let s = Store.Fields { bytes, red, green, blue, alpha }
+    while i < n {
+        std.bytes.store_u32_le_slice(mut out, i * 4, s.color(src, i * bytes))
+        i += 1
+    }
+}
+
+/// Eight pixels at a time; the channels are cut out in words of 16 bits.
+@inline(never) @overflow(wrap)
+priv fn halves(src: [u8], holes: bool, mut out: [u8]) {
+    let n = out.len() / 4
+    let i: u64 = 0
+    while i + 8 <= n {
+        let v = std.simd.i16x8.load(src, i * 2)
+        let alpha = (~(v >> std.simd.i16x8.splat(15)) | std.simd.i16x8.splat(if holes { 0 } else { 255 })) & std.simd.i16x8.splat(255)
+        weave(scaled(v, 10), scaled(v, 5), scaled(v, 0), alpha, mut out[i * 4..i * 4 + 32])
+        i += 8
+    }
+    while i < n {
+        std.bytes.store_u32_le_slice(mut out, i * 4, half(std.bytes.load_u16_le(src, i * 2).to_u32(), holes))
+        i += 1
+    }
+}
+
+/// The five bits from `at` on, as in `half` but with factors that fit 15 bits.
+@inline(always) @overflow(wrap)
+priv fn scaled(v: simd<i16, 8>, at: i16) -> simd<i16, 8> {
+    (((v >> std.simd.i16x8.splat(at)) & std.simd.i16x8.splat(31)) * std.simd.i16x8.splat(1053)) >> std.simd.i16x8.splat(7)
+}
+
+/// The same for any bit fields in words of 16 bits.
+@inline(never) @overflow(wrap)
+priv fn short_fields(src: [u8], red: Field, green: Field, blue: Field, alpha: Field, mut out: [u8]) {
+    let opaque = std.simd.i16x8.splat(if alpha.bits == 0 { 255 } else { 0 })
+    for i in 0..out.len() / 32 {
+        let v = std.simd.i16x8.load(src, i * 16)
+        weave(short(v, red), short(v, green), short(v, blue), short(v, alpha) | opaque, mut out[i * 32..i * 32 + 32])
+    }
+}
+
+/// A field as `Field.read` gives it.
+@inline(always) @overflow(wrap)
+priv fn short(v: simd<i16, 8>, f: Field) -> simd<i16, 8> {
+    if f.bits == 0 { return std.simd.i16x8.splat(0) }
+    let x = (v >> lanes(32 - f.up - f.bits)) & std.simd.i16x8.splat((std.u32.MAX >> (32 - f.bits)).to_i16())
+    if f.bits >= 8 { return (x >> lanes(f.bits - 8)) & std.simd.i16x8.splat(255) }
+    x = x << lanes(8 - f.bits)
+    x = x | (x >> lanes(f.bits))
+    if f.bits < 4 {
+        x = x | (x >> lanes(2 * f.bits))
+        x = x | (x >> lanes(4 * f.bits))
+    }
+    x
+}
+
+@inline(always)
+priv fn lanes(n: u32) -> simd<i16, 8> { std.simd.i16x8.splat(n.to_i16()) }
+
+/// Writes eight pixels, given a word per channel.
+@inline(always) @overflow(wrap)
+priv fn weave(red: simd<i16, 8>, green: simd<i16, 8>, blue: simd<i16, 8>, alpha: simd<i16, 8>, mut out: [u8]) {
+    let eight = std.simd.i16x8.splat(8)
+    let (a, b): ([u8; 16], [u8; 16]) = ([0; 16], [0; 16])
+    std.simd.i16x8.store(red | (green << eight), mut a, 0)
+    std.simd.i16x8.store(blue | (alpha << eight), mut b, 0)
+    std.simd.i16x16.store(pix.simd.zip_pairs(std.simd.u8x16.load(a, 0), std.simd.u8x16.load(b, 0)), mut out, 0)
+}
+
+/// Writes the same colour `n` times from pixel `at` on. A short run takes two wide stores, whatever its length, so up
+/// to eight pixels behind it may change.
+@inline(always) @overflow(wrap)
+pub fn repeat(mut out: [u8], at: u64, n: u64, color: u32) {
+    if n > 8 || (at + 8) * 4 > out.len() { return long_run(mut out, at, n, color) }
+    let four = std.simd.u32x4.splat(color)
+    std.simd.u32x4.store(four, mut out, at * 4)
+    std.simd.u32x4.store(four, mut out, at * 4 + 16)
+}
+
+@inline(never) @overflow(wrap)
+priv fn long_run(mut out: [u8], at: u64, n: u64, color: u32) {
+    let four = std.simd.u32x4.splat(color)
+    let (i, end) = (at * 4, (at + n) * 4)
+    while i + 32 <= end {
+        std.simd.u32x4.store(four, mut out, i)
+        std.simd.u32x4.store(four, mut out, i + 16)
+        i += 32
+    }
+    if n >= 8 {
+        // The last eight, which may have been written in part.
+        std.simd.u32x4.store(four, mut out, end - 32)
+        std.simd.u32x4.store(four, mut out, end - 16)
+        return
+    }
+    while i < end {
+        std.bytes.store_u32_le_slice(mut out, i, color)
+        i += 4
+    }
+}
+
+/// Converts `n` pixels from byte `from` on and writes them from pixel `at` on. Like `repeat` it may change pixels
+/// behind them.
+@inline(always) @overflow(wrap)
+pub fn Store.some(s: Store, src: [u8], from: u64, n: u64, mut out: [u8], at: u64) {
+    if s is .Bgr && from + 3 * n + 16 <= src.len() && (at + n + 4) * 4 <= out.len() { return wide_three(src, from, n, mut out, at) }
+    if n >= 16 { return s.row(src[from..from + s.size(n)], mut out[at * 4..(at + n) * 4]) }
+    let size = s.size(1)
+    for i in 0..n { std.bytes.store_u32_le_slice(mut out, (at + i) * 4, s.color(src, from + i * size)) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn wide_three(src: [u8], from: u64, n: u64, mut out: [u8], at: u64) {
+    let places = std.simd.u8x16.from_array([2, 1, 0, 255, 5, 4, 3, 255, 8, 7, 6, 255, 11, 10, 9, 255])
+    let opaque = std.simd.u8x16.from_array([0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255])
+    let i: u64 = 0
+    while i < n {
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(src, from + i * 3), places) | opaque, mut out, (at + i) * 4)
+        i += 4
+    }
+}

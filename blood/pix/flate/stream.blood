@@ -1,0 +1,77 @@
+/// Inflating a zlib stream in steps, for callers that use up the output while it is in the cache.
+namespace pix.flate
+
+/// Bytes that have to be there behind the goal of a step: it can go beyond the goal by that much.
+pub const ROOM: u64 = 1024
+/// How much of the earlier output a stream can refer to.
+pub const HISTORY: u64 = WINDOW
+
+pub struct Unzlib { s: State, t: Tables, part: Position, last: bool }
+
+/// Where the next bit is.
+@derive(Copy, Eq)
+priv enum Position {
+    Between
+    /// In a block whose tables are built.
+    Inside
+    /// In a stored block with that many bytes left.
+    Stored(u64)
+    /// In front of damage.
+    Broken
+    Done
+}
+
+/// Starts with a stream that is all there. Its checksum is not verified.
+pub fn Unzlib.new(input: [u8]) -> Unzlib fails { pix.Error } {
+    let _body = zlib_body(input)?
+    Unzlib { s: state_at(input, 16, 0), t: new_tables(), part: .Between, last: false }
+}
+
+/// Whether the stream has ended.
+pub fn Unzlib.is_done(z: Unzlib) -> bool { z.part is .Done }
+
+/// Goes on until `out` is filled up to `goal` or a little further, or the stream ends, and returns where the output
+/// ends. Damage counts only in front of `goal`. `input` is the same in each step. New bytes go to `from`; before it are the last `HISTORY` bytes of the
+/// output, or all of it. `out` has `ROOM` bytes behind `goal`.
+pub fn Unzlib.run(mut z: Unzlib, input: [u8], mut out: [u8], from: u64, goal: u64) -> u64 fails { pix.Error }
+    requires goal + ROOM <= out.len
+{
+    z.s.pos = from
+    while z.s.pos < goal {
+        match z.part {
+            .Done => break,
+            .Broken => fail .Malformed,
+            .Between => {
+                if z.last {
+                    z.part = .Done
+                    break
+                }
+                let (last, kind) = block_header(input, mut z.s)
+                z.last = last
+                if kind == 0 {
+                    z.part = .Stored(stored_length(input, mut z.s)?)
+                } else {
+                    block_tables(input, mut z.s, mut z.t, kind, true)?
+                    z.part = .Inside
+                }
+            },
+            .Stored(left) => {
+                let len = std.num.min(left, goal - z.s.pos)
+                copy_stored(input, mut out, mut z.s, len)
+                z.part = if len == left { .Between } else { .Stored(left - len) }
+            },
+            .Inside => {
+                let stop = decode_fast(input, mut out[0..goal + ROOM], mut z.s, z.t)
+                if stop is .Margin { stop = decode_careful(input, mut out, mut z.s, z.t, goal) }
+                if is_past(z.s, input) { fail .Malformed }
+                // Damage behind the goal matters only to those who go on.
+                match stop {
+                    .Broken => z.part = .Broken,
+                    .BlockEnd => z.part = .Between,
+                    .Margin => {},
+                }
+            },
+        }
+    }
+    z.s.pos
+}

@@ -1,0 +1,25 @@
+namespace pix.harness
+
+test "options may stand anywhere and the library name is dropped" {
+    let words: Vec<str> = ["blood", "decode", "--want", "512", "a.jpg", "--budget", "50"]
+    let job = Job.parse(words)?
+    assert job.args == ["decode", "a.jpg"]
+    assert job.want == 512 && job.budget_ms == 50
+    let missing: Vec<str> = ["blood", "decode", "a.jpg", "--want"]
+    assert (try Job.parse(missing)).err() == .Some(Error.Usage)
+}
+
+test "misled files differ in one directory entry and their last bytes" {
+    // Two big-endian entries: a width of 640 and a height of 480.
+    let pair: [u8; 24] = [1, 0, 0, 4, 0, 0, 0, 1, 0, 0, 2, 128, 1, 1, 0, 4, 0, 0, 0, 1, 0, 0, 1, 224]
+    let file = Vec.zeroed_u8(64)
+    std.slice.copy_bytes(mut file[10..34], pair)
+    assert entries(file)[0] == (10, true)
+    let kinds: Vec<u8> = []
+    for n in 0..40u32 {
+        let copy = misled(file, n)
+        assert copy.len() == 64 && copy[..12] == file[..12] && copy[23..56] == file[23..56] && copy != file
+        kinds.push(copy[13])
+    }
+    assert kinds.contains(16) && kinds.contains(4)
+}

@@ -1,0 +1,200 @@
+/// Prefix codes of the entropy coder, decoded with two-level tables. The coded form follows libjxl's
+/// dec_huffman.cc (BSD-3).
+///
+/// A table entry holds the code length in bits 0..4 and the symbol from bit 8 on. Codes longer than
+/// `ROOT_BITS` have an entry with bit 4 set, the index width of a second table in bits 5..8 and the
+/// position of that table from bit 8 on; the lengths in it do not count the root bits.
+namespace pix.jxl
+
+priv const ROOT_BITS: u64 = 8
+priv const ROOT_SIZE: u64 = 256
+priv const LONG_CODE: u32 = 16
+
+/// Reads one symbol of the code whose root table starts at `root`.
+@inline(always) @overflow(wrap)
+priv fn prefix_symbol(table: [u32], root: u64, mut r: Bits) -> u64 {
+    let e = table[root + (r.buf & (ROOT_SIZE - 1))]
+    if e & LONG_CODE != 0 {
+        r.drop(ROOT_BITS)
+        e = table[(e >> 8).to_u64() + (r.buf & ((1u64 << ((e >> 5) & 7)) - 1))]
+    }
+    r.drop((e & 15).to_u64())
+    (e >> 8).to_u64()
+}
+
+/// Fills the root table at `root` for the canonical code with these lengths (0 = unused) and appends
+/// its second-level tables. A code must be complete unless it has one symbol, which takes no bits.
+priv fn build_prefix(mut table: Vec<u32>, root: u64, lengths: [u8]) fails { pix.Error } {
+    let counts: [u32; 16] = [0; 16]
+    let used: u64 = 0
+    let last: u64 = 0
+    for sym in 0..lengths.len() {
+        let l = lengths[sym].to_u64()
+        if l > 0 {
+            counts[l & 15] += 1
+            used += 1
+            last = sym
+        }
+    }
+    if used == 0 { fail .Malformed }
+    if used == 1 {
+        for i in 0..ROOT_SIZE { table[root + i] = last.to_u32() << 8 }
+        return
+    }
+    let next: [u32; 17] = [0; 17]
+    let code: u32 = 0
+    for l in 1..16 {
+        next[l] = code
+        code = (code + counts[l]) << 1
+    }
+    if code != 1 << 16 { fail .Malformed }
+    let codes: Vec<u32> = Vec.filled(lengths.len(), 0)
+    let widest: [u8; 256] = [0; 256]
+    for sym in 0..lengths.len() {
+        let l = lengths[sym].to_u64()
+        if l == 0 { continue }
+        let c = reverse(next[l], l)
+        next[l] += 1
+        codes[sym] = c
+        if l > ROOT_BITS {
+            let low = (c & 255).to_u64()
+            widest[low] = std.num.max(widest[low], (l - ROOT_BITS).to_u8())
+        }
+    }
+    for low in 0..ROOT_SIZE {
+        let w = widest[low].to_u32()
+        if w != 0 {
+            table[root + low] = (table.len().to_u32() << 8) | (w << 5) | LONG_CODE
+            for _i in 0..1u64 << w { table.push(0) }
+        }
+    }
+    for sym in 0..lengths.len() {
+        let l = lengths[sym].to_u64()
+        if l == 0 { continue }
+        let c = codes[sym].to_u64()
+        if l <= ROOT_BITS {
+            fill(mut table, root + c, 1 << l, root + ROOT_SIZE, (sym.to_u32() << 8) | l.to_u32())
+        } else {
+            let link = table[root + (c & 255)]
+            let from = (link >> 8).to_u64()
+            let size = 1u64 << ((link >> 5) & 7)
+            fill(mut table, from + (c >> 8), 1 << (l - ROOT_BITS), from + size, (sym.to_u32() << 8) | (l - ROOT_BITS).to_u32())
+        }
+    }
+}
+
+priv fn fill(mut table: Vec<u32>, from: u64, step: u64, end: u64, entry: u32) {
+    let i = from
+    while i < end {
+        table[i] = entry
+        i += step
+    }
+}
+
+priv fn reverse(code: u32, n: u64) -> u32 {
+    let out: u32 = 0
+    for i in 0..n.to_u32() { out = out | (((code >> i) & 1) << (n.to_u32() - 1 - i)) }
+    out
+}
+
+/// Reads a prefix code over `alphabet` symbols, a simple code or code lengths, into `table`.
+priv fn read_prefix(mut r: Bits, alphabet: u64, mut table: Vec<u32>, root: u64) fails { pix.Error } {
+    let lengths: Vec<u8> = Vec.filled(alphabet, 0)
+    if alphabet == 1 {
+        lengths[0] = 1
+    } else {
+        let kind = r.take(2)?
+        if kind == 1 {
+            read_simple(mut r, mut lengths)?
+        } else {
+            read_lengths(mut r, kind, mut lengths)?
+        }
+    }
+    build_prefix(mut table, root, lengths.view_of())?
+}
+
+priv const LENGTH_ORDER: [u8; 18] = [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+priv const LENGTH_BITS: [u8; 16] = [2, 2, 2, 3, 2, 2, 2, 4, 2, 2, 2, 3, 2, 2, 2, 4]
+priv const LENGTH_VALUE: [u8; 16] = [0, 4, 3, 2, 0, 4, 3, 1, 0, 4, 3, 2, 0, 4, 3, 5]
+
+/// Code lengths, themselves coded with a prefix code whose lengths come first.
+priv fn read_lengths(mut r: Bits, skip: u64, mut lengths: Vec<u8>) fails { pix.Error } {
+    let own: [u8; 18] = [0; 18]
+    let space: i64 = 32
+    let codes: u64 = 0
+    for i in skip..18 {
+        if space <= 0 { break }
+        r.refill()
+        let peek = r.buf & 15
+        r.drop(LENGTH_BITS[peek].to_u64())
+        let l = LENGTH_VALUE[peek]
+        own[LENGTH_ORDER[i].to_u64()] = l
+        if l != 0 {
+            space -= (32u64 >> l).to_i64()
+            codes += 1
+        }
+    }
+    if codes != 1 && space != 0 { fail .Malformed }
+    let table: Vec<u32> = Vec.filled(ROOT_SIZE, 0)
+    build_prefix(mut table, 0, own)?
+
+    let n = lengths.len()
+    let at: u64 = 0
+    let previous: u64 = 8
+    let run: u64 = 0
+    let run_length: u64 = 0
+    space = 32768
+    while at < n && space > 0 {
+        r.refill()
+        let code = prefix_symbol(table, 0, mut r)
+        if code < 16 {
+            run = 0
+            lengths[at] = code.to_u8()
+            at += 1
+            if code != 0 {
+                previous = code
+                space -= (32768u64 >> code).to_i64()
+            }
+        } else {
+            let extra = code - 14
+            let value = if code == 16 { previous } else { 0 }
+            if run_length != value {
+                run = 0
+                run_length = value
+            }
+            let before = run
+            if run > 0 { run = (run - 2) << extra }
+            run += r.bits(extra) + 3
+            let add = run - before
+            if at + add > n { fail .Malformed }
+            for k in 0..add { lengths[at + k] = value.to_u8() }
+            at += add
+            if value != 0 { space -= (add << (15 - value)).to_i64() }
+        }
+    }
+    if space != 0 || r.overrun() { fail .Malformed }
+}
+
+/// One to four symbols; their code lengths follow from the count.
+priv fn read_simple(mut r: Bits, mut lengths: Vec<u8>) fails { pix.Error } {
+    let width = bit_width(lengths.len() - 1)
+    let count = r.take(2)? + 1
+    let symbols: [u64; 4] = [0; 4]
+    for i in 0..count {
+        let s = r.take(width)?
+        if s >= lengths.len() { fail .Malformed }
+        for k in 0..i { if symbols[k] == s { fail .Malformed } }
+        symbols[i] = s
+    }
+    let shape = if count == 4 { 4 + r.take(1)? } else { count }
+    let by_rank: [u8; 4] = match shape {
+        1 | 2 => [1, 1, 0, 0],
+        3 => [1, 2, 2, 0],
+        4 => [2, 2, 2, 2],
+        _ => [1, 2, 3, 3],
+    }
+    for i in 0..count { lengths[symbols[i]] = by_rank[i] }
+}
+
+/// How many bits the value takes: 0 for 0, 1 for 1, 2 for 2 and 3.
+priv fn bit_width(x: u64) -> u64 { 64 - x.leading_zeros() }

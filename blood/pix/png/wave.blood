@@ -1,0 +1,310 @@
+// Kernel: wave undoes the filters of eight rows at once, each row one pixel behind the row above it.
+// Reference: pix/png/unfilter_tests.blood#plain_rows
+// Test: pix/png/unfilter_tests.blood#eight rows at once give what one byte after the other gives
+
+/// Undoing the filters Average and Paeth. A pixel needs its left neighbour, so one row offers no work in parallel, but
+/// eight rows do: at step `x`, row `r` is at pixel `x - r`, whose three neighbours are results of the two steps before.
+/// Pixels to the left of a row count as zeros. Those to the right of it are computed from whatever bytes are there.
+namespace pix.png
+
+/// Rows in a group.
+priv const ROWS: u64 = 8
+/// Steps are taken in multiples of this.
+priv const STEPS: u64 = 8
+
+/// Filtered and plain rows of one group. `src` and `dst` are where the first row starts, and the row above it is one
+/// `dst_stride` before `dst`. The plain rows have 8 pixels to spare in front and 16 behind them.
+@derive(Copy)
+priv struct Place { src: u64, src_stride: u64, dst: u64, dst_stride: u64 }
+
+/// What eight rows carry from one step to the next, in lanes of one pixel each, and which filter each row has. Pixels
+/// of 3 and 6 bytes take lanes of 4 and 8.
+priv struct Wave {
+    left: [simd<u8, 16>; 4],
+    corner: [simd<u8, 16>; 4],
+    sub: [simd<u8, 16>; 4],
+    up: [simd<u8, 16>; 4],
+    mean: [simd<u8, 16>; 4],
+    paeth: [simd<u8, 16>; 4],
+    /// The number of its row in each byte.
+    row: [simd<u8, 16>; 4],
+}
+
+/// Bytes of a lane for pixels of `step` bytes.
+@inline
+priv fn lane_bytes(step: u64) -> u64 {
+    match step {
+        3 => 4,
+        6 => 8,
+        _ => step,
+    }
+}
+
+priv fn new_wave(kinds: [u8; 8], step: u64) -> Wave {
+    let zero = [std.simd.u8x16.splat(0); 4]
+    let w = Wave { left: zero, corner: zero, sub: zero, up: zero, mean: zero, paeth: zero, row: zero }
+    let lane = lane_bytes(step)
+    for v in 0..4u64 {
+        let row = [0u8; 16]
+        let marks = [[0u8; 16]; 5]
+        for i in 0..16u64 {
+            let r = (v * 16 + i) / lane
+            row[i] = r.to_u8()
+            if r < ROWS { marks[(kinds[r] % 5).to_u64()][i] = 255 }
+        }
+        w.row[v] = std.simd.u8x16.from_array(row)
+        w.sub[v] = std.simd.u8x16.from_array(marks[1])
+        w.up[v] = std.simd.u8x16.from_array(marks[2])
+        w.mean[v] = std.simd.u8x16.from_array(marks[3])
+        w.paeth[v] = std.simd.u8x16.from_array(marks[4])
+    }
+    w
+}
+
+/// The prediction for vector `v`; with `mixed` its rows have different filters, otherwise all have Paeth.
+@inline(always) @overflow(wrap)
+priv fn predict(w: Wave, v: u64, up: simd<u8, 16>, mixed: bool) -> simd<u8, 16> {
+    let left = w.left[v]
+    let p = pix.simd.paeth(left, up, w.corner[v])
+    if !mixed { return p }
+    let other = (left & w.sub[v]) | (up & w.up[v]) | (pix.simd.mean_down(left, up) & w.mean[v])
+    std.simd.u8x16.select(w.paeth[v] == 255, p, other)
+}
+
+/// One step of `n` vectors. `above` has the pixel above the first row in its last lane; `d` are the filtered pixels.
+@inline(always) @overflow(wrap)
+priv fn advance(mut w: Wave, n: u64, lane: u64, above: simd<u8, 16>, d: [simd<u8, 16>; 4], x: u64, starting: bool, mixed: bool) {
+    let before = above
+    for v in 0..n {
+        let up = std.simd.u8x16.alignr(before, w.left[v], (16 - lane).to_u32())
+        let p = predict(w, v, up, mixed)
+        before = w.left[v]
+        w.corner[v] = up
+        // Rows that have not started stay at zero.
+        let r = if starting { std.simd.u8x16.select(w.row[v] <= std.simd.u8x16.splat(x.to_u8()), d[v], std.simd.u8x16.splat(0)) } else { d[v] }
+        w.left[v] = p + r
+    }
+}
+
+/// Undoes the filters of a group in `to` steps, a multiple of `STEPS` and at least one of these. Row `r` is plain up to pixel
+/// `to - r` then. `kinds` are the filters, and `paeth_only` tells that all are Paeth.
+priv fn run_wave(kinds: [u8; 8], step: u64, paeth_only: bool, src: [u8], mut plain: [u8], p: Place, to: u64) {
+    let w = new_wave(kinds, step)
+    sweep(mut w, step, src, mut plain, p, 0, STEPS, true, true)
+    let from = STEPS
+    match step {
+        1 => sweep(mut w, 1, src, mut plain, p, from, to, false, true),
+        2 => sweep(mut w, 2, src, mut plain, p, from, to, false, true),
+        3 => if paeth_only { sweep3(mut w, src, mut plain, p, from, to) } else { sweep(mut w, 3, src, mut plain, p, from, to, false, true) },
+        4 => if paeth_only { sweep4(mut w, src, mut plain, p, from, to) } else { sweep(mut w, 4, src, mut plain, p, from, to, false, true) },
+        6 => sweep(mut w, 6, src, mut plain, p, from, to, false, true),
+        _ => sweep(mut w, 8, src, mut plain, p, from, to, false, true),
+    }
+}
+
+@inline(never)
+priv fn sweep3(mut w: Wave, src: [u8], mut plain: [u8], p: Place, from: u64, to: u64) { sweep(mut w, 3, src, mut plain, p, from, to, false, false) }
+
+@inline(never)
+priv fn sweep4(mut w: Wave, src: [u8], mut plain: [u8], p: Place, from: u64, to: u64) { sweep(mut w, 4, src, mut plain, p, from, to, false, false) }
+
+@inline(always)
+priv fn sweep(mut w: Wave, step: u64, src: [u8], mut plain: [u8], p: Place, from: u64, to: u64, starting: bool, mixed: bool) {
+    match step {
+        1 => sweep_bytes(mut w, src, mut plain, p, from, to, starting),
+        2 => sweep_twos(mut w, src, mut plain, p, from, to, starting),
+        3 | 4 => sweep_fours(mut w, step, src, mut plain, p, from, to, starting, mixed),
+        _ => sweep_eights(mut w, step, src, mut plain, p, from, to, starting),
+    }
+}
+
+priv const WIDEN3: [u8; 16] = [0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16]
+priv const PACK3: [u8; 16] = [0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 16, 16, 16]
+priv const WIDEN6: [u8; 16] = [0, 1, 2, 3, 4, 5, 16, 16, 6, 7, 8, 9, 10, 11, 16, 16]
+priv const PACK6: [u8; 16] = [0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 16, 16, 16, 16]
+
+/// Loads the pixels of a vector into their lanes.
+@inline(always)
+priv fn load_lanes(bytes: [u8], at: u64, step: u64) -> simd<u8, 16> {
+    let v = std.simd.u8x16.load(bytes, at)
+    match step {
+        3 => v.swizzle(std.simd.u8x16.from_array(WIDEN3)),
+        6 => v.swizzle(std.simd.u8x16.from_array(WIDEN6)),
+        _ => v,
+    }
+}
+
+/// Stores the pixels of a vector. Up to 4 bytes behind them are overwritten; they belong to the next pixels of the row.
+@inline(always)
+priv fn store_lanes(v: simd<u8, 16>, mut bytes: [u8], at: u64, step: u64) {
+    let packed = match step {
+        3 => v.swizzle(std.simd.u8x16.from_array(PACK3)),
+        6 => v.swizzle(std.simd.u8x16.from_array(PACK6)),
+        _ => v,
+    }
+    std.simd.u8x16.store(packed, mut bytes, at)
+}
+
+@inline(always) @overflow(wrap)
+priv fn sweep_fours(mut w: Wave, step: u64, src: [u8], mut plain: [u8], p: Place, from: u64, to: u64, starting: bool, mixed: bool) {
+    let s = Wave { left: w.left, corner: w.corner, sub: w.sub, up: w.up, mean: w.mean, paeth: w.paeth, row: w.row }
+    // Each row is one pixel behind the one above.
+    let (ss, ds) = (p.src_stride - step, p.dst_stride - step)
+    let zero = std.simd.u8x16.splat(0)
+    let x = from
+    while x < to {
+        let (at, out) = (p.src + x * step, p.dst + x * step)
+        let u = load_lanes(plain, out - p.dst_stride, step)
+        let a = pix.simd.transpose4([
+            load_lanes(src, at, step), load_lanes(src, at + ss, step), load_lanes(src, at + 2 * ss, step), load_lanes(src, at + 3 * ss, step),
+        ])
+        let low = at + 4 * ss
+        let b = pix.simd.transpose4([
+            load_lanes(src, low, step), load_lanes(src, low + ss, step), load_lanes(src, low + 2 * ss, step), load_lanes(src, low + 3 * ss, step),
+        ])
+        advance(mut s, 2, 4, std.simd.u8x16.alignr(u, u, 4), [a[0], b[0], zero, zero], x, starting, mixed)
+        let (a0, b0) = (s.left[0], s.left[1])
+        advance(mut s, 2, 4, std.simd.u8x16.alignr(u, u, 8), [a[1], b[1], zero, zero], x + 1, starting, mixed)
+        let (a1, b1) = (s.left[0], s.left[1])
+        advance(mut s, 2, 4, std.simd.u8x16.alignr(u, u, 12), [a[2], b[2], zero, zero], x + 2, starting, mixed)
+        let (a2, b2) = (s.left[0], s.left[1])
+        advance(mut s, 2, 4, u, [a[3], b[3], zero, zero], x + 3, starting, mixed)
+        let c = pix.simd.transpose4([a0, a1, a2, s.left[0]])
+        let d = pix.simd.transpose4([b0, b1, b2, s.left[1]])
+        store_lanes(c[0], mut plain, out, step)
+        store_lanes(c[1], mut plain, out + ds, step)
+        store_lanes(c[2], mut plain, out + 2 * ds, step)
+        store_lanes(c[3], mut plain, out + 3 * ds, step)
+        store_lanes(d[0], mut plain, out + 4 * ds, step)
+        store_lanes(d[1], mut plain, out + 5 * ds, step)
+        store_lanes(d[2], mut plain, out + 6 * ds, step)
+        store_lanes(d[3], mut plain, out + 7 * ds, step)
+        x += 4
+    }
+    w.left = s.left
+    w.corner = s.corner
+}
+
+/// The two pixels of 8 bytes in each of two rows, one pixel to a vector.
+@inline(always)
+priv fn halves(a: simd<u8, 16>, b: simd<u8, 16>) -> (simd<u8, 16>, simd<u8, 16>) {
+    (std.simd.u8x16.alignr(std.simd.u8x16.alignr(a, a, 8), b, 8), std.simd.u8x16.alignr(a, std.simd.u8x16.alignr(b, b, 8), 8))
+}
+
+@inline(always) @overflow(wrap)
+priv fn sweep_eights(mut w: Wave, step: u64, src: [u8], mut plain: [u8], p: Place, from: u64, to: u64, starting: bool) {
+    let s = Wave { left: w.left, corner: w.corner, sub: w.sub, up: w.up, mean: w.mean, paeth: w.paeth, row: w.row }
+    let (ss, ds) = (p.src_stride - step, p.dst_stride - step)
+    let zero = std.simd.u8x16.splat(0)
+    let x = from
+    while x < to {
+        let (at, out) = (p.src + x * step, p.dst + x * step)
+        let u = load_lanes(plain, out - p.dst_stride, step)
+        let (first, second) = ([zero; 4], [zero; 4])
+        for v in 0..4u64 {
+            let (f, g) = halves(load_lanes(src, at + 2 * v * ss, step), load_lanes(src, at + (2 * v + 1) * ss, step))
+            first[v] = f
+            second[v] = g
+        }
+        advance(mut s, 4, 8, std.simd.u8x16.alignr(u, u, 8), first, x, starting, true)
+        let done = s.left
+        advance(mut s, 4, 8, u, second, x + 1, starting, true)
+        for v in 0..4u64 {
+            let (f, g) = halves(done[v], s.left[v])
+            store_lanes(f, mut plain, out + 2 * v * ds, step)
+            store_lanes(g, mut plain, out + (2 * v + 1) * ds, step)
+        }
+        x += 2
+    }
+    w.left = s.left
+    w.corner = s.corner
+}
+
+@inline(always)
+priv fn load_words(bytes: [u8], at: u64) -> simd<i16, 8> { std.simd.i16x8.load(bytes, at) }
+
+@inline(always) @overflow(wrap)
+priv fn sweep_twos(mut w: Wave, src: [u8], mut plain: [u8], p: Place, from: u64, to: u64, starting: bool) {
+    let s = Wave { left: w.left, corner: w.corner, sub: w.sub, up: w.up, mean: w.mean, paeth: w.paeth, row: w.row }
+    let (ss, ds) = (p.src_stride - 2, p.dst_stride - 2)
+    let zero = std.simd.u8x16.splat(0)
+    let x = from
+    while x < to {
+        let (at, out) = (p.src + x * 2, p.dst + x * 2)
+        let u = std.simd.u8x16.load(plain, out - p.dst_stride)
+        let d = pix.simd.transpose8([
+            load_words(src, at), load_words(src, at + ss), load_words(src, at + 2 * ss), load_words(src, at + 3 * ss),
+            load_words(src, at + 4 * ss), load_words(src, at + 5 * ss), load_words(src, at + 6 * ss), load_words(src, at + 7 * ss),
+        ])
+        let done: [simd<i16, 8>; 8] = [std.simd.i16x8.splat(0); 8]
+        for j in 0..8u64 {
+            advance(mut s, 1, 2, std.simd.u8x16.alignr(u, u, (2 * j + 2).to_u32()), [pix.simd.bytes(d[j]), zero, zero, zero], x + j, starting, true)
+            done[j] = pix.simd.words(s.left[0])
+        }
+        let rows = pix.simd.transpose8(done)
+        for r in 0..8u64 { std.simd.i16x8.store(rows[r], mut plain, out + r * ds) }
+        x += 8
+    }
+    w.left = s.left
+    w.corner = s.corner
+}
+
+/// Swaps rows and columns of 8 by 8 bytes, one row to a word.
+@inline(always) @overflow(wrap)
+priv fn transpose_bytes(rows: [u64; 8]) -> [u64; 8] {
+    let v = rows
+    for i in 0..4u64 {
+        let t = ((v[i] >> 32) ^ v[i + 4]) & 0xffff_ffff
+        v[i] ^= t << 32
+        v[i + 4] ^= t
+    }
+    for i in [0u64, 1, 4, 5] {
+        let t = ((v[i] >> 16) ^ v[i + 2]) & 0xffff_0000_ffff
+        v[i] ^= t << 16
+        v[i + 2] ^= t
+    }
+    for i in [0u64, 2, 4, 6] {
+        let t = ((v[i] >> 8) ^ v[i + 1]) & 0xff_00ff_00ff_00ff
+        v[i] ^= t << 8
+        v[i + 1] ^= t
+    }
+    v
+}
+
+@inline(always)
+priv fn vector_of(word: u64) -> simd<u8, 16> {
+    let t: [u8; 16] = [0; 16]
+    std.bytes.store_u64_le_slice(mut t, 0, word)
+    std.simd.u8x16.load(t, 0)
+}
+
+@inline(always)
+priv fn word_of(v: simd<u8, 16>) -> u64 {
+    let t: [u8; 16] = [0; 16]
+    std.simd.u8x16.store(v, mut t, 0)
+    std.bytes.load_u64_le(t, 0)
+}
+
+@inline(always) @overflow(wrap)
+priv fn sweep_bytes(mut w: Wave, src: [u8], mut plain: [u8], p: Place, from: u64, to: u64, starting: bool) {
+    let s = Wave { left: w.left, corner: w.corner, sub: w.sub, up: w.up, mean: w.mean, paeth: w.paeth, row: w.row }
+    let (ss, ds) = (p.src_stride - 1, p.dst_stride - 1)
+    let zero = std.simd.u8x16.splat(0)
+    let x = from
+    while x < to {
+        let (at, out) = (p.src + x, p.dst + x)
+        let u = vector_of(std.bytes.load_u64_le(plain, out - p.dst_stride))
+        let rows: [u64; 8] = [0; 8]
+        for r in 0..8u64 { rows[r] = std.bytes.load_u64_le(src, at + r * ss) }
+        let d = transpose_bytes(rows)
+        for j in 0..8u64 {
+            advance(mut s, 1, 1, std.simd.u8x16.alignr(u, u, (j + 1).to_u32()), [vector_of(d[j]), zero, zero, zero], x + j, starting, true)
+            rows[j] = word_of(s.left[0])
+        }
+        let back = transpose_bytes(rows)
+        for r in 0..8u64 { std.bytes.store_u64_le_slice(mut plain, out + r * ds, back[r]) }
+        x += 8
+    }
+    w.left = s.left
+    w.corner = s.corner
+}

@@ -1,0 +1,253 @@
+/// A frame on its way through the stages, shared by all workers: what its header says, the parsers of its tiles, and what the
+/// bands leave for each other.
+namespace pix.av1
+
+/// Which stages the frame goes through after its edges are filtered.
+@derive(Copy)
+priv struct Uses {
+    deblock: bool,
+    cdef: bool,
+    stretch: bool,
+    restore: bool,
+    /// Any of them reads or changes rows of a neighbouring band.
+    neighbours: bool,
+}
+
+/// A tile on its way: the parser from the first band to the last, then what it leaves for later frames.
+priv struct Progress { parser: Vec<Box<Tile>> = [], left: Vec<TileData> = [] }
+
+/// The end of the band above a seam, or the band below it, whichever is ready first, or nothing yet.
+priv struct Seam { tail: Vec<Tail> = [], below: Vec<Band> = [] }
+
+pub struct Board {
+    f: Frame,
+    /// Where the tiles are in the data of the frame, which goes along with the board.
+    ranges: Vec<(u64, u64)>,
+    start: Inputs,
+    aim: Aim,
+    uses: Uses,
+    /// Rows of luma samples in a band, and bands.
+    tall: u64,
+    bands: u64,
+    /// The first band of each row of tiles, and their end.
+    rows: Vec<u64>,
+    thresholds: Thresholds,
+    grids: [UnitGrid; 3],
+    units: Vec<std.sync.Atomic<u64>>,
+    layers: Vec<Layer>,
+
+    /// By tile.
+    progress: Vec<std.sync.Mutex<Progress>>,
+    /// What they made of the bands that nobody has rebuilt yet, for every tile that crosses a band.
+    parts: Vec<std.sync.Mutex<Vec<TileData>>>,
+    /// The parsed tiles of a frame that is made in one piece.
+    tiles: std.sync.Mutex<Vec<TileData>>,
+    /// The last row of samples of each band before the filters, all planes, four samples to a word.
+    ends: Vec<std.sync.Atomic<u64>>,
+    /// Superblocks of each band that are rebuilt, counted from the left edge of the frame.
+    built: pix.track.Track,
+    seams: Vec<std.sync.Mutex<Seam>>,
+    pieces: Vec<std.sync.Mutex<Piece>>,
+    /// The next band to parse, by tile; to rebuild, by row of tiles; and how many tiles of each band are parsed.
+    parsed: Vec<std.sync.Atomic<u64>>,
+    taken: Vec<std.sync.Atomic<u64>>,
+    ready: Vec<std.sync.Atomic<u64>>,
+    /// Workers that are busy with the frame.
+    crowd: std.sync.Atomic<u64>,
+    /// 1 once a part of the frame proved to be damaged.
+    failed: std.sync.Atomic<u64>,
+}
+
+/// A frame whose blocks are predicted from other places in the picture than the row above is made in one piece.
+pub fn Frame.in_bands(f: Frame) -> bool { !f.has_refs && !f.header.allow_intrabc }
+
+/// Rows of luma samples in a superblock.
+pub fn Frame.superblock(f: Frame) -> u64 { if f.seq.use_128x128_superblock { 128 } else { 64 } }
+
+pub fn Board.new(move frame: CodedFrame, move start: Inputs, aim: Aim) -> Board {
+    let CodedFrame { frame: f, tiles: ranges } = move frame
+    let h = f.header
+    let (stages, size) = (aim.stages, f.superblock())
+    let deblock = stages.deblock && h.deblocks()
+    let cdef = stages.cdef && h.uses_cdef()
+    let restore = stages.restoration && h.restores()
+    let uses = Uses { deblock, cdef, stretch: h.stretches(), restore, neighbours: deblock || cdef || restore }
+    let whole = (h.height + size - 1) / size
+    let split = f.in_bands()
+    let bands = if split { whole } else { 1 }
+    let tall = if split { size } else { whole * size }
+    let rows: Vec<u64> = []
+    for y in h.tiles.row_starts[0..h.tiles.rows] { if split { rows.push(y) } }
+    rows.push(bands)
+    let (grids, count) = if restore { unit_grids(f) } else { ([UnitGrid {}; 3], 0u64) }
+    let layers: Vec<Layer> = []
+    if aim.grain && stages.grain { if h.grain is .Some(g) { layers = g.layers(f.format()) } }
+    let progress: Vec<std.sync.Mutex<Progress>> = []
+    for _ in ranges { progress.push(std.sync.Mutex.new(Progress {})) }
+    let seams: Vec<std.sync.Mutex<Seam>> = []
+    let pieces: Vec<std.sync.Mutex<Piece>> = []
+    for _ in 0..bands {
+        seams.push(std.sync.Mutex.new(Seam {}))
+        pieces.push(std.sync.Mutex.new(Piece {}))
+    }
+    let parts: Vec<std.sync.Mutex<Vec<TileData>>> = []
+    for _ in 0..(if split { bands * h.tiles.cols } else { 0 }) { parts.push(std.sync.Mutex.new<Vec<TileData>>([])) }
+    let parsed: Vec<std.sync.Atomic<u64>> = []
+    let taken: Vec<std.sync.Atomic<u64>> = []
+    if split {
+        for y in h.tiles.row_starts[0..h.tiles.rows] {
+            for _ in 0..h.tiles.cols { parsed.push(std.sync.Atomic.new(y)) }
+            taken.push(std.sync.Atomic.new(y))
+        }
+    }
+    let thresholds = Thresholds.new(h.lf.sharpness, f.seq.color.bit_depth.to_u64())
+    let words = if bands > 1 { bands * f.end_words() } else { 0 }
+    Board {
+        f: move f,
+        ranges: move ranges,
+        start: move start,
+        aim,
+        uses,
+        tall,
+        bands,
+        rows: move rows,
+        thresholds,
+        grids,
+        units: Vec.zeroed_atomic_u64(count),
+        layers: move layers,
+        progress: move progress,
+        parts: move parts,
+        tiles: std.sync.Mutex.new<Vec<TileData>>([]),
+        ends: Vec.zeroed_atomic_u64(words),
+        built: pix.track.Track.of(bands),
+        seams: move seams,
+        pieces: move pieces,
+        parsed,
+        taken,
+        ready: Vec.zeroed_atomic_u64(bands),
+        crowd: std.sync.Atomic.new<u64>(0),
+        failed: std.sync.Atomic.new<u64>(0),
+    }
+}
+
+/// Words of `Board.ends` for one band.
+priv fn Frame.end_words(f: Frame) -> u64 { f.end_at(3) }
+
+/// Where a plane starts in the words of a band.
+priv fn Frame.end_at(f: Frame, plane: u64) -> u64 { if plane == 0 { 0 } else { f.cols + (plane - 1) * (f.cols >> f.ss_x) } }
+
+/// What is left of a board: its picture, or that it failed, and the tiles for `History.keep`.
+pub struct Finished {
+    f: Frame,
+    start: Inputs,
+    pieces: Vec<Piece>,
+    tiles: Vec<TileData>,
+    failed: u64,
+}
+
+pub fn Board.close(move b: Board) -> Finished {
+    let Board {
+        f, ranges: _, start, aim: _, uses: _, tall: _, bands: _, rows: _, thresholds: _, grids: _, units: _, layers: _,
+        progress, parts, tiles: whole, ends: _, built: _, seams, pieces, parsed: _, taken: _, ready: _, crowd: _, failed,
+    } = move b
+    let tiles = std.sync.Mutex.into_inner(move whole)
+    for p in move progress {
+        let done = std.sync.Mutex.into_inner(move p)
+        for t in move done.left { tiles.push(move t) }
+    }
+    for x in move parts { std.sync.Mutex.into_inner(move x) }
+    for x in move seams { std.sync.Mutex.into_inner(move x) }
+    let out: Vec<Piece> = []
+    for p in move pieces { out.push(std.sync.Mutex.into_inner(move p)) }
+    Finished { f: move f, start: move start, pieces: move out, tiles: move tiles, failed: std.sync.Atomic.into_inner(move failed) }
+}
+
+/// What is left of all boards, unless one of them failed.
+priv fn close_all(move boards: Vec<Board>) -> Vec<Finished> fails { pix.Error } {
+    let out: Vec<Finished> = []
+    for b in move boards { out.push(b.close()) }
+    if out.any(|d| d.failed != 0) { fail .Malformed }
+    out
+}
+
+pub fn Board.give_up(b: Board) { b.failed.store(1, .SeqCst) }
+
+pub fn Board.has_failed(b: Board) -> bool { b.failed.load(.Relaxed) != 0 }
+
+/// What there is to do for somebody who does not parse.
+@derive(Copy)
+priv enum Claim { Band(u64), Later, Nothing }
+
+/// Whether the bands that note the restoration filters of band `index` are parsed. A unit is coded in the superblock where
+/// it starts, and that can lie in the row of tiles above, which is parsed on its own.
+priv fn Board.filters_noted(b: Board, index: u64) -> bool {
+    let ready = b.ready.view_of()
+    for plane in 0..3u64 {
+        let g = b.grids[plane]
+        if g.cols == 0 { continue }
+        let ss = if plane == 0 { 0 } else { b.f.ss_y }
+        let row = std.num.min((index * b.tall >> ss) >> g.log2, g.rows - 1)
+        if ready[(row << g.log2 << ss) / b.tall].load(.Acquire) != b.f.header.tiles.cols { return false }
+    }
+    true
+}
+
+/// The next band that is parsed and that nobody works on. Those of a row of tiles go in order.
+pub fn Board.claim(b: Board) -> Claim {
+    let (taken, ready) = (b.taken.view_of(), b.ready.view_of())
+    let cols = b.f.header.tiles.cols
+    let later = false
+    for row in 0..taken.len() {
+        let index = taken[row].load(.Relaxed)
+        while index < b.rows[row + 1] && ready[index].load(.Acquire) == cols && b.filters_noted(index) {
+            let (found, mine) = taken[row].compare_exchange(index, index + 1, .AcqRel, .Relaxed)
+            if mine { return .Band(index) }
+            index = found
+        }
+        later = later || index < b.rows[row + 1]
+    }
+    if later { .Later } else { .Nothing }
+}
+
+/// Notes the restoration filters of a part of a tile.
+pub fn Board.note_units(b: Board, t: TileData) {
+    let units = b.units.view_of()
+    for u in t.units {
+        let g = b.grids[u.plane.to_u64()]
+        if g.cols > 0 { units[g.at + u.row.to_u64() * g.cols + u.col.to_u64()].store(u.packed(), .Relaxed) }
+    }
+}
+
+/// Leaves the last row of the superblock in `col` for the band below.
+@overflow(wrap)
+pub fn Board.leave_end(b: Board, band: Band, col: u64) {
+    if band.index + 1 == b.bands { return }
+    let ends = b.ends.view_of()
+    for i in 0..band.planes.len() {
+        let p = band.planes[i]
+        let (ss_x, ss_y) = if i == 0 { (0u64, 0u64) } else { (b.f.ss_x, b.f.ss_y) }
+        let from = band.index * b.f.end_words() + b.f.end_at(i)
+        let (cols, n) = (b.f.cols >> ss_x, b.tall / 4 >> ss_x)
+        let line = p.at(0, ((band.top + b.tall) >> ss_y) - 1)
+        for x in col * n..std.num.min((col + 1) * n, cols) {
+            let at = line + x * 4
+            ends[from + x].store(pix.track.pack(p.data[at], p.data[at + 1], p.data[at + 2], p.data[at + 3]), .Relaxed)
+        }
+    }
+}
+
+/// Copies what the band above left of superblocks `from..to` to the row above this band.
+@overflow(wrap)
+pub fn Board.take_end(b: Board, mut band: Band, from_col: u64, to_col: u64) {
+    let ends = b.ends.view_of()
+    for i in 0..band.planes.len() {
+        let (ss_x, ss_y) = if i == 0 { (0u64, 0u64) } else { (b.f.ss_x, b.f.ss_y) }
+        let from = (band.index - 1) * b.f.end_words() + b.f.end_at(i)
+        let (cols, n) = (b.f.cols >> ss_x, b.tall / 4 >> ss_x)
+        let line = band.planes[i].at(0, (band.top >> ss_y) - 1)
+        for x in from_col * n..std.num.min(to_col * n, cols) {
+            let v = pix.track.unpack(ends[from + x].load(.Relaxed))
+            for k in 0..4u64 { band.planes[i].data[line + x * 4 + k] = v[k] }
+        }
+    }
+}

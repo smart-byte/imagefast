@@ -1,0 +1,75 @@
+/// Enlarging planes by 2, 4 or 8 with a 5x5 kernel for every position between samples. Follows libjxl's
+/// stage_upsampling.cc (BSD-3).
+namespace pix.jxl
+
+/// Expands the stored triangle of weights to 25 for each of `n * n` positions.
+priv fn spread_kernels(weights: [f32], n: u64) -> Vec<f32> {
+    let half = n / 2
+    let out: Vec<f32> = Vec.filled(n * n * 25, 0.0)
+    for j in 0..half * 5 {
+        for i in 0..half * 5 {
+            let (low, high) = (std.num.min(i, j), std.num.max(i, j))
+            // Row `low` of the triangle begins after rows that get shorter by one each.
+            let v = weights[5 * half * low + high - low * (low + 1) / 2]
+            let (ky, kx, py, px) = (j / 5, i / 5, j % 5, i % 5)
+            out[(ky * n + kx) * 25 + py * 5 + px] = v
+            out[(ky * n + n - 1 - kx) * 25 + py * 5 + 4 - px] = v
+            out[((n - 1 - ky) * n + kx) * 25 + (4 - py) * 5 + px] = v
+            out[((n - 1 - ky) * n + n - 1 - kx) * 25 + (4 - py) * 5 + 4 - px] = v
+        }
+    }
+    out
+}
+
+/// Enlarges a `w` x `h` plane by `n` and cuts it to `to_w` x `to_h`.
+priv fn enlarge(src: Vec<f32>, w: u64, h: u64, n: u64, to_w: u64, to_h: u64, t: Transform) -> Vec<f32> needs { std.tasks.Tasks } {
+    let kernels = spread_kernels(if n == 2 { t.upsample2.view_of() } else if n == 4 { t.upsample4.view_of() } else { t.upsample8.view_of() }, n)
+    let out: Vec<f32> = Vec.filled(to_w * to_h, 0.0)
+    std.tasks.par_for_chunks_mut<f32>(mut out.view_of_mut(), to_w * n) { y, mut rows =>
+        let near: [[f32]; 5] = [src[0..0]; 5]
+        for i in 0..5 {
+            let row = mirror(y.to_i64() + i.to_i64() - 2, h)
+            near[i] = src[row * w..(row + 1) * w]
+        }
+        enlarge_row(near, w, n, to_w, kernels.view_of(), mut rows)
+    }
+    out
+}
+
+/// Reflects a coordinate outside of `0..n`, repeating the border.
+priv fn mirror(at: i64, n: u64) -> u64 {
+    let v = at
+    while v < 0 || v >= n.to_i64() { v = if v < 0 { -v - 1 } else { 2 * n.to_i64() - 1 - v } }
+    v.to_u64()
+}
+
+@overflow(wrap)
+priv fn enlarge_row(near: [[f32]; 5], w: u64, n: u64, to_w: u64, kernels: [f32], mut out: [f32]) {
+    let count = out.len() / to_w
+    for x in 0..w {
+        let taps: [f32; 25] = [0.0; 25]
+        for j in 0..5 {
+            for i in 0..5 { taps[j * 5 + i] = near[j][mirror((x + i).to_i64() - 2, w)] }
+        }
+        let (low, high) = (taps[0], taps[0])
+        for v in taps {
+            low = if v < low { v } else { low }
+            high = if v > high { v } else { high }
+        }
+        for oy in 0..count {
+            for ox in 0..n {
+                if x * n + ox >= to_w { break }
+                let k = kernels[(oy * n + ox) * 25..(oy * n + ox + 1) * 25]
+                let (a, b, c) = (taps[0] * k[0], taps[1] * k[1], taps[2] * k[2])
+                for i in 1..8 {
+                    a = pix.simd.mla1(taps[i * 3], k[i * 3], a)
+                    b = pix.simd.mla1(taps[i * 3 + 1], k[i * 3 + 1], b)
+                    c = pix.simd.mla1(taps[i * 3 + 2], k[i * 3 + 2], c)
+                }
+                a = pix.simd.mla1(taps[24], k[24], a)
+                let v = (b + c) + a
+                out[oy * to_w + x * n + ox] = if v < low { low } else if v > high { high } else { v }
+            }
+        }
+    }
+}

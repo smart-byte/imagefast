@@ -1,0 +1,81 @@
+/// The way out of video codecs, whose samples have 8 to 12 bits in 16: they become bytes, at full size or as averages.
+namespace pix.resize
+
+/// How many squares of `1 << log2` samples it takes to cover `n` samples.
+@inline(always)
+pub fn shrunk(n: u64, log2: u64) -> u64 { (n + (1 << log2) - 1) >> log2 }
+
+/// Samples with `extra` bits more than 8, rounded.
+@overflow(wrap)
+pub fn round_samples(src: [i16], extra: u64, mut out: [u8]) requires out.len == src.len {
+    let half = (1i16 << extra.to_i16()) >> 1
+    let by = std.simd.i16x16.splat(extra.to_i16())
+    let add = std.simd.i16x16.splat(half)
+    let i: u64 = 0
+    while i + 16 <= src.len() {
+        std.simd.u8x16.store_slice(pix.simd.narrow_u8((std.simd.i16x16.load_slice(src, i) + add) >> by), mut out, i)
+        i += 16
+    }
+    while i < src.len() {
+        out[i] = std.num.min((src[i] + half) >> extra.to_i16(), 255).to_u8()
+        i += 1
+    }
+}
+
+/// Makes one row of a smaller plane: averages the first `rows` rows of `src`, at most 8, in squares of `1 << across`
+/// columns, at most 8; those at the right edge are narrower. `sums` is room for as many samples as a row has.
+@overflow(wrap)
+pub fn average_samples(src: [i16], stride: u64, rows: u64, across: u64, extra: u64, mut sums: [i16], mut out: [u8]) {
+    add_samples(mut sums, src, stride, rows)
+    mean_samples(sums, mut out, across, rows, extra)
+}
+
+/// The sums of `n` rows, column by column. Eight samples of 12 bits fit.
+@inline(always) @overflow(wrap)
+priv fn add_samples(mut sums: [i16], rows: [i16], stride: u64, n: u64) {
+    let x: u64 = 0
+    while x + 16 <= sums.len() {
+        let v = std.simd.i16x16.load_slice(rows, x)
+        for r in 1..n { v = v + std.simd.i16x16.load_slice(rows, r * stride + x) }
+        std.simd.i16x16.store_slice(v, mut sums, x)
+        x += 16
+    }
+    while x < sums.len() {
+        let v: i16 = 0
+        for r in 0..n { v += rows[r * stride + x] }
+        sums[x] = v
+        x += 1
+    }
+}
+
+/// The means of squares from the sums of their columns, `1 << across` of them, which have `n` samples each.
+@inline(always) @overflow(wrap)
+priv fn mean_samples(sums: [i16], mut out: [u8], across: u64, n: u64, extra: u64) {
+    let k = 1u64 << across
+    let x: u64 = 0
+    if n & (n - 1) == 0 {
+        let shift = (across + n.trailing_zeros() + extra).to_i32()
+        let half = (1i32 << shift) >> 1
+        while (x + 8) * k <= sums.len() {
+            let v = std.simd.i32x8.splat(half)
+            // Each lane of a vector takes the sums that are `k` apart.
+            for i in 0..k {
+                let part: [i32; 8] = [0; 8]
+                let from = sums[x * k..(x + 8) * k]
+                for j in 0..8u64 { part[j] = from[j * k + i].to_i32() }
+                v = v + std.simd.i32x8.from_array(part)
+            }
+            let r = std.simd.i32x8.min(v >> std.simd.i32x8.splat(shift), std.simd.i32x8.splat(255)).to_array()
+            std.slice.copy_bytes(mut out[x..x + 8], [r[0].to_u8(), r[1].to_u8(), r[2].to_u8(), r[3].to_u8(), r[4].to_u8(), r[5].to_u8(), r[6].to_u8(), r[7].to_u8()])
+            x += 8
+        }
+    }
+    while x < out.len() {
+        let end = std.num.min((x + 1) * k, sums.len())
+        let sum: u64 = 0
+        for i in x * k..end { sum += sums[i].to_u64() }
+        let count = (end - x * k) * n << extra
+        out[x] = std.num.min((sum + count / 2) / count, 255).to_u8()
+        x += 1
+    }
+}

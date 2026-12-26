@@ -1,0 +1,182 @@
+/// Prediction from other places: fetching a displaced block and interpolating between samples (AV1 section 7.11.3).
+namespace pix.av1
+
+/// A block to fetch from a plane. The position counts in 16ths of a sample.
+@derive(Copy)
+pub struct Fetch {
+    x: i64,
+    y: i64,
+    w: u64,
+    h: u64,
+    /// Size of the area that has samples; its edges repeat outwards.
+    width: u64,
+    height: u64,
+    /// Vertical and horizontal interpolation filter.
+    filter: [u8; 2],
+    depth: u64,
+    /// Whether to round to samples, or to keep more bits for joining two predictions.
+    finish: bool = true,
+}
+
+priv const FILTER_BILINEAR: u8 = 3
+
+priv const ROOM: u64 = 144
+
+/// Taps for a 16th position. Blocks of up to four samples use shorter filters.
+@inline(always) @overflow(wrap)
+priv fn taps(filter: u8, size: u64, part: u64) -> [i32; 8] {
+    let set: u64 = if filter == FILTER_BILINEAR { 5 } else if size <= 4 { 3 + (filter & 1).to_u64() } else { filter.to_u64() }
+    let out: [i32; 8] = [0; 8]
+    for i in 0..8 { out[i] = SUBPEL_TAPS[(set * 16 + part) * 8 + i & 1023].to_i32() }
+    out
+}
+
+/// Samples of the block being fetched and those around it, then the same after the horizontal filter.
+pub struct Window { source: [i16; 20736], rows: [i16; 20736] }
+
+pub fn Window.new() -> Box<Window> { Box.new(Window { source: [0; 20736], rows: [0; 20736] }) }
+
+/// Copies the block with the samples around it that the filters need: three before and four after in each direction.
+@overflow(wrap)
+pub fn Window.fetch(mut w: Window, b: Fetch, from: Plane) {
+    let left = (b.x >> 4) - 3
+    let top = (b.y >> 4) - 3
+    let inside = left >= 0 && left + b.w.to_i64() + 16 <= b.width.to_i64()
+    for row in 0..b.h + 7 {
+        let y = std.num.clamp(top + row.to_i64(), 0, b.height.to_i64() - 1).to_u64()
+        let at = row * ROOM
+        if inside {
+            let first = from.at(left.to_u64(), y)
+            let x: u64 = 0
+            while x < b.w + 7 {
+                std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(from.data, first + x), mut w.source, at + x)
+                x += 8
+            }
+        } else {
+            for x in 0..b.w + 7 {
+                w.source[at + x] = from.data[from.at(std.num.clamp(left + x.to_i64(), 0, b.width.to_i64() - 1).to_u64(), y)]
+            }
+        }
+    }
+}
+
+/// Sum of eight samples, `step` apart, times the taps, for eight neighbours at once.
+@inline(always) @overflow(wrap)
+priv fn weighted(from: [i16], at: u64, step: u64, k: [i32; 8], half: i32, shift: i32) -> simd<i32, 8> {
+    let sum = std.simd.i32x8.splat(half)
+    for i in 0..8 {
+        sum = sum + std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(from, at + i * step)) * std.simd.i32x8.splat(k[i])
+    }
+    sum >> std.simd.i32x8.splat(shift)
+}
+
+/// Interpolates the fetched block into rows of `stride` samples.
+@overflow(wrap)
+pub fn Window.filter(mut w: Window, b: Fetch, mut out: [i16], first: u64, stride: u64) {
+    let (low, high) = b.range()
+    let (part_x, part_y) = ((b.x & 15).to_u64(), (b.y & 15).to_u64())
+    let across = taps(b.filter[1], b.w, part_x)
+    let down = taps(b.filter[0], b.h, part_y)
+    let extra = extra_bits(b.depth)
+    let shift = 6 - extra
+    let half = (1i32 << shift) >> 1
+    // Finished samples are rounded a second time, others keep the bits.
+    let (once, once_half) = if b.finish { (6i32, 32i32) } else { (shift, half) }
+    let (last, last_half) = if b.finish { (6 + extra, 32 << extra) } else { (6i32, 32i32) }
+    let keep = std.simd.i16x8.splat(if b.finish { 0 } else { extra.to_i16() })
+    if part_x != 0 && part_y != 0 {
+        for y in 0..b.h + 7 {
+            let x: u64 = 0
+            while x < b.w {
+                let v = weighted(w.source, y * ROOM + x, 1, across, half, shift)
+                std.simd.i16x8.store_slice(pix.simd.narrow_i16(v), mut w.rows, y * ROOM + x + 3)
+                x += 8
+            }
+        }
+    }
+    for y in 0..b.h {
+        let to = first + y * stride
+        let x: u64 = 0
+        while x < b.w {
+            let at = y * ROOM + x
+            let v = if part_x != 0 && part_y != 0 {
+                pix.simd.narrow_i16(weighted(w.rows, at + 3, ROOM, down, last_half, last))
+            } else if part_y != 0 {
+                pix.simd.narrow_i16(weighted(w.source, at + 3, ROOM, down, once_half, once))
+            } else if part_x != 0 {
+                pix.simd.narrow_i16(weighted(w.source, at + 3 * ROOM, 1, across, if b.finish { 32 + half } else { half }, once))
+            } else {
+                std.simd.i16x8.load_slice(w.source, at + 3 * ROOM + 3) << keep
+            }
+            put_some(mut out, to + x, std.simd.i16x8.min(std.simd.i16x8.max(v, low), high), b.w - x)
+            x += 8
+        }
+    }
+}
+
+/// Bits that samples gain between the two passes and in unfinished predictions.
+@inline(always)
+priv fn extra_bits(depth: u64) -> i32 { if depth == 12 { 2 } else { 4 } }
+
+/// What results are clamped to.
+@inline(always) @overflow(wrap)
+priv fn Fetch.range(b: Fetch) -> (simd<i16, 8>, simd<i16, 8>) {
+    if !b.finish { return (std.simd.i16x8.splat(-32768), std.simd.i16x8.splat(32767)) }
+    (std.simd.i16x8.splat(0), std.simd.i16x8.splat(((1u64 << b.depth) - 1).to_i16()))
+}
+
+/// Interpolates a block from a plane of another size. Positions and steps between samples, down and across, count in 1024ths.
+@overflow(wrap)
+pub fn Fetch.resampled(b: Fetch, from: Plane, y0: i64, x0: i64, step: [i64; 2], mut out: [i16], first: u64, stride: u64) {
+    let (low, high) = b.range()
+    let extra = extra_bits(b.depth)
+    let shift = 6 - extra
+    let half = (1i32 << shift) >> 1
+    let (last, last_half) = if b.finish { (6 + extra, 32 << extra) } else { (6i32, 32i32) }
+    let rows = (((y0 & 1023) + (b.h.to_i64() - 1) * step[0]) >> 10).to_u64() + 8
+    let mid: Vec<i16> = Vec.filled(rows * 128, 0)
+    for x in 0..b.w {
+        let at = x0 + x.to_i64() * step[1]
+        let k = taps(b.filter[1], b.w, ((at & 1023) >> 6).to_u64())
+        let columns: [u64; 8] = [0; 8]
+        for i in 0..8 { columns[i] = std.num.clamp((at >> 10) - 3 + i.to_i64(), 0, b.width.to_i64() - 1).to_u64() }
+        for row in 0..rows {
+            let line = from.at(0, std.num.clamp((y0 >> 10) - 3 + row.to_i64(), 0, b.height.to_i64() - 1).to_u64())
+            let sum = half
+            for i in 0..8 { sum += from.data[line + columns[i]].to_i32() * k[i] }
+            mid[row * 128 + x] = (sum >> shift).to_i16()
+        }
+    }
+    for y in 0..b.h {
+        let at = (y0 & 1023) + y.to_i64() * step[0]
+        let k = taps(b.filter[0], b.h, ((at & 1023) >> 6).to_u64())
+        let line = (at >> 10).to_u64() * 128
+        let x: u64 = 0
+        while x < b.w {
+            let v = pix.simd.narrow_i16(weighted(mid, line + x, 128, k, last_half, last))
+            put_some(mut out, first + y * stride + x, std.simd.i16x8.min(std.simd.i16x8.max(v, low), high), b.w - x)
+            x += 8
+        }
+    }
+}
+
+/// Fills a block predicted from elsewhere in the same frame, before any filter.
+pub fn Band.copy_block(mut p: Band, mut w: Window, f: Frame, b: Block) {
+    for plane in 0..(if b.has_chroma { 3u64 } else { 1 }) {
+        let (ss_x, ss_y) = if plane > 0 { (f.ss_x, f.ss_y) } else { (0u64, 0u64) }
+        let e = b.extent(f, ss_x, ss_y)
+        let fetch = Fetch {
+            x: ((e.x * 64).to_i64() + b.mv_x.to_i64() * (if ss_x == 1 { 1 } else { 2 })),
+            y: ((e.y * 64).to_i64() + b.mv_y.to_i64() * (if ss_y == 1 { 1 } else { 2 })),
+            w: e.w * 4,
+            h: e.h * 4,
+            width: f.cols * 4 >> ss_x,
+            height: f.rows * 4 >> ss_y,
+            filter: [FILTER_BILINEAR; 2],
+            depth: p.depth,
+        }
+        w.fetch(fetch, p.planes[plane])
+        let (first, stride) = (p.planes[plane].at(e.x * 4, e.y * 4), p.planes[plane].stride)
+        w.filter(fetch, mut p.planes[plane].data, first, stride)
+    }
+}

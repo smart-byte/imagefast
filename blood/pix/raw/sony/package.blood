@@ -1,0 +1,14 @@
+/// Sony ARW and SR2: TIFF files whose sensor data is packed, coded in blocks or tiles, or not compressed at all.
+Package {
+    name: "pix.raw.sony"
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.ljpeg" }
+        Dep { name: "pix.simd" }
+        Dep { name: "pix.raw.sensor" }
+        Dep { name: "pix.raw.matrix" }
+        Dep { name: "pix.raw.packed" }
+    ]
+}

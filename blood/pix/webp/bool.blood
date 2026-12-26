@@ -1,0 +1,102 @@
+/// The boolean entropy decoder of RFC 6386 section 7. `value` holds the unread bits from its top bit down,
+/// so a decision is one comparison with the split in the top byte. `avail` counts the valid bits below
+/// that byte. A read that needs a byte past the end gets zeros and sets `eof`, at the same bit as libwebp.
+namespace pix.webp
+
+/// One in the scale of `BoolReader.range`.
+priv const RANGE_ONE: u64 = 0x0100_0000_0000_0000
+
+priv const RANGE_BITS: u64 = 0xff00_0000_0000_0000
+
+/// The state of one partition; the partition's bytes are passed along with it.
+@derive(Copy)
+priv struct BoolReader {
+    pos: u64,
+    value: u64,
+    /// 128..=255 between reads, in the top byte.
+    range: u64,
+    avail: i64,
+    eof: bool,
+}
+
+priv fn bool_reader() -> BoolReader { BoolReader { pos: 0, value: 0, range: 255 * RANGE_ONE, avail: -8, eof: false } }
+
+/// Adds seven bytes. The eighth byte's bits land where the next refill puts them again.
+@inline(always) @overflow(wrap)
+priv fn bool_fill(mut r: BoolReader, data: [u8]) {
+    // The reader goes by value both ways: a pointer to it would keep it out of registers everywhere.
+    let (pos, value, avail, eof) = bool_more(data, r.pos, r.value, r.avail, r.eof)
+    r.pos = pos
+    r.value = value
+    r.avail = avail
+    r.eof = eof
+}
+
+@inline(never) @overflow(wrap)
+priv fn bool_more(data: [u8], pos: u64, value: u64, avail: i64, eof: bool) -> (u64, u64, i64, bool) {
+    if data.len() >= 8 && pos <= data.len() - 8 {
+        (pos + 7, value | (std.bytes.load_u64_be(data, pos) >> (avail + 8).to_u64()), avail + 56, eof)
+    } else if pos < data.len() {
+        (pos + 1, value | (data[pos].to_u64() << (48 - avail).to_u64()), avail + 8, eof)
+    } else if eof {
+        (pos, value, 0, true)
+    } else {
+        (pos, value, avail + 8, true)
+    }
+}
+
+/// One decision whose false branch has the probability `prob` / 256. Both outcomes are computed before the
+/// branch on the result, so that after a wrong guess the next decision has its operands ready.
+///
+/// The split is 1 + ((range - 1) * prob >> 8). Instead of computing it, `product` is range * prob in the 16 top
+/// bits, plus one. Terms that depend on `prob` or on the state alone make up for the difference, so that few
+/// steps follow one another from one range to the next: the multiplication, one addition, the choice and the
+/// shift. Below the top byte, `high` and `low` hold a fraction that means nothing.
+@inline(always) @overflow(wrap)
+priv fn bool_bit(mut r: BoolReader, data: [u8], prob: u64) -> bool {
+    if r.avail < 0 { bool_fill(mut r, data) }
+    let scaled = prob << 48
+    let product = std.u64.mul_hi(r.range, (prob << 56) | 2)
+    let bit = (r.value & RANGE_BITS) + scaled > product
+    let high = (r.range + scaled) - product
+    let low = product + (scaled ^ (RANGE_ONE - 1))
+    let range = if bit { high } else { low }
+    let norm = range.leading_zeros()
+    r.value = (if bit { r.value - (low & RANGE_BITS) } else { r.value }) << norm
+    r.range = (range & RANGE_BITS) << norm
+    r.avail -= norm.to_i64()
+    bit
+}
+
+/// The sign of `magnitude`: an even decision, taken without a branch. The range is below 255 after the
+/// first read of a partition, so the shift is always one.
+@inline(always) @overflow(wrap)
+priv fn bool_sign(mut r: BoolReader, data: [u8], magnitude: i32) -> i32 {
+    if r.avail < 0 { bool_fill(mut r, data) }
+    let twice = (r.range + RANGE_ONE) & (0xfe << 56)
+    let negative = (r.value & RANGE_BITS) >= r.range >> 1
+    r.value = (if negative { r.value - (twice >> 1) } else { r.value }) << 1
+    r.range = if negative { r.range & (0xfe << 56) } else { twice }
+    r.avail -= 1
+    if negative { -magnitude } else { magnitude }
+}
+
+priv fn bool_flag(mut r: BoolReader, data: [u8]) -> bool { bool_bit(mut r, data, 128) }
+
+/// An unsigned `n`-bit literal, most significant bit first.
+priv fn bool_uint(mut r: BoolReader, data: [u8], n: u32) -> u32 {
+    let v: u32 = 0
+    for _ in 0..n { v = v * 2 + (if bool_flag(mut r, data) { 1 } else { 0 }) }
+    v
+}
+
+/// An `n`-bit magnitude followed by a sign bit.
+priv fn bool_signed(mut r: BoolReader, data: [u8], n: u32) -> i32 {
+    let v = bool_uint(mut r, data, n).to_i32()
+    if bool_flag(mut r, data) { -v } else { v }
+}
+
+/// A flag and, when set, a signed `n`-bit value; zero when the flag is clear.
+priv fn bool_optional(mut r: BoolReader, data: [u8], n: u32) -> i32 {
+    if bool_flag(mut r, data) { bool_signed(mut r, data, n) } else { 0 }
+}

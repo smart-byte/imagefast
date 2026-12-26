@@ -1,0 +1,162 @@
+/// Panasonic's packets: 16 bytes that hold 9 to 14 samples and need nothing from the packets around them.
+namespace pix.raw.misc
+
+@derive(Eq, Show, Copy)
+priv enum Packet {
+    /// 14 samples of 12 bits with predictions, formats 3 and 4.
+    Predicted12,
+    /// Samples one after the other, low bits first, formats 5 and 7.
+    Plain12,
+    Plain14,
+    /// With predictions that start from two complete samples, format 6: 14 or 11 samples.
+    Paired12,
+    Paired14,
+}
+
+priv fn samples_of(p: Packet) -> u64 {
+    match p {
+        .Predicted12 | .Paired12 => 14,
+        .Plain12 => 10,
+        .Plain14 => 9,
+        .Paired14 => 11,
+    }
+}
+
+/// Where the bytes of a packet are. In formats 4 and 5 every block of 16 KiB is stored in two parts, the second first.
+priv const BLOCK: u64 = 0x4000
+priv const LATER_PART: u64 = 0x1ff8
+
+@inline(always) @overflow(wrap)
+priv fn stored_at(at: u64, split: bool) -> u64 {
+    if !split { return at }
+    (at & ~(BLOCK - 1)) | ((at + LATER_PART) & (BLOCK - 1))
+}
+
+/// Unpacks a frame of which each row is a whole number of packets. Fails if the file ends before the last one.
+priv fn unpack_packets(data: [u8], p: Packet, split: bool, w: u64, h: u64) -> Vec<u16> needs { std.tasks.Tasks } fails { pix.Error } {
+    let row = w / samples_of(p) * 16
+    let end = row * h
+    // The last packet of a split block may be followed by the part of the block that comes before it.
+    let needed = if split { std.num.max(end / BLOCK * BLOCK, stored_at(end - 8, true) + 8) } else { end }
+    if needed > data.len() { fail .Malformed }
+    let cuts = if p == .Paired14 { packet_cuts(CUTS_14) } else { packet_cuts(CUTS_12) }
+    let out = Vec.filled<u16>(w * h, 0)
+    std.tasks.par_for_chunks_mut<u16>(mut out.view_of_mut(), w * 16) { band, mut chunk =>
+        for y in 0..chunk.len() / w {
+            packet_row(data, p, cuts, split, (band * 16 + y) * row, mut chunk[y * w..(y + 1) * w])
+        }
+    }
+    out
+}
+
+@inline(always) @overflow(wrap)
+priv fn word(data: [u8], at: u64) -> u64 { if at + 8 <= data.len() { std.bytes.load_u64_le(data, at) } else { 0 } }
+
+@inline(never) @overflow(wrap)
+priv fn packet_row(data: [u8], p: Packet, c: view PacketCuts, split: bool, from: u64, mut out: [u16]) {
+    let per = samples_of(p)
+    let done = if p is .Plain12 | .Plain14 { plain_in_lanes(data, p, split, from, mut out) } else { packets_in_lanes(data, p, c, split, from, mut out) }
+    for i in done..out.len() / per { one_packet(data, p, split, from + i * 16, mut out[i * per..(i + 1) * per]) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn one_packet(data: [u8], p: Packet, split: bool, at: u64, mut out: [u16]) {
+    let (low, high) = (word(data, stored_at(at, split)), word(data, stored_at(at + 8, split)))
+    match p {
+        .Predicted12 => predicted12(low, high, mut out[..14]),
+        .Plain12 => plain12(low, high, mut out[..10]),
+        .Plain14 => plain14(low, high, mut out[..9]),
+        .Paired12 => paired(low, high, 12, mut out[..14]),
+        .Paired14 => paired(low, high, 14, mut out[..11]),
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn plain12(low: u64, high: u64, mut out: [u16]) requires out.len == 10 {
+    for i in 0..5u64 { out[i] = (low >> (i * 12)).to_u16() & 0xfff }
+    out[5] = (low >> 60 | high << 4).to_u16() & 0xfff
+    for i in 0..4u64 { out[i + 6] = (high >> (i * 12 + 8)).to_u16() & 0xfff }
+}
+
+@inline(always) @overflow(wrap)
+priv fn plain14(low: u64, high: u64, mut out: [u16]) requires out.len == 9 {
+    for i in 0..4u64 { out[i] = (low >> (i * 14)).to_u16() & 0x3fff }
+    out[4] = (low >> 56 | high << 8).to_u16() & 0x3fff
+    for i in 0..4u64 { out[i + 5] = (high >> (i * 14 + 6)).to_u16() & 0x3fff }
+}
+
+/// The unread bits of a packet, the next one on top.
+@derive(Copy)
+priv struct Bits { high: u64, low: u64 }
+
+/// Takes 1 to 14 bits.
+@inline(always) @overflow(wrap)
+priv fn Bits.take(mut b: Bits, n: u64) -> i32 {
+    let v = b.high >> (64 - n)
+    b.high = b.high << n | b.low >> (64 - n)
+    b.low = b.low << n
+    v.to_i32()
+}
+
+/// Three samples share a shift. A sample is a step from the one before it in its colour, or complete as long as none of
+/// its colour was other than 0.
+@inline(always) @overflow(wrap)
+priv fn predicted12(low: u64, high: u64, mut out: [u16]) requires out.len == 14 {
+    let b = Bits { high, low }
+    let last: [i32; 2] = [0, 0]
+    let seen: [bool; 2] = [false, false]
+    let shift: i32 = 0
+    for i in 0..14u64 {
+        let k = i & 1
+        if i % 3 == 2 {
+            let s = b.take(2)
+            shift = if s == 3 { 4 } else { s }
+        }
+        let code = b.take(8)
+        if seen[k] {
+            if code != 0 {
+                let base = last[k] - (0x80 << shift)
+                if base < 0 || shift == 4 { base &= (1 << shift) - 1 }
+                last[k] = base + (code << shift)
+            }
+        } else {
+            seen[k] = code != 0
+            if code != 0 || i > 11 { last[k] = code << 4 | b.take(4) }
+        }
+        out[i] = last[k].to_u16()
+    }
+}
+
+/// What the samples of format 6 are stored above their value.
+priv const RAISED: i32 = 15
+
+@inline(always) @overflow(wrap)
+priv fn paired(low: u64, high: u64, bits: u64, mut out: [u16]) requires out.len >= 11 && out.len <= 14 {
+    let b = Bits { high, low }
+    let small = if bits == 14 { 10u64 } else { 8 }
+    let half: i32 = 1 << (small - 1).to_i32()
+    let first = b.take(bits)
+    let second = b.take(bits)
+    let last: [i32; 2] = [first, second]
+    let seen: [bool; 2] = [first != 0, second != 0]
+    out[0] = std.num.max(first - RAISED, 0).to_u16()
+    out[1] = std.num.max(second - RAISED, 0).to_u16()
+    let shift: i32 = 0
+    for i in 2..out.len() {
+        let k = i & 1
+        if i % 3 == 2 {
+            let s = b.take(2)
+            shift = if s == 3 { 4 } else { s }
+        }
+        let code = b.take(small)
+        if seen[k] {
+            // The coarsest steps count from 0.
+            let base = if shift == 4 { 0 } else { std.num.max(last[k] - (half << shift), 0) }
+            last[k] = base + (code << shift)
+        } else {
+            last[k] = code
+            seen[k] = code != 0
+        }
+        out[i] = std.num.max(last[k] - RAISED, 0).to_u16()
+    }
+}

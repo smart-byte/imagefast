@@ -1,0 +1,130 @@
+/// The coefficients of groups that come in several passes. No pass depends on another, so two are read in turns, and
+/// all are added up before they are used.
+namespace pix.jxl
+
+/// Whether the passes of a frame can be read this way.
+pub fn Fine.swift(f: Fine) -> bool {
+    for p in f.passes { if p.codes.copies.is_some() { return false } }
+    true
+}
+
+priv fn road_of(k: Blocks, r: Bits, pass: u64) -> Road {
+    Road { data: r.data, codes: view_codes(k.fine.passes[pass].codes), roots: k.fine.passes[pass].roots.view_of() }
+}
+
+/// How long the section of a reader is that has not begun yet.
+priv fn length_of(r: Bits) -> u64 { r.data.len() - std.num.min(r.pos, r.data.len()) }
+
+/// Decodes group `g`, or this one and the next, whose passes begin at `readers`, and returns where in the data each of
+/// them ends.
+priv fn decode_passes(k: Blocks, f: Frame, readers: [Bits], g: u64, mut rooms: [Room]) -> Vec<u64> fails { pix.Error } {
+    let sites: Vec<Site> = []
+    let sums: Vec<Vec<i32>> = []
+    let room: u64 = 0
+    for i in 0..rooms.len() {
+        let site = open_site(k, f, g + i, mut rooms[i].tile)
+        let total: u64 = 0
+        for spot in site.spots { total += Shape.of(spot.id).area() * 192 }
+        room = std.num.max(room, site.size * 3 + STRAND_ROOM)
+        sums.push(Vec.filled(total, 0))
+        sites.push(move site)
+    }
+    // Passes of about the same length side by side: the longest are often the last ones.
+    let order: Vec<u64> = []
+    for i in 0..readers.len() { order.push(i) }
+    order.sort_by { x, y => length_of(readers[y]).cmp(length_of(readers[x])) }
+    let ends: Vec<u64> = Vec.filled(readers.len(), 0)
+    let found: Vec<u64> = Vec.filled(2 * room, 0)
+    let passes = readers.len() / rooms.len()
+    let lanes = [closed_pass(), closed_pass()]
+    let which: [u64; 2] = [0; 2]
+    let next: u64 = 0
+    while true {
+        for i in 0..2 {
+            while true {
+                if !lanes[i].done {
+                    let n = which[i]
+                    lanes[i].attend(k, f, road_of(k, readers[n], n % passes), mut found[0..], mut sums[n / passes][0..])?
+                    if !lanes[i].done { break }
+                    ends[n] = lanes[i].end(readers[n].data)?
+                }
+                if next == order.len() { break }
+                let n = order[next]
+                next += 1
+                which[i] = n
+                lanes[i] = open_pass(k, f, readers[n], n % passes, sites[n / passes], i * room)?
+            }
+        }
+        let (p, q) = (which[0] % passes, which[1] % passes)
+        let (a, b) = (lanes[0].walk, lanes[1].walk)
+        if lanes[0].done && lanes[1].done { break }
+        if lanes[0].done || lanes[1].done || k.fine.passes[p].codes.prefix != k.fine.passes[q].codes.prefix {
+            if !lanes[0].done { run(road_of(k, readers[which[0]], p), k.fine.passes[p].codes.prefix, mut a, mut found[0..]) }
+            if !lanes[1].done { run(road_of(k, readers[which[1]], q), k.fine.passes[q].codes.prefix, mut b, mut found[0..]) }
+        } else {
+            run_passes(road_of(k, readers[which[0]], p), road_of(k, readers[which[1]], q), k.fine.passes[p].codes.prefix, mut a, mut b, mut found[0..])
+        }
+        lanes[0].walk = a
+        lanes[1].walk = b
+    }
+    for i in 0..rooms.len() {
+        draw_sums(k, f, sums[i], mut found[0..], mut sites[i])
+        rooms[i].tile = std.mem.replace(mut sites[i].out, Patchwork {})
+    }
+    ends
+}
+
+/// Goes on with two passes until one of them needs attention.
+priv fn run_passes(ra: Road, rb: Road, prefix: bool, mut a: Walk, mut b: Walk, mut found: [u64]) {
+    if prefix { run_passes_prefix(ra, rb, mut a, mut b, mut found) } else { run_passes_ans(ra, rb, mut a, mut b, mut found) }
+}
+
+@inline(never)
+priv fn run_passes_ans(ra: Road, rb: Road, mut a: Walk, mut b: Walk, mut found: [u64]) {
+    run_two_with(ra, rb, false, ra.roots[a.row], rb.roots[b.row], mut a, mut b, mut found)
+}
+
+@inline(never)
+priv fn run_passes_prefix(ra: Road, rb: Road, mut a: Walk, mut b: Walk, mut found: [u64]) {
+    run_two_with(ra, rb, true, ra.roots[a.row], rb.roots[b.row], mut a, mut b, mut found)
+}
+
+/// Begins a pass, whose values go to `found` from `from` on before they are added to the sums.
+priv fn open_pass(k: Blocks, f: Frame, r: Bits, pass: u64, site: Site, from: u64) -> Strand fails { pix.Error } {
+    let own = Site { spots: site.spots.clone(), out: Patchwork {}, planes: [[], [], []], size: site.size, bench: new_workbench(0) }
+    open_strand(k, r, move own, pass, from)?
+}
+
+/// Stands for a pass that is not there.
+priv fn closed_pass() -> Strand {
+    let none = Site { spots: [], out: Patchwork {}, planes: [[], [], []], size: 0, bench: new_workbench(0) }
+    Strand { site: move none, walk: Walk { at: 0, state: 0, n: 0 }, set: 0, counts: [], from: 0, to: 0, pass: ANY_SIZE, done: true }
+}
+
+/// Adds the values of the blocks that are complete to the sums.
+@overflow(wrap)
+pub fn Strand.add(mut l: Strand, k: Blocks, f: Frame, found: [u64], mut sums: [i32]) {
+    let from = l.from
+    let scans = k.fine.passes[l.pass].scans.view_of()
+    let shift = f.passes.shifts[l.pass].to_i32()
+    for i in l.drawn..l.spot {
+        let shape = Shape.of(l.site.spots[i].id)
+        let size = shape.area() * 64
+        let scale = FULL_BITS + 1 - bit_width(shape.area())
+        for turn in 0..3 {
+            let to = l.ends[(i - l.drawn) * 3 + turn]
+            let c = TURNS[turn]
+            add_values(found[from..to], scale, scans[shape.table * 3 + c].view_of(), shift, mut sums[l.before + size * c..l.before + size * (c + 1)])
+            from = to
+        }
+        l.before += size * 3
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn add_values(found: [u64], scale: u64, scan: [Slot], shift: i32, mut sums: [i32]) {
+    for v in found {
+        let at = scan[(v & 0xFFFFFFFF) >> scale].at.to_u64()
+        sums[at] = sums[at].wrapping_add(unpack_signed((v >> 32).to_u32()) << shift)
+    }
+}

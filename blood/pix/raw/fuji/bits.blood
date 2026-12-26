@@ -1,0 +1,67 @@
+/// Bits of a compressed strip, highest first, and the Golomb codes made of them.
+namespace pix.raw.fuji
+
+/// The position, in bits, of a reader that met a code no encoder writes.
+priv const BROKEN: u64 = 1 << 40
+
+/// The next `left` bits at the top of `window`, with anything below, and the position behind them.
+@derive(Copy)
+pub struct BitReader { window: u64 = 0, left: u64 = 0, end: u64 = 0 }
+
+/// The position of the next bit.
+@inline(always)
+@overflow(wrap)
+pub fn BitReader.at(r: BitReader) -> u64 { r.end - r.left }
+
+/// A reader at bit `at` with at least 57 bits in its window. Behind the end of the data come zeros.
+@inline(always)
+@overflow(wrap)
+priv fn reader_at(src: [u8], at: u64) -> BitReader requires src.len >= 8 {
+    let byte = at >> 3
+    let bits = if byte <= src.len() - 8 { std.bytes.load_u64_be(src, byte) } else { last_bytes(src, byte) }
+    BitReader { window: bits << (at & 7), left: 64 - (at & 7), end: at - (at & 7) + 64 }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn last_bytes(src: [u8], from: u64) -> u64 {
+    let v: u64 = 0
+    for i in from..from + 8 { v = v << 8 | (if i < src.len() { src[i].to_u64() } else { 0 }) }
+    v
+}
+
+/// A Golomb code of parameter `k`: zeros and a one, then `k` bits. After `escape` zeros or more, `wide`
+/// bits hold the value less one.
+@inline(always)
+@overflow(wrap)
+pub fn BitReader.golomb(mut r: BitReader, src: [u8], k: u64, escape: u64, wide: u64) -> u64 requires src.len >= 8 {
+    let zeros = r.window.leading_zeros()
+    let n = zeros + k
+    if n < escape && n < r.left {
+        let value = (r.window >> 1 >> (62 - n)) + ((zeros - 1) << k)
+        r.window = r.window << n << 1
+        r.left -= n + 1
+        return value
+    }
+    let (value, behind) = long_code(src, r.at(), k, escape, wide)
+    r = reader_at(src, behind)
+    value
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn long_code(src: [u8], from: u64, k: u64, escape: u64, wide: u64) -> (u64, u64) requires src.len >= 8 {
+    // No sample has more bits. In damaged data `k` can grow; codes that stay on the fast path are too short
+    // to overflow a sum.
+    if k > 16 { return (0, BROKEN) }
+    let zeros: u64 = 0
+    while reader_at(src, from + zeros).window >> 8 == 0 {
+        zeros += 56
+        if zeros > 128 { return (0, BROKEN) }
+    }
+    zeros += reader_at(src, from + zeros).window.leading_zeros()
+    let at = from + zeros + 1
+    let n = if zeros < escape { k } else { wide }
+    let low = reader_at(src, at).window >> 1 >> (63 - n)
+    (if zeros < escape { (zeros << k) + low } else { low + 1 }, at + n)
+}

@@ -1,0 +1,216 @@
+/// How bright a picture should be shown. Cameras do not expose alike: some keep two stops in reserve for
+/// highlights, others none. A file's own preview tells what the maker made of it; without one, the light
+/// itself gives a hint, since cameras show dark scenes brighter and bright ones darker than one fixed
+/// exposure would.
+namespace pix.raw.develop
+
+/// What the exposure goes by.
+@derive(Eq, Show, Copy)
+pub enum Metering {
+    /// `Look.exposure` alone.
+    Fixed,
+    /// The light in the picture, on top of `Look.exposure`.
+    Scene,
+    /// The mean luma of the file's own preview, from 0 to 1, as `brightness` returns it. `Look.exposure`
+    /// only helps to find it. A preview that is nearly black or white counts as none.
+    Preview(f32),
+}
+
+/// Stops that a scene without light gains, stops that it loses per unit of mean luminance, and the most
+/// that it can lose: a straight line fitted to the previews of some fifty cameras.
+priv const SCENE_BASE: f32 = 0.65
+priv const SCENE_SLOPE: f32 = 6.0
+priv const SCENE_FLOOR: f32 = -1.0
+
+/// Previews darker or brighter than this say nothing. A moon in a black sky has a mean of 0.01.
+priv const DARKEST: f32 = 0.004
+priv const BRIGHTEST: f32 = 0.98
+/// The furthest that a preview may move the exposure either way.
+priv const PREVIEW_REACH: f32 = 3.0
+
+/// Steps of the histogram, even in the square root of light.
+priv const SHADES: u64 = 256
+/// Columns and rows of the grid of cells that are looked at.
+priv const ACROSS: u64 = 64
+priv const DOWN: u64 = 48
+
+/// The linear sRGB of cells all over the picture. It comes from the sensor, not from the output, so that
+/// every size of a picture is equally bright.
+pub struct Meter {
+    /// Weights of red, green and blue values by brightness, as they count for luma; their sum is 1.
+    pub shades: [f32; 256],
+    /// Mean luminance.
+    mean: f32,
+}
+
+/// Photosites per cell and side.
+pub fn Meter.cell_size(j: Job) -> (f64, f64) { (j.w.to_f64() / ACROSS.to_f64(), j.h.to_f64() / DOWN.to_f64()) }
+
+/// `lit` is the job for the samples that have seen light, `tones` the map for a picture of the cells.
+pub fn Meter.read(s: pix.raw.sensor.Sensor, j: Job, lit: Job, tones: Option<Tones>, m: [f32; 9], exposure: f32) -> Meter {
+    let out = Meter { shades: [0.0; 256], mean: 0.0 }
+    let luminance: [f32; 3] = [0.2126, 0.7152, 0.0722]
+    let luma: [f32; 3] = [0.299, 0.587, 0.114]
+    let gain = stops(exposure)
+    let share = 1.0 / (ACROSS * DOWN).to_f32()
+    let light = Light.new(ACROSS)
+    for row in 0..DOWN {
+        let y = place_of(row, DOWN, j.h, j.period)
+        for column in 0..ACROSS {
+            let x = place_of(column, ACROSS, j.w, j.period)
+            let c = if s.bend is .Some(b) { bent_cell(s, b, j, lit, y, x) } else { cell(s, j, y, x) }
+            light.r[column] = c[0]
+            light.g[column] = c[1]
+            light.b[column] = c[2]
+        }
+        if tones is .Some(t) { t.apply(1.0, 0, row, mut light) }
+        for column in 0..ACROSS {
+            let c = [light.r[column], light.g[column], light.b[column]]
+            for i in 0..3u64 {
+                let v = std.num.clamp(m[i * 3] * c[0] + m[i * 3 + 1] * c[1] + m[i * 3 + 2] * c[2], 0.0, 1.0)
+                out.mean += luminance[i] * share * std.num.min(v * gain, 1.0)
+                let shade = (v.sqrt() * (SHADES - 1).to_f32() + 0.5).to_u64()
+                out.shades[shade] = out.shades[shade] + luma[i] * share
+            }
+        }
+    }
+    out
+}
+
+/// Start of the `i`th of `n` tiles of `side` photosites, spread over `size`.
+priv fn place_of(i: u64, n: u64, size: u64, side: u64) -> u64 {
+    if size <= side { 0 } else { (size - side) * (2 * i + 1) / (2 * n) / side * side }
+}
+
+/// The cell whose light belongs at a place of the straight picture.
+priv fn bent_cell(s: pix.raw.sensor.Sensor, b: pix.raw.sensor.Bend, j: Job, lit: Job, y: u64, x: u64) -> [f32; 3] {
+    let (u, v) = b.ray(1).source(((j.x + x).to_f64() - b.x) / b.unit, ((j.y + y).to_f64() - b.y) / b.unit)
+    cell(s, lit, tile_at(v * b.unit + b.y - lit.y.to_f64(), lit.h, j.period), tile_at(u * b.unit + b.x - lit.x.to_f64(), lit.w, j.period))
+}
+
+/// Start of the tile that a place is in, or of the nearest whole one.
+priv fn tile_at(place: f64, size: u64, side: u64) -> u64 { std.num.min(place.to_u64(), std.num.max(size, side) - side) / side * side }
+
+/// Balanced camera RGB of the tile at row `y` and column `x`, at most 1 like a full photosite of green.
+@overflow(wrap)
+priv fn cell(s: pix.raw.sensor.Sensor, j: Job, y: u64, x: u64) -> [f32; 3] {
+    let sum: [f32; 3] = [0.0; 3]
+    let count: [f32; 3] = [0.0; 3]
+    let planes: u64 = if s.mosaic is .Full { 3 } else { 1 }
+    for r in y..std.num.min(y + j.period, j.h) {
+        for c in x..std.num.min(x + j.period, j.w) {
+            let at = (j.y + r) * j.stride + (j.x + c) * planes
+            for p in 0..planes {
+                let k = if planes == 3 { p } else { j.tile[(r - y) * j.period + c - x].to_u64() }
+                sum[k] += std.num.max(s.samples[at + p].to_f32() - j.black_at(r, c).to_f32(), 0.0)
+                count[k] += 1.0
+            }
+        }
+    }
+    let out = j.balanced(sum, count)
+    for k in 0..3u64 { out[k] = std.num.min(out[k], 1.0) }
+    out
+}
+
+/// The gain that so many stops make.
+priv fn stops(count: f32) -> f32 { std.f64.pow(2.0, count.to_f64()).to_f32() }
+
+/// Stops with which cameras would show this light, `asked` being those that the file asks for. Film cameras ask for as many as
+/// bring their highest value to white, however bright the scene is, so stops that take the light over the end of the line
+/// do not count.
+pub fn Meter.scene(m: Meter, asked: f32) -> f32 {
+    if asked <= 0.0 || added(m.mean) > SCENE_FLOOR { return asked + added(m.mean) }
+    let (low, high) = (0.0f32, asked)
+    for _ in 0..10u64 {
+        let middle = (low + high) * 0.5
+        if added(m.lit(middle)) > SCENE_FLOOR { low = middle } else { high = middle }
+    }
+    low + added(m.lit(low))
+}
+
+/// Stops that cameras add to light of this mean luminance.
+priv fn added(mean: f32) -> f32 { std.num.max(SCENE_BASE - SCENE_SLOPE * mean, SCENE_FLOOR) }
+
+/// Mean of the light under so many stops.
+priv fn Meter.lit(m: Meter, exposure: f32) -> f32 {
+    let gain = stops(exposure)
+    let sum: f32 = 0.0
+    for i in 0..SHADES {
+        let root = i.to_f32() / (SHADES - 1).to_f32()
+        sum += m.shades[i] * std.num.min(root * root * gain, 1.0)
+    }
+    sum
+}
+
+/// Mean luma of the picture under a curve.
+priv fn Meter.shown(m: Meter, curve: Curve, exposure: f32) -> f64 {
+    let gain = stops(exposure).to_f64()
+    let sum: f64 = 0.0
+    for i in 0..SHADES {
+        if m.shades[i] == 0.0 { continue }
+        let root = i.to_f64() / (SHADES - 1).to_f64()
+        sum += m.shades[i].to_f64() * curve.at(root * root, gain)
+    }
+    sum
+}
+
+/// Stops with which the picture is as bright on average as `luma` says. Merged exposures keep more light in reserve than
+/// `PREVIEW_REACH`, so there the search is around the stops that the file asks for.
+pub fn Meter.matching(m: Meter, curve: Curve, luma: f32, asked: f32) -> f32 {
+    let centre: f32 = if asked >= PREVIEW_REACH { asked } else { 0.0 }
+    let (low, high) = (centre - PREVIEW_REACH, centre + PREVIEW_REACH)
+    for _ in 0..10u64 {
+        let middle = (low + high) * 0.5
+        if m.shown(curve, middle) < luma.to_f64() { low = middle } else { high = middle }
+    }
+    (low + high) * 0.5
+}
+
+/// Mean level of a row or column of a black bar, of 255.
+priv const BAR: u64 = 12
+
+/// Mean luma of a thumbnail from 0 to 1, without the black bars that some cameras add to fill the
+/// frame. Give the result to `Metering.Preview`.
+pub fn brightness(thumbnail: pix.Pixels) -> f32 { luma_of(thumbnail, true) }
+
+/// The same for a picture that has no bars, so that dark edges are its own.
+pub fn picture_brightness(picture: pix.Pixels) -> f32 { luma_of(picture, false) }
+
+priv fn luma_of(preview: pix.Pixels, barred: bool) -> f32 {
+    let (rows, columns) = match preview {
+        .Planar(p) => means(p.y.data.view_of(), p.y.w.to_u64(), p.y.h.to_u64(), p.y.stride, 1),
+        .Packed(r) => means(r.data.view_of(), r.w.to_u64(), r.h.to_u64(), r.stride(), r.layout.channels()),
+    }
+    let (w, h) = (columns.len(), rows.len())
+    if w == 0 || h == 0 { return 0.0 }
+    // Bars come in pairs of equal width; a night sky does not.
+    let (top, left) = if barred { (bar(rows, w), bar(columns, h)) } else { (0u64, 0u64) }
+    let sum: u64 = 0
+    for v in rows[top..h - top] { sum += v }
+    // The columns of the side bars are next to nothing in these sums.
+    sum.to_f32() / (255 * (h - 2 * top) * (w - 2 * left)).to_f32()
+}
+
+/// Sums of luma over each row and each column.
+priv fn means(data: [u8], w: u64, h: u64, stride: u64, channels: u64) -> (Vec<u64>, Vec<u64>) {
+    let rows = Vec.filled<u64>(h, 0)
+    let columns = Vec.filled<u64>(w, 0)
+    for y in 0..h {
+        let row = data[y * stride..y * stride + w * channels]
+        for x in 0..w {
+            let at = x * channels
+            let v = if channels < 3 { row[at].to_u64() } else { (row[at].to_u64() * 77 + row[at + 1].to_u64() * 150 + row[at + 2].to_u64() * 29) >> 8 }
+            rows[y] = rows[y] + v
+            columns[x] = columns[x] + v
+        }
+    }
+    (rows, columns)
+}
+
+/// Width of the bars at both ends, `n` being the length of a line. What stays black for more than a quarter is the sky around
+/// a moon.
+priv fn bar(lines: [u64], n: u64) -> u64 {
+    let k: u64 = 0
+    while k < lines.len() / 4 && lines[k] < BAR * n && lines[lines.len() - 1 - k] < BAR * n { k += 1 }
+    if k == lines.len() / 4 { 0 } else { k }
+}

@@ -1,0 +1,226 @@
+namespace pix.raw.develop
+
+/// The same factor at every distance, and no tilt.
+priv fn even(factor: f32) -> pix.raw.sensor.Ray { pix.raw.sensor.Ray { factors: [factor, factor], tilt: (0.0, 0.0) } }
+
+/// All of a sensor of `w` by `h` bent around a point.
+priv fn bent(w: u32, h: u32, x: f64, y: f64, move colors: Vec<pix.raw.sensor.Ray>) -> pix.raw.sensor.Bend {
+    pix.raw.sensor.Bend { lit: pix.raw.sensor.Area { x: 0, y: 0, w, h }, x, y, unit: 100.0, colors }
+}
+
+/// Moves everything by whole photosites: a scale around a centre so far away that nothing else is left of it.
+priv fn moved(dx: f64, dy: f64) -> (f64, f64, f32) {
+    let far: f64 = 1048576.0
+    (-dx * far, -dy * far, (1.0 + 1.0 / far).to_f32())
+}
+
+/// Smooth waves, a different one for each colour, `dx` and `dy` further on, with a border around the crop.
+priv fn waves(w: u32, h: u32, border: u32, mosaic: pix.raw.sensor.Mosaic, dx: i64, dy: i64) -> pix.raw.sensor.Sensor {
+    let s = flat(w + 2 * border, h + 2 * border, mosaic, [0; 3])
+    let planes: u64 = if mosaic is .Full { 3 } else { 1 }
+    for i in 0..s.samples.len() {
+        let (x, y) = ((i / planes) % s.w.to_u64(), i / planes / s.w.to_u64())
+        let color: u64 = match mosaic {
+            .Bayer(t) => t[y % 2 * 2 + x % 2].to_u64(),
+            .XTrans(t) => t[y % 6 * 6 + x % 6].to_u64(),
+            .Mono => 1,
+            .Full => i % 3,
+        }
+        let (u, v) = ((x.to_i64() + dx).to_f64(), (y.to_i64() + dy).to_f64())
+        s.samples[i] = (1500.0 + 700.0 * ((u * 0.031 + color.to_f64()).sin() + (v * 0.043).sin())).to_u16()
+    }
+    s.crop = pix.raw.sensor.Area { x: border, y: border, w, h }
+    s
+}
+
+/// The furthest that a value is off, away from the edges, where the straight picture knows what lies beyond the crop.
+priv fn apart(a: pix.Raster, b: pix.Raster) -> i32 {
+    assert a.w == b.w && a.h == b.h && a.data.len() == b.data.len()
+    let (w, h) = (a.w.to_u64(), a.h.to_u64())
+    let most: i32 = 0
+    for y in 8..h - 8 {
+        for i in (y * w + 8) * 3..(y * w + w - 8) * 3 { most = std.num.max(most, (a.data[i].to_i32() - b.data[i].to_i32()).abs()) }
+    }
+    most
+}
+
+/// A bend that moves whole photosites against samples that were moved, and at full size one that moves nothing.
+priv fn check_moved(m: pix.raw.sensor.Mosaic) needs { std.tasks.Tasks } fails { pix.Error } {
+    for (want, h, dx, dy) in [(0u32, 270u32, 0i64, 0i64), (0, 270, -6, 18), (170, 140, -6, 18), (40, 140, -6, 18)] {
+        let s = waves(530, h, 24, m, 0, 0)
+        let (x, y, factor) = moved(dx.to_f64(), dy.to_f64())
+        s.bend = .Some(bent(s.w, s.h, x, y, [even(if dx == 0 { 1.0 } else { factor })]))
+        let got = develop_as(s, pix.Options { long_edge: want }, PLAIN)?
+        assert apart(got, develop_as(waves(530, h, 24, m, dx, dy), pix.Options { long_edge: want }, PLAIN)?) <= 1
+    }
+}
+
+test "a bend by whole photosites changes nothing else in a mosaic" {
+    provide { std.tasks.PoolTasks } {
+        check_moved(.Bayer(RGGB))?
+        check_moved(.XTrans(XTRANS))?
+    }
+}
+
+test "a bend by whole photosites changes nothing else without a mosaic" {
+    provide { std.tasks.PoolTasks } {
+        check_moved(.Full)?
+        check_moved(.Mono)?
+    }
+}
+
+test "a scale enlarges the picture around the centre, at every size" {
+    provide { std.tasks.PoolTasks } {
+        let s = waves(600, 400, 0, .Full, 0, 0)
+        s.bend = .Some(bent(600, 400, 200.0, 100.0, [even(0.5)]))
+        for want in [0u32, 200] {
+            let got = develop_as(s, pix.Options { long_edge: want }, PLAIN)?
+            let n = 600.0 / got.w.to_f64()
+            for i in 0..got.data.len() {
+                let (x, y) = ((i / 3 % got.w.to_u64()).to_f64() * n + (n - 1.0) / 2.0, (i / 3 / got.w.to_u64()).to_f64() * n + (n - 1.0) / 2.0)
+                let (u, v) = (200.0 + (x - 200.0) * 0.5, 100.0 + (y - 100.0) * 0.5)
+                let want_level = 1500.0 + 700.0 * ((u * 0.031 + (i % 3).to_f64()).sin() + (v * 0.043).sin())
+                assert (got.data[i].to_i32() - display(want_level.to_u16())).abs() <= 2
+            }
+        }
+    }
+}
+
+test "three colours go their own ways" {
+    provide { std.tasks.PoolTasks } {
+        let rays: Vec<pix.raw.sensor.Ray> = [even(0.9), pix.raw.sensor.Ray { factors: [1.0, 0.98, 0.95], tilt: (0.01, -0.02) }, even(1.1)]
+        let s = waves(300, 200, 10, .Bayer(RGGB), 0, 0)
+        s.bend = .Some(bent(s.w, s.h, 150.0, 90.0, rays.clone()))
+        let all = develop_as(s, pix.Options {}, PLAIN)?
+        for c in 0..3u64 {
+            s.bend = .Some(bent(s.w, s.h, 150.0, 90.0, [rays[c].clone()]))
+            let one = develop_as(s, pix.Options {}, PLAIN)?
+            for i in 0..one.data.len() / 3 { assert (one.data[i * 3 + c].to_i32() - all.data[i * 3 + c].to_i32()).abs() <= 1 }
+        }
+    }
+}
+
+test "what lies outside of the light repeats its edge" {
+    provide { std.tasks.PoolTasks } {
+        let s = flat(120, 80, .Full, [2000, 1000, 500])
+        // Darkness around the lit part, which must not come in.
+        s.crop = pix.raw.sensor.Area { x: 10, y: 10, w: 100, h: 60 }
+        for i in 0..s.samples.len() {
+            let (x, y) = (i / 3 % 120, i / 360)
+            if x < 10 || x >= 110 || y < 10 || y >= 70 { s.samples[i] = 0 }
+        }
+        s.bend = .Some(pix.raw.sensor.Bend { lit: s.crop, x: 60.0, y: 40.0, unit: 50.0, colors: [even(3.0)] })
+        for want in [0u32, 50, 10] { assert shows(develop_as(s, pix.Options { long_edge: want }, PLAIN)?, [2000, 1000, 500]) }
+    }
+}
+
+test "bends without sense end in a picture or an error" {
+    provide { std.tasks.PoolTasks } {
+        let (nan, endless) = (0.0f64 / 0.0, 1.0f64 / 0.0)
+        let pictures: u64 = 0
+        for m in [pix.raw.sensor.Mosaic.Bayer(RGGB), .XTrans(XTRANS), .Mono] {
+            let s = waves(90, 50, 5, m, 0, 0)
+            let good = bent(s.w, s.h, 50.0, 30.0, [even(1.0)])
+            for v in [nan, endless, -endless, 1e300, -1e300, 1e-300, 0.0, -1.0, 1e9] {
+                let shaky = [pix.raw.sensor.Ray { factors: [1.0, v.to_f32()], tilt: (0.0, 0.0) }, pix.raw.sensor.Ray { factors: [1.0, 1.0], tilt: (v, 0.0) }]
+                for bend in [
+                    pix.raw.sensor.Bend { x: v, ..good.clone() }, pix.raw.sensor.Bend { y: v, ..good.clone() }, pix.raw.sensor.Bend { unit: v, ..good.clone() },
+                    pix.raw.sensor.Bend { colors: [shaky[0].clone()], ..good.clone() }, pix.raw.sensor.Bend { colors: [shaky[1].clone()], ..good.clone() },
+                    pix.raw.sensor.Bend { colors: [even(1.0), shaky[0].clone(), even(1.01)], ..good.clone() },
+                    pix.raw.sensor.Bend { colors: [shaky[1].clone(), even(1.0), even(1.01)], ..good.clone() },
+                ] {
+                    s.bend = .Some(bend.clone())
+                    for want in [0u32, 20] {
+                        match try develop(s, pix.Options { long_edge: want }) {
+                            .Ok(r) => { assert v.abs() < 1e10 && r.w >= want; pictures += 1 },
+                            .Err(e) => assert e == .Malformed,
+                        }
+                    }
+                }
+            }
+            let outside = pix.raw.sensor.Area { x: 0, y: 0, w: s.w + 1, h: s.h }
+            let inside = pix.raw.sensor.Area { x: 6, y: 0, w: 60, h: s.h }
+            for bend in [
+                pix.raw.sensor.Bend { colors: [], ..good.clone() },
+                pix.raw.sensor.Bend { colors: [pix.raw.sensor.Ray { factors: [1.0], tilt: (0.0, 0.0) }], ..good.clone() },
+                pix.raw.sensor.Bend { lit: outside, ..good.clone() }, pix.raw.sensor.Bend { lit: inside, ..good.clone() },
+            ] {
+                s.bend = .Some(bend.clone())
+                assert (try develop(s, pix.Options {})) is .Err(.Malformed)
+            }
+        }
+        // Of the four small numbers three are no unit, and the largest is no factor in four bends.
+        assert pictures == 3 * 2 * (4 * 7 - 3 - 4)
+    }
+}
+
+/// Factors that throw the light of neighbours from the centre to the edge.
+priv fn torn() -> pix.raw.sensor.Ray { pix.raw.sensor.Ray { factors: Vec.from_fn(4001) { i => if i % 2 == 0 { 0.0f32 } else { 2.0f32 } }, tilt: (0.0, 0.0) } }
+
+test "a bend that tears the picture apart does not take for ever" {
+    provide { std.tasks.PoolTasks } {
+        let s = waves(600, 300, 0, .Bayer(RGGB), 0, 0)
+        s.bend = .Some(bent(600, 300, 300.0, 150.0, [torn()]))
+        for want in [0u32, 300] { assert develop(s, pix.Options { long_edge: want })?.w >= want }
+        // Tiles of a picture of six million pixels, without its samples.
+        let bend = bent(3000, 2000, 1500.0, 1000.0, [torn()])
+        let source = Source { job: Job.of(s, s.crop)?, n: 1, w: 3000, h: 2000, bend, x: 1500.0, y: 1000.0, unit: 1800.0, joined: false }
+        let needed: u64 = 0
+        for y in 0..2000 / ROWS {
+            let x: u64 = 0
+            while x < source.w {
+                let (tile, area) = source.fitted(Part { x, y: y * ROWS, w: std.num.min(source.w - x, TILE), h: ROWS })
+                assert area.w >= AREA_LEAST && area.w <= AREA_MOST && area.h >= AREA_LEAST && area.h <= AREA_MOST
+                needed += area.w * area.h
+                x += tile.w
+            }
+        }
+        assert needed < 20 * source.w * source.h
+    }
+}
+
+/// Catmull and Rom's cubic through the values at -1, 0, 1 and 2.
+priv fn cubic(p: [f64; 4], t: f64) -> f64 {
+    p[1] + 0.5 * t * (p[2] - p[0] + t * (2.0 * p[0] - 5.0 * p[1] + 4.0 * p[2] - p[3] + t * (3.0 * (p[1] - p[2]) + p[3] - p[0])))
+}
+
+/// Light of the pixel at column `x` of the planes, each column taken at its own height.
+priv fn fetched(src: [i16], levels: [i32], bottom: f64, x: f64) -> f64 {
+    let near: [f64; 4] = [0.0; 4]
+    for k in 0..4u64 {
+        let column = x.to_u64() + LEAD + k - 1
+        let (a, b) = (levels[column / STEP].to_f64(), levels[column / STEP + 1].to_f64())
+        let y = std.num.clamp((a + (b - a) * (column % STEP).to_f64() / STEP.to_f64()) / 65536.0, 0.0, bottom)
+        let at = y.to_u64() * 3 * PLANE + column
+        near[k] = cubic([src[at].to_f64(), src[at + 3 * PLANE].to_f64(), src[at + 6 * PLANE].to_f64(), src[at + 9 * PLANE].to_f64()], y - y.floor())
+    }
+    let root = std.num.max(cubic(near, x - x.floor()), 0.0)
+    root * root
+}
+
+test "the kernel agrees with the plain formula" {
+    let seed: u64 = 11
+    let rows: u64 = 24
+    let src: Vec<i16> = Vec.from_fn((rows + 3) * 3 * PLANE) { i => (((i % 1024).to_f64() * 0.4).sin() * 3000.0 + 7000.0 + (i / 3072 * 977 % 4000).to_f64()).to_i16() }
+    let columns: [i16; 1024] = [0; 1024]
+    let right: f64 = 990.0
+    let bottom = (rows - 1).to_f64()
+    for round in 0..40u64 {
+        // From flat to half a row per column, up and down, and over the edges.
+        let steep = (next(mut seed) % (1 + round * 13000)).to_i32() - (round * 6500).to_i32()
+        let from = (next(mut seed) % 2_000_000).to_i32() - 300_000
+        let levels: Vec<i32> = Vec.from_fn(65) { i => from + steep * (i % 8).to_i32().wrapping_sub(4).abs() + (next(mut seed) % 9000).to_i32() }
+        fetch_columns(src, levels, bottom.to_i32() << 16, mut columns)
+        let start = (next(mut seed) % 40_000_000).to_i32() - 1_000_000
+        let pace = 900_000 + (next(mut seed) % 300_000).to_i32()
+        let across: Vec<i32> = Vec.from_fn(9) { i => start + pace * i.to_i32() }
+        let light: [f32; 125] = [0.0; 125]
+        fetch_light(columns, across, right.to_i32() << 16, cubic_weights(), mut light[0..])
+        for k in 0..125u64 {
+            // The kernel knows 128 places between two pixels.
+            let place = (across[k / STEP].to_i64() + ((across[k / STEP + 1] - across[k / STEP]) >> 4).to_i64() * (k % STEP).to_i64() + 256) >> 9
+            let x = std.num.clamp(place.to_f64() / 128.0, 0.0, right)
+            assert (light[k].to_f64().sqrt() - fetched(src, levels, bottom, x).sqrt()).abs() < 4.0
+        }
+    }
+}

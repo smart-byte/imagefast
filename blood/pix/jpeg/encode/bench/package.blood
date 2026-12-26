@@ -1,0 +1,12 @@
+/// Times the JPEG encoder on a raw RGBA file.
+Package {
+    name: "pix.jpeg.encode.bench"
+    entry: "pix.jpeg.encode.bench.main"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.color" }
+        Dep { name: "pix.jpeg.encode" }
+        Dep { name: "pix.harness", caps: [.Fs, .Stdio, .Scheduler] }
+    ]
+}

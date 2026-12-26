@@ -1,0 +1,29 @@
+/// One entrance to every format: find it, read it, scale it, write it.
+Package {
+    name: "imagefast"
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.avif" }
+        Dep { name: "pix.avif.encode" }
+        Dep { name: "pix.basic" }
+        Dep { name: "pix.color" }
+        Dep { name: "pix.gif" }
+        Dep { name: "pix.gif.encode" }
+        Dep { name: "pix.heic" }
+        Dep { name: "pix.icc" }
+        Dep { name: "pix.jpeg" }
+        Dep { name: "pix.jpeg.encode" }
+        Dep { name: "pix.jxl" }
+        Dep { name: "pix.jxl.encode" }
+        Dep { name: "pix.png" }
+        Dep { name: "pix.png.encode" }
+        Dep { name: "pix.psd" }
+        Dep { name: "pix.raw" }
+        Dep { name: "pix.resize" }
+        Dep { name: "pix.tiff" }
+        Dep { name: "pix.webp" }
+        Dep { name: "pix.webp.encode" }
+    ]
+}

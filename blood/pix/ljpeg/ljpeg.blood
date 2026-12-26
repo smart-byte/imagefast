@@ -1,0 +1,307 @@
+/// Lossless JPEG (ITU-T T.81 SOF3): the codec inside DNG tiles, CR2 and some other camera raw files.
+///
+/// Samples have 2 to 16 bits and one to four components, with predictors 1 to 7, point transforms
+/// and restart intervals. The first of three components may be sampled 2x1 or 2x2, the layout that
+/// reduced-size camera raw files use; the samples of an MCU then come one after another.
+namespace pix.ljpeg
+
+/// Size and depth of a lossless frame.
+@derive(Eq, Show, Copy)
+pub struct Header {
+    pub w: u32,
+    pub h: u32,
+    /// Bits per sample, 2 to 16.
+    pub precision: u8,
+    /// Components per pixel, 1 to 4.
+    pub components: u8,
+    /// Samples of the first component in one MCU: 1, or 2 or 4 when it is sampled 2x1 or 2x2.
+    pub lumas: u8 = 1,
+}
+
+/// Samples per MCU: the first component's, then one for each other component.
+pub fn Header.values(h: Header) -> u64 { h.lumas.to_u64() + h.components.to_u64() - 1 }
+
+/// Samples per row of MCUs, which is what `decode_into` writes per row. An MCU at the edge of an odd size is whole.
+pub fn Header.row(h: Header) -> u64 { (if h.lumas > 1 { (h.w.to_u64() + 1) / 2 } else { h.w.to_u64() }) * h.values() }
+
+/// Rows of MCUs.
+pub fn Header.rows(h: Header) -> u64 { if h.lumas > 2 { (h.h.to_u64() + 1) / 2 } else { h.h.to_u64() } }
+
+/// Departures from T.81 that a container asks for.
+@derive(Copy)
+pub struct Dialect {
+    /// Differences of category 16 carry 16 extra bits: DNG files before version 1.1.
+    pub wide_category_16: bool = false,
+}
+
+/// One marker segment: its code and the bytes of its payload, with `end` just past it.
+@derive(Copy)
+priv struct Segment { code: u8, start: u64, end: u64 }
+
+/// Everything in front of the entropy-coded bytes.
+priv struct Scan {
+    header: Header,
+    /// The table of each component.
+    tables: Vec<Table>,
+    predictor: u8,
+    /// Point transform: samples are stored shifted right by this many bits.
+    shift: u16,
+    /// Rows per restart interval; all of them when there are none.
+    interval: u64,
+    start: u64,
+}
+
+priv fn be16(bytes: [u8], at: u64) -> u32 fails { pix.Error } {
+    if at + 2 > bytes.len() { fail .Malformed }
+    (bytes[at].to_u32() << 8) | bytes[at + 1].to_u32()
+}
+
+/// The segment that starts with the 0xFF at `at`.
+priv fn segment_at(bytes: [u8], at: u64) -> Segment fails { pix.Error } {
+    if at >= bytes.len() || bytes[at] != 0xFF { fail .Malformed }
+    let p = at + 1
+    while p < bytes.len() && bytes[p] == 0xFF { p += 1 }
+    if p >= bytes.len() { fail .Malformed }
+    let code = bytes[p]
+    p += 1
+    if code == 0x01 || (code >= 0xD0 && code <= 0xD9) { return Segment { code, start: p, end: p } }
+    let len = be16(bytes, p)?.to_u64()
+    if len < 2 || p + len > bytes.len() { fail .Malformed }
+    Segment { code, start: p + 2, end: p + len }
+}
+
+priv fn parse_frame(bytes: [u8], seg: Segment) -> Header fails { pix.Error } {
+    let p = seg.start
+    if seg.end < p + 6 { fail .Malformed }
+    let precision = bytes[p]
+    let h = be16(bytes, p + 1)?
+    let w = be16(bytes, p + 3)?
+    let n = bytes[p + 5].to_u64()
+    if precision < 2 || precision > 16 || w == 0 || h == 0 { fail .Malformed }
+    if n < 1 || n > 4 { fail .Unsupported }
+    if seg.end < p + 6 + 3 * n { fail .Malformed }
+    let lumas: u8 = 1
+    for i in 0..n {
+        let sampling = bytes[p + 7 + 3 * i]
+        if sampling == 0x11 || n == 1 { continue }
+        if i > 0 || n != 3 || (sampling != 0x21 && sampling != 0x22) { fail .Unsupported }
+        lumas = if sampling == 0x21 { 2 } else { 4 }
+    }
+    Header { w, h, precision, components: n.to_u8(), lumas }
+}
+
+/// Marks of the frames that are not lossless with Huffman codes. The codes between them are those of DHT, JPG and DAC.
+priv fn is_other_frame(code: u8) -> bool { code >= 0xC0 && code <= 0xCF && !(code is 0xC3 | 0xC4 | 0xC8 | 0xCC) }
+
+/// Reads all headers. Returns the frame, the place where its segment starts, and the segment that ends in front of the
+/// entropy-coded bytes.
+priv fn walk(bytes: [u8], mut tables: [Option<Table>; 4], mut restart: u64) -> (Header, u64, Segment) fails { pix.Error } {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 { fail .Malformed }
+    let at: u64 = 2
+    let found: Option<(Header, u64)> = .None
+    loop {
+        let seg = segment_at(bytes, at)?
+        match seg.code {
+            0xC3 => found = .Some((parse_frame(bytes, seg)?, seg.start)),
+            0xC4 => parse_tables(bytes, seg, mut tables)?,
+            0xDD => restart = be16(bytes, seg.start)?.to_u64(),
+            0xDA => {
+                let (header, frame) = found ?? { fail .Malformed }
+                return (header, frame, seg)
+            },
+            0xD9 => fail .Malformed,
+            _ => if is_other_frame(seg.code) { fail .Unsupported },
+        }
+        at = seg.end
+    }
+}
+
+/// Reads the frame header of a lossless JPEG without decoding it.
+pub fn probe(bytes: [u8]) -> Header fails { pix.Error } {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 { fail .Malformed }
+    let at: u64 = 2
+    loop {
+        let seg = segment_at(bytes, at)?
+        if seg.code == 0xC3 { return parse_frame(bytes, seg)? }
+        if seg.code == 0xD9 || seg.code == 0xDA { fail .Malformed }
+        if is_other_frame(seg.code) { fail .Unsupported }
+        at = seg.end
+    }
+}
+
+/// True when every row but the first of an interval needs the one above, which leaves the end of the decoding
+/// to one core. Several such streams are better decoded side by side.
+pub fn needs_row_above(bytes: [u8]) -> bool fails { pix.Error } { open(bytes)?.predictor != 1 }
+
+/// True for a lossless JPEG: a JPEG whose frame is SOF3.
+pub fn sniff(bytes: [u8]) -> bool {
+    let found = try probe(bytes)
+    found.is_ok()
+}
+
+priv fn open(bytes: [u8]) -> Scan fails { pix.Error } {
+    let tables: [Option<Table>; 4] = [.None, .None, .None, .None]
+    let restart: u64 = 0
+    let (header, frame, sos) = walk(bytes, mut tables, mut restart)?
+    let n = header.components.to_u64()
+    let p = sos.start
+    if sos.end < p + 4 + 2 * n { fail .Malformed }
+    // One scan with every component in frame order is the only layout raw files use.
+    if bytes[p].to_u64() != n { fail .Unsupported }
+    let used: Vec<Table> = []
+    for i in 0..n {
+        if bytes[p + 1 + 2 * i] != bytes[frame + 6 + 3 * i] { fail .Unsupported }
+        let id = (bytes[p + 2 + 2 * i] >> 4).to_u64()
+        if id > 3 { fail .Malformed }
+        let .Some(table) = tables[id] else { fail .Malformed }
+        used.push(table.clone())
+    }
+    let predictor = bytes[p + 1 + 2 * n]
+    let shift = (bytes[p + 3 + 2 * n] & 0x0F).to_u16()
+    if predictor < 1 || predictor > 7 || shift >= header.precision.to_u16() { fail .Malformed }
+    if header.lumas > 1 && predictor != 1 { fail .Unsupported }
+    let across = header.row() / header.values()
+    // T.81 H.1.1: restart intervals are whole rows.
+    if restart % across != 0 { fail .Malformed }
+    let interval = if restart == 0 { header.rows() } else { restart / across }
+    // Every sample takes a bit at least, so the frame cannot claim more than the bytes can hold.
+    if header.row() * header.rows() > (bytes.len() - sos.end) * 8 { fail .Malformed }
+    Scan { header, tables: used, predictor, shift, interval, start: sos.end }
+}
+
+/// The tables of a scan by itself, in a stream of `size` bytes, and which of them its samples use.
+priv fn tables_of(scan: Scan, size: u64, dialect: Dialect) -> (Tables, Pattern) {
+    let t = tables_empty()
+    t.wide = dialect.wide_category_16
+    let order: Vec<u64> = []
+    for i in 0..scan.tables.len() {
+        let at = table_run(mut t, scan.tables.view_of()[i..i + 1])
+        for _ in 0..(if i == 0 { scan.header.lumas } else { 1 }) { order.push(at) }
+    }
+    let pattern = pattern_of(order, (size - scan.start) * 8 / (scan.header.row() * scan.header.rows()))
+    t.several = pattern.unit > 1
+    place_tables(mut t, 0, t.plain.len(), 0)
+    (t, pattern)
+}
+
+/// Decodes a lossless JPEG into `out`: `Header.rows` rows of `Header.row` samples, `stride` samples
+/// apart, so a tile of a larger image is a sub-slice and a stride. Pixel x of a row has its
+/// components at `x * components`. Samples come back as stored, shifted back by the point transform.
+pub fn decode_into(bytes: [u8], mut out: [u16], stride: u64, dialect: Dialect = Dialect {}) -> Header fails { pix.Error } {
+    let scan = open(bytes)?
+    check_room(scan.header, out.len(), stride)?
+    let (tables, pattern) = tables_of(scan, bytes.len(), dialect)
+    let from = scan.start
+    let y: u64 = 0
+    while y < scan.header.rows() {
+        let shape = shape_of(scan, y)
+        let (end, next) = interval_at(bytes, from, y + shape.down < scan.header.rows())?
+        decode_serial(bytes[from..end], tables, pattern, shape, target_plain(shape, stride), mut out[y * stride..])?
+        y += shape.down
+        from = next
+    }
+    unshift(scan, mut out, stride)
+    scan.header
+}
+
+/// `decode_into` on all cores, for frames of more than about a megabyte.
+pub fn decode_parallel_into(bytes: [u8], mut out: [u16], stride: u64, dialect: Dialect = Dialect {}) -> Header
+    needs { std.tasks.Tasks } fails { pix.Error }
+{
+    let scan = open(bytes)?
+    check_room(scan.header, out.len(), stride)?
+    let rows = scan.header.rows()
+    if scan.interval < rows && bytes.len() / (rows / scan.interval) < UNIT_BYTES {
+        // Short intervals are not worth waking the cores for each.
+        decode_parts_into([Part { bytes, at: 0, row: scan.header.row(), w: scan.header.row(), h: rows }], mut out, stride, dialect)?
+        return scan.header
+    }
+    let (tables, pattern) = tables_of(scan, bytes.len(), dialect)
+    let from = scan.start
+    let y: u64 = 0
+    while y < scan.header.rows() {
+        let shape = shape_of(scan, y)
+        let (end, next) = interval_at(bytes, from, y + shape.down < scan.header.rows())?
+        decode_shared(bytes[from..end], tables, pattern, shape, target_plain(shape, stride), mut out[y * stride..])?
+        y += shape.down
+        from = next
+    }
+    unshift(scan, mut out, stride)
+    scan.header
+}
+
+/// How the camera cut a picture before encoding: `count` columns of `width` samples and one with the rest of
+/// the row, one after the other. A count of 0 stands for a picture as a whole.
+@derive(Copy)
+pub struct Columns { pub count: u64, pub width: u64 }
+
+/// Decodes a lossless JPEG on all cores and puts its samples, which follow one another whatever the frame calls
+/// a row, into a picture of `h` rows of `w` samples. Samples that the picture has no place for are left out.
+pub fn decode_columns_into(bytes: [u8], mut out: [u16], w: u64, h: u64, cut: Columns, dialect: Dialect = Dialect {}) -> Header
+    needs { std.tasks.Tasks } fails { pix.Error }
+{
+    let scan = open(bytes)?
+    let head = scan.header
+    if w == 0 || h == 0 || h > out.len() || w > out.len() / h || w * h > head.row() * head.rows() { fail .Malformed }
+    if cut.count > w || cut.width > w || cut.count * cut.width > w { fail .Malformed }
+    // The last column has a sample at least.
+    let count = if cut.width == 0 { 0 } else { std.num.min(cut.count, (w - 1) / cut.width) }
+    let last = w - count * cut.width
+    let target = Target { stride: w, h, count, width: cut.width, last, keep: last }
+    if scan.interval < head.rows() || (scan.predictor != 1 && (count > 0 || w != head.row())) {
+        // Restart intervals are pictures of their own and other predictors need the row above in place.
+        let plain: Vec<u16> = Vec.filled<u16>(head.row() * head.rows(), 0)
+        decode_parallel_into(bytes, mut plain.view_of_mut(), head.row(), dialect)?
+        for s in 0..count + 1 {
+            let width = if s < count { cut.width } else { last }
+            let from = s * cut.width * h
+            place_run(plain.view_of()[from..from + width * h], 0, width, width, w, s * cut.width, mut out)
+        }
+        return head
+    }
+    let (tables, pattern) = tables_of(scan, bytes.len(), dialect)
+    decode_shared(bytes[scan.start..], tables, pattern, shape_of(scan, 0), target, mut out)?
+    if scan.shift > 0 { for i in 0..w * h { out[i] = out[i] << scan.shift } }
+    head
+}
+
+priv fn check_room(h: Header, len: u64, stride: u64) fails { pix.Error } {
+    if stride < h.row() || (h.rows() - 1) * stride + h.row() > len { fail .Malformed }
+}
+
+/// The restart interval that starts at row `y`: a frame of its own, as prediction starts anew.
+priv fn shape_of(scan: Scan, y: u64) -> Shape {
+    let h = scan.header
+    Shape {
+        row: h.row(), down: std.num.min(scan.interval, h.rows() - y), values: h.values(), lumas: h.lumas.to_u64(),
+        predictor: scan.predictor, initial: 1u16 << (h.precision.to_u16() - scan.shift - 1),
+    }
+}
+
+/// Where the interval at `from` ends, and where the one behind it starts. Decoding shares out all
+/// bytes it is given, so an interval must not come with the rest of the stream.
+priv fn interval_at(bytes: [u8], from: u64, more: bool) -> (u64, u64) fails { pix.Error } {
+    if !more { return (bytes.len(), bytes.len()) }
+    let next = after_restart(bytes, from)?
+    (next - 2, next)
+}
+
+/// The offset behind the next restart marker.
+priv fn after_restart(bytes: [u8], from: u64) -> u64 fails { pix.Error } {
+    let p = from
+    loop {
+        p = std.bytes.find_byte(bytes, p, bytes.len(), 0xFF)
+        if p + 1 >= bytes.len() { fail .Malformed }
+        let code = bytes[p + 1]
+        if code >= 0xD0 && code <= 0xD7 { return p + 2 }
+        if code != 0 { fail .Malformed }
+        p += 2
+    }
+}
+
+priv fn unshift(scan: Scan, mut out: [u16], stride: u64) {
+    if scan.shift == 0 { return }
+    for y in 0..scan.header.rows() {
+        for x in y * stride..y * stride + scan.header.row() { out[x] = out[x] << scan.shift }
+    }
+}

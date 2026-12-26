@@ -1,0 +1,329 @@
+// Kernel: plan predicts the even samples of a line and classifies the gradients above it, eight at a time.
+// Reference: pix/raw/fuji/compressed_tests.blood#PlainCoder.strip
+// Test: pix/raw/fuji/compressed_tests.blood#coded strips give the samples that a plain encoder saw
+/// The predictor and the adaptive contexts of the compressed format, a relative of JPEG-LS.
+///
+/// Six rows make a set of 12 half-width lines: three red, six green, three blue. Of each line the even
+/// samples are predicted from the two lines above, the odd ones also from their even neighbours.
+namespace pix.raw.fuji
+
+/// Row of the odd samples of line 0. They stand one place late: before the first of them and behind the
+/// last even sample there is an outer neighbour.
+priv const ODD: u64 = 18
+/// Room for 256 samples, the neighbour, and vectors that reach past it.
+priv const ROOM: u64 = 264
+/// First line of each colour in the buffer; the first two lines of a colour are the last of the set before.
+priv const RED: u64 = 0
+priv const GREEN: u64 = 5
+priv const BLUE: u64 = 13
+
+/// Contexts of a coder state: six groups of 64 for the main quantiser, then six of 8 for each fine one.
+priv const FINE: u64 = 384
+priv const FINE_SETS: u64 = 48
+
+/// A quantiser of residuals and what follows from its step.
+@derive(Copy)
+pub struct Quantiser {
+    /// Largest error it leaves.
+    near: i32 = 0,
+    /// Residuals are taken modulo this.
+    span: i32 = 0,
+    /// Zeros that announce an escape, and the bits of an escaped value.
+    escape: u64 = 0,
+    wide: u64 = 0,
+    /// Sum of magnitudes in a fresh context.
+    fresh: u64 = 0,
+}
+
+pub fn Quantiser.new(near: u32, bits: u32) -> Quantiser {
+    let largest = (1u32 << bits) - 1
+    let steps = (largest + 2 * near) / (2 * near + 1) + 1
+    let wide = 32 - (steps - 1).leading_zeros()
+    Quantiser {
+        near: near.to_i32(),
+        span: (steps * (2 * near + 1)).to_i32(),
+        escape: (4 * bits - wide - 1).to_u64(),
+        wide: wide.to_u64(),
+        fresh: std.num.max((steps + 32) >> 6, 2).to_u64(),
+    }
+}
+
+/// Above the edge of class 4 for every step a file can ask for.
+priv const WIDEST: u64 = 2064
+
+/// What the lines above say about a line: predictions and contexts of its even samples, the first part of
+/// the contexts of its odd ones, and what the prediction of those adds at a peak, or -1.
+pub struct Plan { guess: [i32; 264], place: [i32; 264], slope: [i32; 264], peak: [i32; 264] }
+
+pub fn Plan.new() -> Plan { Plan { guess: [0; 264], place: [0; 264], slope: [0; 264], peak: [0; 264] } }
+
+/// Everything a strip carries from line to line.
+pub struct Coder {
+    largest: i32,
+    bits: u32,
+    /// The main quantiser and, for nearly flat places in lossy files, the ones with errors up to 0, 1 and 2.
+    tables: [Quantiser; 4],
+    /// Gradients at which the classes 1 to 4 begin.
+    edges: [i32; 4],
+    /// Class, -4 to 4, of a gradient, whose negative values are in the upper half.
+    classes: [i8; 131072],
+    /// What a context has seen: twice the sum of magnitudes plus one, and the count.
+    states: [(u64, u64); 1024],
+    lines: [[i32; 264]; 36],
+    /// For the two lines at work.
+    plans: [Plan; 2],
+}
+
+/// On the heap, because the threads of a host program may have little stack. Only what is all zeros gets there without a
+/// copy on the stack.
+pub fn Coder.new(bits: u32) -> Box<Coder> {
+    let made = Box.new(Coder {
+        largest: 0,
+        bits: 0,
+        tables: [Quantiser {}, Quantiser {}, Quantiser {}, Quantiser {}],
+        edges: [0; 4],
+        classes: [0; 131072],
+        states: [(0, 0); 1024],
+        lines: [[0; 264]; 36],
+        plans: [Plan.new(), Plan.new()],
+    })
+    let c = made.view_of_mut()
+    c[0].start(bits)
+    made
+}
+
+priv fn Coder.start(mut c: Coder, bits: u32) {
+    c.largest = (1i32 << bits.to_i32()) - 1
+    c.bits = bits
+    for i in 0..131072u64 { c.classes[i] = if i < 65536 { 4 } else { -4 } }
+    c.restart(0)
+    for t in 0..3 {
+        c.tables[t + 1] = Quantiser.new(t.to_u32(), bits)
+        for i in 0..FINE_SETS { c.states[FINE + t * FINE_SETS + i] = (2 * c.tables[t + 1].fresh + 1, 1) }
+    }
+}
+
+/// Sets the main quantiser and forgets its statistics; those of the fine ones stay.
+pub fn Coder.restart(mut c: Coder, near: u32) {
+    let main = Quantiser.new(near, c.bits)
+    c.tables[0] = main
+    let n = near.to_i32()
+    c.edges = [n + 1, 3 * n + 18, 5 * n + 67, 7 * n + 276]
+    // Behind the last edge of the widest quantiser nothing changes.
+    let d: u64 = 0
+    for class in 0..5 {
+        let end = if class < 4 { c.edges[class].to_u64() } else { WIDEST }
+        while d < end {
+            c.classes[d] = class.to_i8()
+            c.classes[(131072 - d) & 131071] = -class.to_i8()
+            d += 1
+        }
+    }
+    for i in 0..FINE { c.states[i] = (2 * main.fresh + 1, 1) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn magnitude(v: simd<i32, 8>) -> simd<i32, 8> {
+    let zero = std.simd.i32x8.splat(0)
+    std.simd.i32x8.max(v, zero - v)
+}
+
+/// Eight gradients become their classes.
+@inline(always)
+@overflow(wrap)
+priv fn classes8(v: simd<i32, 8>, edges: [i32; 4]) -> simd<i32, 8> {
+    let size = magnitude(v)
+    let zero = std.simd.i32x8.splat(0)
+    let one = std.simd.i32x8.splat(1)
+    let n = std.simd.i32x8.select(size >= std.simd.i32x8.splat(edges[0]), one, zero)
+    n = n + std.simd.i32x8.select(size >= std.simd.i32x8.splat(edges[1]), one, zero)
+    n = n + std.simd.i32x8.select(size >= std.simd.i32x8.splat(edges[2]), one, zero)
+    n = n + std.simd.i32x8.select(size >= std.simd.i32x8.splat(edges[3]), one, zero)
+    std.simd.i32x8.select(v < zero, zero - n, n)
+}
+
+/// Direction, -1 to 1, of eight gradients seen with errors up to `near`.
+@inline(always)
+@overflow(wrap)
+priv fn sides8(v: simd<i32, 8>, near: i32) -> simd<i32, 8> {
+    let zero = std.simd.i32x8.splat(0)
+    let up = std.simd.i32x8.select(v > std.simd.i32x8.splat(near), std.simd.i32x8.splat(1), zero)
+    std.simd.i32x8.select(v < std.simd.i32x8.splat(-near), std.simd.i32x8.splat(-1), up)
+}
+
+/// Works out all that the lines above say about a line of `2 * half` samples: the prediction of an even
+/// sample is the mean of three neighbours, `b` straight above counted twice, without the one that
+/// differs most from it. A context is a state, the number of its quantiser from bit 16, and its sign.
+@overflow(wrap)
+priv fn plan(mut c: Coder, line: u64, half: u64, set: u64, which: u64, lossy: bool) requires half <= 256 && line >= 2 && line < ODD && which < 2 {
+    let edges = c.edges
+    let near = c.tables[0].near
+    let group = (set * 64).to_i32()
+    let zero = std.simd.i32x8.splat(0)
+    let i: u64 = 0
+    while i < half {
+        let b = std.simd.i32x8.load_slice(c.lines[line - 1], i)
+        let left = std.simd.i32x8.load_slice(c.lines[ODD + line - 1], i)
+        let right = std.simd.i32x8.load_slice(c.lines[ODD + line - 1], i + 1)
+        let above = std.simd.i32x8.load_slice(c.lines[line - 2], i)
+        let (dl, dr, da) = (magnitude(left - b), magnitude(right - b), magnitude(above - b))
+        let dropped = std.simd.i32x8.select((dr > dl) & (dr > da), right, above)
+        dropped = std.simd.i32x8.select((dl > da) & (dl > dr), left, dropped)
+        std.simd.i32x8.store_slice((left + right + above - dropped + b + b) >> std.simd.i32x8.splat(2), mut c.plans[which].guess, i)
+        let g = classes8(b - above, edges)
+        g = (g << std.simd.i32x8.splat(3)) + g + classes8(left - b, edges)
+        let place = magnitude(g) + std.simd.i32x8.splat(group)
+        if lossy {
+            let activity = dl + da
+            let t = std.num.min(near, 3)
+            while t > 0 {
+                let first = (FINE + (t.to_u64() - 1) * FINE_SETS + set * 8).to_i32() | t << 16
+                let s = sides8(b - above, t - 1)
+                s = s + s + s + sides8(left - b, t - 1)
+                let calm = activity <= std.simd.i32x8.splat(4 + t)
+                g = std.simd.i32x8.select(calm, s, g)
+                place = std.simd.i32x8.select(calm, magnitude(s) + std.simd.i32x8.splat(first), place)
+                t -= 1
+            }
+        }
+        std.simd.i32x8.store_slice(place | (std.simd.i32x8.select(g < zero, std.simd.i32x8.splat(-2147483648), zero)), mut c.plans[which].place, i)
+        // The odd sample at `i` lies under `right`, between `b` and the even sample after it.
+        let next = std.simd.i32x8.load_slice(c.lines[line - 1], i + 1)
+        let peak = ((right > b) & (right > next)) | ((right < b) & (right < next))
+        std.simd.i32x8.store_slice(std.simd.i32x8.select(peak, right + right, std.simd.i32x8.splat(-1)), mut c.plans[which].peak, i)
+        let slope = classes8(right - b, edges)
+        std.simd.i32x8.store_slice((slope << std.simd.i32x8.splat(3)) + slope, mut c.plans[which].slope, i)
+        i += 8
+    }
+}
+
+/// Decodes one residual in the context `state` and adds it to the prediction, against its sign when
+/// `mirrored` is -1.
+@inline(always)
+@overflow(wrap)
+priv fn sample(mut c: Coder, mut r: BitReader, src: [u8], q: Quantiser, largest: i32, state: u64, mirrored: i32, predicted: i32, lossy: bool) -> i32 {
+    // Codes of one context wait for each other from here to the store, so this path is kept short.
+    let (sum, count) = c.states[state & 1023]
+    // The smallest k with count << k >= half the sum.
+    let shift = (sum | count << 1).leading_zeros()
+    let first = (count << 1).leading_zeros()
+    let k = first - shift
+    if ((sum - 1) << shift) > (count << 1 << first) { k += 1 }
+    let code = r.golomb(src, k, q.escape, q.wide)
+    let aged: u64 = if count == 64 { 1 } else { 0 }
+    c.states[state & 1023] = (((sum + code) >> aged) | 1, (count >> aged) + 1)
+    let delta = ((code >> 1).to_i32() ^ -(code & 1).to_i32() ^ mirrored) - mirrored
+    if !lossy { return (predicted + delta) & largest }
+    let v = predicted + delta * (2 * q.near + 1)
+    let wrapped = if v < -q.near { v + q.span } else if v > largest + q.near { v - q.span } else { v }
+    std.num.max(std.num.min(wrapped, largest), 0)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn even(mut c: Coder, mut r: BitReader, src: [u8], main: Quantiser, largest: i32, line: u64, which: u64, i: u64, skipped: bool, lossy: bool)
+    requires i < 256 && line < ODD && which < 2 && src.len >= 8
+{
+    let guess = c.plans[which].guess[i]
+    if skipped { c.lines[line][i] = guess; return }
+    let place = c.plans[which].place[i]
+    let q = if lossy { c.tables[((place >> 16) & 3).to_u64()] } else { main }
+    c.lines[line][i] = sample(mut c, mut r, src, q, largest, (place & 1023).to_u64(), place >> 31, guess, lossy)
+}
+
+/// An odd sample, between two decoded even ones.
+@inline(always)
+@overflow(wrap)
+priv fn odd(mut c: Coder, mut r: BitReader, src: [u8], main: Quantiser, largest: i32, line: u64, which: u64, set: u64, i: u64, lossy: bool)
+    requires i < 256 && line >= 1 && line < ODD && which < 2 && src.len >= 8
+{
+    let left = c.lines[line - 1][i]
+    let before = c.lines[line][i]
+    let sides = before + c.lines[line][i + 1]
+    let peak = c.plans[which].peak[i]
+    let guess = (sides + (if peak < 0 { sides } else { peak })) >> 2
+    let g = c.plans[which].slope[i] + c.classes[((left - before) & 131071).to_u64()].to_i32()
+    let mirrored = g >> 31
+    let state = (set + 3) * 64 + ((g ^ mirrored) - mirrored).to_u64()
+    let q = main
+    if lossy {
+        // Nearly flat places take turns with others at random, so this is worked out without branches.
+        let first = c.lines[ODD + line - 1][i + 1] - left
+        let second = left - before
+        let activity = std.num.max(first, -first) + std.num.max(second, -second)
+        let near = std.num.max(activity, 5) - 5
+        let fine = near < std.num.min(main.near, 3)
+        let flat = 3 * side(first, near) + side(second, near)
+        let sign = flat >> 31
+        let flat_state = FINE + (near & 3).to_u64() * FINE_SETS + (set + 3) * 8 + ((flat ^ sign) - sign).to_u64()
+        state = if fine { flat_state } else { state }
+        mirrored = if fine { sign } else { mirrored }
+        q = c.tables[(if fine { near + 1 } else { 0 } & 3).to_u64()]
+    }
+    c.lines[ODD + line][i + 1] = sample(mut c, mut r, src, q, largest, state, mirrored, guess, lossy)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn side(v: i32, near: i32) -> i32 { if v > near { 1 } else if v < -near { -1 } else { 0 } }
+
+/// Two lines whose samples alternate in the data, the odd ones four places behind the even ones. Bits of
+/// the `skip`s name even places that are not coded but predicted: the first bit 0, 2, 4 and so on, the
+/// second 1, 3, 5.
+@inline(always)
+@overflow(wrap)
+priv fn two_lines(mut c: Coder, start: u64, src: [u8], half: u64, set: u64, a: u64, skip_a: u64, b: u64, skip_b: u64, lossy: bool) -> u64
+    requires half <= 256 && a >= 2 && b >= 2 && a < ODD && b < ODD && src.len >= 8
+{
+    plan(mut c, a, half, set, 0, lossy)
+    plan(mut c, b, half, set, 1, lossy)
+    let main = c.tables[0]
+    let largest = c.largest
+    let r = reader_at(src, start)
+    let i: u64 = 0
+    while i < half + 4 {
+        // The four codes of a turn nearly always fit in one window; the reader sees to the others.
+        r = reader_at(src, r.at())
+        if i < half {
+            even(mut c, mut r, src, main, largest, a, 0, i, (skip_a >> (i & 1)) & 1 != 0, lossy)
+            even(mut c, mut r, src, main, largest, b, 1, i, (skip_b >> (i & 1)) & 1 != 0, lossy)
+        }
+        if i >= 4 {
+            odd(mut c, mut r, src, main, largest, a, 0, set, i - 4, lossy)
+            odd(mut c, mut r, src, main, largest, b, 1, set, i - 4, lossy)
+        }
+        i += 1
+    }
+    r.at()
+}
+
+@inline(never)
+priv fn lossless_pair(mut c: Coder, at: u64, src: [u8], half: u64, set: u64, a: u64, skip_a: u64, b: u64, skip_b: u64) -> u64
+    requires half <= 256 && a >= 2 && b >= 2 && a < ODD && b < ODD && src.len >= 8
+{
+    two_lines(mut c, at, src, half, set, a, skip_a, b, skip_b, false)
+}
+
+@inline(never)
+priv fn lossy_pair(mut c: Coder, at: u64, src: [u8], half: u64, set: u64, a: u64, skip_a: u64, b: u64, skip_b: u64) -> u64
+    requires half <= 256 && a >= 2 && b >= 2 && a < ODD && b < ODD && src.len >= 8
+{
+    two_lines(mut c, at, src, half, set, a, skip_a, b, skip_b, true)
+}
+
+/// Gives a line its outer neighbours: the ends of the line above.
+pub fn Coder.close_line(mut c: Coder, line: u64, half: u64) requires line >= 1 && line < ODD && half < ROOM {
+    c.lines[ODD + line][0] = c.lines[line - 1][0]
+    c.lines[line][half] = c.lines[ODD + line - 1][half]
+}
+
+/// Makes the last two lines of each colour the ones above the next set.
+pub fn Coder.advance(mut c: Coder) {
+    for (to, from) in [(RED, RED + 3), (GREEN, GREEN + 6), (BLUE, BLUE + 3)] {
+        for i in 0..2 {
+            c.lines[to + i] = c.lines[from + i]
+            c.lines[ODD + to + i] = c.lines[ODD + from + i]
+        }
+    }
+}

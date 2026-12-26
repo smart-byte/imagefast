@@ -1,0 +1,35 @@
+/// The two kinds of intra prediction whose sums outgrow 16 bits when samples have more than 10 bits.
+namespace pix.hevc
+
+/// `planar` with 32-bit sums.
+@overflow(wrap)
+priv fn planar_deep(mut plane: [i16], at: u64, stride: u64, log2: u64, line: [i16; 160]) {
+    let n = 1u64 << log2
+    let size = n.to_i32()
+    let right = line[(CORNER + 1 + n) & 127].to_i32()
+    let low = line[(CORNER - 1 - n) & 127].to_i32()
+    for y in 0..n {
+        let k = y.to_i32()
+        let left = line[(CORNER - 1 - y) & 127].to_i32()
+        for x in 0..n {
+            let i = x.to_i32()
+            let top = line[(CORNER + 1 + x) & 127].to_i32()
+            let sum = (size - 1 - i) * left + (i + 1) * right + (size - 1 - k) * top + (k + 1) * low + size
+            plane[at + y * stride + x] = (sum >> (log2 + 1).to_i32()).to_i16()
+        }
+    }
+}
+
+/// `slant` with 32-bit products.
+@overflow(wrap)
+priv fn slant_deep(mut out: [i16], at: u64, stride: u64, n: u64, angle: i32, refs: [i16; 112]) {
+    for y in 0..n {
+        let move_by = (y.to_i32() + 1) * angle
+        let from = (33 + (move_by >> 5)).to_u64()
+        let part = move_by & 31
+        for x in 0..n {
+            let i = std.num.min(from + x, 110)
+            out[at + y * stride + x] = ((refs[i].to_i32() * (32 - part) + refs[i + 1].to_i32() * part + 16) >> 5).to_i16()
+        }
+    }
+}

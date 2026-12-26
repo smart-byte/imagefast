@@ -1,0 +1,145 @@
+/// CR2: the black level, from the photosites that the sensor keeps dark beside the picture.
+namespace pix.raw.canon
+
+/// Which columns are dark for one sensor size, as dcraw's table lists them.
+@derive(Copy)
+priv struct Border {
+    w: u64,
+    h: u64,
+    /// Distances of the lit area from the sides.
+    left: u64,
+    top: u64,
+    right: u64,
+    bottom: u64,
+    /// More columns that do not count: at the end of the left strip and at the end of the right one.
+    left_extra: u64 = 0,
+    right_extra: u64 = 0,
+}
+
+priv const BORDERS: [Border; 46] = [
+    Border { w: 1944, h: 1416, left: 0, top: 0, right: 48, bottom: 0 },
+    Border { w: 2144, h: 1560, left: 4, top: 8, right: 52, bottom: 2, right_extra: 25 },
+    Border { w: 2224, h: 1456, left: 48, top: 6, right: 0, bottom: 2 },
+    Border { w: 2376, h: 1728, left: 12, top: 6, right: 52, bottom: 2 },
+    Border { w: 2672, h: 1968, left: 12, top: 6, right: 44, bottom: 2 },
+    Border { w: 3152, h: 2068, left: 64, top: 12, right: 0, bottom: 0 },
+    Border { w: 3160, h: 2344, left: 44, top: 12, right: 4, bottom: 4 },
+    Border { w: 3344, h: 2484, left: 4, top: 6, right: 52, bottom: 6 },
+    Border { w: 3516, h: 2328, left: 42, top: 14, right: 0, bottom: 0 },
+    Border { w: 3596, h: 2360, left: 74, top: 12, right: 0, bottom: 0 },
+    Border { w: 3744, h: 2784, left: 52, top: 12, right: 8, bottom: 12 },
+    Border { w: 3944, h: 2622, left: 30, top: 18, right: 6, bottom: 2 },
+    Border { w: 3948, h: 2622, left: 42, top: 18, right: 0, bottom: 2 },
+    Border { w: 3984, h: 2622, left: 76, top: 20, right: 0, bottom: 2 },
+    Border { w: 4104, h: 3048, left: 48, top: 12, right: 24, bottom: 12 },
+    Border { w: 4116, h: 2178, left: 4, top: 2, right: 0, bottom: 0 },
+    Border { w: 4152, h: 2772, left: 192, top: 12, right: 0, bottom: 0 },
+    Border { w: 4160, h: 3124, left: 104, top: 11, right: 8, bottom: 65 },
+    Border { w: 4176, h: 3062, left: 96, top: 17, right: 8, bottom: 0, left_extra: 16, right_extra: 7 },
+    Border { w: 4192, h: 3062, left: 96, top: 17, right: 24, bottom: 0, left_extra: 16 },
+    Border { w: 4312, h: 2876, left: 22, top: 18, right: 0, bottom: 2 },
+    Border { w: 4352, h: 2874, left: 62, top: 18, right: 0, bottom: 0 },
+    Border { w: 4476, h: 2954, left: 90, top: 34, right: 0, bottom: 0 },
+    Border { w: 4480, h: 3348, left: 12, top: 10, right: 36, bottom: 12, right_extra: 18 },
+    Border { w: 4480, h: 3366, left: 80, top: 50, right: 0, bottom: 0 },
+    Border { w: 4496, h: 3366, left: 80, top: 50, right: 12, bottom: 0 },
+    Border { w: 4768, h: 3516, left: 96, top: 16, right: 0, bottom: 0, left_extra: 16 },
+    Border { w: 4832, h: 3204, left: 62, top: 26, right: 0, bottom: 0 },
+    Border { w: 4832, h: 3228, left: 62, top: 51, right: 0, bottom: 0 },
+    Border { w: 5108, h: 3349, left: 98, top: 13, right: 0, bottom: 0 },
+    Border { w: 5120, h: 3318, left: 142, top: 45, right: 62, bottom: 0 },
+    Border { w: 5280, h: 3528, left: 72, top: 52, right: 0, bottom: 0 },
+    Border { w: 5344, h: 3516, left: 142, top: 51, right: 0, bottom: 0 },
+    Border { w: 5344, h: 3584, left: 126, top: 100, right: 0, bottom: 2 },
+    Border { w: 5360, h: 3516, left: 158, top: 51, right: 0, bottom: 0 },
+    Border { w: 5568, h: 3708, left: 72, top: 38, right: 0, bottom: 0 },
+    Border { w: 5632, h: 3710, left: 96, top: 17, right: 0, bottom: 0, left_extra: 16 },
+    Border { w: 5712, h: 3774, left: 62, top: 20, right: 10, bottom: 2 },
+    Border { w: 5792, h: 3804, left: 158, top: 51, right: 0, bottom: 0 },
+    Border { w: 5920, h: 3950, left: 122, top: 80, right: 2, bottom: 0 },
+    Border { w: 6096, h: 4051, left: 76, top: 35, right: 0, bottom: 0 },
+    Border { w: 6096, h: 4056, left: 72, top: 34, right: 0, bottom: 0 },
+    Border { w: 6288, h: 4056, left: 264, top: 36, right: 0, bottom: 0 },
+    Border { w: 6384, h: 4224, left: 120, top: 44, right: 0, bottom: 0 },
+    Border { w: 6880, h: 4544, left: 136, top: 42, right: 0, bottom: 0 },
+    Border { w: 8896, h: 5920, left: 160, top: 64, right: 0, bottom: 0 },
+]
+
+/// Sums of every second sample from the first and from the second on, and the number of zeros.
+@derive(Copy)
+priv struct Sums { sum: [u64; 2], zeros: u64 }
+
+@inline(never)
+@overflow(wrap)
+priv fn sums_of(row: [u16]) -> Sums requires row.len() < 65536 {
+    let a: u32 = 0
+    let b: u32 = 0
+    let zeros: u32 = 0
+    for i in 0..row.len() / 2 {
+        let (v, w) = (row[2 * i], row[2 * i + 1])
+        a += v.to_u32()
+        b += w.to_u32()
+        zeros += (if v == 0 { 1 } else { 0u32 }) + (if w == 0 { 1 } else { 0u32 })
+    }
+    if row.len() & 1 == 1 {
+        let v = row[row.len() - 1]
+        a += v.to_u32()
+        if v == 0 { zeros += 1 }
+    }
+    Sums { sum: [a.to_u64(), b.to_u64()], zeros: zeros.to_u64() }
+}
+
+/// Dark photosites, by their positions in the 2x2 tile.
+priv struct Dark { sum: [u64; 4], count: [u64; 4], zeros: u64 }
+
+/// Adds columns `from` to `to` of row `y`.
+priv fn Dark.add(mut d: Dark, samples: [u16], w: u64, y: u64, from: u64, to: u64) {
+    let row = sums_of(samples[y * w + from..y * w + to])
+    d.zeros += row.zeros
+    for i in 0..2u64 {
+        let k = (y & 1) * 2 + ((from + i) & 1)
+        d.sum[k] += row.sum[i]
+        d.count[k] += (to - from + 1 - i) / 2
+    }
+}
+
+/// The mean of each position, rounded down, and 0 where there is none.
+priv fn Dark.means(d: Dark) -> [u16; 4] {
+    let out: [u16; 4] = [0; 4]
+    for k in 0..4u64 { if d.count[k] > 0 { out[k] = (d.sum[k] / d.count[k]).to_u16() } }
+    out
+}
+
+/// The black level of a CR2. When a sensor size is not listed the outer half of the strip left of the picture is
+/// taken as dark.
+priv fn black_of(samples: Vec<u16>, w: u64, h: u64, picture: pix.raw.sensor.Area, id: u32) -> [u16; 4] {
+    let b = Border { w, h, left: picture.x.to_u64() / 2 + 2, top: picture.y.to_u64(), right: 0, bottom: 0 }
+    // These two compacts have the size of others but a strip of their own.
+    if (id | 0x20000) == 0x272_0000 {
+        b = Border { w, h, left: 8, top: 16, right: 52, bottom: 8 }
+    } else {
+        for known in BORDERS { if known.w == w && known.h == h { b = known } }
+    }
+    let dark = Dark { sum: [0; 4], count: [0; 4], zeros: 0 }
+    let top = b.top + (b.top & 1)
+    for strip in 0..2u64 {
+        let from = if strip == 0 { 2 } else { w - std.num.min(b.right, w) + 2 }
+        let to = if strip == 0 { std.num.min(b.left.saturating_sub(b.left_extra + 2), w) } else { w - std.num.min(b.right_extra, w) }
+        if from >= to { continue }
+        for y in top..std.num.max(h.saturating_sub(b.bottom), top) { dark.add(samples, w, y, from, to) }
+    }
+    // Photosites that read zero mostly are not dark but empty.
+    for n in dark.count { if n == 0 || dark.zeros >= dark.count[0] { return [0; 4] } }
+    dark.means()
+}
+
+/// The black level of a CR3 whose notes do not tell it: the mean of a strip left of the picture. The strip
+/// starts halfway because the first columns of some sensors are no photosites at all.
+priv fn dark_strip(samples: Vec<u16>, w: u64, h: u64, picture: pix.raw.sensor.Area) -> [u16; 4] {
+    let dark = Dark { sum: [0; 4], count: [0; 4], zeros: 0 }
+    let to = picture.x.to_u64().saturating_sub(24)
+    if to >= 32 {
+        for y in picture.y.to_u64()..h { dark.add(samples, w, y, to / 2, to) }
+    }
+    dark.means()
+}

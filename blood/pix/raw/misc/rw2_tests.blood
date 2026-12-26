@@ -1,0 +1,21 @@
+namespace pix.raw.misc
+
+test "packets in lanes give the samples of one packet at a time" {
+    provide { std.tasks.PoolTasks } {
+        for p in [Packet.Predicted12, .Plain12, .Plain14, .Paired12, .Paired14] {
+            for split in [false, true] {
+                let (w, h) = (samples_of(p) * 37, 90u64)
+                let data = noise(BLOCK * 6, w)
+                // Some with samples of 0 at the start, and small steps.
+                for i in 0..data.len() / 16 {
+                    if i % 5 == 0 { data[i * 16 + 15] = 0 }
+                    if i % 7 < 3 { for k in 1..13u64 { data[i * 16 + k] &= 0x11 } }
+                }
+                let got = unpack_packets(data, p, split, w, h)?
+                let one = Vec.filled<u16>(w * h, 0)
+                for i in 0..37 * h { one_packet(data, p, split, i * 16, mut one[i * samples_of(p)..(i + 1) * samples_of(p)]) }
+                assert (p, first_difference(got, one)) == (p, .None)
+            }
+        }
+    }
+}

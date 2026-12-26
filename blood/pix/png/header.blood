@@ -1,0 +1,92 @@
+/// The IHDR chunk, checked against the format's rules, and the geometry that follows from it.
+namespace pix.png
+
+/// `color` is the PNG colour type: 0 gray, 2 RGB, 3 palette, 4 gray and alpha, 6 RGBA.
+@derive(Eq, Show, Copy)
+pub struct Header {
+    pub w: u32,
+    pub h: u32,
+    pub depth: u32,
+    pub color: u8,
+    pub interlaced: bool,
+}
+
+/// Samples stored per pixel.
+pub fn Header.channels(h: Header) -> u64 {
+    match h.color {
+        0 | 3 => 1,
+        4 => 2,
+        2 => 3,
+        _ => 4,
+    }
+}
+
+/// Bytes per row of `w` pixels, without the filter byte.
+pub fn Header.row_bytes(h: Header, w: u64) -> u64 {
+    (w * h.channels() * h.depth.to_u64() + 7) / 8
+}
+
+/// Bytes a row filter reaches back: one pixel, at least one byte.
+pub fn Header.filter_step(h: Header) -> u64 {
+    std.num.max(h.channels() * h.depth.to_u64() / 8, 1)
+}
+
+/// One Adam7 pass: its first pixel and the steps between its pixels.
+@derive(Copy)
+priv struct Pass { pub x0: u64, pub y0: u64, pub dx: u64, pub dy: u64 }
+
+priv const ADAM7: [Pass; 7] = [
+    Pass { x0: 0, y0: 0, dx: 8, dy: 8 },
+    Pass { x0: 4, y0: 0, dx: 8, dy: 8 },
+    Pass { x0: 0, y0: 4, dx: 4, dy: 8 },
+    Pass { x0: 2, y0: 0, dx: 4, dy: 4 },
+    Pass { x0: 0, y0: 2, dx: 2, dy: 4 },
+    Pass { x0: 1, y0: 0, dx: 2, dy: 2 },
+    Pass { x0: 0, y0: 1, dx: 1, dy: 2 },
+]
+
+/// Pixels of a pass: its width and height, either may be 0.
+pub fn Header.pass_size(h: Header, p: Pass) -> (u64, u64) {
+    let w = h.w.to_u64()
+    let hh = h.h.to_u64()
+    let pw = if w <= p.x0 { 0 } else { (w - p.x0 + p.dx - 1) / p.dx }
+    let ph = if hh <= p.y0 { 0 } else { (hh - p.y0 + p.dy - 1) / p.dy }
+    (pw, ph)
+}
+
+/// The rows of a picture, or of one pass, that start at offset `start` of the filtered data.
+priv fn sheet_of(h: Header, start: u64, w: u64, rows: u64) -> Sheet {
+    let (row_bytes, step) = (h.row_bytes(w), h.filter_step())
+    Sheet { start, w, units: row_bytes / step, rows, row_bytes, step }
+}
+
+/// Bytes of filtered data for the whole picture, filter bytes included.
+pub fn Header.raw_bytes(h: Header) -> u64 {
+    if !h.interlaced { return h.h.to_u64() * (h.row_bytes(h.w.to_u64()) + 1) }
+    let total: u64 = 0
+    for pass in ADAM7 {
+        let (w, rows) = h.pass_size(pass)
+        if w > 0 { total += rows * (h.row_bytes(w) + 1) }
+    }
+    total
+}
+
+/// Reads the 13 bytes of IHDR. Sizes are limited to what the format allows.
+pub fn Header.parse(body: [u8]) -> Header fails { pix.Error } {
+    if body.len() != 13 { fail .Malformed }
+    let w = std.bytes.load_u32_be(body, 0)
+    let h = std.bytes.load_u32_be(body, 4)
+    let depth = body[8].to_u32()
+    let color = body[9]
+    let interlace = body[12]
+    if w == 0 || h == 0 || w > 0x7fff_ffff || h > 0x7fff_ffff { fail .Malformed }
+    if body[10] != 0 || body[11] != 0 || interlace > 1 { fail .Malformed }
+    let valid = match color {
+        0 => depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16,
+        3 => depth == 1 || depth == 2 || depth == 4 || depth == 8,
+        2 | 4 | 6 => depth == 8 || depth == 16,
+        _ => false,
+    }
+    if !valid { fail .Malformed }
+    Header { w, h, depth, color, interlaced: interlace == 1 }
+}

@@ -1,0 +1,344 @@
+/// The syntax of blocks, the inverse of the parser in `pix.av1` (AV1 sections 5.11.4 to 5.11.47).
+namespace pix.av1.encode
+
+/// What a tile's stream consists of so far.
+pub struct Stream {
+    t: Box<pix.av1.Tile>,
+    coder: Coder,
+    out: Vec<u8>,
+    /// Quantiser index of the last block that said so.
+    qidx: u64,
+}
+
+/// Ready for the first superblock of a tile.
+pub fn Stream.new(j: Job, area: pix.av1.TileData) -> Stream {
+    let made = pix.av1.Tile.zero()
+    let t = made.view_of_mut()
+    t[0].cdf.p = j.start.view_of()[0].p
+    t[0].out.x0 = area.x0
+    t[0].out.y0 = area.y0
+    t[0].out.x1 = area.x1
+    t[0].out.y1 = area.y1
+    t[0].reset(0, pix.av1.CTX_LEFT)
+    Stream { t: made, coder: Coder {}, out: [], qidx: j.f.header.quant.base }
+}
+
+/// How far a script is written.
+@derive(Copy)
+priv struct Reader { block: u64 = 0, divided: u64 = 0, count: u64 = 0, token: u64 = 0, some: u64 = 0, qidx: u64 = 0 }
+
+/// Writes a row of superblocks.
+pub fn Stream.row(mut s: Stream, f: pix.av1.Frame, r: Script, y: u64) {
+    let (x0, x1) = {
+        let t = s.t.view_of_mut()
+        t[0].reset(pix.av1.CTX_LEFT, 32)
+        (t[0].out.x0, t[0].out.x1)
+    }
+    let at = Reader {}
+    let x = x0
+    while x < x1 {
+        at.qidx = r.qidx[(x - x0) / 16].to_u64()
+        s.square(f, r, mut at, 1, x, y)
+        x += 16
+    }
+}
+
+/// Writes a square of a level and what it is divided into.
+priv fn Stream.square(mut s: Stream, f: pix.av1.Frame, r: Script, mut at: Reader, level: u64, x: u64, y: u64) {
+    let half = 16u64 >> level
+    let divided = r.divided[at.divided]
+    at.divided += 1
+    let p = if divided { pix.av1.PART_SPLIT } else { pix.av1.PART_NONE }
+    let t = s.t.view_of_mut()
+    t[0].x = x
+    t[0].y = y
+    s.partition(f, level, p)
+    if !divided {
+        s.block(f, r.blocks[at.block], r, mut at)
+        let traces = s.t.view_of_mut()
+        traces[0].mark_partition(level, p)
+        return
+    }
+    for q in 0..4u64 {
+        let (qx, qy) = (x + (q & 1) * half, y + (q >> 1) * half)
+        if qx < f.cols && qy < f.rows { s.square(f, r, mut at, level + 1, qx, qy) }
+    }
+}
+
+/// Which partition the square at the current position takes. `level` 1 is 64x64 and 4 is 8x8.
+priv fn Stream.partition(mut s: Stream, f: pix.av1.Frame, level: u64, p: u8) {
+    let half = 16u64 >> level
+    let t = s.t.view_of_mut()
+    let row = t[0].partition_row(level)
+    let (fits_x, fits_y) = (f.cols > t[0].x + half, f.rows > t[0].y + half)
+    if fits_x && fits_y {
+        s.coder.symbol(mut s.out, mut t[0].cdf, row, pix.av1.PARTITIONS[level], p.to_u64())
+    } else if fits_x {
+        s.coder.bool(mut s.out, t[0].cdf.split_across(row, level), p == pix.av1.PART_SPLIT)
+    } else if fits_y {
+        s.coder.bool(mut s.out, t[0].cdf.split_down(row, level), p == pix.av1.PART_SPLIT)
+    }
+}
+
+/// Writes the next block of the script, and leaves its traces for the ones after it.
+priv fn Stream.block(mut s: Stream, f: pix.av1.Frame, b: pix.av1.Block, r: Script, mut at: Reader) {
+    let t = s.t.view_of_mut()
+    let e = t[0].extent(f, b.size)
+    let row = t[0].skip_row()
+    s.coder.flag(mut s.out, mut t[0].cdf, row, b.skip)
+    if (b.x | b.y) & 15 == 0 && !(b.skip && b.size == SQUARES[1]) { s.step(f, at.qidx) }
+    s.modes(b, e)
+    s.depth(b)
+    s.residuals(f, b, e, r, mut at)
+    let traces = s.t.view_of_mut()
+    if b.skip { traces[0].no_residual(f, b, e) }
+    let d = b.tx.to_u64() * 8
+    traces[0].remember(f, b, e, (pix.av1.TX_DIM[d + 2].to_u64(), pix.av1.TX_DIM[d + 3].to_u64()))
+    at.block += 1
+}
+
+/// The quantiser index of a superblock, relative to the last one.
+priv fn Stream.step(mut s: Stream, f: pix.av1.Frame, qidx: u64) {
+    let up = qidx >= s.qidx
+    let v = (if up { qidx - s.qidx } else { s.qidx - qidx }) >> f.header.delta.q_shift
+    s.qidx = qidx
+    let t = s.t.view_of_mut()
+    s.coder.symbol(mut s.out, mut t[0].cdf, pix.av1.AT_DELTA_Q, 3, std.num.min(v, 3))
+    if v >= 3 {
+        let bits = 63 - (v - 1).leading_zeros()
+        s.coder.bits(mut s.out, bits - 1, 3)
+        s.coder.bits(mut s.out, v - 1 - (1u64 << bits), bits)
+    }
+    if v > 0 { s.coder.bits(mut s.out, if up { 0 } else { 1 }, 1) }
+}
+
+priv fn has_angle(mode: u8) -> bool { mode >= pix.av1.VERT_PRED && mode <= pix.av1.VERT_LEFT_PRED }
+
+/// Row and largest value of the chroma mode. `large` blocks cannot predict it from luma.
+priv fn uv_row(y_mode: u8, large: bool) -> (u64, u64) {
+    let cfl: u64 = if large { 0 } else { 1 }
+    (pix.av1.AT_UV_MODE + (cfl * 13 + y_mode.to_u64()) * 16, 12 + cfl)
+}
+
+priv fn angle_row(mode: u8) -> u64 { pix.av1.AT_ANGLE_DELTA + (mode - pix.av1.VERT_PRED).to_u64() * 8 }
+
+/// The sign of a weight as a digit: none, negative, positive.
+priv fn sign_digit(weight: i8) -> u64 { if weight == 0 { 0 } else if weight < 0 { 1 } else { 2 } }
+
+/// Row of the size of a weight that is not zero, and its value.
+priv fn weight_row(weight: i8, other: i8) -> (u64, u64) {
+    let ctx = (sign_digit(weight) - 1) * 3 + sign_digit(other)
+    (pix.av1.AT_CFL_ALPHA + ctx * 16, (if weight < 0 { -weight } else { weight }).to_u64() - 1)
+}
+
+priv fn Stream.modes(mut s: Stream, b: pix.av1.Block, e: pix.av1.Extent) {
+    let t = s.t.view_of_mut()
+    let row = t[0].y_mode_row()
+    s.coder.symbol(mut s.out, mut t[0].cdf, row, 12, b.y_mode.to_u64())
+    if has_angle(b.y_mode) { s.coder.symbol(mut s.out, mut t[0].cdf, angle_row(b.y_mode), 6, (b.y_angle + 3).to_u64()) }
+    if !b.has_chroma { return }
+    let (row, top) = uv_row(b.y_mode, e.w > 8)
+    s.coder.symbol(mut s.out, mut t[0].cdf, row, top, b.uv_mode.to_u64())
+    if b.uv_mode == pix.av1.CFL_PRED {
+        s.coder.symbol(mut s.out, mut t[0].cdf, pix.av1.AT_CFL_SIGN, 7, sign_digit(b.cfl_u) * 3 + sign_digit(b.cfl_v) - 1)
+        for pair in [(b.cfl_u, b.cfl_v), (b.cfl_v, b.cfl_u)] {
+            if pair.0 == 0 { continue }
+            let (row, v) = weight_row(pair.0, pair.1)
+            s.coder.symbol(mut s.out, mut t[0].cdf, row, 15, v)
+        }
+    } else if has_angle(b.uv_mode) {
+        s.coder.symbol(mut s.out, mut t[0].cdf, angle_row(b.uv_mode), 6, (b.uv_angle + 3).to_u64())
+    }
+}
+
+/// How often the largest transform of a block is halved to give the one it has.
+priv fn depth_of(b: pix.av1.Block) -> u64 {
+    let depth: u64 = 0
+    let tx = pix.av1.MAX_TX[b.size.to_u64() * 4]
+    while tx != b.tx {
+        tx = pix.av1.TX_DIM[tx.to_u64() * 8 + 6]
+        depth += 1
+    }
+    depth
+}
+
+priv fn Stream.depth(mut s: Stream, b: pix.av1.Block) {
+    let t = s.t.view_of_mut()
+    let d = pix.av1.MAX_TX[b.size.to_u64() * 4].to_u64() * 8
+    let row = t[0].depth_row(d)
+    s.coder.symbol(mut s.out, mut t[0].cdf, row, std.num.min(pix.av1.TX_DIM[d + 5].to_u64(), 2), depth_of(b))
+}
+
+priv fn Stream.residuals(mut s: Stream, f: pix.av1.Frame, b: pix.av1.Block, e: pix.av1.Extent, r: Script, mut from: Reader) {
+    let (across, along) = (s.t.view_of()[0].above(), s.t.view_of()[0].y & 31)
+    for plane in 0..(if b.has_chroma { 3u64 } else { 1 }) {
+        let (ss_x, ss_y) = if plane == 0 { (0u64, 0u64) } else { (f.ss_x, f.ss_y) }
+        let tx = (if plane == 0 { b.tx } else { b.uv_tx }).to_u64()
+        let d = tx * 8
+        let (w, h) = (pix.av1.TX_DIM[d].to_u64(), pix.av1.TX_DIM[d + 1].to_u64())
+        let (in_w, in_h) = ((e.in_w + ss_x) >> ss_x, (e.in_h + ss_y) >> ss_y)
+        let kind = pix.av1.CTX_COEF + plane * 2048
+        let y: u64 = 0
+        while y < in_h {
+            let x: u64 = 0
+            while x < in_w {
+                let counts = r.counts[from.count].to_u64()
+                let (count, some) = (counts & 2047, counts >> 11 & 2047)
+                from.count += 1
+                if !b.skip {
+                    let spot = Spot {
+                        plane,
+                        tx,
+                        above: kind + (across >> ss_x) + x,
+                        left: kind + pix.av1.CTX_LEFT + (along >> ss_y) + y,
+                        in_w: std.num.min(w, in_w - x),
+                        in_h: std.num.min(h, in_h - y),
+                    }
+                    s.residual(f, b, spot, r.tokens[from.token..from.token + count], r.some[from.some..from.some + some], (counts >> 22).to_u8())
+                    from.token += count
+                    from.some += some
+                }
+                x += w
+            }
+            y += h
+        }
+    }
+}
+
+/// Shape of the coefficient run of a transform whose last scan index is `last`.
+@inline(always)
+priv fn shape_of(f: pix.av1.Frame, tx: u64, plane: u64, last: u64) -> pix.av1.Shape {
+    let d = (tx & 31) * 8
+    let cw = std.num.min(pix.av1.TX_DIM[d + 2].to_u64(), 3) + 2
+    let ch = std.num.min(pix.av1.TX_DIM[d + 3].to_u64(), 3) + 2
+    pix.av1.Shape {
+        size_ctx: pix.av1.TX_DIM[d + 7].to_u64() & 7,
+        chroma: if plane == 0 { 0 } else { 1 },
+        cw,
+        ch,
+        area: cw + ch - 4,
+        last,
+        scan: f.scan_at[tx & 31].to_u64(),
+    }
+}
+
+/// Row, largest value and code of the type of a luma transform. Large ones are always DCTs, for which the largest value is 0.
+@inline(always)
+priv fn kind_row(tx: u64, mode: u8, kind: u8) -> (u64, u64, u64) {
+    let d = (tx & 31) * 8
+    let (small, large) = (pix.av1.TX_DIM[d + 4].to_u64(), pix.av1.TX_DIM[d + 5].to_u64())
+    if large >= 3 { return (0, 0, 0) }
+    let (row, first, top): (u64, u64, u64) = if small == 2 { (pix.av1.AT_TXTP_INTRA2, 0, 4) } else { (pix.av1.AT_TXTP_INTRA1, 5, 6) }
+    let code: u64 = 0
+    while pix.av1.TX_TYPES[(first + code) & 63] != kind { code += 1 }
+    (row + (small * 13 + mode.to_u64()) * 8, top, code)
+}
+
+/// Where a transform lies: its size, its neighbours in `Tile.ctx`, and how many units of four samples are in the picture.
+@derive(Copy)
+priv struct Spot { plane: u64, tx: u64, above: u64, left: u64, in_w: u64, in_h: u64 }
+
+/// What the neighbours of a transform have to say: the row of the flag for no coefficients, and that of the first sign.
+@inline(always) @overflow(wrap)
+priv fn rows_at(t: pix.av1.Tile, f: pix.av1.Frame, b: pix.av1.Block, p: Spot) -> (u64, u64) {
+    let d = (p.tx & 31) * 8
+    let (w, h) = (pix.av1.TX_DIM[d + 2].to_u64(), pix.av1.TX_DIM[d + 3].to_u64())
+    let (above, left) = (t.line(p.above, w), t.line(p.left, h))
+    let zero = t.zero_ctx(f, b, p.plane, w, h, above, left)
+    let chroma: u64 = if p.plane == 0 { 0 } else { 1 }
+    let sign = pix.av1.sign_ctx(above, left, w, h)
+    (pix.av1.AT_COEF_SKIP + (pix.av1.TX_DIM[d + 7].to_u64() * 13 + zero) * 2, pix.av1.AT_DC_SIGN + (chroma * 3 + sign) * 2)
+}
+
+/// Writes one transform.
+priv fn Stream.residual(mut s: Stream, f: pix.av1.Frame, b: pix.av1.Block, p: Spot, tokens: [u32], some: [u32], kind: u8) {
+    let t = s.t.view_of_mut()
+    let (zero_row, sign_row) = rows_at(t[0], f, b, p)
+    s.coder.flag(mut s.out, mut t[0].cdf, zero_row, tokens.len() == 0)
+    let v: u8 = 0x40
+    if tokens.len() > 0 {
+        if p.plane == 0 {
+            let (row, top, code) = kind_row(p.tx, b.y_mode, kind)
+            if top > 0 { s.coder.symbol(mut s.out, mut t[0].cdf, row, top, code) }
+        }
+        let shape = shape_of(f, p.tx, p.plane, tokens.len() - 1)
+        s.last(shape)
+        s.levels(shape, tokens)
+        v = s.signs(some, sign_row)
+    }
+    let marks = s.t.view_of_mut()
+    marks[0].mark_inside(p.above, pix.av1.TX_DIM[p.tx * 8 + 2].to_u64(), p.in_w, v)
+    marks[0].mark_inside(p.left, pix.av1.TX_DIM[p.tx * 8 + 3].to_u64(), p.in_h, v)
+}
+
+@overflow(wrap)
+priv fn Stream.last(mut s: Stream, shape: pix.av1.Shape) {
+    let t = s.t.view_of_mut()
+    let (row, top) = last_row(shape)
+    if shape.last < 2 { return s.coder.symbol(mut s.out, mut t[0].cdf, row, top, shape.last) }
+    let bits = 63 - shape.last.leading_zeros()
+    s.coder.symbol(mut s.out, mut t[0].cdf, row, top, bits + 1)
+    s.coder.flag(mut s.out, mut t[0].cdf, last_bit_row(shape, bits - 1), (shape.last >> (bits - 1)) & 1 == 1)
+    s.coder.bits(mut s.out, shape.last & ((1u64 << (bits - 1)) - 1), bits - 1)
+}
+
+/// Levels up to 15, from the last coefficient to the first.
+@inline(never) @overflow(wrap)
+priv fn Stream.levels(mut s: Stream, shape: pix.av1.Shape, tokens: [u32]) {
+    let t = s.t.view_of_mut()
+    let c = s.coder
+    let high = shape.high_rows()
+    let low = pix.av1.AT_COEF_BASE_TOK_2D + (shape.size_ctx * 2 + shape.chroma) * 104
+    for k in 0..tokens.len() {
+        let v = tokens[k].to_u64()
+        let level = v >> 12
+        let base = std.num.min(level, 3)
+        if k == 0 { c.symbol(mut s.out, mut t[0].cdf, shape.end_row(v & 63), 2, base - 1) }
+            else { c.symbol4(mut s.out, mut t[0].cdf, low + (v & 63) * 4, base) }
+        if level < 3 { continue }
+        let row = high + ((v >> 6) & 31) * 4
+        let rest = level - 3
+        for _ in 0..4 {
+            let more = std.num.min(rest, 3)
+            c.symbol4(mut s.out, mut t[0].cdf, row, more)
+            if more < 3 { break }
+            rest -= 3
+        }
+    }
+    s.coder = c
+}
+
+/// Signs and the rest of large levels, from the first coefficient to the last. Returns the entry for the neighbours' contexts.
+@inline(never) @overflow(wrap)
+priv fn Stream.signs(mut s: Stream, some: [u32], sign_row: u64) -> u8 {
+    let t = s.t.view_of_mut()
+    let c = s.coder
+    let sum: u64 = 0
+    let sign: u8 = 0x40
+    let k = some.len()
+    while k > 0 {
+        k -= 1
+        let v = some[k].to_u64()
+        let level = v >> 11
+        let negative = v & 1 == 1
+        if v >> 1 & 1023 == 0 {
+            c.flag(mut s.out, mut t[0].cdf, sign_row, negative)
+            sign = if negative { 0 } else { 0x80 }
+        } else {
+            c.bool(mut s.out, 16384, negative)
+        }
+        if level >= 15 { c.golomb(mut s.out, level - 15) }
+        sum += level
+    }
+    s.coder = c
+    std.num.min(sum, 63).to_u8() | sign
+}
+
+/// Row and largest value of the symbol for the logarithm of the last coefficient's scan index.
+@inline(always) @overflow(wrap)
+priv fn last_row(s: pix.av1.Shape) -> (u64, u64) {
+    (pix.av1.END_ROWS[s.area] + (if s.area < 5 { s.chroma * 2 } else { s.chroma }) * (if s.area < 4 { 8 } else { 16 }), 4 + s.area)
+}
+
+@inline(always) @overflow(wrap)
+priv fn last_bit_row(s: pix.av1.Shape, bits: u64) -> u64 { pix.av1.AT_COEF_EOB_HI_BIT + ((s.size_ctx * 2 + s.chroma) * 9 + bits) * 2 }

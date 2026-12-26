@@ -1,0 +1,172 @@
+namespace pix.jxl
+
+/// Packs (value, bit count) pairs least significant bit first, the way the codestream stores them.
+priv fn pack(fields: [(u64, u64)]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    for f in fields {
+        let (v, n) = f
+        for b in 0..n {
+            if at % 8 == 0 { out.push(0) }
+            if (v >> b) & 1 == 1 {
+                let i = at / 8
+                out[i] = out[i] | (1u64 << (at % 8)).to_u8()
+            }
+            at += 1
+        }
+    }
+    out
+}
+
+priv fn sig() -> (u64, u64) { (0x0AFF, 16) }
+
+/// The headers of a bare codestream of 32 by 32 pixels, upright, with default metadata.
+priv fn small_square() -> Vec<u8> {
+    pack([sig(), (1, 1), (3, 5), (0, 3), (3, 5), (1, 1), (1, 1)])
+}
+
+priv fn header_of(data: Vec<u8>) -> Result<Header, pix.Error> {
+    try Header.basics(data.view_of())
+}
+
+test "the bit reader takes fields least significant bit first" {
+    let data: Vec<u8> = [0xB5u8, 0x01].to_vec()
+    let r = Bits { data: data.view_of(), pos: 0 }
+    assert r.take(3)? == 5
+    assert r.take(4)? == 6
+    assert r.take(6)? == 3
+    assert r.take(1)? == 0
+}
+
+test "reading past the end of the data is malformed" {
+    let data: Vec<u8> = [0xFFu8].to_vec()
+    let r = Bits { data: data.view_of(), pos: 0 }
+    let short = try { r.take(9)? }
+    assert short is .Err(pix.Error.Malformed)
+}
+
+test "a bare codestream header with a square size and default metadata" {
+    let h = header_of(small_square())?
+    assert h.w == 32
+    assert h.h == 32
+    assert h.orientation == 1
+    assert !h.has_alpha()
+    assert h.depth.bits == 8
+}
+
+test "an aspect ratio fixes the width from the height" {
+    let h = header_of(pack([sig(), (0, 1), (0, 2), (79, 9), (2, 3), (1, 1)]))?
+    assert h.h == 80
+    assert h.w == 96
+}
+
+test "explicit sizes, orientation and an alpha channel in the metadata" {
+    let h = header_of(pack([
+        sig(),
+        (0, 1), (0, 2), (99, 9), (0, 3), (0, 2), (199, 9),
+        (0, 1), (1, 1), (5, 3), (0, 1), (0, 1), (0, 1),
+        (0, 1), (0, 2), (1, 1), (1, 2), (1, 1),
+    ]))?
+    assert h.w == 200
+    assert h.h == 100
+    assert h.orientation == 6
+    assert h.has_alpha()
+    assert h.depth.bits == 8
+}
+
+test "a wrong signature is malformed" {
+    let r = header_of(pack([(0x0BFF, 16), (1, 1), (1, 1), (3, 5), (0, 3), (1, 1)]))
+    assert r is .Err(pix.Error.Malformed)
+}
+
+priv fn box_of(kind: [u8], payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n = 8 + payload.len()
+    out.append_copy([0u8, 0, 0, n.to_u8(), kind[0], kind[1], kind[2], kind[3]].to_vec())
+    out.append_copy(payload.to_vec())
+    out
+}
+
+priv fn container_of(boxes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.append_copy([0u8, 0, 0, 12, 0x4A, 0x58, 0x4C, 0x20, 0x0D, 0x0A, 0x87, 0x0A].to_vec())
+    out.append_copy(boxes.to_vec())
+    out
+}
+
+priv fn codestream(file: [u8]) -> Vec<u8> fails { pix.Error } {
+    if whole_stream(file)? is .Some(s) { return s.to_vec() }
+    join_parts(file)?
+}
+
+test "a codestream in a jxlc box is found, and a bare file is its own codestream" {
+    let bare = small_square()
+    assert sniff(bare.view_of())
+    assert codestream(bare.view_of())? == bare
+    let inner = box_of(b"jxlc", bare.view_of())
+    let file = container_of(inner.view_of())
+    assert sniff(file.view_of())
+    assert codestream(file.view_of())? == bare
+}
+
+/// A container with parts of `bare` in jxlp boxes, each given by its number and byte range.
+priv fn in_parts(bare: Vec<u8>, parts: [(u32, u64, u64)]) -> Vec<u8> {
+    let boxes: Vec<u8> = []
+    for (number, from, to) in parts {
+        let payload: Vec<u8> = [(number >> 24).to_u8(), (number >> 16 & 255).to_u8(), (number >> 8 & 255).to_u8(), (number & 255).to_u8()]
+        payload.append_copy(bare[from..to].to_vec())
+        boxes.append_copy(box_of(b"jxlp", payload.view_of()))
+        boxes.append_copy(box_of(b"Exif", b"\x01\x02\x03"))
+    }
+    container_of(boxes.view_of())
+}
+
+test "jxlp parts are joined by their numbers" {
+    let bare = small_square()
+    let n = bare.len()
+    let last: u32 = 0x80000000
+    assert codestream(in_parts(bare, [(0, 0, 3), (last | 1, 3, n)]).view_of())? == bare
+    assert codestream(in_parts(bare, [(last | 2, 4, n), (0, 0, 3), (1, 3, 4)]).view_of())? == bare
+    for wrong in [in_parts(bare, [(0, 0, 3), (last, 3, n)]), in_parts(bare, [(0, 0, 3), (last | 2, 3, n)]), in_parts(bare, [(last | 0, 0, 3), (1, 3, n)])] {
+        assert (try codestream(wrong.view_of())) is .Err(pix.Error.Malformed)
+    }
+}
+
+test "the beginning of a file is enough for probe, whatever holds the codestream" {
+    let bare = small_square()
+    bare.push(0)
+    let whole = box_of(b"jxlc", bare)
+    // A box that says to be longer than all that is there.
+    whole[2] = 9
+    for file in [container_of(whole), container_of(box_of(b"jxlc", bare)), in_parts(bare, [(0x80000000, 0, bare.len())])] {
+        for cut in [0u64, 1] { assert probe(file[..file.len() - cut])?.w == 32 }
+    }
+}
+
+test "named colours become a profile, unless they are those of sRGB or cannot be" {
+    let p3 = pix.icc.Primaries.from_code(12)
+    assert Color { primaries: p3 }.to_profile() == p3.profile(.Srgb)
+    assert Color { transfer: .Gamma(0.5) }.to_profile() == pix.icc.SRGB.profile(.Gamma(2.0))
+    assert Color { space: .Gray, transfer: .Linear }.to_profile() == pix.icc.Tone.gray_profile(.Gamma(1.0))
+    let no_white = pix.icc.Primaries { white: [0.3, 0.0], ..p3 }
+    for c in [Color {}, Color { space: .Gray }, Color { transfer: .Unknown }, Color { profile: true, primaries: p3 }, Color { primaries: no_white }] {
+        assert c.to_profile().is_empty()
+    }
+}
+
+test "a container without a codestream is malformed" {
+    let inner = box_of(b"Exif", b"\x01\x02\x03")
+    let file = container_of(inner.view_of())
+    let r = try { codestream(file.view_of())? }
+    assert r is .Err(pix.Error.Malformed)
+}
+
+test "probe reports the size, decode refuses a picture without pixels or with too many" {
+    provide { std.tasks.PoolTasks } {
+        let data = small_square()
+        assert probe(data.view_of())? == pix.Info { w: 32, h: 32 }
+        assert (try decode(data.view_of(), pix.Options {})) is .Err(_)
+        let big = try { decode(data.view_of(), pix.Options { max_pixels: 100 })? }
+        assert big is .Err(pix.Error.TooLarge { w: 32, h: 32 })
+    }
+}

@@ -1,0 +1,50 @@
+/// Sony ARW and SR2: TIFF files whose sensor data is packed, coded in blocks or tiles, or not compressed at all.
+///
+/// Not supported are the lossy tiles of the cameras since 2025 (compression 32766) and the files of the first two
+/// cameras (SRF), which are encrypted as a whole.
+namespace pix.raw.sony
+
+/// Whether the file is a TIFF file whose Make tag names this maker.
+pub fn sniff(bytes: [u8]) -> bool {
+    if pix.ifd.Directory.first(bytes) is .Some(d) { d.text(TAG_MAKE).starts_with("SONY") } else { false }
+}
+
+/// Size, picture and orientation, from headers alone.
+pub fn probe(bytes: [u8]) -> pix.raw.sensor.Frame fails { pix.Error } { open(bytes)?.frame }
+
+/// Decodes the sensor data. Lossy samples come back after the curve, in 14 bits.
+pub fn read(bytes: [u8]) -> pix.raw.sensor.Sensor needs { std.tasks.Tasks } fails { pix.Error } {
+    if !sniff(bytes) { fail .Malformed }
+    let a = open(bytes)?
+    let (w, h) = (a.frame.w, a.frame.h)
+    pix.raw.sensor.admit(w, h)?
+    let samples = match a.coding {
+        .Tiles => read_tiles(bytes, tiles_of(a.raw, w, h)?, w, h, if a.full { 3 } else { 1 })?,
+        .Blocks => read_blocks(a.data, curve_of(a.raw), w, h)?,
+        .Columns => read_columns(a.data, w, h, h - std.num.min(borders(a.model, w, h).1, h))?,
+        .Plain(packing) => pix.raw.packed.unpack(a.data, pix.raw.packed.Rows { packing }, w, h)?,
+    }
+    let levels = Levels { black: .Some([REDUCED_BLACK; 4]) }
+    let white = REDUCED_WHITE
+    if !a.full {
+        levels = levels_of(a.first, a.raw)
+        let twelve = a.coding is .Columns || a.coding is .Plain(.Low(_))
+        // The notes give the level in 14 bits.
+        if a.coding is .Plain(.Low(_)) && levels.black is .Some(b) { levels.black = .Some([b[0] >> 2, b[1] >> 2, b[2] >> 2, b[3] >> 2]) }
+        white = full_level(a.model, if twelve { 12 } else { 14 })
+        if a.raw.number(TAG_WHITE) is .Some(v) && v > 0 && v < 65536 { white = v.to_u16() }
+    }
+    let camera = pix.raw.matrix.find("Sony ${a.model}") ?? pix.raw.matrix.typical()
+    pix.raw.sensor.Sensor {
+        w: w.to_u32(),
+        h: h.to_u32(),
+        samples,
+        mosaic: if a.full { .Full } else { .Bayer(a.tile) },
+        crop: a.frame.crop,
+        black: levels.black ?? [0; 4],
+        white,
+        gains: levels.gains ?? [1.0; 3],
+        from_xyz: camera.from_xyz,
+        orientation: a.frame.orientation,
+    }
+}

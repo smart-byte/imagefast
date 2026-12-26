@@ -1,0 +1,114 @@
+/// Undoing the row filters, eight rows at a time.
+namespace pix.png
+
+/// Bytes to spare in front of each plain row, and in all.
+priv const BEFORE_ROW: u64 = 64
+priv const AROUND_ROW: u64 = 208
+
+/// Undoes the filters of the rows at `place`, of which the first `count` belong to the picture; the others are treated as if
+/// they had no filter. False if there is a filter that does not exist.
+priv fn undo_group(src: [u8], mut plain: [u8], place: Place, count: u64, step: u64, units: u64) -> bool {
+    let kinds = [0u8; 8]
+    // Whether a row has a filter for which rows cannot be undone one after the other at full speed.
+    let waves = false
+    let paeth_only = count >= ROWS
+    for r in 0..std.num.min(count, ROWS) {
+        let kind = src[place.src + r * place.src_stride - 1]
+        if kind > 4 { return false }
+        kinds[r] = kind
+        if kind >= 3 { waves = true }
+        if kind != 4 { paeth_only = false }
+    }
+    if waves {
+        // The last row is done `ROWS - 1` steps after the first.
+        run_wave(kinds, step, paeth_only, src, mut plain, place, (units + ROWS - 1 + STEPS - 1) / STEPS * STEPS)
+        return true
+    }
+    let len = units * step
+    for r in 0..ROWS {
+        let (a, b) = (place.src + r * place.src_stride, place.dst + r * place.dst_stride)
+        match kinds[r] {
+            0 => { let _n = std.slice.copy_bytes(mut plain[b..b + len], src[a..a + len]) },
+            2 => add_above(src, a, mut plain, b, place.dst_stride, len),
+            _ => match step {
+                1 => add_left(src, a, mut plain, b, len, 1),
+                2 => add_left(src, a, mut plain, b, len, 2),
+                3 => add_left(src, a, mut plain, b, len, 3),
+                4 => add_left(src, a, mut plain, b, len, 4),
+                6 => add_left(src, a, mut plain, b, len, 6),
+                _ => add_left(src, a, mut plain, b, len, 8),
+            },
+        }
+    }
+    true
+}
+
+/// The last `count` rows of a sheet, fewer than a group, one after the other: nothing beyond them is read or written but
+/// the few bytes of one row. False if there is a filter that does not exist.
+priv fn undo_rest(src: [u8], mut plain: [u8], p: Place, count: u64, step: u64, len: u64) -> bool {
+    for r in 0..count {
+        let (a, b) = (p.src + r * p.src_stride, p.dst + r * p.dst_stride)
+        match src[a - 1] {
+            0 => { let _n = std.slice.copy_bytes(mut plain[b..b + len], src[a..a + len]) },
+            1 => add_left(src, a, mut plain, b, len, step),
+            2 => add_above(src, a, mut plain, b, p.dst_stride, len),
+            3 => add_predicted(src, a, mut plain, b, p.dst_stride, len, step, false),
+            4 => add_predicted(src, a, mut plain, b, p.dst_stride, len, step, true),
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Undoes the filter Paeth, or Average without `paeth`, byte by byte.
+@inline(never) @overflow(wrap)
+priv fn add_predicted(src: [u8], a: u64, mut plain: [u8], b: u64, stride: u64, len: u64, step: u64, paeth: bool) {
+    for i in 0..len {
+        let left: i32 = if i >= step { plain[b + i - step].to_i32() } else { 0 }
+        let up = plain[b + i - stride].to_i32()
+        let guess = if paeth {
+            let corner: i32 = if i >= step { plain[b + i - stride - step].to_i32() } else { 0 }
+            let (to_left, to_up, to_corner) = (std.i32.abs(up - corner), std.i32.abs(left - corner), std.i32.abs(left + up - 2 * corner))
+            if to_left <= to_up && to_left <= to_corner { left } else if to_up <= to_corner { up } else { corner }
+        } else {
+            (left + up) >> 1
+        }
+        plain[b + i] = src[a + i] + (guess & 255).to_u8()
+    }
+}
+
+/// Undoes the filter Up; writes up to 31 bytes more.
+@inline(never) @overflow(wrap)
+priv fn add_above(src: [u8], a: u64, mut plain: [u8], b: u64, stride: u64, len: u64) {
+    let i: u64 = 0
+    while i < len {
+        let v = std.simd.u8x32.load(src, a + i) + std.simd.u8x32.load(plain, b + i - stride)
+        std.simd.u8x32.store(v, mut plain, b + i)
+        i += 32
+    }
+}
+
+/// Undoes the filter Sub: running sums of the pixels. Writes up to 15 bytes more.
+@inline(always) @overflow(wrap)
+priv fn add_left(src: [u8], a: u64, mut plain: [u8], b: u64, len: u64, step: u64) {
+    let zero = std.simd.u8x16.splat(0)
+    // Whole pixels per vector.
+    let each: u64 = if step == 3 || step == 6 { 12 } else { 16 }
+    let index = [0u8; 16]
+    for i in 0..16u64 { index[i] = (each - step + i % step).to_u8() }
+    let last = std.simd.u8x16.from_array(index)
+    let carry = std.simd.u8x16.load(plain, b - each).swizzle(last)
+    let i: u64 = 0
+    while i < len {
+        let v = std.simd.u8x16.load(src, a + i)
+        let shift = step
+        while shift < each {
+            v += std.simd.u8x16.alignr(zero, v, (16 - shift).to_u32())
+            shift *= 2
+        }
+        v += carry
+        carry = v.swizzle(last)
+        std.simd.u8x16.store(v, mut plain, b + i)
+        i += each
+    }
+}

@@ -1,0 +1,57 @@
+namespace pix.raw.fuji
+
+priv fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("pix/raw/fuji/fixtures/${name}.raf")?
+}
+
+@overflow(wrap)
+priv fn fnv1a(samples: [u16]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for s in samples {
+        h = (h ^ (s & 255).to_u64()) * 0x100_0000_01b3
+        h = (h ^ (s >> 8).to_u64()) * 0x100_0000_01b3
+    }
+    h
+}
+
+test "camera files give the samples LibRaw gives" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs } {
+        for (name, hash) in [
+            ("bayer-lossless", 0x2c10_4552_a116_8d96u64), ("bayer-lossy16", 0xc5f4_c3ac_0bf4_ba75),
+            ("xtrans-lossless", 0xc05b_3b2b_199e_5712), ("xtrans-lossy", 0xd513_e4c9_ce5c_3d13),
+        ] {
+            assert fnv1a(stored(fixture(name)?)?) == hash
+        }
+    }
+}
+
+test "damaged files end in a value or an error" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs } {
+        for name in ["bayer-lossless", "bayer-lossy16", "xtrans-lossless", "xtrans-lossy"] {
+            let whole = fixture(name)?
+            let at: u64 = 0
+            while at < whole.len() {
+                assert (try read(whole[..at])).is_err()
+                at += 61
+            }
+            let state: u64 = 0x5eed
+            for _ in 0..60 {
+                let bytes = whole.clone()
+                for _ in 0..3 {
+                    let v = random(mut state)
+                    // Half of the changes hit the headers.
+                    let reach = if v & 1 == 0 { 1200 } else { bytes.len() }
+                    bytes[(v >> 8) % reach] = (v >> 48 & 255).to_u8()
+                }
+                let f = try probe(bytes)
+                match try read(bytes) {
+                    .Ok(s) => {
+                        assert s.samples.len() <= whole.len() * 8
+                        assert f == .Ok(pix.raw.sensor.Frame { w: s.w.to_u64(), h: s.h.to_u64(), crop: s.crop, orientation: s.orientation })
+                    },
+                    .Err(e) => assert e != .Unsupported || f.is_err(),
+                }
+            }
+        }
+    }
+}

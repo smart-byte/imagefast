@@ -1,0 +1,122 @@
+namespace pix.jpeg.encode
+
+/// Appends the low `count` bits of `v`, one element for each.
+pub fn push_test_bits(mut out: Vec<bool>, v: u32, count: u32) {
+    for i in 0..count { out.push((v >> (count - 1 - i)) & 1 == 1) }
+}
+
+priv fn reference_value(mut out: Vec<bool>, codes: Codes, run: u64, v: i32) {
+    let size: u32 = 0
+    while v.abs() >> size.to_i32() != 0 { size += 1 }
+    let symbol = run * 16 + size.to_u64()
+    push_test_bits(mut out, codes.code[symbol], codes.len[symbol].to_u32())
+    push_test_bits(mut out, (if v < 0 { v - 1 } else { v }).to_u32(), size)
+}
+
+/// The bits of gray blocks as ITU-T T.81 F.1.2 describes them.
+priv fn reference_bits(coefs: [i16], tables: [Huffman]) -> Vec<bool> {
+    let (dc, ac) = (Huffman.codes(tables[0]), Huffman.codes(tables[1]))
+    let out = Vec.with_capacity<bool>(4096)
+    let last: i32 = 0
+    for b in 0..coefs.len() / 64 {
+        let value = coefs[b * 64].to_i32()
+        reference_value(mut out, dc, 0, value - last)
+        last = value
+        let run: u64 = 0
+        for k in 1u64..64 {
+            let v = coefs[b * 64 + ZIGZAG[k].to_u64()].to_i32()
+            if v == 0 {
+                run += 1
+                continue
+            }
+            while run > 15 {
+                push_test_bits(mut out, ac.code[0xF0], ac.len[0xF0].to_u32())
+                run -= 16
+            }
+            reference_value(mut out, ac, run, v)
+            run = 0
+        }
+        if run > 0 { push_test_bits(mut out, ac.code[0], ac.len[0].to_u32()) }
+    }
+    out
+}
+
+priv fn bits_of(b: Bits) -> Vec<bool> {
+    let out = Vec.with_capacity<bool>(b.len)
+    for i in 0..b.len { out.push((b.bytes[i / 8] >> (7 - (i % 8).to_u8())) & 1 == 1) }
+    out
+}
+
+/// Blocks from empty to full with values of every size.
+priv fn test_blocks(count: u64) -> Vec<i16> {
+    let seed: u64 = 11
+    let coefs = Vec.filled<i16>(count * 64, 0)
+    for b in 0..count {
+        for k in 0..64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let noise = seed >> 33
+            if k > 0 && noise % 64 >= b % 65 { continue }
+            let size = ((noise >> 6) % 11).to_u32()
+            let v = ((noise >> 12) & ((1u64 << size) - 1)).to_i16()
+            coefs[b * 64 + k] = if (noise >> 30) & 1 == 1 { 0 - v } else { v }
+        }
+    }
+    // Every coefficient as long as it can be.
+    for i in 0..64 { coefs[i] = -1023 }
+    coefs
+}
+
+test "the block writer equals a bit by bit coder for runs and values of every size" {
+    let coefs = test_blocks(180)
+    let masks = Vec.with_capacity<u64>(180)
+    for b in 0..180 { masks.push(magnitude_mask(coefs[b * 64..b * 64 + 64], 0)) }
+    let l = Layout.new(8 * 180, 8, .Gray)
+    let tables = standard_tables()
+    let expected = reference_bits(coefs, tables)
+    let w = BlockWriter.new([0, 0, 0])
+    let out = Bits { bytes: [], len: 0, cuts: [], ends: true }
+    // In two parts, so that waiting bits pass from one call to the next.
+    w.blocks(coefs[..77 * 64], masks[..77], l, STANDARD_CODES)
+    w.flush_to(mut out)
+    w.blocks(coefs[77 * 64..], masks[77..], l, STANDARD_CODES)
+    w.finish(mut out)
+    assert bits_of(out) == expected
+
+    let tokens = Tokens.new(0)
+    let last = [0i32; 3]
+    tokens.blocks(coefs, masks, l, mut last)
+    assert bits_of(tokens.coded(tables, true)) == expected
+    let parts = [move tokens]
+    let best = optimal_tables(parts)
+    assert bits_of(parts[0].coded(best, true)) == reference_bits(coefs, best)
+    assert reference_bits(coefs, best).len() < expected.len()
+}
+
+test "optimal codes stay within 16 bits and leave the all-ones code unused" {
+    let counts = [0u64; 257]
+    // Fibonacci counts ask for the longest codes.
+    let (a, b) = (1u64, 1u64)
+    for i in 0..40 {
+        counts[i] = a
+        let next = a + b
+        a = b
+        b = next
+    }
+    let table = Huffman.optimal(counts)
+    let codes = Huffman.codes(table)
+    assert table.symbols.len() == 40
+    let room: u64 = 0
+    for i in 0..40 {
+        let len = codes.len[i].to_u32()
+        assert len >= 1 && len <= 16
+        assert codes.code[i] != (1u32 << len) - 1
+        room += 65536u64 >> len.to_u64()
+    }
+    assert room < 65536
+}
+
+test "quality 100 has unit steps and quality 50 keeps the base table" {
+    assert scaled_quant(LUMA_QUANT, 100) == [1u32; 64]
+    let base = scaled_quant(LUMA_QUANT, 50)
+    for i in 0..64 { assert base[i] == LUMA_QUANT[i].to_u32() }
+}

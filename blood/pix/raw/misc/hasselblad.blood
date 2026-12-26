@@ -1,0 +1,97 @@
+/// Hasselblad: 3FR files from the camera and FFF files from its import program.
+namespace pix.raw.misc
+
+/// What a row starts from. This model adds its black level.
+priv const HASSELBLAD_START: u16 = 0x8000
+priv const HASSELBLAD_ODD_WIDTH: u64 = 9044
+priv const HASSELBLAD_ODD_BLACK: u16 = 256
+priv const HASSELBLAD_ODD_WHITE: u16 = 0x8101
+
+priv fn hasselblad_sniff(d: pix.ifd.Directory) -> bool {
+    d.text(TAG_MAKE).starts_with("Hasselblad") && sensor_directory(d).is_some()
+}
+
+/// The first segment with a Huffman table in the JPEG header at the start of `data`, and where the header ends. Marker
+/// segments may have any number of filler bytes in front of them.
+priv fn hasselblad_header(data: [u8]) -> ([u8], u64) fails { pix.Error } {
+    if data.len() < 4 || data[0] != 0xff || data[1] != 0xd8 { fail .Malformed }
+    let at: u64 = 2
+    let table: Option<[u8]> = .None
+    loop {
+        while at < data.len() && data[at] == 0xff { at += 1 }
+        if at + 3 > data.len() || data[at - 1] != 0xff { fail .Malformed }
+        let (code, len) = (data[at], be16(data, at + 1))
+        if len < 2 || at + 1 + len > data.len() { fail .Malformed }
+        let body = data[at + 3..at + 1 + len]
+        at += 1 + len
+        match code {
+            0xc4 => if table.is_none() { table = .Some(body) },
+            0xda => {
+                // Components, two bytes for each, then the predictor.
+                if body.len() < 4 { fail .Malformed }
+                if body[0] != 1 || body[3] == 11 { fail .Unsupported }
+                break
+            },
+            _ => {},
+        }
+    }
+    if table is .Some(t) { (t, at) } else { fail .Malformed }
+}
+
+/// How the samples are packed, `.None` if they are coded, which they are in pairs.
+priv fn hasselblad_packing(s: pix.ifd.Directory, w: u64) -> Option<pix.raw.packed.Rows> fails { pix.Error } {
+    match s.number(TAG_COMPRESSION) {
+        .Some(1) => .Some(plain_words(s.tiff.big_endian)),
+        .Some(7) if w % 2 == 0 => .None,
+        _ => fail .Unsupported,
+    }
+}
+
+/// Corner and size of the picture, as DNG files have them.
+priv const TAG_CROP_ORIGIN: u16 = 50719
+priv const TAG_CROP_SIZE: u16 = 50720
+
+priv fn hasselblad_frame(d: pix.ifd.Directory) -> pix.raw.sensor.Frame fails { pix.Error } {
+    let s = sensor_directory(d) ?? { fail .Malformed }
+    let (w, h) = size_of(s)?
+    // The second sample of each pixel would be another shot of the same picture.
+    if (s.number(TAG_SAMPLES_PER_PIXEL) ?? 1) != 1 { fail .Unsupported }
+    if hasselblad_packing(s, w)?.is_none() {
+        let header = try hasselblad_header(samples_from(d.tiff.data, s.number(TAG_STRIP) ?? 0) ?? [])
+        // What else may be wrong there is for the reader to find.
+        if header.err() == .Some(.Unsupported) { fail .Unsupported }
+    }
+    framed_by(hasselblad_crop(s, w, h), w, h, d.orientation())
+}
+
+priv fn hasselblad_crop(s: pix.ifd.Directory, w: u64, h: u64) -> Option<pix.raw.sensor.Area> {
+    let (x, y) = (s.number(TAG_CROP_ORIGIN)?, s.number_at(TAG_CROP_ORIGIN, 1)?)
+    pix.raw.sensor.Area.inside(w, h, x, y, s.number(TAG_CROP_SIZE)?, s.number_at(TAG_CROP_SIZE, 1)?)
+}
+
+priv fn hasselblad_read(d: pix.ifd.Directory, f: pix.raw.sensor.Frame) -> pix.raw.sensor.Sensor needs { std.tasks.Tasks } fails { pix.Error } {
+    let s = sensor_directory(d) ?? { fail .Malformed }
+    let (w, h) = (f.w, f.h)
+    let data = samples_from(d.tiff.data, s.number(TAG_STRIP) ?? 0)?
+    let odd = w == HASSELBLAD_ODD_WIDTH
+    let samples = if hasselblad_packing(s, w)? is .Some(p) {
+        pix.raw.packed.unpack(data, p, w, h)?
+    } else {
+        let (codes, head) = hasselblad_header(data)?
+        let start = if odd { HASSELBLAD_START + HASSELBLAD_ODD_BLACK } else { HASSELBLAD_START }
+        pix.raw.stream.PairTable.of(codes)?.decode(data[head..], w, h, start)?
+    }
+    let black = if s.find(50714) is .Some(e) { std.num.min(std.num.max(d.tiff.real(e, 0) ?? 0.0, 0.0), 65535.0).to_u16() } else { 0u16 }
+    pix.raw.sensor.Sensor {
+        w: w.to_u32(),
+        h: h.to_u32(),
+        samples,
+        mosaic: .Bayer([0, 1, 1, 2]),
+        crop: f.crop,
+        black: [if odd { HASSELBLAD_ODD_BLACK } else { black }; 4],
+        white: if odd { HASSELBLAD_ODD_WHITE } else { std.num.min(s.number(50717) ?? 65535, 65535).to_u16() },
+        gains: neutral_gains(d),
+        from_xyz: matrix_of(d) ?? camera_of(d.text(TAG_MAKE), d.text(TAG_MODEL)).from_xyz,
+        orientation: f.orientation,
+    }
+}

@@ -1,0 +1,188 @@
+/// Decodes small files that use the container's features, and damaged copies of them.
+namespace pix.heic
+
+priv fn load(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("pix/heic/fixtures/${name}.heic")?
+}
+
+/// FNV-1a over bytes, continued from an earlier hash.
+priv fn hashed(from: u64, bytes: [u8]) -> u64 {
+    let h = from
+    for b in bytes { h = (h ^ b.to_u64()).wrapping_mul(0x100_0000_01b3) }
+    h
+}
+
+priv const START: u64 = 0xcbf2_9ce4_8422_2325
+
+/// The planes in the order luma, Cb, Cr, alpha.
+priv fn hash_of(y: pix.Yuv) -> u64 {
+    let h = hashed(hashed(hashed(START, y.y.data), y.cb.data), y.cr.data)
+    match y.alpha { .Some(a) => hashed(h, a.data), .None => h }
+}
+
+priv fn planes(image: pix.Image) -> view pix.Yuv from { image } fails { pix.Error } {
+    let .Planar(y) = image.pixels else { fail .Unsupported }
+    y
+}
+
+test "a turned picture tells how to turn it" {
+    let file = provide { std.sys.SystemFs } { load("turned")? }
+    assert sniff(file)
+    assert probe(file)? == (pix.Info { w: 88, h: 120, orientation: .Rotate270 })
+    provide { std.tasks.PoolTasks } {
+        let image = decode(file, pix.Options {})?
+        assert (image.full_w, image.full_h) == (88, 120)
+        assert image.orientation == .Rotate270
+        assert hash_of(planes(image)?) == 0x0432_113e_ff9c_658d
+        // The file names Display P3 by number only.
+        assert image.icc.len() > 128
+    }
+}
+
+test "the beginning of a file is enough to know its size" {
+    for (name, kind) in [("turned", b"meta"), ("grid", b"meta"), ("sequence", b"moov")] {
+        let file = provide { std.sys.SystemFs } { load(name)? }
+        let whole = probe(file)?
+        let .Some(tables) = pix.bmff.find(file, 0, file.len(), pix.bmff.code(kind)) else { fail pix.Error.Malformed }
+        for n in tables.to..file.len() { assert probe(file[0..n])? == whole }
+        assert (try probe(file[0..tables.to - 1])) is .Err(.Malformed)
+        provide { std.tasks.PoolTasks } { assert (try decode(file[0..tables.to], pix.Options {})) is .Err(.Malformed) }
+    }
+}
+
+test "smaller copies stand in when they are large enough" {
+    let file = provide { std.sys.SystemFs } { load("turned")? }
+    provide { std.tasks.PoolTasks } {
+        for (edge, hash) in [(30u32, 0x556f_00ae_ac69_fd21u64), (31, 0xc6fc_0230_c13a_0250), (60, 0xc6fc_0230_c13a_0250), (61, 0x0432_113e_ff9c_658d)] {
+            let image = decode(file, pix.Options { long_edge: edge })?
+            assert (image.full_w, image.full_h) == (88, 120)
+            assert hash_of(planes(image)?) == hash
+        }
+    }
+}
+
+test "a grid is cut to its size and takes its alpha from another grid" {
+    let file = provide { std.sys.SystemFs } { load("grid")? }
+    assert probe(file)? == (pix.Info { w: 118, h: 87, has_alpha: true })
+    provide { std.tasks.PoolTasks } {
+        let image = decode(file, pix.Options {})?
+        let y = planes(image)?
+        assert (y.w, y.h, y.cb.w, y.cb.h) == (118, 87, 59, 44)
+        assert y.full_range && y.matrix == .Bt601
+        assert hash_of(y) == 0x5fbd_4bbf_6a23_3ad8
+        assert image.icc.len() == 16
+    }
+}
+
+test "a picture without smaller copies shrinks while it is decoded" {
+    let file = provide { std.sys.SystemFs } { load("grid")? }
+    provide { std.tasks.PoolTasks } {
+        let whole = decode_item(file, 1, pix.Options {})?
+        let full = planes(whole)?
+        for k in [2u32, 4, 8] {
+            let image = decode_item(file, 1, pix.Options { long_edge: std.num.max(full.w, full.h) / k })?
+            assert (image.full_w, image.full_h) == (full.w, full.h)
+            let y = planes(image)?
+            assert (y.w, y.h) == ((full.w + k - 1) / k, (full.h + k - 1) / k)
+            assert (y.cb.w, y.cb.h, y.cr.w, y.cr.h) == (y.w, y.h, y.w, y.h)
+            assert distance(full.y, y.y, k.to_u64()) < 4
+            assert distance(full.cb, y.cb, k.to_u64() / 2) < 4
+            assert distance(full.cr, y.cr, k.to_u64() / 2) < 4
+        }
+    }
+}
+
+test "a grid whose last tiles are cut shrinks by the samples that are left" {
+    let file = provide { std.sys.SystemFs } { load("grid")? }
+    // Without the reference that makes the other grid its alpha.
+    for at in 0..file.len() - 4 {
+        if file[at..at + 4] == b"auxl" { file[at] = 120 }
+    }
+    provide { std.tasks.PoolTasks } {
+        let whole = decode(file, pix.Options {})?
+        let full = planes(whole)?
+        assert full.alpha.is_none()
+        for k in [2u32, 4, 8] {
+            let image = decode(file, pix.Options { long_edge: 118 / k })?
+            let y = planes(image)?
+            assert (y.w, y.h) == ((118 + k - 1) / k, (87 + k - 1) / k)
+            assert distance(full.y, y.y, k.to_u64()) < 4
+            assert distance(full.cb, y.cb, k.to_u64() / 2) < 4
+        }
+    }
+}
+
+/// Mean square distance between a plane and the means of `k` by `k` squares of a larger one.
+priv fn distance(full: pix.Plane, small: pix.Plane, k: u64) -> u64 {
+    let sum: u64 = 0
+    for y in 0..small.h.to_u64() {
+        for x in 0..small.w.to_u64() {
+            let part: u64 = 0
+            let count: u64 = 0
+            for v in y * k..std.num.min((y + 1) * k, full.h.to_u64()) {
+                for u in x * k..std.num.min((x + 1) * k, full.w.to_u64()) {
+                    part += full.data[v * full.stride + u].to_u64()
+                    count += 1
+                }
+            }
+            let d = part.to_i64() / count.to_i64() - small.data[y * small.stride + x].to_i64()
+            sum += (d * d).to_u64()
+        }
+    }
+    sum / small.data.len()
+}
+
+test "layers are cropped, turned and blended over the canvas colour" {
+    let file = provide { std.sys.SystemFs } { load("layers")? }
+    provide { std.tasks.PoolTasks } {
+        let image = decode(file, pix.Options {})?
+        let .Packed(r) = image.pixels else { fail pix.Error.Unsupported }
+        assert (r.w, r.h, r.layout) == (90, 70, .Rgba)
+        // The canvas shows where no layer lies.
+        assert r.data[0..4] == [255, 128, 0, 96]
+        assert hashed(START, r.data) == 0xb95b1b87dd85b094
+        let part = decode_item(file, 2, pix.Options {})?
+        assert (part.full_w, part.full_h) == (40, 30)
+        assert part.orientation == .Rotate90
+    }
+}
+
+test "a sequence gives the first picture of its picture track" {
+    let file = provide { std.sys.SystemFs } { load("sequence")? }
+    assert probe(file)? == (pix.Info { w: 44, h: 60 })
+    provide { std.tasks.PoolTasks } { assert hash_of(planes(decode(file, pix.Options {})?)?) == 0xc6fc_0230_c13a_0250 }
+}
+
+test "the pixel limit holds for the full picture even when a copy would do" {
+    let file = provide { std.sys.SystemFs } { load("turned")? }
+    provide { std.tasks.PoolTasks } {
+        assert (try decode(file, pix.Options { long_edge: 30, max_pixels: 5000 })) is .Err(.TooLarge)
+    }
+}
+
+test "other files are refused" {
+    assert !sniff([])
+    assert !sniff(b"\x00\x00\x00\x18ftypavif\x00\x00\x00\x00avifmif1")
+    assert sniff(b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00mif1heic")
+    assert (try probe(Vec.filled<u8>(64, 0))) is .Err(.Malformed)
+}
+
+test "every shorter length and damaged copies end in a picture or an error" {
+    let seed: u64 = 5
+    provide { std.tasks.PoolTasks } {
+        for name in ["turned", "grid", "layers", "sequence"] {
+            let good = provide { std.sys.SystemFs } { load(name)? }
+            for n in 0..good.len() { let _ = try decode(good[0..n], pix.Options {}) }
+            for round in 0..150 {
+                let bad = good.clone()
+                for _ in 0..1 + round % 4 {
+                    seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f)
+                    let at = (seed >> 33) % bad.len()
+                    bad[at] = if round % 3 == 0 { (seed >> 20).to_u8() } else { bad[at] ^ (1u8 << ((seed >> 29) & 7).to_u8()) }
+                }
+                let _ = try probe(bad)
+                let _ = try decode(bad, pix.Options { max_pixels: 1_000_000, long_edge: (round * 7 % 100).to_u32() })
+            }
+        }
+    }
+}

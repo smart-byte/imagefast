@@ -1,0 +1,202 @@
+namespace pix.raw.dng
+
+/// A map of the first or, if `kind` is one of the four number formats, the second form.
+priv struct Made {
+    rows: u32 = 2,
+    cols: u32 = 3,
+    points: u32 = 4,
+    spacing: [f64; 2] = [0.5, 0.25],
+    origin: [f64; 2] = [0.25, 0.125],
+    weight: f32 = 0.2,
+    gamma: f32 = 1.0,
+    kind: Option<u32> = Option.None,
+    /// Bits of the 24 factors, over and over.
+    factors: [u32; 3] = [0x3F80_0000; 3],
+    big: bool = false,
+}
+
+priv fn put(mut out: Vec<u8>, v: u64, bytes: u64, big: bool) {
+    for i in 0..bytes { out.push((v >> ((if big { bytes - 1 - i } else { i }) * 8)).to_u8()) }
+}
+
+priv fn Made.bytes(m: Made) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for v in [m.rows, m.cols] { put(mut out, v.to_u64(), 4, m.big) }
+    for v in [m.spacing[0], m.spacing[1], m.origin[0], m.origin[1]] { put(mut out, v.to_bits(), 8, m.big) }
+    put(mut out, m.points.to_u64(), 4, m.big)
+    for _ in 0..5u64 { put(mut out, m.weight.to_bits().to_u64(), 4, m.big) }
+    let width: u64 = 4
+    if m.kind is .Some(kind) {
+        put(mut out, kind.to_u64(), 4, m.big)
+        for v in [m.gamma, 0.5, 2.5] { put(mut out, v.to_bits().to_u64(), 4, m.big) }
+        width = [1u64, 2, 2, 4, 4][kind.to_u64()]
+    }
+    for i in 0..24u64 { put(mut out, m.factors[i % 3].to_u64(), width, m.big) }
+    out
+}
+
+/// A frame of 14 by 10 whose lit area is 8 by 4 from (4, 2) on.
+priv fn with_maps(maps: Vec<(u32, Vec<u8>)>) -> Vec<u8> {
+    let tags = mosaic_tags(16, 1)
+    tags.push(long_tag(50829, [2, 4, 6, 12]))
+    tags.push(real_tag(50730, [15000]))
+    for (id, bytes) in maps { tags.push(byte_tag(id, bytes)) }
+    dng_file(14, 10, .None, move tags, [le16(scene(140))])
+}
+
+priv fn reverse(at: u64, n: u64, mut out: Vec<u8>) { for i in 0..n / 2 { out.swap(at + i, at + n - 1 - i) } }
+
+/// The same file in the other byte order. Bytes stay as they are.
+priv fn turned(file: Vec<u8>) -> Vec<u8> {
+    let out = file.clone()
+    out[0] = 0x4D
+    out[1] = 0x4D
+    reverse(2, 2, mut out)
+    reverse(4, 4, mut out)
+    reverse(8, 2, mut out)
+    for i in 0..std.bytes.load_u16_le(file, 8).to_u64() {
+        let at = 10 + 12 * i
+        let kind = std.bytes.load_u16_le(file, at + 2).to_u64()
+        let count = std.bytes.load_u32_le(file, at + 4).to_u64()
+        let width: u64 = match kind { 1 => 1, 3 => 2, _ => 4 }
+        let n = if kind == 10 { count * 2 } else { count }
+        let from = at + 8
+        if n * width > 4 {
+            from = std.bytes.load_u32_le(file, at + 8).to_u64()
+            reverse(at + 8, 4, mut out)
+        }
+        reverse(at, 2, mut out)
+        reverse(at + 2, 2, mut out)
+        reverse(at + 4, 4, mut out)
+        for k in 0..n { reverse(from + k * width, width, mut out) }
+    }
+    out
+}
+
+test "maps of both forms and all number formats read back" {
+    provide { std.tasks.PoolTasks } {
+        // 0.5, 1.5 and 2.5 in each format.
+        let formats: [(Option<u32>, [u32; 3]); 5] = [
+            (.None, [0x3F00_0000, 0x3FC0_0000, 0x4020_0000]), (.Some(3), [0x3F00_0000, 0x3FC0_0000, 0x4020_0000]),
+            (.Some(2), [0x3800, 0x3E00, 0x4100]), (.Some(0), [0, 51, 255]), (.Some(1), [0, 32768, 65535]),
+        ]
+        for (kind, bits) in formats {
+            for big in [false, true] {
+                let made = Made { kind, factors: bits, gamma: 0.5, big }
+                let tag: u32 = if kind is .Some(_) { 52544 } else { 52525 }
+                let file = with_maps([(tag, made.bytes())])
+                if big { file = turned(file) }
+                let map = read(file)?.tones ?? { fail pix.Error.Malformed }
+                assert map.rows == 2 && map.cols == 3 && map.points == 4 && map.factors.len() == 24
+                assert map.weights == [0.2; 5] && map.exposure == 1.5
+                assert map.gamma == (if kind is .Some(_) { 0.5 } else { 1.0 })
+                // The lit area is 8 wide and 4 high.
+                assert map.x == 4.0 + 0.125 * 8.0 - 0.5 && map.y == 2.0 + 0.25 * 4.0 - 0.5 && map.step_x == 2.0 && map.step_y == 2.0
+                let middle: f32 = if kind == .Some(0) { 0.9 } else { 1.5 }
+                for i in 0..24u64 { assert (map.factors[i] - [0.5f32, middle, 2.5][i % 3]).abs() < 0.0001 }
+            }
+        }
+    }
+}
+
+test "the second form wins, and the first stands in for a damaged one" {
+    provide { std.tasks.PoolTasks } {
+        let first = Made {}.bytes()
+        let second = Made { factors: [0x3F00_0000; 3], kind: .Some(3) }.bytes()
+        assert (read(with_maps([(52525, first.clone()), (52544, second.clone())]))?.tones ?? { fail pix.Error.Malformed }).factors[0] == 0.5
+        second[64] = 9
+        assert (read(with_maps([(52525, first), (52544, second)]))?.tones ?? { fail pix.Error.Malformed }).factors[0] == 1.0
+    }
+}
+
+test "of two maps of the first form that with the samples counts" {
+    let half = with_maps([(52525, Made { factors: [0x3F00_0000; 3] }.bytes())])
+    let one = with_maps([(52525, Made {}.bytes())])
+    let (none, newer) = (with_maps([]), with_maps([(52544, Made { factors: [0x4000_0000; 3], kind: .Some(3) }.bytes())]))
+    for (main, raw, want) in [(one.view_of(), half.view_of(), 0.5f32), (one.view_of(), none.view_of(), 1.0), (newer.view_of(), half.view_of(), 2.0)] {
+        let d = open(main)?
+        d.raw = open(raw)?.raw
+        assert (tones_of(d) ?? { fail pix.Error.Malformed }).factors[0] == want
+    }
+}
+
+test "tables of one factor and grids of one table hold everywhere" {
+    provide { std.tasks.PoolTasks } {
+        // A single row or column needs no spacing.
+        let made = Made { rows: 1, cols: 1, points: 1, spacing: [0.0, 0.0], factors: [0x3F00_0000; 3] }
+        let map = read(with_maps([(52525, made.bytes())]))?.tones ?? { fail pix.Error.Malformed }
+        assert map.points == 2 && map.factors == [0.5, 0.5] && map.step_x > 0.0 && map.step_y > 0.0
+    }
+}
+
+/// A file with a map and a curve through these points, each being two numbers.
+priv fn with_curve(points: [f32]) -> Vec<u8> {
+    let tags = mosaic_tags(16, 1)
+    tags.push(long_tag(50829, [2, 4, 6, 12]))
+    tags.push(Tag { id: 50940, kind: 11, values: [v.to_bits().to_i64() for v in points] })
+    tags.push(byte_tag(52525, Made {}.bytes()))
+    dng_file(14, 10, .None, move tags, [le16(scene(140))])
+}
+
+test "the curve of a profile comes with its map, a damaged one does not" {
+    provide { std.tasks.PoolTasks } {
+        let map = read(with_curve([0.0, 0.0, 0.25, 0.5, 0.3, 0.55, 1.0, 1.0]))?.tones ?? { fail pix.Error.Malformed }
+        assert map.curve.len() == 1025 && map.curve[0] == 0.0 && map.curve[128] == 0.25 && map.curve[256] == 0.5 && map.curve[1024] == 1.0
+        assert (map.curve[512] - (0.55 + 0.45 * 0.2 / 0.7)).abs() < 0.0001
+        let nan = (0.0f64 / 0.0).to_f32()
+        let bad: [Vec<f32>; 9] = [
+            [0.0, 0.0], [0.0, 0.0, 0.5, 1.0], [0.5, 0.0, 1.0, 1.0], [0.0, 0.0, 0.5, 0.2, 0.5, 0.3, 1.0, 1.0],
+            [0.0, 0.0, 0.7, 0.2, 0.5, 0.3, 1.0, 1.0], [0.0, 0.0, nan, 0.5, 1.0, 1.0], [0.0, 0.0, 0.5, nan, 1.0, 1.0],
+            [0.0, 0.0, 1.0, 1.5], [],
+        ]
+        for points in bad {
+            let map = read(with_curve(points))?.tones ?? { fail pix.Error.Malformed }
+            assert map.curve.is_empty() && map.points == 4
+        }
+    }
+}
+
+test "damaged maps are left out" {
+    provide { std.tasks.PoolTasks } {
+        let nan = 0.0f64 / 0.0
+        let bad = [
+            Made { rows: 0 }, Made { cols: 0 }, Made { points: 0 },
+            Made { rows: 3 }, Made { points: 5 }, Made { rows: 0xFFFF_FFFF, cols: 0xFFFF_FFFF, points: 0xFFFF_FFFF },
+            Made { spacing: [0.0, 0.25] }, Made { spacing: [0.5, -0.25] }, Made { spacing: [0.5, 1e-9] }, Made { spacing: [nan, 0.25] },
+            Made { spacing: [0.5, 1e300] }, Made { origin: [nan, 0.0] }, Made { origin: [0.0, 1e30] },
+            Made { weight: nan.to_f32() }, Made { weight: 1e30 },
+            Made { factors: [0x7FC0_0000; 3] }, Made { factors: [0x7F80_0000; 3] }, Made { factors: [0xBF80_0000; 3] }, Made { factors: [0x7149_F2CA; 3] },
+            Made { kind: .Some(4) }, Made { kind: .Some(3), gamma: nan.to_f32() }, Made { kind: .Some(3), gamma: 0.0 },
+            Made { kind: .Some(2), factors: [0x7C00; 3] },
+        ]
+        for m in bad {
+            let s = read(with_maps([(if m.kind is .Some(_) { 52544 } else { 52525 }, m.bytes())]))?
+            assert s.tones is .None && s.samples == scene(140)
+        }
+        let whole = Made {}.bytes()
+        for cut in 0..whole.len() { assert read(with_maps([(52525, whole[..cut].to_vec())]))?.tones is .None }
+        assert read(with_maps([(52525, whole)]))?.tones is .Some(_)
+    }
+}
+
+test "cut and damaged files with maps end in samples or an error" {
+    provide { std.tasks.PoolTasks } {
+        let map = Made { factors: [0, 90, 255], kind: .Some(0) }.bytes()
+        let file = with_maps([(52544, map)])
+        for cut in 0..file.len() { let _ = try read(file[..cut]) }
+        let s: u64 = 20261226
+        let mapped: u64 = 0
+        for _ in 0..1500u64 {
+            let bytes = file.clone()
+            for _ in 0..1 + (s >> 62) {
+                s = step(s)
+                bytes[(s >> 16) % (bytes.len() - 280)] = (s >> 48).to_u8()
+            }
+            if (try read(bytes)) is .Ok(sensor) && sensor.tones is .Some(t) {
+                assert t.factors.len() == t.rows * t.cols * t.points && t.points >= 2
+                mapped += 1
+            }
+        }
+        assert mapped > 300
+    }
+}

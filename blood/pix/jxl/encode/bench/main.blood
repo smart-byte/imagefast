@@ -1,0 +1,27 @@
+/// Times the encoder on a file of samples without a header: 1 channel for gray, 2 for gray with alpha, 3 for RGB, 4 for
+/// RGBA. A failure gives no bytes.
+///     encode jxl|jxl-lossless IN W H [CHANNELS [EXIF_ORIENTATION [ICC_FILE]]] [--quality Q]
+namespace pix.jxl.encode.bench
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, pix.harness.Error } {
+    provide { std.tasks.PoolTasks } {
+        let job = pix.harness.Job.parse(std.os.args())?
+        if job.args.len() < 5 || job.args[1] != "jxl" && job.args[1] != "jxl-lossless" { fail .Usage }
+        let (w, h) = (job.number(3)?, job.number(4)?)
+        let layout: pix.Layout = match if job.args.len() > 5 { job.number(5)? } else { 4 } {
+            1 => .Gray,
+            2 => .GrayAlpha,
+            3 => .Rgb,
+            4 => .Rgba,
+            _ => fail .Usage,
+        }
+        let pixels = pix.Pixels.Packed(pix.Raster { w, h, layout, data: std.sys.Fs.read(job.args[2])? })
+        let options = pix.jxl.encode.Options { quality: job.quality, lossless: job.args[1] == "jxl-lossless" }
+        if job.args.len() > 6 { options.orientation = pix.Orientation.from_exif(job.number(6)?.to_u64()) }
+        if job.args.len() > 7 { options.icc = std.sys.Fs.read(job.args[7])? }
+        pix.harness.run(job, "pix.jxl.encode") {
+            pix.harness.Output { w, h, bytes: pix.jxl.encode.encode(pixels, options) ?? [] }
+        }?
+        0
+    }
+}

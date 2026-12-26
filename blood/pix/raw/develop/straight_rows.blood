@@ -1,0 +1,98 @@
+// Kernel: one row of a colour fetched along a bent path through its plane, first up and down for every column that the path
+// crosses, then along these columns.
+// Reference: pix/raw/develop/straight_tests.blood#fetched
+// Test: pix/raw/develop/straight_tests.blood#the kernel agrees with the plain formula
+namespace pix.raw.develop
+
+/// Columns and pixels from one place that is computed to the next.
+priv const STEP: u64 = 16
+
+/// Catmull and Rom's cubic: weights of four neighbours in a row for 128 places between the second and the third, 16384
+/// together. A pixel that does not move stays as it is.
+priv fn cubic_weights() -> [[i16; 4]; 128] {
+    let out: [[i16; 4]; 128] = [[0; 4]; 128]
+    for i in 0..128u64 {
+        let w = cubic8(std.simd.i16x8.splat((i * 128).to_i16()))
+        for k in 0..4u64 { out[i][k] = w[k].to_array()[0] }
+    }
+    out
+}
+
+/// The same weights for eight places, given in steps of 1/16384.
+@inline(always) @overflow(wrap)
+priv fn cubic8(t: simd<i16, 8>) -> [simd<i16, 8>; 4] {
+    let square = scaled(t, t)
+    let cube = scaled(square, t)
+    let one = std.simd.i16x8.splat(1)
+    let first = square - ((t + cube) >> one)
+    let last = (cube - square) >> one
+    let third = (t >> one) + square + square - cube - (cube >> one)
+    [first, std.simd.i16x8.splat(16384) - first - last - third, third, last]
+}
+
+/// Products of numbers with 14 places behind the point.
+@inline(always) @overflow(wrap)
+priv fn scaled(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 8> {
+    pix.simd.narrow_i16((pix.simd.widen_i16(a) * pix.simd.widen_i16(b) + std.simd.i32x8.splat(8192)) >> std.simd.i32x8.splat(14))
+}
+
+/// Fetches each column of a row at its own height. `levels` has one for every `STEP` columns in 2^-16 of a row; `src` begins
+/// one row above row 0.
+@inline(never) @overflow(wrap)
+priv fn fetch_columns(src: [i16], levels: [i32], limit: i32, mut out: [i16; 1024]) {
+    let ramp = std.simd.i32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7])
+    for i in 0..std.num.min(levels.len, PLANE / STEP + 1) - 1 {
+        let from = levels[i]
+        // At most a row per column, or a damaged bend would take for ever.
+        let slope = std.num.max(std.num.min((levels[i + 1] - from) >> 4, 65536), -65536)
+        for half in 0..2u64 {
+            let at = i * STEP + half * 8
+            let along = std.simd.i32x8.splat(from + slope * (half * 8).to_i32()) + std.simd.i32x8.splat(slope) * ramp
+            let place = std.simd.i32x8.max(std.simd.i32x8.min(along, std.simd.i32x8.splat(limit)), std.simd.i32x8.splat(0))
+            let rows = pix.simd.narrow_i16(place >> std.simd.i32x8.splat(16))
+            let weights = cubic8(pix.simd.narrow_i16((place >> std.simd.i32x8.splat(2)) & std.simd.i32x8.splat(16383)))
+            let (a, b) = (std.simd.i16x8.lane(rows, 0), std.simd.i16x8.lane(rows, 7))
+            let first = std.num.min(a, b)
+            let out8 = four_rows(src, first.to_u64(), at, weights)
+            for row in first + 1..std.num.max(a, b) + 1 {
+                out8 = std.simd.i16x8.select(rows < std.simd.i16x8.splat(row), out8, four_rows(src, row.to_u64(), at, weights))
+            }
+            std.simd.i16x8.store_slice(out8, mut out, at)
+        }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn four_rows(src: [i16], row: u64, at: u64, w: [simd<i16, 8>; 4]) -> simd<i16, 8> {
+    let line = 3 * PLANE
+    let near = src[row * line + at..row * line + at + 3 * line + 8]
+    let sum = pix.simd.sum_of_products(load8(near, 0), w[0], load8(near, line), w[1]) + pix.simd.sum_of_products(load8(near, 2 * line), w[2], load8(near, 3 * line), w[3])
+    pix.simd.narrow_i16((sum + std.simd.i32x8.splat(8192)) >> std.simd.i32x8.splat(14))
+}
+
+/// Fetches the pixels along the columns and undoes their roots. `across` has the place of every `STEP`th in 2^-16 of a
+/// column.
+@inline(never) @overflow(wrap)
+priv fn fetch_light(columns: [i16; 1024], across: [i32], limit: i32, cubic: [[i16; 4]; 128], mut out: [f32]) {
+    for i in 0..(out.len + STEP - 1) / STEP {
+        // Half a step of the weights further on, to round.
+        let place = across[i] + 256
+        let slope = (across[i + 1] - across[i]) >> 4
+        for k in i * STEP..std.num.min(i * STEP + STEP, out.len) {
+            let x = std.num.max(std.num.min(place, limit), 0)
+            let near = low4(columns, (x >> 16).to_u64() + LEAD - 1)
+            let w = cubic[(x.to_u64() >> 9) & 127]
+            let sum = (near * std.simd.i32x4.from_array([w[0].to_i32(), w[1].to_i32(), w[2].to_i32(), w[3].to_i32()])).reduce_add()
+            let root = std.num.max(sum, 0).to_f32() * (1.0 / 16384.0)
+            out[k] = root * root
+            place += slope
+        }
+    }
+}
+
+/// The first four lanes, widened.
+@inline(always)
+priv fn low4(src: [i16; 1024], at: u64) -> simd<i32, 4> {
+    let v = std.simd.i16x8.load_slice(src, at).to_array()
+    std.simd.i32x4.from_array([v[0].to_i32(), v[1].to_i32(), v[2].to_i32(), v[3].to_i32()])
+}

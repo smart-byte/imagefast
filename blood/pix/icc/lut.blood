@@ -1,0 +1,209 @@
+/// Table profiles: `mft1`, `mft2` and `mAB ` elements, and their exact evaluation.
+namespace pix.icc
+
+priv const TYPE_MFT1: u32 = 0x6D66_7431
+priv const TYPE_MFT2: u32 = 0x6D66_7432
+priv const TYPE_MAB: u32 = 0x6D41_4220
+
+/// How numbers in 0..1 stand for colours. Version 2 profiles put L* 100 at 0xFF00 in 16-bit tables.
+@derive(Eq, Show, Copy)
+pub enum Coding { Xyz, Lab, LabV2 }
+
+/// The steps from device values to the connection space, in this order. An empty list of curves changes nothing.
+pub struct Lut {
+    /// Channels: 1, 3 or 4.
+    inputs: u64,
+    before: Mat3 = IDENTITY,
+    input: Vec<Curve>,
+    /// Grid points per channel, the first varying slowest. Empty if there is no grid.
+    dims: Vec<u64>,
+    /// Three values per grid point.
+    nodes: Vec<f32>,
+    middle: Vec<Curve> = [],
+    matrix: Mat3 = IDENTITY,
+    offset: [f64; 3] = [0.0, 0.0, 0.0],
+    output: Vec<Curve>,
+    coding: Coding,
+}
+
+pub fn Lut.parse(b: [u8], lab: bool) -> Lut fails { pix.Error } {
+    let inputs = be_u8(b, 8)?
+    if be_u8(b, 9)? != 3 || !(inputs == 1 || inputs == 3 || inputs == 4) { fail .Unsupported }
+    match be_u32(b, 0)? {
+        TYPE_MFT1 => parse_mft(b, inputs, 1, if lab { .Lab } else { .Xyz })?,
+        TYPE_MFT2 => parse_mft(b, inputs, 2, if lab { .LabV2 } else { .Xyz })?,
+        TYPE_MAB => parse_mab(b, inputs, if lab { .Lab } else { .Xyz })?,
+        _ => fail .Unsupported,
+    }
+}
+
+/// Tables of 8-bit (`width` 1) or 16-bit values that follow each other: input curves, grid, output curves.
+priv fn parse_mft(b: [u8], inputs: u64, width: u64, coding: Coding) -> Lut fails { pix.Error } {
+    let points = be_u8(b, 10)?
+    let before = IDENTITY
+    if inputs == 3 { for i in 0..9u64 { before.m[i] = be_s15(b, 12 + i * 4)? } }
+    let (entries, exits, at): (u64, u64, u64) = if width == 1 {
+        (256, 256, 48)
+    } else {
+        (be_u16(b, 48)?.to_u64(), be_u16(b, 50)?.to_u64(), 52)
+    }
+    let input = read_tables(b, at, inputs, entries, width)?
+    at += inputs * entries * width
+    let dims = Vec.filled<u64>(inputs, points)
+    let nodes = read_nodes(b, at, dims, width)?
+    at += nodes.len() * width
+    Lut { inputs, before, input, dims, nodes, output: read_tables(b, at, 3, exits, width)?, coding }
+}
+
+priv fn read_tables(b: [u8], at: u64, count: u64, entries: u64, width: u64) -> Vec<Curve> fails { pix.Error } {
+    let out: Vec<Curve> = []
+    for i in 0..count { out.push(read_samples(b, at + i * entries * width, entries, width)?) }
+    out
+}
+
+priv fn read_nodes(b: [u8], at: u64, dims: Vec<u64>, width: u64) -> Vec<f32> fails { pix.Error } {
+    let count: u64 = 3
+    for d in dims {
+        if d < 2 { fail .Malformed }
+        count *= d
+    }
+    if at > b.len() || (b.len() - at) / width < count { fail .Malformed }
+    read_values(b, at, count, width)
+}
+
+/// `mAB `: each part lies at its own offset, 0 for a missing one.
+priv fn parse_mab(b: [u8], inputs: u64, coding: Coding) -> Lut fails { pix.Error } {
+    let at_output = be_u32(b, 12)?.to_u64()
+    let at_matrix = be_u32(b, 16)?.to_u64()
+    let at_middle = be_u32(b, 20)?.to_u64()
+    let at_grid = be_u32(b, 24)?.to_u64()
+    let at_input = be_u32(b, 28)?.to_u64()
+    let dims: Vec<u64> = []
+    let nodes: Vec<f32> = []
+    if at_grid != 0 {
+        for i in 0..inputs { dims.push(be_u8(b, at_grid + i)?) }
+        let width = be_u8(b, at_grid + 16)?
+        if width != 1 && width != 2 { fail .Malformed }
+        nodes = read_nodes(b, at_grid + 20, dims, width)?
+    } else if inputs != 3 {
+        fail .Malformed
+    }
+    let matrix = IDENTITY
+    let offset = [0.0f64; 3]
+    if at_matrix != 0 {
+        for i in 0..9u64 { matrix.m[i] = be_s15(b, at_matrix + i * 4)? }
+        for i in 0..3u64 { offset[i] = be_s15(b, at_matrix + 36 + i * 4)? }
+    }
+    Lut {
+        inputs, input: curves_at(b, at_input, inputs)?, dims, nodes, middle: curves_at(b, at_middle, 3)?,
+        matrix, offset, output: curves_at(b, at_output, 3)?, coding,
+    }
+}
+
+/// `count` curves one after another, each padded to four bytes.
+priv fn curves_at(b: [u8], start: u64, count: u64) -> Vec<Curve> fails { pix.Error } {
+    let out: Vec<Curve> = []
+    if start == 0 { return out }
+    let at = start
+    for _ in 0..count {
+        if at > b.len() { fail .Malformed }
+        let (curve, len) = read_curve(b[at..b.len()])?
+        out.push(move curve)
+        at += (len + 3) / 4 * 4
+    }
+    out
+}
+
+/// Device values in 0..1 to linear sRGB, which may lie outside 0..1.
+pub fn Lut.eval(l: Lut, device: [f64; 4], srgb: Mat3) -> [f64; 3] {
+    let v = device
+    if l.inputs == 3 {
+        let m = l.before.apply([v[0], v[1], v[2]])
+        v = [m[0], m[1], m[2], 0.0]
+    }
+    for i in 0..l.input.len() { v[i] = l.input[i].eval(v[i]) }
+    l.finish(l.lookup(v), srgb)
+}
+
+/// The grid's values at a place given in 0..1 per channel.
+pub fn Lut.lookup(l: Lut, v: [f64; 4]) -> [f64; 3] {
+    if l.dims.len() == 0 { return [v[0], v[1], v[2]] }
+    // For CMYK two grids over the last three channels are mixed by the first one, as lcms2 does.
+    let lead = l.dims.len() % 3
+    let base: u64 = 0
+    let cell: [f64; 3] = [0.0; 3]
+    let step: [u64; 3] = [0; 3]
+    let stride = l.nodes.len()
+    let mix = 0.0f64
+    let far: u64 = 0
+    for i in 0..l.dims.len() {
+        stride /= l.dims[i]
+        let last = l.dims[i] - 1
+        let pos = std.f64.clamp(v[i], 0.0, 1.0) * last.to_f64()
+        let at = std.num.min(pos.to_u64(), last - 1)
+        base += at * stride
+        if i < lead {
+            mix = pos - at.to_f64()
+            far = stride
+        } else {
+            cell[i - lead] = pos - at.to_f64()
+            step[i - lead] = stride
+        }
+    }
+    let near = l.corner_mix(base, cell, step)
+    if lead == 0 { return near }
+    let other = l.corner_mix(base + far, cell, step)
+    [near[0] + (other[0] - near[0]) * mix, near[1] + (other[1] - near[1]) * mix, near[2] + (other[2] - near[2]) * mix]
+}
+
+/// Tetrahedral interpolation: walks from the cell's first corner to its last, along the greatest fraction first.
+priv fn Lut.corner_mix(l: Lut, base: u64, cell: [f64; 3], step: [u64; 3]) -> [f64; 3] {
+    let order: [u64; 3] = if cell[0] >= cell[1] {
+        if cell[1] >= cell[2] { [0, 1, 2] } else if cell[0] >= cell[2] { [0, 2, 1] } else { [2, 0, 1] }
+    } else {
+        if cell[0] >= cell[2] { [1, 0, 2] } else if cell[1] >= cell[2] { [1, 2, 0] } else { [2, 1, 0] }
+    }
+    let out = l.node(base)
+    let at = base
+    let from = out
+    for axis in order {
+        if step[axis] == 0 { continue }
+        at += step[axis]
+        let to = l.node(at)
+        for c in 0..3u64 { out[c] += (to[c] - from[c]) * cell[axis] }
+        from = to
+    }
+    out
+}
+
+@inline
+priv fn Lut.node(l: Lut, at: u64) -> [f64; 3] {
+    [l.nodes[at].to_f64(), l.nodes[at + 1].to_f64(), l.nodes[at + 2].to_f64()]
+}
+
+/// The steps behind the grid. `srgb` takes XYZ to linear sRGB.
+pub fn Lut.finish(l: Lut, value: [f64; 3], srgb: Mat3) -> [f64; 3] {
+    let v = value
+    for i in 0..l.middle.len() { v[i] = l.middle[i].eval(v[i]) }
+    v = l.matrix.apply(v)
+    for i in 0..3u64 { v[i] += l.offset[i] }
+    for i in 0..l.output.len() { v[i] = l.output[i].eval(v[i]) }
+    srgb.apply(l.coding.to_xyz(v))
+}
+
+/// Coded connection space values to XYZ relative to D50.
+pub fn Coding.to_xyz(coding: Coding, v: [f64; 3]) -> [f64; 3] {
+    let scale: f64 = match coding {
+        .Xyz => { return [v[0] * 65535.0 / 32768.0, v[1] * 65535.0 / 32768.0, v[2] * 65535.0 / 32768.0] },
+        .Lab => 1.0,
+        .LabV2 => 65535.0 / 65280.0,
+    }
+    lab_to_xyz(v[0] * scale * 100.0, v[1] * scale * 255.0 - 128.0, v[2] * scale * 255.0 - 128.0)
+}
+
+priv fn lab_to_xyz(l: f64, a: f64, b: f64) -> [f64; 3] {
+    let y = (l + 16.0) / 116.0
+    [D50[0] * lab_cube(y + a / 500.0), lab_cube(y), D50[2] * lab_cube(y - b / 200.0)]
+}
+
+priv fn lab_cube(t: f64) -> f64 { if t > 24.0 / 116.0 { t * t * t } else { (108.0 / 841.0) * (t - 16.0 / 116.0) } }

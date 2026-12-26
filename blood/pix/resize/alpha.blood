@@ -1,0 +1,184 @@
+/// Weighting colour by alpha and taking the weight out again, four pixels at a time.
+namespace pix.resize
+
+/// `(v * by + 127) / 255` for each byte. That is the high byte of the product plus 128 plus its own high byte.
+@inline(always) @overflow(wrap)
+priv fn product(v: simd<u8, 16>, by: simd<u8, 16>) -> simd<u8, 16> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.i16x16.store(std.simd.i16x16.widen_u8(v) * std.simd.i16x16.widen_u8(by), mut t, 0)
+    let sum = std.simd.u16x16.load(t, 0) + std.simd.u16x16.splat(128)
+    std.simd.u16x16.store(sum + (sum >> std.simd.u16x16.splat(8)), mut t, 0)
+    pix.simd.unzip(std.simd.u8x16.load(t, 0), std.simd.u8x16.load(t, 16)).1
+}
+
+/// RGBA with the colour times alpha.
+@inline(always)
+priv fn weighted(v: simd<u8, 16>) -> simd<u8, 16> {
+    let alpha = std.simd.u8x16.from_array([3, 3, 3, 16, 7, 7, 7, 16, 11, 11, 11, 16, 15, 15, 15, 16])
+    let keep = std.simd.u8x16.from_array([0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255])
+    product(v, std.simd.u8x16.swizzle(v, alpha) | keep)
+}
+
+/// What `divided` multiplies a pixel by, for each alpha: 65536 * 255 / alpha for colour, and 65536 for alpha itself.
+@overflow(wrap)
+priv fn inverses() -> Vec<i32> {
+    let t = Vec.with_capacity<i32>(1024)
+    for a in 0..256i32 {
+        let f = if a == 0 { 0 } else { 255 * 65536 / a + 1 }
+        t.push(f)
+        t.push(f)
+        t.push(f)
+        t.push(65536)
+    }
+    t
+}
+
+/// Four pixels of `rgba` with the colour divided by alpha: `min((v * 255 + a / 2) / a, 255)`, or 0 where alpha is 0.
+@inline(always) @overflow(wrap)
+priv fn divided(rgba: [u8], at: u64, inverse: [i32]) -> simd<u8, 16> requires inverse.len == 1024 {
+    let v = std.simd.u8x16.load(rgba, at)
+    let (x, y) = (std.bytes.load_u64_le(rgba, at), std.bytes.load_u64_le(rgba, at + 8))
+    if x & y | 0x00ff_ffff_00ff_ffff == std.u64.MAX { return v }
+    narrow_unsigned(high_halves(
+        scaled(v, 0, inverse, x >> 24 & 255), scaled(v, 4, inverse, x >> 56), scaled(v, 8, inverse, y >> 24 & 255), scaled(v, 12, inverse, y >> 56),
+    ))
+}
+
+/// The pixel at byte `at` in 32-bit lanes, times its line of `inverses` plus one half.
+@inline(always) @overflow(wrap)
+priv fn scaled(v: simd<u8, 16>, at: u8, inverse: [i32], alpha: u64) -> simd<i32, 4> requires inverse.len == 1024 {
+    let order = std.simd.u8x16.from_array([at, 16, 16, 16, at + 1, 16, 16, 16, at + 2, 16, 16, 16, at + 3, 16, 16, 16])
+    let t: [u8; 16] = [0; 16]
+    std.simd.u8x16.store(std.simd.u8x16.swizzle(v, order), mut t, 0)
+    std.simd.i32x4.load(t, 0) * std.simd.i32x4.load_slice(inverse, alpha * 4) + std.simd.i32x4.splat(32768)
+}
+
+/// Bytes from 16-bit lanes that hold numbers without a sign; larger ones become 255.
+@inline(always)
+priv fn narrow_unsigned(v: simd<i16, 16>) -> simd<u8, 16> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.i16x16.store(v, mut t, 0)
+    let x = std.simd.u16x16.load(t, 0).to_array()
+    std.simd.u8x16.from_array([
+        top(x[0]), top(x[1]), top(x[2]), top(x[3]), top(x[4]), top(x[5]), top(x[6]), top(x[7]),
+        top(x[8]), top(x[9]), top(x[10]), top(x[11]), top(x[12]), top(x[13]), top(x[14]), top(x[15]),
+    ])
+}
+
+@inline(always)
+priv fn top(x: u16) -> u8 { if x > 255 { 255 } else { x.to_u8() } }
+
+/// Which byte of four pixels with `ch` channels goes where in RGBA, and back. There is no byte 16, which gives 0.
+priv fn to_rgba(ch: u64) -> simd<u8, 16> {
+    std.simd.u8x16.from_array(match ch {
+        2 => [0u8, 16, 16, 1, 2, 16, 16, 3, 4, 16, 16, 5, 6, 16, 16, 7],
+        3 => [0u8, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16],
+        _ => [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    })
+}
+
+priv fn from_rgba(ch: u64) -> simd<u8, 16> {
+    std.simd.u8x16.from_array(match ch {
+        2 => [0u8, 3, 4, 7, 8, 11, 12, 15, 16, 16, 16, 16, 16, 16, 16, 16],
+        3 => [0u8, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 16, 16, 16],
+        _ => [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    })
+}
+
+/// A row with `ch` channels as RGBA, weighted by alpha if that is asked for. `out` is as long as its pixels need,
+/// rounded up to a multiple of four pixels. Tells whether all of them are opaque.
+@overflow(wrap)
+priv fn spread_row(row: [u8], ch: u64, weigh: bool, mut out: [u8]) -> bool {
+    let whole = if ch == 4 { row.len() / 16 } else { 0 }
+    let seen = if weigh { weigh_groups(row[0..whole * 16], mut out[0..whole * 16]) } else { copy_groups(row[0..whole * 16], mut out[0..whole * 16]) }
+    let order = to_rgba(ch)
+    let a: u8 = if ch == 3 { 255 } else { 0 }
+    let fill = std.simd.u8x16.from_array([0, 0, 0, a, 0, 0, 0, a, 0, 0, 0, a, 0, 0, 0, a])
+    for i in whole..out.len() / 16 {
+        let at = std.num.min(i * 4 * ch, row.len())
+        // What lies behind the end does not count, but it should look opaque.
+        let v = std.simd.u8x16.swizzle(std.simd.u8x16.load_tail(row, at, 255), order) | fill
+        seen = seen & v
+        std.simd.u8x16.store(if weigh { weighted(v) } else { v }, mut out, i * 16)
+    }
+    all_opaque(seen)
+}
+
+priv fn weigh_groups(row: [u8], mut out: [u8]) -> simd<u8, 16> requires out.len == row.len {
+    let seen = std.simd.u8x16.splat(255)
+    for i in 0..row.len() / 16 {
+        let v = std.simd.u8x16.load(row, i * 16)
+        seen = seen & v
+        std.simd.u8x16.store(weighted(v), mut out, i * 16)
+    }
+    seen
+}
+
+priv fn copy_groups(row: [u8], mut out: [u8]) -> simd<u8, 16> requires out.len == row.len {
+    let seen = std.simd.u8x16.splat(255)
+    for i in 0..row.len() / 16 {
+        let v = std.simd.u8x16.load(row, i * 16)
+        seen = seen & v
+        std.simd.u8x16.store(v, mut out, i * 16)
+    }
+    seen
+}
+
+/// The way back, from whole vectors of samples of a plane or of RGBA to a row with `ch` channels. With `inverse`, divides
+/// by alpha.
+@overflow(wrap)
+priv fn gather_row(lanes: [u8], ch: u64, inverse: [i32], mut out: [u8]) {
+    let step = if ch == 1 { 16 } else { ch * 4 }
+    let whole = if step == 16 { out.len() / 16 } else { 0 }
+    if inverse.len() == 1024 { divide_groups(lanes[0..whole * 16], inverse, mut out[0..whole * 16]) }
+    else { let _ = std.slice.copy_bytes(mut out[0..whole * 16], lanes) }
+    let order = from_rgba(ch)
+    for i in whole..lanes.len() / 16 {
+        let v = if inverse.len() == 1024 { divided(lanes, i * 16, inverse) } else { std.simd.u8x16.load(lanes, i * 16) }
+        let w = std.simd.u8x16.swizzle(v, order).to_array()
+        let at = std.num.min(i * step, out.len())
+        let _ = std.slice.copy_bytes(mut out[at..], w)
+    }
+}
+
+priv fn divide_groups(rgba: [u8], inverse: [i32], mut out: [u8]) requires out.len == rgba.len && inverse.len == 1024 {
+    for i in 0..rgba.len() / 16 { std.simd.u8x16.store(divided(rgba, i * 16, inverse), mut out, i * 16) }
+}
+
+/// How many pixels go through a buffer at a time where rows do not matter.
+priv const BLOCK: u64 = 1024
+
+/// Divides the colour of interleaved pixels by their alpha, the last of `ch` channels. Transparent pixels become black.
+pub fn unpremultiply_interleaved(mut data: [u8], ch: u64) requires ch == 2 || ch == 4 {
+    let inverse = inverses()
+    let lanes = Vec.filled<u8>(BLOCK * 4, 0)
+    let count = data.len() / ch
+    for i in 0..(count + BLOCK - 1) / BLOCK {
+        let (from, to) = (i * BLOCK, std.num.min((i + 1) * BLOCK, count))
+        let used = (to - from + 3) / 4 * 16
+        if !spread_row(data[from * ch..to * ch], ch, false, mut lanes[0..used]) { gather_row(lanes[0..used], ch, inverse, mut data[from * ch..to * ch]) }
+    }
+}
+
+/// Multiplies a plane's samples by a matching alpha plane (`alpha` is tight, `w` samples per row).
+priv fn premultiply_plane(data: [u8], stride: u64, w: u64, h: u64, alpha: [u8]) -> Vec<u8> {
+    let out = Vec.filled<u8>(w * h, 0)
+    for y in 0..h {
+        let (row, by) = (data[y * stride..y * stride + w], alpha[y * w..(y + 1) * w])
+        for i in 0..(w + 15) / 16 {
+            let v = product(std.simd.u8x16.load_tail(row, i * 16, 0), std.simd.u8x16.load_tail(by, i * 16, 0)).to_array()
+            let _ = std.slice.copy_bytes(mut out[y * w + i * 16..(y + 1) * w], v)
+        }
+    }
+    out
+}
+
+/// Divides premultiplied samples by the resampled alpha that went with them. Where that is 0, they become `blank`.
+priv fn unpremultiply_plane(num: [u8], den: [u8], blank: u8) -> Vec<u8> {
+    let out = Vec.filled<u8>(num.len(), 0)
+    for i in 0..num.len() {
+        let a = den[i].to_u32()
+        out[i] = if a == 0 { blank } else { std.num.min((num[i].to_u32() * 255 + a / 2) / a, 255).to_u8() }
+    }
+    out
+}

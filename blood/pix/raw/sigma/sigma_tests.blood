@@ -1,0 +1,313 @@
+/// Whole files that `build_tests` writes.
+namespace pix.raw.sigma
+
+/// Damaged copies of each kind of file.
+priv const ROUNDS: u64 = 120
+
+priv const KINDS_BUILT: [Kind; 5] = [.Codes, .Words, .Streams, .SizedSame, .Sized]
+
+priv fn built(kind: Kind, w: u64, h: u64, more: [Setting]) -> Vec<u8> { file_of(kind, layers_for(kind, w, h), packed(settings_for(kind, w, h, more), 5), []) }
+
+/// A finished sample as light before the white balance.
+priv fn light_at(s: pix.raw.sensor.Sensor, x: u64, y: u64, c: u64) -> f64 {
+    (s.samples[(y * s.w.to_u64() + x) * 3 + c].to_f64() - BLACK.to_f64()) / (WHITE - BLACK).to_f64()
+}
+
+test "every packing gives back the samples" {
+    provide { std.tasks.PoolTasks } {
+        for kind in KINDS_BUILT {
+            let layers = layers_for(kind, 54, 37)
+            let bytes = file_of(kind, layers, packed(settings_for(kind, 54, 37, []), 2), [])
+            let f = File.open(bytes)?
+            let (p, packing) = f.raw()?
+            let shape = f.shape(p, packing)?
+            let parts = f.layers(p, packing, shape)?
+            for c in 0..3u64 {
+                for i in 0..layers[c].of.len() { assert (if parts.len() == 3 { parts[c][i] } else { parts[0][i * 3 + c] }) == layers[c].of[i] }
+            }
+        }
+    }
+}
+
+test "every packing of the settings gives back their bytes" {
+    let data = settings_for(.Codes, 64, 48, [])
+    for kind in [2u64, 4, 5] {
+        let part = packed(data, kind)
+        let got = match kind {
+            2 => plain(part),
+            4 => predicted(part)?,
+            _ => summed(part)?,
+        }
+        assert got == data
+    }
+}
+
+test "headers tell the size, the picture and the turn" {
+    provide { std.tasks.PoolTasks } {
+        for kind in KINDS_BUILT {
+            let bytes = built(kind, 64, 48, [])
+            let times: u64 = if kind == .Sized { 2 } else { 1 }
+            assert sniff(bytes)
+            let frame = probe(bytes)?
+            assert frame.w == 64 * times && frame.h == 48 * times && frame.orientation == pix.Orientation.from_exif(6)
+            let picture = pix.raw.sensor.Area.inside(64 * times, 48 * times, 2, 4, 64 * times - 4, 48 * times - 8)
+            assert picture is .Some(a) && frame.crop == a
+            let s = read(bytes)?
+            assert s.w.to_u64() == frame.w && s.h.to_u64() == frame.h && s.crop == frame.crop && s.orientation == frame.orientation
+            assert s.samples.len() == frame.w * frame.h * 3
+        }
+    }
+}
+
+/// Three layers with one value each, black in the shielded rows, that grey light of brightness `v` leaves behind.
+priv fn grey_layers(kind: Kind, w: u64, h: u64, v: f64) -> Vec<Layer> {
+    let out: Vec<Layer> = []
+    for c in 0..3u64 {
+        let scale: u64 = if kind == .Sized && c == 2 { 2 } else { 1 }
+        let gains: [f64; 3] = [2.0, 1.0, 0.5]
+        let gain = gains[c]
+        let (black, light) = (20 + c * 5, v / gain)
+        let of: Vec<u16> = []
+        for i in 0..w * h * scale * scale {
+            let y = i / (w * scale) / scale
+            of.push(if y < 2 || y >= h - 2 { black.to_u16() } else { (black.to_f64() + light * (4095.0 - black.to_f64()) + 0.5).to_u16() })
+        }
+        out.push(Layer { w: w * scale, h: h * scale, of })
+    }
+    out
+}
+
+test "grey has three equal values, whatever the black and the gains" {
+    provide { std.tasks.PoolTasks } {
+        for kind in [Kind.Streams, .SizedSame, .Sized] {
+            let s = read(file_of(kind, grey_layers(kind, 64, 48, 0.2), packed(settings_for(kind, 64, 48, []), 4), []))?
+            for c in 0..3u64 { assert (light_at(s, 40, 20, c) * s.gains[c].to_f64() - 0.2).abs() < 0.002 }
+            // Shielded rows are black.
+            for c in 0..3u64 { assert light_at(s, 40, 0, c).abs() < 0.002 }
+        }
+    }
+}
+
+test "light too bright for the top layer stays white" {
+    provide { std.tasks.PoolTasks } {
+        let layers = grey_layers(.Streams, 64, 48, 0.9)
+        for v in mut layers[2].of { v = std.num.min(v, 4090) }
+        // A little red is lost, as it is in real files.
+        for v in mut layers[0].of { v = (v.to_u32() * 95 / 100).to_u16() }
+        let s = read(file_of(.Streams, layers, packed(settings_for(.Streams, 64, 48, []), 5), []))?
+        let values = [light_at(s, 40, 20, c) * s.gains[c].to_f64() for c in 0..3u64]
+        assert (values[0] - values[1]).abs() < 0.03 && (values[2] - values[1]).abs() < 0.03
+    }
+}
+
+test "spots that do not measure get the mean of their neighbours" {
+    provide { std.tasks.PoolTasks } {
+        let layers = grey_layers(.Streams, 64, 48, 0.2)
+        for c in 0..3u64 { for (x, y) in [(10u64, 10u64), (11, 10), (30, 20)] { layers[c].of[y * 64 + x] = 4000 } }
+        let list: Vec<u64> = [10 << 20 | 10 << 8, 10 << 20 | 11 << 8, 20 << 20 | 30 << 8]
+        let more: Vec<Setting> = [.Whole("BadPixels", [3, 1, 1], list)]
+        let s = read(file_of(.Streams, layers, packed(settings_for(.Streams, 64, 48, more), 5), []))?
+        for (x, y) in [(10u64, 10u64), (11, 10), (30, 20)] {
+            for c in 0..3u64 { assert (light_at(s, x, y, c) - light_at(s, 40, 20, c)).abs() < 0.001 }
+        }
+    }
+}
+
+test "the shading of the lens goes, each layer by its own table" {
+    provide { std.tasks.PoolTasks } {
+        // Two by two points: gains of 1 on the left, on the right of 2, 1 and 3.
+        let more: Vec<Setting> = [.Parts("SpatialGain", [2, 2, 3], [1.0, 1.0, 1.0, 2.0, 1.0, 3.0, 1.0, 1.0, 1.0, 2.0, 1.0, 3.0])]
+        let layers = grey_layers(.Streams, 64, 48, 0.2)
+        let s = read(file_of(.Streams, layers, packed(settings_for(.Streams, 64, 48, more), 5), []))?
+        for (c, most) in [(0u64, 2.0f64), (1, 1.0), (2, 3.0)] {
+            assert (light_at(s, 0, 20, c) * s.gains[c].to_f64() - 0.2).abs() < 0.002
+            assert (light_at(s, 32, 20, c) * s.gains[c].to_f64() - 0.2 * (1.0 + most) / 2.0).abs() < 0.003
+        }
+    }
+}
+
+/// The gains against shading that a file with these settings gets.
+priv fn shading_with(more: [Setting]) -> Vec<Grid> fails { pix.Error } {
+    let bytes = built(.Streams, 32, 32, more)
+    let f = File.open(bytes)?
+    f.shading(f.settings()?, "Sunlight")
+}
+
+test "between the measured apertures and distances lie the gains of the nodes around" {
+    let nodes: [(str, f64); 4] = [("0_INF", 1.0), ("1_INF", 2.0), ("0_MOD", 3.0), ("1_MOD", 4.0)]
+    // 1/4 is a third of the way from 1/8 to 1/2, and the distance is somewhere between the far end and the near one.
+    let part = (position(FOCAL_ELSE, 560.0) - FOCAL_ELSE) / (position(FOCAL_ELSE, CLOSEST_ELSE) - FOCAL_ELSE)
+    let between = 1.0 + 2.0 / 3.0 + 2.0 * part
+    // All four nodes, then only some of them, with the same gain.
+    for (used, same, want) in [([0u64, 1, 2, 3], false, between), ([0, 1, 1, 3], true, 2.0), ([0, 0, 3, 3], true, 2.0), ([1, 1, 1, 1], true, 2.0)] {
+        let blocks: Vec<(str, str)> = []
+        let more: Vec<Setting> = [
+            .Parts("CaptureAperture", [1, 1, 1], [4.0]), .Parts("ObjectDistance", [1, 1, 1], [56.0]), .Parts("SpatialGain_Fstop", [2, 1, 1], [2.0, 8.0]),
+            .Whole("Flat", [2, 2, 1], [0, 0, 0, 0]),
+        ]
+        for i in used {
+            let name = "SpatialGainsProps_${nodes[i].0}"
+            let gain = if same { 2.0 } else { nodes[i].1 }
+            let of: Vec<(str, str)> = []
+            for letter in ["R", "G", "B"] {
+                of.push(("GainsTable$letter", "Flat"))
+                of.push(("MinGains$letter", "$gain"))
+                of.push(("Delta$letter", "0"))
+            }
+            blocks.push((name.clone(), ""))
+            more.push(.Pairs(name, of))
+        }
+        more.push(.Pairs("IncludeBlocks", blocks))
+        let grids = shading_with(more)?
+        assert grids.len() == 3
+        for g in grids { for v in g.gains { assert (v.to_f64() - want).abs() < 0.0001 } }
+    }
+}
+
+test "a grid with more points than any camera has is left out" {
+    for (cols, count) in [(MOST_POINTS, 3u64), (MOST_POINTS + 1, 0)] {
+        assert shading_with([.Parts("SpatialGain", [1, cols, 3], Vec.filled<f64>(cols * 3, 2.0))])?.len() == count
+    }
+}
+
+test "without colours the headers already tell that a file is not supported" {
+    let bytes = file_of(.Streams, layers_for(.Streams, 32, 32), packed(settings_of([.Whole("ImageDepth", [1, 1, 1], [12])]), 2), [])
+    assert (try probe(bytes)).err() == .Some(pix.Error.Unsupported)
+    provide { std.tasks.PoolTasks } { assert (try read(bytes)).err() == .Some(pix.Error.Unsupported) }
+}
+
+test "raised layers have their edges where the top layer has them" {
+    provide { std.tasks.PoolTasks } {
+        let (dark, bright) = (grey_layers(.Sized, 64, 48, 0.1), grey_layers(.Sized, 64, 48, 0.4))
+        let layers: Vec<Layer> = []
+        for c in 0..3u64 {
+            let l = Layer { w: dark[c].w, h: dark[c].h, of: dark[c].of.clone() }
+            let scale: u64 = if c == 2 { 2 } else { 1 }
+            for i in 0..l.of.len() {
+                let x = i % l.w
+                // The step is in the middle of a sample of the lower layers.
+                let half = ((dark[c].of[i].to_u32() + bright[c].of[i].to_u32()) / 2).to_u16()
+                if x * 2 / scale > 60 { l.of[i] = bright[c].of[i] } else if c != 2 && x == 30 { l.of[i] = half }
+            }
+            layers.push(l)
+        }
+        let s = read(file_of(.Sized, layers, packed(settings_for(.Sized, 64, 48, []), 5), []))?
+        for x in 50..72u64 {
+            for c in 0..3u64 { assert (light_at(s, x, 40, c) * s.gains[c].to_f64() - (if x > 60 { 0.4 } else { 0.1 })).abs() < 0.004 }
+        }
+    }
+}
+
+test "names and previews" {
+    let jpeg: [u8] = [0xff, 0xd8, 0xff, 0xd9]
+    let bytes = file_of(.Streams, layers_for(.Streams, 64, 48), packed(settings_for(.Streams, 64, 48, []), 5), jpeg)
+    let found = previews(bytes)
+    assert found.len() == 1 && bytes[found[0].0..found[0].1] == jpeg
+    assert camera(bytes) == ("", "")
+    assert !sniff(b"FOV") && !sniff(b"II*\0") && camera(b"FOVb").0.len() == 0 && previews(b"FOVb").is_empty()
+}
+
+/// Reads whatever `bytes` are. What the headers say has to hold for the samples.
+priv fn endure(bytes: [u8]) needs { std.tasks.Tasks } {
+    let frame = try probe(bytes)
+    let _ = (camera(bytes), previews(bytes))
+    if (try read(bytes)) is .Ok(s) { assert frame is .Ok(f) && f.crop == s.crop && s.samples.len() == f.w * f.h * 3 }
+}
+
+test "a file cut at any length ends in an error or a picture" {
+    provide { std.tasks.PoolTasks } {
+        for kind in KINDS_BUILT {
+            let bytes = built(kind, 32, 32, [])
+            // The directory is at the end, so a cut file gets that of the whole one to come further.
+            let directory = u32_at(bytes, bytes.len() - 4).to_u64()
+            for n in 0..bytes.len() {
+                endure(bytes[..n])
+                if n < directory && n > 300 && n % 7 == 0 {
+                    let cut = bytes[..n].to_vec()
+                    cut.push_bytes(bytes[directory..bytes.len() - 4])
+                    for i in 0..4u64 { cut.push((n >> (i * 8) & 255).to_u8()) }
+                    endure(cut)
+                }
+            }
+        }
+    }
+}
+
+/// Wrong bytes, as many as `count`, somewhere in `bytes` from `from` on.
+priv fn hurt(mut bytes: Vec<u8>, from: u64, count: u64, mut seed: u64) {
+    for _ in 0..count {
+        seed = seed ^ (seed << 13)
+        seed = seed ^ (seed >> 7)
+        seed = seed ^ (seed << 17)
+        bytes[from + (seed >> 8) % (bytes.len() - from)] = (seed & 255).to_u8()
+    }
+}
+
+test "damaged files end in an error or a picture" {
+    provide { std.tasks.PoolTasks } {
+        let seed: u64 = 0x9e37_79b9_7f4a_7c15
+        let more: Vec<Setting> = [
+            .Whole("BadPixels", [2, 1, 1], [10 << 20 | 10 << 8, 5]),
+            .Parts("SpatialGain", [2, 2, 3], [1.0, 1.0, 1.0, 2.0, 1.0, 3.0, 1.0, 1.0, 1.0, 2.0, 1.0, 3.0]),
+        ]
+        for kind in KINDS_BUILT {
+            let front = front_of(kind, layers_for(kind, 40, 34), [0xff, 0xd8, 0, 0])
+            let settings = settings_for(kind, 40, 34, more)
+            for round in 0..ROUNDS {
+                let count = round % 5 + 1
+                // The settings themselves, then the directory, which is last, then anything.
+                let inside = settings.clone()
+                if round % 3 == 0 { hurt(mut inside, 0, count, mut seed) }
+                let bytes = closed(front, packed(inside, if round & 1 == 0 { 2 } else { 5 }))
+                if round % 3 == 1 { hurt(mut bytes, bytes.len() - 60, count, mut seed) }
+                if round % 3 == 2 { hurt(mut bytes, 0, count, mut seed) }
+                endure(bytes)
+            }
+        }
+    }
+}
+
+/// The tables of numbers that the reader looks at.
+priv const TABLES: [(str, [u64; 3]); 26] = [
+    ("KeepImageArea", [4, 1, 1]), ("ActiveImageArea", [4, 1, 1]), ("DarkShieldTop", [4, 1, 1]), ("DarkShieldBottom", [4, 1, 1]),
+    ("DarkShieldColRange", [2, 2, 1]), ("ImageDepth", [1, 1, 1]), ("SaturationLevel", [3, 1, 1]), ("RawSaturationLevel", [3, 1, 1]),
+    ("Colors", [3, 3, 1]), ("Gains", [3, 1, 1]), ("SensorAdjustmentGainFact", [3, 1, 1]), ("BadPixels", [4, 1, 1]), ("BadPixelsF20", [2, 3, 1]),
+    ("Jpeg_BadClusters", [2, 3, 1]), ("HighlightPixelsInfo", [4, 1, 1]), ("BadPixelsLumaF23", [6, 1, 1]), ("BadPixelsChromaF23", [6, 1, 1]),
+    ("SpatialGain", [2, 2, 3]), ("SpatialGain_Fstop", [2, 1, 1]), ("CaptureAperture", [1, 1, 1]), ("ObjectDistance", [1, 1, 1]),
+    ("LensInformation", [1, 1, 1]), ("GridR", [2, 2, 1]), ("Tint", [2, 2, 1]), ("CAMERAID", [1, 1, 1]), ("WhiteBalance", [1, 1, 1]),
+]
+
+test "settings with impossible numbers end in an error or a picture" {
+    provide { std.tasks.PoolTasks } {
+        let nodes: Vec<Setting> = [
+            .Pairs("IncludeBlocks", [("SpatialGainsProps_0_INF", ""), ("SpatialGainsProps_1_MOD", "")]),
+            .Pairs("SpatialGainsProps_0_INF", [
+                ("GainsTableR", "GridR"), ("GainsTableG", "GridR"), ("GainsTableB", "GridR"), ("MinGainsR", "1"), ("MinGainsG", "1"),
+                ("MinGainsB", "1"), ("DeltaR", "1e300"), ("DeltaG", "0"), ("DeltaB", "-1"),
+            ]),
+            .Pairs("WhiteBalanceColorShadingFactor", [("Sunlight", "Tint")]),
+            .Parts("SpatialGain_Fstop", [2, 1, 1], [2.0, 8.0]),
+            .Parts("GridR", [2, 2, 1], [0.0, 1.0, 2.0, 3.0]),
+            .Parts("Tint", [2, 2, 1], [0.1, 0.1, 0.1, 0.1]),
+        ]
+        // One kind for each way that the settings are used.
+        for kind in [Kind.Words, .Streams, .Sized] {
+            let front = front_of(kind, layers_for(kind, 32, 32), [])
+            let usual = settings_for(kind, 32, 32, nodes)
+            for (name, sizes) in TABLES {
+                for v in [0.0f64, 1.0, -1.0, 2.0, 4.0e9, -1.0e30, std.f64.INFINITY, std.f64.NAN] {
+                    for all in [false, true] {
+                        let count = sizes[0] * sizes[1] * sizes[2]
+                        let bad = Setting.Parts(name.clone(), sizes, [if all || i == count - 1 { v } else { i.to_f64() } for i in 0..count])
+                        // The first table of a name counts.
+                        let settings = settings_of([bad])
+                        settings.push_bytes(usual)
+                        // With an aperture the single table is not looked at.
+                        if name != "SpatialGain" { settings.push_bytes(settings_of([.Parts("CaptureAperture", [1, 1, 1], [4.0])])) }
+                        endure(closed(front, packed(settings, 2)))
+                    }
+                }
+            }
+        }
+    }
+}

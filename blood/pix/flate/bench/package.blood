@@ -1,0 +1,12 @@
+/// Times one zlib operation on a file: `flate blood OP FILE ARG BUDGET_MS [OUT]`, where OP is `inflate`, `unzlib-all`,
+/// `deflate`, `runs`, `zlib-all`, `adler32` or `crc32`, and ARG is the size of the output, the level, or the step of `runs`.
+/// `flate blood pack|unpack FILE batch|batch-all OUT` runs the records of a file, see `run_batch`.
+Package {
+    name: "pix.flate.bench"
+    entry: "pix.flate.bench.main"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.flate" }
+    ]
+}

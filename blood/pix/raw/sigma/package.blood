@@ -1,0 +1,11 @@
+/// Sigma X3F: the three layers of every Foveon sensor from the first cameras to the Quattro series.
+Package {
+    name: "pix.raw.sigma"
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.raw.sensor" }
+        Dep { name: "pix.raw.stream" }
+    ]
+}

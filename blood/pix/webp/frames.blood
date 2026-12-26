@@ -1,0 +1,168 @@
+/// All pictures of an animation. The frames are decoded side by side; then chains of them are drawn side by side.
+namespace pix.webp
+
+/// What the canvas shows during one frame, and how it came about.
+pub struct Frame {
+    /// The whole canvas, RGBA.
+    pub pixels: pix.Raster,
+    pub delay_ms: u32,
+    /// The rectangle that this frame drew.
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    /// The rectangle was blended with the canvas; otherwise it replaced what was there.
+    pub blend: bool,
+    /// The rectangle becomes transparent before the next frame is drawn.
+    pub dispose: bool,
+}
+
+pub struct Animation {
+    pub frames: Vec<Frame>,
+    /// How often to play the frames; 0 means for ever.
+    pub loops: u32,
+    /// The background colour the file suggests, as red, green, blue and alpha. The canvas starts transparent regardless.
+    pub background: [u8; 4],
+    pub orientation: pix.Orientation,
+    /// Embedded ICC profile; empty means sRGB.
+    pub icc: Vec<u8>,
+}
+
+/// Decodes every frame of an animation to the picture that a viewer shows, always at full size. All pictures together
+/// may have at most `options.max_pixels` pixels. A still image gives one frame.
+pub fn frames(bytes: [u8], options: pix.Options) -> Animation needs { std.tasks.Tasks } fails { pix.Error } {
+    let chunks = webp_chunks(bytes, false)?
+    let lay = layout_of(chunks)?
+    if !lay.has_ext || !lay.ext.animated { return still_frame(bytes, options)? }
+    let (loops, background) = (0u32, [0u8; 4])
+    let ready = false
+    let list: Vec<AnimFrame> = []
+    for c in chunks {
+        if c.id == CHUNK_ANIM && !ready {
+            if c.data.len() < 6 { fail .Malformed }
+            loops = c.data[4].to_u32() | (c.data[5].to_u32() << 8)
+            background = [c.data[2], c.data[1], c.data[0], c.data[3]]
+            ready = true
+        } else if c.id == CHUNK_ANMF {
+            if !ready { fail .Malformed }
+            list.push(anmf_frame(c, lay.ext)?)
+        }
+    }
+    if list.len() == 0 { fail .Malformed }
+    let area = options.admit(lay.ext.width, lay.ext.height)?
+    if list.len() > options.max_pixels / area { fail .TooLarge { w: lay.ext.width, h: lay.ext.height } }
+    let (w, h) = (lay.ext.width.to_u64(), lay.ext.height.to_u64())
+    mark_keys(mut list, w, h)
+    let pictures = anim_pictures(list)?
+    let canvases = anim_canvases(list, mut pictures, w, h)
+    let out: Vec<Frame> = Vec.with_capacity(list.len())
+    for data in move canvases {
+        let f = list[out.len()]
+        out.push(Frame {
+            pixels: pix.Raster { w: lay.ext.width, h: lay.ext.height, layout: .Rgba, data: move data },
+            delay_ms: f.duration,
+            x: f.x.to_u32(),
+            y: f.y.to_u32(),
+            w: f.w.to_u32(),
+            h: f.h.to_u32(),
+            blend: f.blend,
+            dispose: f.dispose,
+        })
+    }
+    Animation {
+        frames: out,
+        loops,
+        background,
+        orientation: orientation_of(chunks, lay),
+        icc: if lay.icc < chunks.len() { chunks[lay.icc].data.to_vec() } else { [] },
+    }
+}
+
+priv fn still_frame(bytes: [u8], options: pix.Options) -> Animation needs { std.tasks.Tasks } fails { pix.Error } {
+    let image = decode(bytes, pix.Options { max_pixels: options.max_pixels })?
+    let (w, h) = (image.full_w, image.full_h)
+    let data = match move image.pixels {
+        .Packed(r) => move r.data,
+        .Planar(yuv) => vp8_rgba(yuv, std.tasks.Tasks.width()),
+    }
+    let pixels = pix.Raster { w, h, layout: .Rgba, data: move data }
+    Animation {
+        frames: [Frame { pixels, delay_ms: 0, x: 0, y: 0, w, h, blend: false, dispose: false }],
+        loops: 1,
+        background: [0; 4],
+        orientation: image.orientation,
+        icc: move image.icc,
+    }
+}
+
+/// The pictures of all frames, each of the frame's own size. A few frames also share out the work within each.
+priv fn anim_pictures(list: Vec<AnimFrame>) -> Vec<Vec<u8>> needs { std.tasks.Tasks } fails { pix.Error } {
+    let width = std.tasks.Tasks.width()
+    let workers = if list.len() * 2 < width { width } else { 1 }
+    let done = std.tasks.par_map_dynamic(list, 1) { f => try anim_rgba(f, workers) }
+    let out: Vec<Vec<u8>> = Vec.with_capacity(list.len())
+    for r in move done { out.push(move r?) }
+    out
+}
+
+/// Cuts the frames into chains that are drawn side by side, and returns the first frame of each. Every key frame starts
+/// one. Within a long stretch without key frames another one starts whenever drawing the way there again costs little
+/// compared to the canvases that are copied.
+priv fn anim_chains(list: Vec<AnimFrame>, area: u64, alone: bool) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    let again: u64 = 0
+    for i in 0..list.len() {
+        let f = list[i]
+        if f.key { again = 0 }
+        let from = out[out.len() - 1]
+        if i > 0 && !alone && (f.key || (i - from) * area > 4 * again) { out.push(i) }
+        again += f.w * f.h
+    }
+    out
+}
+
+/// The canvas after each frame. A picture that is a whole canvas is taken as it is.
+priv fn anim_canvases(list: Vec<AnimFrame>, mut pictures: Vec<Vec<u8>>, w: u64, h: u64) -> Vec<Vec<u8>> needs { std.tasks.Tasks } {
+    let starts = anim_chains(list, w * h, std.tasks.Tasks.width() == 1)
+    let chains = [(starts[i], if i + 1 < starts.len() { starts[i + 1] } else { list.len() }) for i in 0..starts.len()]
+    let drawn = std.tasks.par_map_dynamic(chains, 1) { c => draw_chain(list, pictures, w, h, c.0, c.1) }
+    let out: Vec<Vec<u8>> = Vec.with_capacity(list.len())
+    for many in move drawn {
+        for data in move many {
+            let i = out.len()
+            out.push(if data.len() == 0 { std.mem.take(mut pictures[i]) } else { move data })
+        }
+    }
+    out
+}
+
+/// The canvases after frames `from..to`. An empty one stands for the picture of the frame.
+priv fn draw_chain(list: Vec<AnimFrame>, pictures: Vec<Vec<u8>>, w: u64, h: u64, from: u64, to: u64) -> Vec<Vec<u8>> {
+    let before: Vec<u8> = []
+    if !list[from].key {
+        let start = from - 1
+        while !list[start].key { start -= 1 }
+        before = Vec.zeroed_u8(w * h * 4)
+        for i in start..from { anim_draw(list, i, pictures[i], w, mut before[..]) }
+    }
+    let out: Vec<Vec<u8>> = Vec.with_capacity(to - from)
+    for i in from..to {
+        let f = list[i]
+        if f.key && covers(f, w, h) {
+            out.push([])
+            continue
+        }
+        let canvas = if f.key {
+            Vec.zeroed_u8(w * h * 4)
+        } else if i == from {
+            std.mem.take(mut before)
+        } else if out[i - from - 1].len() == 0 {
+            pictures[i - 1].clone()
+        } else {
+            out[i - from - 1].clone()
+        }
+        anim_draw(list, i, pictures[i], w, mut canvas[..])
+        out.push(canvas)
+    }
+    out
+}

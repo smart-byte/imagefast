@@ -1,0 +1,156 @@
+/// DNG: black and white levels, colour filter pattern and picture area.
+namespace pix.raw.dng
+
+/// ActiveArea: the lit part of the samples, where patterns and level grids start.
+@derive(Copy)
+priv struct Lit { x: u64, y: u64, w: u64, h: u64 }
+
+priv fn lit_of(dir: pix.ifd.Directory, w: u64, h: u64) -> Lit {
+    let area = tag_uints(dir, TAG_ACTIVE_AREA)
+    if area.len() == 4 {
+        let bottom = std.num.min(area[2], h)
+        let right = std.num.min(area[3], w)
+        if bottom > area[0] && right > area[1] {
+            return Lit { x: area[1], y: area[0], w: right - area[1], h: bottom - area[0] }
+        }
+    }
+    Lit { x: 0, y: 0, w, h }
+}
+
+/// The picture: the default crop inside the lit area.
+priv fn crop_of(dir: pix.ifd.Directory, lit: Lit) -> pix.raw.sensor.Area {
+    let origin = tag_reals(dir, TAG_CROP_ORIGIN)
+    let size = tag_reals(dir, TAG_CROP_SIZE)
+    let x: u64 = 0
+    let y: u64 = 0
+    if origin.len() >= 2 {
+        x = std.num.min(origin[0].round().to_u64(), lit.w - 1)
+        y = std.num.min(origin[1].round().to_u64(), lit.h - 1)
+    }
+    let w = lit.w - x
+    let h = lit.h - y
+    if size.len() >= 2 {
+        if size[0] >= 1.0 { w = std.num.min(size[0].round().to_u64(), w) }
+        if size[1] >= 1.0 { h = std.num.min(size[1].round().to_u64(), h) }
+    }
+    pix.raw.sensor.Area { x: (lit.x + x).to_u32(), y: (lit.y + y).to_u32(), w: w.to_u32(), h: h.to_u32() }
+}
+
+/// Place of `at` in a pattern of `period` that starts at `origin`.
+priv fn phase(at: u64, origin: u64, period: u64) -> u64 { (at + period - origin % period) % period }
+
+/// The colour of each photosite. Patterns repeat after one or two photosites, as Bayer's, or after
+/// up to six, as X-Trans's.
+priv fn mosaic_of(dir: pix.ifd.Directory, l: Layout, lit: Lit) -> pix.raw.sensor.Mosaic fails { pix.Error } {
+    if l.photometric == PHOTOMETRIC_LINEAR { return if l.spp == 3 { .Full } else { .Mono } }
+    let size = tag_uints(dir, TAG_PATTERN_SIZE)
+    let pattern = tag_uints(dir, TAG_PATTERN)
+    if size.len() != 2 || size[0] == 0 || size[1] == 0 || size[0] > 6 || size[1] > 6 { fail .Unsupported }
+    // 1 is a rectangular layout; the others shift every second row or column.
+    if (dir.number(TAG_PATTERN_LAYOUT) ?? 1) != 1 || pattern.len() != size[0] * size[1] { fail .Unsupported }
+    for c in pattern { if c > 2 { fail .Unsupported } }
+    let tile: [u8; 36] = [0; 36]
+    for y in 0..6u64 {
+        for x in 0..6u64 { tile[y * 6 + x] = pattern[phase(y, lit.y, size[0]) * size[1] + phase(x, lit.x, size[1])].to_u8() }
+    }
+    if 2 % size[0] == 0 && 2 % size[1] == 0 { return .Bayer([tile[0], tile[1], tile[6], tile[7]]) }
+    if 6 % size[0] == 0 && 6 % size[1] == 0 { return .XTrans(tile) }
+    fail .Unsupported
+}
+
+/// BlackLevel with its repeat pattern and the corrections per column and row.
+priv struct Black {
+    rows: u64,
+    cols: u64,
+    spp: u64,
+    values: Vec<f64>,
+    per_column: Vec<f64>,
+    per_row: Vec<f64>,
+}
+
+priv fn black_tags(dir: pix.ifd.Directory, l: Layout) -> Black fails { pix.Error } {
+    let repeat = tag_uints(dir, TAG_BLACK_REPEAT)
+    let b = Black {
+        rows: if repeat.len() == 2 { repeat[0] } else { 1 },
+        cols: if repeat.len() == 2 { repeat[1] } else { 1 },
+        spp: l.spp,
+        values: tag_reals(dir, TAG_BLACK),
+        per_column: tag_reals(dir, TAG_BLACK_PER_COLUMN),
+        per_row: tag_reals(dir, TAG_BLACK_PER_ROW),
+    }
+    if b.values.is_empty() { b.values.push(0.0) }
+    // One value stands for all planes and positions.
+    if b.values.len() == 1 { b.rows = 1; b.cols = 1; b.spp = 1 }
+    if b.rows == 0 || b.cols == 0 || b.rows > 65536 || b.cols > 65536 { fail .Malformed }
+    if b.values.len() < b.rows * b.cols * b.spp { fail .Malformed }
+    if !are_levels(b.values) || !are_levels(b.per_column) || !are_levels(b.per_row) { fail .Malformed }
+    b
+}
+
+priv fn are_levels(values: [f64]) -> bool { !values.any({ v => !(v > -65536.0 && v < 65536.0) }) }
+
+/// The black level of sample `s` of the pixel at (x, y).
+priv fn Black.at(b: Black, lit: Lit, x: u64, y: u64, s: u64) -> f64 {
+    let v = b.values[(phase(y, lit.y, b.rows) * b.cols + phase(x, lit.x, b.cols)) * b.spp + s % b.spp]
+    if !b.per_column.is_empty() { v += b.per_column[std.num.min(x.saturating_sub(lit.x), b.per_column.len() - 1)] }
+    if !b.per_row.is_empty() { v += b.per_row[std.num.min(y.saturating_sub(lit.y), b.per_row.len() - 1)] }
+    v
+}
+
+/// True when a 2x2 tile holds the whole black level.
+priv fn Black.fits(b: Black) -> bool {
+    if !b.per_column.is_empty() || !b.per_row.is_empty() { return false }
+    let same = true
+    for v in b.values { same = same && v == b.values[0] }
+    same || (b.spp == 1 && b.rows <= 2 && b.cols <= 2)
+}
+
+/// The levels as a 2x2 tile from the first sample. Black levels that vary in other ways are
+/// evened out in the samples, which then share the lowest of them.
+priv fn even_black(b: Black, lit: Lit, l: Layout, white: f64, mut samples: Vec<u16>) -> [u16; 4] needs { std.tasks.Tasks } {
+    if b.fits() {
+        let tile: [u16; 4] = [0; 4]
+        for k in 0..4u64 { tile[k] = b.at(lit, k & 1, k >> 1, 0).round().to_u16() }
+        return tile
+    }
+    let low = lowest(b.values) + lowest(b.per_column) + lowest(b.per_row)
+    let base = if low > 0.0 { low } else { 0.0 }
+    let stride = l.w * l.spp
+    if b.spp == 3 && b.rows * b.cols == 1 && b.per_column.is_empty() && b.per_row.is_empty() {
+        // Converters may raise one colour by far more than another. All still end at white.
+        let tables: Vec<Vec<u16>> = Vec.from_fn(3) { c =>
+            line_table(b.values[c], if b.values[c] < white { (white - base) / (white - b.values[c]) } else { 1.0 }, base)
+        }
+        std.tasks.par_for_chunks_mut<u16>(mut samples.view_of_mut(), stride) { _, mut row =>
+            for i in 0..row.len() { row[i] = tables[i % 3][row[i].to_u64()] }
+        }
+        return [base.round().to_u16(); 4]
+    }
+    std.tasks.par_for_chunks_mut<u16>(mut samples.view_of_mut(), stride) { y, mut row =>
+        for i in 0..row.len() {
+            let extra = b.at(lit, i / l.spp, y, i % l.spp) - base
+            row[i] = (row[i].to_f64() - extra).round().to_u16()
+        }
+    }
+    [base.round().to_u16(); 4]
+}
+
+priv fn lowest(values: Vec<f64>) -> f64 {
+    if values.is_empty() { return 0.0 }
+    let low = values[0]
+    for v in values { if v < low { low = v } }
+    low
+}
+
+/// The value of a full photosite: WhiteLevel, or the largest stored value.
+priv fn white_of(dir: pix.ifd.Directory, l: Layout) -> f64 {
+    let levels = tag_reals(dir, TAG_WHITE)
+    if !levels.is_empty() && levels[0] > 0.0 && levels[0].is_finite() { return levels[0] }
+    if l.float { return 1.0 }
+    if !l.table.is_empty() {
+        let top: u16 = 0
+        for v in l.table { top = std.num.max(top, v) }
+        return top.to_f64()
+    }
+    ((1u32 << l.bits.to_u32()) - 1).to_f64()
+}

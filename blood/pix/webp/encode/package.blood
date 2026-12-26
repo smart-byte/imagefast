@@ -1,0 +1,12 @@
+/// WebP encoding: lossy VP8 with lossless alpha, and lossless VP8L.
+Package {
+    name: "pix.webp.encode"
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.color" }
+        Dep { name: "pix.simd" }
+    ]
+    test_deps: [Dep { name: "pix.webp" }]
+}

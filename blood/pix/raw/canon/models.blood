@@ -1,0 +1,64 @@
+/// CR2: the names of camera models by the numbers that maker notes give them. A model has several names, one for each
+/// part of the world, but one number.
+namespace pix.raw.canon
+
+priv const MODELS: [(u32, str); 51] = [
+    (0x80000382, "Canon EOS 5DS"),
+    (0x80000401, "Canon EOS 5DS R"),
+    (0x80000349, "Canon EOS 5D Mark IV"),
+    (0x80000285, "Canon EOS 5D Mark III"),
+    (0x80000218, "Canon EOS 5D Mark II"),
+    (0x80000213, "Canon EOS 5D"),
+    (0x80000406, "Canon EOS 6D Mark II"),
+    (0x80000302, "Canon EOS 6D"),
+    (0x80000289, "Canon EOS 7D Mark II"),
+    (0x80000250, "Canon EOS 7D"),
+    (0x80000168, "Canon EOS 10D"),
+    (0x80000175, "Canon EOS 20D"),
+    (0x80000234, "Canon EOS 30D"),
+    (0x80000190, "Canon EOS 40D"),
+    (0x80000261, "Canon EOS 50D"),
+    (0x80000287, "Canon EOS 60D"),
+    (0x80000325, "Canon EOS 70D"),
+    (0x80000408, "Canon EOS 77D"),
+    (0x80000350, "Canon EOS 80D"),
+    (0x80000346, "Canon EOS 100D"),
+    (0x80000417, "Canon EOS 200D"),
+    (0x80000170, "Canon EOS 300D"),
+    (0x80000189, "Canon EOS 350D"),
+    (0x80000236, "Canon EOS 400D"),
+    (0x80000176, "Canon EOS 450D"),
+    (0x80000252, "Canon EOS 500D"),
+    (0x80000270, "Canon EOS 550D"),
+    (0x80000286, "Canon EOS 600D"),
+    (0x80000301, "Canon EOS 650D"),
+    (0x80000326, "Canon EOS 700D"),
+    (0x80000393, "Canon EOS 750D"),
+    (0x80000347, "Canon EOS 760D"),
+    (0x80000405, "Canon EOS 800D"),
+    (0x80000254, "Canon EOS 1000D"),
+    (0x80000288, "Canon EOS 1100D"),
+    (0x80000327, "Canon EOS 1200D"),
+    (0x80000404, "Canon EOS 1300D"),
+    (0x80000432, "Canon EOS 1500D"),
+    (0x80000422, "Canon EOS 3000D"),
+    (0x80000331, "Canon EOS M"),
+    (0x80000215, "Canon EOS-1Ds Mark III"),
+    (0x80000188, "Canon EOS-1Ds Mark II"),
+    (0x80000281, "Canon EOS-1D Mark IV"),
+    (0x80000169, "Canon EOS-1D Mark III"),
+    (0x80000232, "Canon EOS-1D Mark II N"),
+    (0x80000174, "Canon EOS-1D Mark II"),
+    (0x80000167, "Canon EOS-1DS"),
+    (0x80000324, "Canon EOS-1D C"),
+    (0x80000328, "Canon EOS-1D X Mark II"),
+    (0x80000269, "Canon EOS-1D X"),
+    (0x80000001, "Canon EOS-1D"),
+]
+
+/// Colour and full-scale value of the model with this number, or else with this name.
+priv fn camera_of(id: u32, name: str) -> pix.raw.matrix.Camera {
+    let known: Option<str> = .None
+    for m in MODELS { if m.0 == id { known = .Some(m.1.clone()) } }
+    pix.raw.matrix.find(known ?? name) ?? pix.raw.matrix.typical()
+}

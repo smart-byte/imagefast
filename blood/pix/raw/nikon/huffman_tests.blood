@@ -1,0 +1,12 @@
+namespace pix.raw.nikon
+
+test "every bit pattern starts with one word of each code" {
+    for code in [Code.Lossy12, .LossySplit12, .Lossless12, .Lossy14, .LossySplit14, .Lossless14] {
+        let next: u32 = 0
+        for w in words_of(code) {
+            assert w.code << (16 - w.len) == next
+            next += 1 << (16 - w.len)
+        }
+        assert next == 1 << 16
+    }
+}

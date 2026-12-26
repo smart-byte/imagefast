@@ -1,0 +1,378 @@
+/// Codes the macroblocks of a picture. Rows run in parallel, each staying behind the one above it, whose lowest samples
+/// and other facts it needs; the results do not depend on the number of threads.
+namespace pix.webp.encode
+
+/// How one macroblock was coded.
+@derive(Copy)
+priv struct Block {
+    pub segment: u8,
+    /// No levels at all.
+    pub empty: bool,
+    pub split: bool,
+    pub chroma: u8,
+    /// One mode per 4x4 block, all the same without `split`.
+    pub modes: [u8; 16],
+}
+
+priv struct Row {
+    pub index: u64,
+    /// Tokens for the first partition.
+    pub modes: Vec<i16>,
+    /// The unfiltered result, 384 bytes per macroblock (luma, Cb, Cr), if asked for.
+    pub pixels: Vec<u8>,
+}
+
+/// What one worker has found out about its rows.
+priv struct Share {
+    pub rows: Vec<Row>,
+    /// Filled only while learning.
+    pub counts: Vec<u32>,
+    pub segments: [u64; 4],
+    /// Macroblocks without levels.
+    pub empty: u64,
+    /// Largest step between the blocks of a blocky macroblock, per segment.
+    pub edges: [i32; 4],
+    pub opaque: bool,
+}
+
+/// What does not change while a picture is coded.
+priv struct Job {
+    pub source: Source,
+    pub segments: Vec<Segment>,
+    /// Segment for each ease, and how many macroblocks share one measurement of it.
+    pub groups: [u8; 256],
+    pub ease_step: u64,
+    pub plan: Plan,
+    pub tables: Tables,
+    pub lists: Box<Lists>,
+    pub chroma: ChromaDelta,
+    /// Whether chroma rounding errors are passed on.
+    pub diffuse: bool,
+    pub keep_pixels: bool,
+}
+
+/// One worker's memory.
+priv struct Bench {
+    edge: Vec<u8>,
+    band: Vec<u8>,
+    spare: Vec<u8>,
+    /// Segment of each macroblock of the row.
+    segments: Vec<u8>,
+    levels: Tape,
+    modes: Tape,
+    pixels: Vec<u8>,
+    learning: bool,
+    share: Share,
+}
+
+/// What was found for a macroblock: whole predictions, and 4x4 ones.
+priv struct Finds { whole: [Luma16; 2], small: Luma4 }
+
+priv fn Finds.new() -> Finds {
+    Finds { whole: [Luma16.new(), Luma16.new()], small: Luma4 { modes: [0; 16], levels: [[0; 16]; 16], filled: 0, pixels: [0; 1024] } }
+}
+
+priv fn Bench.new(job: Job, learning: bool) -> Bench {
+    Bench {
+        edge: Vec.filled<u8>(job.source.across * 32, 0),
+        band: Vec.filled<u8>(if learning { 0 } else { job.source.band_size() }, 0),
+        spare: [],
+        segments: Vec.filled<u8>(job.source.across, 0),
+        levels: Tape.new(),
+        modes: Tape.new(),
+        pixels: [],
+        learning,
+        share: Share {
+            rows: [], counts: Vec.filled<u32>(COUNTS, 0), segments: [0; 4], empty: 0, edges: [0; 4], opaque: true,
+        },
+    }
+}
+
+/// The samples around macroblock `x` in the picture itself.
+@inline(always)
+priv fn source_borders(edge: [u8], band: [u8], across: u64, x: u64, has_top: bool) -> Borders {
+    let b = Borders {
+        top: [127; 20], top_cb: [127; 8], top_cr: [127; 8], left: [129; 16], left_cb: [129; 8], left_cr: [129; 8],
+        corner: [if has_top { 129 } else { 127 }; 3], has_top, has_left: x > 0,
+    }
+    let (luma, chroma) = (across * 16, across * 8)
+    let (at, at_c) = (x * 16, across * 256 + x * 8)
+    if has_top {
+        let n: u64 = if x + 1 < across { 20 } else { 16 }
+        let row = edge[at..at + n]
+        for i in 0..20 { b.top[i] = row[std.num.min(i, n - 1)] }
+        let cb = luma + 8 * x
+        for i in 0..8 {
+            b.top_cb[i] = edge[cb + i]
+            b.top_cr[i] = edge[cb + chroma + i]
+        }
+        if x > 0 { b.corner = [edge[at - 1], edge[cb - 1], edge[cb + chroma - 1]] }
+    }
+    if x > 0 {
+        for i in 0..16 { b.left[i] = band[at + i * luma - 1] }
+        for i in 0..8 {
+            b.left_cb[i] = band[at_c + i * chroma - 1]
+            b.left_cr[i] = band[at_c + (i + 8) * chroma - 1]
+        }
+    }
+    b
+}
+
+priv fn new_cursor(job: Job) -> Cursor {
+    Cursor {
+        borders: source_borders([], [], job.source.across, 0, false),
+        modes: ModeEdge { top: [0; 4], left: [0; 4] },
+        coded: Coded { top: 0, left: 0 },
+        diffusion: Diffusion { top: [0; 4], left: [0; 4] },
+    }
+}
+
+/// Codes one row and leaves its tokens in `w`.
+priv fn code_row(job: Job, relay: Relay, y: u64, mut w: Bench) {
+    let across = job.source.across
+    if !job.source.load(y, mut w.band, mut w.spare) { w.share.opaque = false }
+    job.source.load_edge(y, mut w.edge, mut w.spare)
+    ease_row(w.edge, w.band, y, job.ease_step, mut w.segments)
+    for s in mut w.segments { s = job.groups[s.to_u64()] }
+    let c = new_cursor(job)
+    c.borders.has_top = y > 0
+    let finds = Finds.new()
+    for x in 0..across {
+        if y > 0 { look_up(relay, across, x, y, mut c) } else {
+            c.coded.top = 0
+            c.modes.top = [0; 4]
+            c.diffusion.top = [0; 4]
+        }
+        c.borders.has_left = x > 0
+        let low = code_block(job, w.band.view_of(), x, mut c, mut finds, mut w)
+        hand_down(relay, across, x, y, low, c)
+    }
+}
+
+/// Codes a row on its own to count its tokens. It takes the picture itself for its surroundings.
+priv fn try_row(job: Job, sample: Sample, mut w: Bench) {
+    for x in 0..job.source.across { w.segments[x] = job.groups[sample.ease[x].to_u64()] }
+    let (c, finds) = (new_cursor(job), Finds.new())
+    for x in 0..job.source.across {
+        c.borders = source_borders(sample.edge, sample.band, job.source.across, x, sample.y > 0)
+        c.coded.top = c.coded.left
+        c.modes.top = c.modes.left
+        let _ = code_block(job, sample.band, x, mut c, mut finds, mut w)
+    }
+}
+
+/// Lowest row of a macroblock: 16 luma samples, then 8 of each chroma plane.
+priv fn lowest(luma: [simd<i16, 8>; 16], chroma: [simd<i16, 8>; 16]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..4 {
+        let (l, c) = (luma[12 + i].to_array(), chroma[12 + i].to_array())
+        for k in 0..4 { out[4 * k + i] = l[4 + k].to_u8() }
+        for k in 0..2 {
+            out[16 + 4 * k + i] = c[2 + k].to_u8()
+            out[24 + 4 * k + i] = c[6 + k].to_u8()
+        }
+    }
+    out
+}
+
+/// Codes macroblock `x` of a row and returns its lowest samples.
+priv fn code_block(job: Job, band: [u8], x: u64, mut c: Cursor, mut finds: Finds, mut w: Bench) -> [u8; 32] {
+    let across = job.source.across
+    let segment = w.segments[x]
+    let seg = job.segments[segment.to_u64()]
+    let (luma, chroma) = load_macroblock(band, across, x)
+    let (wide, half) = (across * 16, across * 8)
+    let cb = across * 256 + x * 8
+    let (textures, all) = ([std.simd.i32x8.splat(0), std.simd.i32x8.splat(0)], [0i32; 16])
+    if job.plan.texture {
+        for half in 0..2 {
+            textures[half] = texture(luma[half])
+            std.simd.i32x8.store_slice(textures[half], mut all, 8 * half)
+        }
+    }
+    let rows = luma_rows(band, x * 16, wide, c.borders)
+    let best = search16(luma, textures, rows, c.borders, seg, job.tables, c.coded, job.plan, mut finds.whole) & 1
+    let (score, guess) = (finds.whole[best].score, finds.whole[best].guess)
+    let blocks = load_blocks(band, x * 16, across * 16)
+    let step = seg.y1.step[1].to_i64()
+    let split = job.plan.mode_budget > 0 && guess > job.plan.easy * step * step
+        && if job.plan.candidates == 1 {
+            search4_quick(blocks, c.borders, c.modes, seg, job.tables, c.coded, job.plan, score, mut finds.small)
+        } else {
+            search4(blocks, all, c.borders, c.modes, seg, job.tables, c.coded, job.plan, score, .None, mut finds.small)
+        }
+    if job.plan.trellis {
+        if split {
+            let modes = finds.small.modes
+            let _ = search4(blocks, all, c.borders, c.modes, seg, job.tables, c.coded, job.plan, 0, .Some(modes), mut finds.small)
+        } else { refine16(luma, c.borders, seg, job.tables, c.coded, mut finds.whole[best]) }
+    }
+    let colour = search_chroma(chroma, chroma_rows(band, cb, cb + 8 * half, half, c.borders), c.borders, seg, job.tables, c.coded, job.plan, c.diffusion, job.diffuse)
+    c.diffusion = colour.diffusion
+    keep_block(job, segment, split, finds.whole[best], finds.small, colour, mut c, mut w)
+}
+
+/// Writes down what was decided for a macroblock, moves the cursor past it and returns its lowest samples.
+priv fn keep_block(job: Job, segment: u8, split: bool, whole: Luma16, s: Luma4, colour: Chroma, mut c: Cursor, mut w: Bench) -> [u8; 32] {
+    let block = Block { segment, empty: false, split, chroma: colour.mode.to_u8(), modes: [whole.mode.to_u8(); 16] }
+    let filled = whole.filled
+    let has_dc = false
+    if split { block.modes = s.modes; filled = s.filled } else {
+        has_dc = any_level(whole.dc)
+        if whole.blocky {
+            let step = std.num.max(std.num.max(whole.dc[1].abs(), whole.dc[2].abs()), whole.dc[4].abs()).to_i32()
+            w.share.edges[segment.to_u64()] = std.num.max(w.share.edges[segment.to_u64()], step)
+        }
+    }
+    block.empty = !job.plan.only_dc && filled == 0 && colour.filled == 0 && !has_dc
+    if !block.empty {
+        if w.learning { count_block(whole, s, split, colour, c.coded, mut w.share.counts) } else {
+            w.levels.room(MACROBLOCK_TOKENS)
+            let at = w.levels.len
+            w.levels.len += record_block(mut w.levels.buffer[at..at + MACROBLOCK_TOKENS], whole, s, split, colour, c.coded, job.lists.view())
+        }
+    } else { w.share.empty += 1 }
+    w.share.segments[segment.to_u64()] += 1
+    if !w.learning { record_modes(mut w.modes, block, c.modes, job.segments.len() > 1) }
+    leave(mut c, block, filled, colour.filled, has_dc)
+
+    let low = lowest(whole.pixels[1], colour.pixels)
+    if split {
+        for i in 0..16 { low[i] = s.pixels[ORIGIN + 15 * PITCH + i]; c.borders.left[i] = s.pixels[ORIGIN + i * PITCH + 15] }
+    } else {
+        for i in 0..16 { c.borders.left[i] = whole.pixels[i >> 3][4 * (i & 3) + 3].to_array()[(i & 4) + 3].to_u8() }
+    }
+    for i in 0..8 {
+        let column = colour.pixels[4 * (i & 3) + 3].to_array()
+        c.borders.left_cb[i] = column[1 + ((i >> 2) << 1)].to_u8()
+        c.borders.left_cr[i] = column[5 + ((i >> 2) << 1)].to_u8()
+    }
+    if job.keep_pixels { keep(mut w.pixels, whole, s, split, colour) }
+    low
+}
+
+/// Levels of eight blocks in writing order.
+@inline(always)
+priv fn written(v: [simd<i16, 8>; 16]) -> [[i16; 16]; 8] {
+    let out: [[i16; 16]; 8] = [[0; 16]; 8]
+    let low = pix.simd.transpose8([v[0], v[1], v[4], v[8], v[5], v[2], v[3], v[6]])
+    let high = pix.simd.transpose8([v[9], v[12], v[13], v[10], v[7], v[11], v[14], v[15]])
+    for k in 0..8 {
+        std.simd.i16x8.store_slice(low[k], mut out[k], 0)
+        std.simd.i16x8.store_slice(high[k], mut out[k], 8)
+    }
+    out
+}
+
+priv fn dc_context(coded: Coded) -> u64 { (((coded.top >> 8) & 1) + ((coded.left >> 8) & 1)).to_u64() }
+
+/// Writes the tokens of a macroblock and returns their number.
+@inline(never) @overflow(wrap)
+priv fn record_block(mut out: [i16], whole: Luma16, s: Luma4, split: bool, colour: Chroma, coded: Coded, lists: Lists) -> u64
+    requires out.len == 8192
+{
+    let end: u64 = 0
+    if split {
+        for k in 0..16 {
+            end = record(mut out, end, std.simd.i16x16.from_array(s.levels[k]), LUMA_4X4, 0, block_context(s.filled, coded, k), lists)
+        }
+    } else {
+        end = record(mut out, end, std.simd.i16x16.from_array(whole.dc), LUMA_DC, 0, dc_context(coded), lists)
+        for half in 0..2 {
+            let levels = written(whole.levels[half])
+            for k in 0..8 {
+                end = record(mut out, end, std.simd.i16x16.from_array(levels[k]), LUMA_AC, 1, block_context(whole.filled, coded, 8 * half + k), lists)
+            }
+        }
+    }
+    let (contexts, levels) = (chroma_contexts(colour.filled, coded).to_array(), written(colour.levels))
+    for k in 0..8 { end = record(mut out, end, std.simd.i16x16.from_array(levels[k]), CHROMA, 0, contexts[k].to_u64(), lists) }
+    end
+}
+
+/// Counts the levels of a macroblock.
+priv fn count_block(whole: Luma16, s: Luma4, split: bool, colour: Chroma, coded: Coded, mut counts: [u32]) requires counts.len == 2048 {
+    if split {
+        for k in 0..16 { count_levels(s.levels[k], LUMA_4X4, 0, block_context(s.filled, coded, k), mut counts) }
+    } else {
+        count_levels(whole.dc, LUMA_DC, 0, dc_context(coded), mut counts)
+        for half in 0..2 {
+            let levels = written(whole.levels[half])
+            for k in 0..8 { count_levels(levels[k], LUMA_AC, 1, block_context(whole.filled, coded, 8 * half + k), mut counts) }
+        }
+    }
+    let (contexts, levels) = (chroma_contexts(colour.filled, coded).to_array(), written(colour.levels))
+    for k in 0..8 { count_levels(levels[k], CHROMA, 0, contexts[k].to_u64(), mut counts) }
+}
+
+/// Turns the cursor's surroundings into those of the next macroblock and, in `top`, those of the one below.
+priv fn leave(mut c: Cursor, block: Block, luma: u32, chroma: u32, has_dc: bool) {
+    let dc_top = if block.split { c.coded.top & 256 } else if has_dc { 256 } else { 0 }
+    let dc_left = if block.split { c.coded.left & 256 } else if has_dc { 256 } else { 0 }
+    c.coded.top = dc_top | (luma >> 12) | (((chroma >> 2) & 3) << 4) | (((chroma >> 6) & 3) << 6)
+    let right = ((luma >> 3) & 1) | ((luma >> 6) & 2) | ((luma >> 9) & 4) | ((luma >> 12) & 8)
+    let right_c = ((chroma >> 1) & 1) | ((chroma >> 2) & 2) | ((chroma >> 3) & 4) | ((chroma >> 4) & 8)
+    c.coded.left = dc_left | right | (right_c << 4)
+    for i in 0..4 {
+        c.modes.top[i] = block.modes[12 + i]
+        c.modes.left[i] = block.modes[4 * i + 3]
+    }
+}
+
+priv fn keep(mut out: Vec<u8>, whole: Luma16, s: Luma4, split: bool, colour: Chroma) {
+    for y in 0..16 {
+        for x in 0..16 {
+            out.push(if split { s.pixels[ORIGIN + y * PITCH + x] } else {
+                whole.pixels[y >> 3][4 * (y & 3) + (x & 3)].to_array()[(y & 4) + (x >> 2)].to_u8()
+            })
+        }
+    }
+    for i in 0..128 {
+        let (y, x) = ((i & 63) >> 3, i & 7)
+        out.push(colour.pixels[4 * (y & 3) + (x & 3)].to_array()[(i >> 6) * 4 + ((y >> 2) << 1) + (x >> 2)].to_u8())
+    }
+}
+
+/// How often each level occurs in the samples picked by `rows`.
+priv fn learn(job: Job, samples: [Sample], rows: [u64]) -> Vec<u32> needs { std.tasks.Tasks } {
+    let parts = std.tasks.par_map<u64, Vec<u32>>(rows) { i =>
+        let w = Bench.new(job, true)
+        try_row(job, samples[i], mut w)
+        w.share.counts
+    }
+    let out = Vec.filled<u32>(COUNTS, 0)
+    for p in parts { for i in 0..COUNTS { out[i] += p[i] } }
+    out
+}
+
+/// Hands row `y` in and writes what can be written now.
+priv fn write_ready(desk: std.sync.Mutex<Desk>, y: u64, mut levels: Tape, steps: Steps) {
+    let work = desk.with { mut d => d.hand_in(y, mut levels) }
+    while move work is .Some(rows) {
+        write_rows(mut rows, steps)
+        work = desk.with { mut d => d.hand_back(mut rows) }
+    }
+}
+
+/// Codes all rows. Returns what the workers found and the partitions with the levels.
+priv fn code_rows(job: Job, steps: Steps, partitions: u64) -> (Vec<Share>, Vec<Vec<u8>>) needs { std.tasks.Tasks } {
+    let (across, down) = (job.source.across, job.source.down)
+    let relay = Relay.new(across, down)
+    let next = std.sync.Atomic.new<u64>(0)
+    let desk = std.sync.Mutex.new(Desk.new(down, partitions, across * down * 16 / partitions))
+    let n = std.num.clamp(std.tasks.Tasks.width(), 1, std.num.min(down, 64))
+    let shares = std.tasks.run_workers<Share>(n) { _ =>
+        let w = Bench.new(job, false)
+        while true {
+            let y = next.fetch_add(1, .AcqRel)
+            if y >= down { break }
+            code_row(job, relay, y, mut w)
+            let pixels = std.mem.take(mut w.pixels)
+            w.share.rows.push(Row { index: y, modes: w.modes.buffer[..w.modes.len].to_vec(), pixels })
+            w.modes.len = 0
+            write_ready(desk, y, mut w.levels, steps)
+        }
+        w.share
+    }
+    (shares, std.sync.Mutex.into_inner(move desk).finish())
+}

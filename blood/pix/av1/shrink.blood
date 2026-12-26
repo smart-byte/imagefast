@@ -1,0 +1,42 @@
+/// The way out for small versions of a picture: squares of samples become one.
+namespace pix.av1
+
+/// Logarithms of the columns and rows of a plane that become one sample. Colour that the stream has at half the size is not
+/// halved again, so chroma planes come out as large as the luma plane.
+pub fn Board.squares(b: Board, plane: u64) -> (u64, u64) {
+    let shrink = b.aim.shrink
+    if plane == 0 { (shrink, shrink) } else { (shrink.saturating_sub(b.f.ss_x), shrink.saturating_sub(b.f.ss_y)) }
+}
+
+/// Size of a plane without what lies outside the picture that a tile belongs to.
+priv fn Board.counted(b: Board, plane: u64) -> (u64, u64) {
+    let (w, h) = b.f.plane_size(plane)
+    if plane == 0 { return (std.num.min(w, b.aim.most_w), std.num.min(h, b.aim.most_h)) }
+    (std.num.min(w, pix.resize.shrunk(b.aim.most_w, b.f.ss_x)), std.num.min(h, pix.resize.shrunk(b.aim.most_h, b.f.ss_y)))
+}
+
+/// Averages rows `from..to` of a plane and appends the result. Squares at the right and lower edge average what they have.
+pub fn Board.shrink_rows(b: Board, p: Plane, plane: u64, from: u64, to: u64, mut out: Vec<u8>) {
+    let (across, along) = b.squares(plane)
+    let extra = b.f.seq.color.bit_depth.to_u64() - 8
+    let (w, h) = b.counted(plane)
+    let wide = pix.resize.shrunk(p.width, across)
+    let k = 1u64 << along
+    let sums: Vec<i16> = Vec.filled(w, 0)
+    let line: Vec<u8> = Vec.filled(wide, 0)
+    let r = from
+    while r < to {
+        let n = std.num.min(k, h.saturating_sub(r))
+        if n > 0 {
+            let rows = p.data[p.at(0, r)..]
+            if across + along == 0 {
+                round_onto(mut out, rows[0..p.width], extra)
+                r += k
+                continue
+            }
+            pix.resize.average_samples(rows, p.stride, n, across, extra, mut sums, mut line[0..pix.resize.shrunk(w, across)])
+        }
+        out.push_bytes(line)
+        r += k
+    }
+}

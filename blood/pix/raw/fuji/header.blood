@@ -1,0 +1,190 @@
+/// Everything about a picture but its samples: size, packing, colour pattern, levels, crop.
+namespace pix.raw.fuji
+
+/// How the stored samples lie on the sensor.
+@derive(Eq, Show, Copy)
+priv enum Lattice {
+    /// Rows and columns.
+    Square,
+    /// Super CCD: the odd columns of a stored row sit half a row lower.
+    Zigzag,
+    /// Super CCD: the odd rows sit half a column to the right.
+    Staggered,
+}
+
+@derive(Eq, Show)
+priv struct Header {
+    pub model: str,
+    /// Size of the stored frame, masked borders included.
+    pub w: u32,
+    pub h: u32,
+    pub bits: u32,
+    /// `.None` for strips of Fujifilm's own Golomb code.
+    pub packing: Option<pix.raw.packed.Packing>,
+    pub lattice: Lattice,
+    /// Colours of the stored samples; for Super CCD, of a finished picture.
+    pub mosaic: pix.raw.sensor.Mosaic,
+    /// Level of no light at each position of the 2x2 tile, for Super CCD that of red, green, green, blue.
+    pub black: [u16; 4],
+    pub white: u16,
+    /// As-shot multipliers of red, green and blue as the file has them.
+    pub balance: [u16; 3],
+    /// The picture, in photosites of the frame or, for Super CCD, of the upright grid.
+    pub crop: pix.raw.sensor.Area,
+    pub orientation: pix.Orientation,
+    /// Where the samples are in the raw section, bytes per run of them and from run to run.
+    priv data_at: u64,
+    priv run_bytes: u64,
+    priv run_pitch: u64,
+}
+
+/// Size, packing and place of the samples.
+@derive(Copy)
+priv struct Block { w: u64, h: u64, bits: u32, packing: Option<pix.raw.packed.Packing>, data_at: u64, run_bytes: u64, run_pitch: u64 }
+
+/// The samples as the raw block's directory describes them.
+priv fn described_block(d: pix.ifd.Directory, s: Sections) -> Block fails { pix.Error } {
+    let .Some(w) = d.number(0xf001) else { fail .Malformed }
+    let .Some(h) = d.number(0xf002) else { fail .Malformed }
+    let .Some(bits) = d.number(0xf003) else { fail .Malformed }
+    let .Some(data_at) = d.number(0xf007) else { fail .Malformed }
+    let words = (d.number(0xf004) ?? 0) == 0
+    let high = (d.number(0xf006) ?? 0) != 0
+    let packing: Option<pix.raw.packed.Packing> = match bits {
+        12 | 14 | 16 if s.compression != 0 => .None,
+        12 | 14 | 16 if words => .Some(.Little(0)),
+        12 | 14 if high => .Some(.HighWords(bits)),
+        12 => .Some(.Low(12)),
+        _ => fail .Unsupported,
+    }
+    let row = if packing is .Some(.Low(_) | .HighWords(_)) { (d.number(0xf005) ?? 0) * 4 } else { w * 2 }
+    Block { w, h, bits: bits.to_u32(), packing, data_at, run_bytes: row, run_pitch: row }
+}
+
+/// Older bodies store bare 16-bit words, in the byte order of the picture's EXIF block.
+priv fn bare_block(s: Sections) -> Block fails { pix.Error } {
+    let .Some((h, w)) = pair(s.tags, 0x100) else { fail .Malformed }
+    let big = if exif(s.jpeg) is .Some(e) { e[0] == 'M' } else { false }
+    let row = w.to_u64() * 2
+    Block {
+        w: w.to_u64(),
+        h: h.to_u64(),
+        bits: 14,
+        packing: .Some(pix.raw.packed.plain(big)),
+        data_at: 0,
+        run_bytes: if s.run_pitch == 0 { row } else { s.run_bytes },
+        run_pitch: if s.run_pitch == 0 { row } else { s.run_pitch },
+    }
+}
+
+/// Tag 0x130 names the colours of four photosites; bit 3 of the second marks a square lattice and bit 7
+/// of the first tells the two Super CCD readouts apart.
+priv fn lattice_of(tags: [u8]) -> Lattice {
+    let .Some(d) = tag(tags, 0x130) else { return .Square }
+    if d.len() < 2 || d[1] & 8 != 0 { return .Square }
+    if d[0] >= 128 { .Staggered } else { .Zigzag }
+}
+
+/// Which colour each photosite has. Bodies with a directory give the place of red in the 2x2 tile there;
+/// the few older ones with a square lattice start with red.
+priv fn mosaic_of(tags: [u8], d: Option<pix.ifd.Directory>) -> pix.raw.sensor.Mosaic fails { pix.Error } {
+    if tag(tags, 0x131) is .Some(t) {
+        if t.len() != 36 { fail .Malformed }
+        let tile: [u8; 36] = [0; 36]
+        for i in 0..36 {
+            // Stored from the last photosite to the first.
+            tile[i] = t[35 - i]
+            if tile[i] > 2 { fail .Malformed }
+        }
+        return .XTrans(tile)
+    }
+    let red: u64 = if d is .Some(dir) { dir.number(0xf009) ?? 0 } else { 0 }
+    match red {
+        0 => .Bayer([0, 1, 1, 2]),
+        1 => .Bayer([1, 0, 2, 1]),
+        2 => .Bayer([1, 2, 0, 1]),
+        3 => .Bayer([2, 1, 1, 0]),
+        _ => fail .Unsupported,
+    }
+}
+
+/// Black levels from the directory, one per photosite of the colour tile; X-Trans tiles are averaged
+/// over the nine photosites that share a position of the 2x2 tile.
+priv fn described_black(d: pix.ifd.Directory) -> [u16; 4] {
+    let none: [u16; 4] = [0; 4]
+    let .Some(e) = d.find(0xf00a) else { return none }
+    let side: u64 = if e.count == 36 { 6 } else if e.count == 4 { 2 } else { return none }
+    let sum: [u64; 4] = [0; 4]
+    for i in 0..e.count {
+        sum[(i / side % 2) * 2 + i % side % 2] += std.num.min(d.tiff.uint(e, i) ?? 0, 65535)
+    }
+    let n = e.count / 4
+    let out: [u16; 4] = [0; 4]
+    for i in 0..4 { out[i] = ((sum[i] + n / 2) / n).to_u16() }
+    out
+}
+
+/// Black levels of older bodies, which the CFA header gives as green, red, green, blue.
+priv fn tagged_black(tags: [u8]) -> [u16; 4] {
+    let .Some(v) = grgb(tags, 0x4000) else { return [0; 4] }
+    [v[1], v[0], v[2], v[3]]
+}
+
+/// The picture as tags 0x110 and 0x111 give it. Super CCD bodies count columns of the upright grid but only
+/// every second row, and those that scan the sensor on its side give the size of the turned picture.
+priv fn crop_of(tags: [u8], lattice: Lattice, w: u64, h: u64) -> pix.raw.sensor.Area {
+    let whole = pix.raw.sensor.Area.whole(w, h)
+    let .Some((top, left)) = pair(tags, 0x110) else { return whole }
+    let .Some((rows, columns)) = pair(tags, 0x111) else { return whole }
+    let (x, y, cw, ch) = if lattice == .Square {
+        (left.to_u64(), top.to_u64(), columns.to_u64(), rows.to_u64())
+    } else if columns.to_u64() > w {
+        (top.to_u64() * 2, left.to_u64(), rows.to_u64() * 2, columns.to_u64())
+    } else {
+        (left.to_u64(), top.to_u64() * 2, columns.to_u64(), rows.to_u64() * 2)
+    }
+    pix.raw.sensor.Area.inside(w, h, x, y, cw, ch) ?? whole
+}
+
+/// Reads all headers.
+priv fn header(bytes: [u8]) -> Header fails { pix.Error } {
+    let s = sections(bytes)?
+    let d = raw_directory(s.raw)
+    let f = if d is .Some(dir) { described_block(dir, s)? } else { bare_block(s)? }
+    if f.w == 0 || f.h == 0 || f.w > 65535 || f.h > 65535 { fail .Malformed }
+    let lattice = if d.is_some() { Lattice.Square } else { lattice_of(s.tags) }
+    let mosaic = if lattice == .Square { mosaic_of(s.tags, d)? } else { pix.raw.sensor.Mosaic.Full }
+    let (gw, gh) = grid_size(lattice, f.w, f.h)
+    let model = body_name(bytes)
+    let quirks = quirks_of(model, f.bits, d.is_some())
+    let crop = crop_of(s.tags, lattice, gw, gh)
+    let turned = lattice != .Square && crop.h > crop.w
+    let upright = if exif(s.jpeg) is .Some(e) { pix.Orientation.from_tiff(e) } else { pix.Orientation.Up }
+    Header {
+        model,
+        w: f.w.to_u32(),
+        h: f.h.to_u32(),
+        bits: f.bits,
+        packing: f.packing,
+        lattice,
+        mosaic,
+        black: if d is .Some(dir) { described_black(dir) } else { tagged_black(s.tags) },
+        white: quirks.white,
+        balance: balance_of(s.tags, d, quirks),
+        crop,
+        orientation: if turned { quarter_turn(upright) } else { upright },
+        data_at: f.data_at,
+        run_bytes: f.run_bytes,
+        run_pitch: f.run_pitch,
+    }
+}
+
+/// The orientation of a picture whose sensor was read out on its side.
+priv fn quarter_turn(o: pix.Orientation) -> pix.Orientation {
+    match o {
+        .Rotate90 => .Rotate180,
+        .Rotate180 => .Rotate270,
+        .Rotate270 => .Up,
+        _ => .Rotate90,
+    }
+}

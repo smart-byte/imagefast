@@ -1,0 +1,132 @@
+/// File to small upright picture, touching as few pixels as the size allows.
+namespace imagefast
+
+/// `Contain` shows the whole picture inside the box, `Cover` fills the box and cuts off what sticks out.
+@derive(Eq, Show, Copy)
+pub enum Fit { Contain, Cover }
+
+/// The box to scale into. Pictures are never enlarged.
+@derive(Eq, Show, Copy)
+pub struct Box {
+    /// At least 1.
+    pub width: u32 = 1024,
+    /// 0 leaves the height open.
+    pub height: u32 = 0,
+    pub fit: Fit = Fit.Contain,
+    pub filter: pix.resize.Filter = pix.resize.Filter.Lanczos3,
+    /// Never planes, for screens and lossless files: chroma then goes straight to its final size and keeps more detail.
+    /// Otherwise pictures from JPEG, WebP, HEIC and AVIF files stay planes, which is what a lossy encoder wants.
+    pub packed: bool = false,
+    pub max_pixels: u64 = 268_435_456,
+}
+
+/// An upright picture in sRGB, with the upright size of the file it came from.
+pub struct Picture {
+    pub pixels: pix.Pixels,
+    pub w: u32,
+    pub h: u32,
+    pub source_w: u32,
+    pub source_h: u32,
+}
+
+/// Size of a `w` by `h` picture scaled for the box, before `Cover` cuts it.
+pub fn Box.scale(b: Box, w: u32, h: u32) -> (u32, u32) {
+    let (fw, fh) = (w.to_f64(), h.to_f64())
+    let sx = b.width.to_f64() / fw
+    let sy = if b.height != 0 { b.height.to_f64() / fh } else if b.fit == .Cover { 0.0 } else { 1.0 }
+    let s = std.num.min(1.0, if b.fit == .Cover { std.num.max(sx, sy) } else { std.num.min(sx, sy) })
+    (std.num.max(1, (fw * s).round().to_u32()), std.num.max(1, (fh * s).round().to_u32()))
+}
+
+/// Reads any supported file into a picture for the box. Profiles other than sRGB are applied, so nothing is left to do.
+pub fn thumbnail(bytes: [u8], b: Box) -> Picture needs { std.tasks.Tasks } fails { pix.Error } {
+    thumbnail_with(bytes, b, probe(bytes)?) { data, options => try decode(data, options) }?
+}
+
+/// The same with the caller's decoder, for programs that carry only some formats. `info` is what its `probe` gave.
+pub fn thumbnail_with(
+    bytes: [u8], b: Box, info: pix.Info, read: ([u8], pix.Options) -> Result<pix.Image, pix.Error> from {},
+) -> Picture needs { std.tasks.Tasks } fails { pix.Error } {
+    if b.width == 0 { fail .Unsupported }
+    let (source_w, source_h) = info.upright()
+    let (tw, th) = b.scale(source_w, source_h)
+    let image = match read(bytes, pix.Options { long_edge: std.num.max(tw, th), max_pixels: b.max_pixels }) {
+        .Ok(image) => image,
+        .Err(e) => fail e,
+    }
+    let orientation = image.orientation
+    let (rw, rh) = if orientation.swaps_axes() { (th, tw) } else { (tw, th) }
+    let foreign = !image.icc.is_empty() && !pix.icc.is_srgb(image.icc)
+    let small: pix.Pixels = if (b.packed || foreign || splits_chroma(orientation, rw, rh)) && image.pixels is .Planar(_) {
+        .Packed(pix.resize.resize_to_rgba(image.pixels, rw, rh, b.filter))
+    } else {
+        pix.resize.into_size(move image.pixels, rw, rh, b.filter)
+    }
+    let pixels = turn(if foreign { into_srgb(move small, image.icc) } else { move small }, orientation)
+    let (w, h) = if b.fit == .Cover { (std.num.min(tw, b.width), if b.height == 0 { th } else { std.num.min(th, b.height) }) } else { (tw, th) }
+    let pixels = if w == tw && h == th { move pixels } else { crop(pix.color.into_rgba(move pixels), (tw - w) / 2, (th - h) / 2, w, h) }
+    Picture { pixels: move pixels, w, h, source_w, source_h }
+}
+
+/// Whether applying it to planes would move halved chroma by a pixel: at an odd size the last sample stands for one pixel
+/// instead of two, and a flip makes it the first.
+priv fn splits_chroma(o: pix.Orientation, w: u32, h: u32) -> bool {
+    let (flips_x, flips_y) = match o {
+        .Up | .Transpose => (false, false),
+        .FlipX | .Rotate270 => (true, false),
+        .FlipY | .Rotate90 => (false, true),
+        .Rotate180 | .Transverse => (true, true),
+    }
+    flips_x && w % 2 == 1 || flips_y && h % 2 == 1
+}
+
+/// Converts pixels with a foreign ICC profile. One that cannot be read is ignored, as browsers do.
+priv fn into_srgb(move pixels: pix.Pixels, icc: [u8]) -> pix.Pixels needs { std.tasks.Tasks } {
+    // Gray stays gray: its profile may know nothing else.
+    let raster = match move pixels {
+        .Packed(r) => r,
+        .Planar(yuv) => pix.color.yuv_to_rgba(yuv),
+    }
+    let _ = try pix.icc.to_srgb(mut raster, icc)
+    .Packed(move raster)
+}
+
+/// Applies the orientation; planes are turned one by one and keep their colour space.
+priv fn turn(move pixels: pix.Pixels, orientation: pix.Orientation) -> pix.Pixels needs { std.tasks.Tasks } {
+    if orientation == .Up { return move pixels }
+    match move pixels {
+        .Packed(raster) => .Packed(pix.resize.orient(move raster, orientation)),
+        .Planar(yuv) => {
+            let (w, h) = if orientation.swaps_axes() { (yuv.h, yuv.w) } else { (yuv.w, yuv.h) }
+            let alpha: Option<pix.Plane> = match move yuv.alpha { .Some(a) => .Some(turn_plane(a, orientation)), .None => .None }
+            .Planar(pix.Yuv {
+                w,
+                h,
+                y: turn_plane(yuv.y, orientation),
+                cb: turn_plane(yuv.cb, orientation),
+                cr: turn_plane(yuv.cr, orientation),
+                alpha: move alpha,
+                matrix: yuv.matrix,
+                full_range: yuv.full_range,
+            })
+        },
+    }
+}
+
+priv fn turn_plane(p: pix.Plane, orientation: pix.Orientation) -> pix.Plane needs { std.tasks.Tasks } {
+    let w = p.w.to_u64()
+    let data = Vec.with_capacity<u8>(w * p.h.to_u64())
+    for row in 0..p.h.to_u64() { data.push_bytes(p.data[row * p.stride..row * p.stride + w]) }
+    let r = pix.resize.orient(pix.Raster { w: p.w, h: p.h, layout: .Gray, data: move data }, orientation)
+    pix.Plane { w: r.w, h: r.h, stride: r.w.to_u64(), data: move r.data }
+}
+
+priv fn crop(r: pix.Raster, x: u32, y: u32, w: u32, h: u32) -> pix.Pixels {
+    let step = r.layout.channels()
+    let data = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * step)
+    for row in y.to_u64()..(y + h).to_u64() {
+        let at = row * r.stride() + x.to_u64() * step
+        data.push_bytes(r.data[at..at + w.to_u64() * step])
+    }
+    .Packed(pix.Raster { w, h, layout: r.layout, data: move data })
+}

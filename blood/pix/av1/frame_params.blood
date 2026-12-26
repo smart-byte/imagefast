@@ -1,0 +1,219 @@
+/// The parts of the frame header that steer quantisation and the filters after reconstruction.
+namespace pix.av1
+
+/// quantization_params(). The deltas are ordered luma DC, U DC, U AC, V DC, V AC.
+@derive(Eq, Show)
+pub struct Quant {
+    pub base: u64,
+    pub delta: [i64; 5],
+    /// Quantiser matrix level of each plane; 15 means a flat matrix.
+    pub matrix: [u64; 3],
+}
+
+priv fn read_delta(mut b: Bits) -> i64 fails { pix.Error } { if b.flag()? { b.su(7)? } else { 0 } }
+
+pub fn Quant.parse(mut b: Bits, seq: Sequence) -> Quant fails { pix.Error } {
+    let q = Quant { base: b.f(8)?, delta: [0; 5], matrix: [15; 3] }
+    q.delta[0] = read_delta(mut b)?
+    if !seq.color.mono {
+        let separate = seq.color.separate_uv_delta_q && b.flag()?
+        q.delta[1] = read_delta(mut b)?
+        q.delta[2] = read_delta(mut b)?
+        q.delta[3] = if separate { read_delta(mut b)? } else { q.delta[1] }
+        q.delta[4] = if separate { read_delta(mut b)? } else { q.delta[2] }
+    }
+    if b.flag()? {
+        q.matrix[0] = b.f(4)?
+        q.matrix[1] = b.f(4)?
+        q.matrix[2] = if seq.color.separate_uv_delta_q { b.f(4)? } else { q.matrix[1] }
+    }
+    q
+}
+
+/// segmentation_params(), with the quantiser index and losslessness of every segment worked out.
+@derive(Eq, Show)
+pub struct Segmentation {
+    pub enabled: bool = false,
+    /// Blocks carry new ids, which may be predicted from the primary reference; otherwise its ids stay in force.
+    pub update_map: bool = false,
+    pub temporal: bool = false,
+    /// Segment ids come before the skip flag, because a segment may imply it.
+    pub preskip: bool = false,
+    pub last_active: u64 = 0,
+    pub delta_q: [i64; 8] = [0; 8],
+    /// Filter level change of each segment for vertical luma edges, horizontal luma edges, U and V.
+    pub delta_lf: [[i64; 4]; 8] = [[0; 4]; 8],
+    pub skip: [bool; 8] = [false; 8],
+    /// Reference that all blocks of a segment use, 0 for intra, or -1.
+    pub refs: [i64; 8] = [-1; 8],
+    pub global_mv: [bool; 8] = [false; 8],
+    pub qidx: [u64; 8] = [0; 8],
+    pub lossless: [bool; 8] = [false; 8],
+}
+
+/// `before` holds the settings of the primary reference.
+pub fn Segmentation.parse(mut b: Bits, quant: Quant, before: Option<Segmentation>) -> Segmentation fails { pix.Error } {
+    let s = Segmentation { enabled: b.flag()? }
+    let update_data = s.enabled
+    s.update_map = s.enabled
+    if s.enabled && before is .Some(old) {
+        s.update_map = b.flag()?
+        s.temporal = s.update_map && b.flag()?
+        update_data = b.flag()?
+        if !update_data {
+            s.preskip = old.preskip
+            s.last_active = old.last_active
+            s.delta_q = old.delta_q
+            s.delta_lf = old.delta_lf
+            s.skip = old.skip
+            s.refs = old.refs
+            s.global_mv = old.global_mv
+        }
+    }
+    if update_data {
+        for i in 0..8 {
+            let active = false
+            if b.flag()? {
+                active = true
+                s.delta_q[i] = b.su(9)?
+            }
+            for k in 0..4 {
+                if b.flag()? {
+                    active = true
+                    s.delta_lf[i][k] = b.su(7)?
+                }
+            }
+            let has_ref = b.flag()?
+            if has_ref { s.refs[i] = b.f(3)?.to_i64() }
+            s.skip[i] = b.flag()?
+            s.global_mv[i] = b.flag()?
+            if has_ref || s.skip[i] || s.global_mv[i] {
+                active = true
+                s.preskip = true
+            }
+            if active { s.last_active = i }
+        }
+    }
+    let flat = quant.delta.all(|d| d == 0)
+    for i in 0..8 {
+        s.qidx[i] = std.num.clamp(quant.base.to_i64() + s.delta_q[i], 0, 255).to_u64()
+        s.lossless[i] = s.qidx[i] == 0 && flat
+    }
+    s
+}
+
+/// delta_q_params() and delta_lf_params(): whether superblocks change the quantiser and the filter levels.
+@derive(Eq, Show, Copy)
+pub struct Deltas {
+    pub q: bool = false,
+    pub q_shift: u64 = 0,
+    pub lf: bool = false,
+    pub lf_shift: u64 = 0,
+    /// One filter level change per edge direction and plane instead of a common one.
+    pub lf_multi: bool = false,
+}
+
+pub fn Deltas.parse(mut b: Bits, quant: Quant, allow_intrabc: bool) -> Deltas fails { pix.Error } {
+    let d = Deltas {}
+    if quant.base == 0 || !b.flag()? { return d }
+    d.q = true
+    d.q_shift = b.f(2)?
+    if !allow_intrabc && b.flag()? {
+        d.lf = true
+        d.lf_shift = b.f(2)?
+        d.lf_multi = b.flag()?
+    }
+    d
+}
+
+/// loop_filter_params(). Levels are for vertical luma edges, horizontal luma edges, U and V.
+@derive(Eq, Show)
+pub struct LoopFilter {
+    pub level: [u64; 4] = [0; 4],
+    pub sharpness: u64 = 0,
+    pub delta_enabled: bool = true,
+    /// Level changes for intra blocks and for the seven references, and for global motion and other motion.
+    pub ref_delta: [i64; 8] = [1, 0, 0, 0, -1, 0, -1, -1],
+    pub mode_delta: [i64; 2] = [0; 2],
+}
+
+/// `before` holds the settings of the primary reference.
+pub fn LoopFilter.parse(mut b: Bits, seq: Sequence, off: bool, before: Option<LoopFilter>) -> LoopFilter fails { pix.Error } {
+    let lf = LoopFilter {}
+    if off { return lf }
+    if before is .Some(old) {
+        lf.ref_delta = old.ref_delta
+        lf.mode_delta = old.mode_delta
+    }
+    lf.level[0] = b.f(6)?
+    lf.level[1] = b.f(6)?
+    if !seq.color.mono && lf.level[0] + lf.level[1] > 0 {
+        lf.level[2] = b.f(6)?
+        lf.level[3] = b.f(6)?
+    }
+    lf.sharpness = b.f(3)?
+    lf.delta_enabled = b.flag()?
+    if lf.delta_enabled && b.flag()? {
+        for i in 0..8 { if b.flag()? { lf.ref_delta[i] = b.su(7)? } }
+        for i in 0..2 { if b.flag()? { lf.mode_delta[i] = b.su(7)? } }
+    }
+    lf
+}
+
+/// cdef_params(). A strength holds the primary part times four plus the secondary part, whose code 3 means 4.
+@derive(Eq, Show)
+pub struct Cdef {
+    pub enabled: bool = false,
+    pub damping: u64 = 3,
+    /// Bits of the strength index of each 64x64 block.
+    pub bits: u64 = 0,
+    pub y: [u64; 8] = [0; 8],
+    pub uv: [u64; 8] = [0; 8],
+}
+
+pub fn Cdef.parse(mut b: Bits, seq: Sequence, off: bool) -> Cdef fails { pix.Error } {
+    let c = Cdef {}
+    if off || !seq.enable_cdef { return c }
+    c.enabled = true
+    c.damping = b.f(2)? + 3
+    c.bits = b.f(2)?
+    for i in 0..(1u64 << c.bits) {
+        c.y[i] = b.f(6)?
+        if !seq.color.mono { c.uv[i] = b.f(6)? }
+    }
+    c
+}
+
+@derive(Eq, Show, Copy)
+pub enum RestorationType { Off, Switchable, Wiener, SelfGuided }
+
+/// lr_params(): the filter kind of each plane and the logarithm of its unit size.
+@derive(Eq, Show, Copy)
+pub struct Restoration {
+    pub kind: [RestorationType; 3] = [.Off; 3],
+    pub unit_log2: [u64; 3] = [8; 3],
+}
+
+pub fn Restoration.parse(mut b: Bits, seq: Sequence, off: bool) -> Restoration fails { pix.Error } {
+    let r = Restoration {}
+    if off || !seq.enable_restoration { return r }
+    let planes: u64 = if seq.color.mono { 1 } else { 3 }
+    for p in 0..planes {
+        r.kind[p] = match b.f(2)? {
+            0 => .Off,
+            1 => .Switchable,
+            2 => .Wiener,
+            _ => .SelfGuided,
+        }
+    }
+    let chroma = r.kind[1] != .Off || r.kind[2] != .Off
+    if r.kind[0] == .Off && !chroma { return r }
+    let log2: u64 = if seq.use_128x128_superblock { 7 } else { 6 }
+    if b.flag()? {
+        log2 += 1
+        if !seq.use_128x128_superblock { log2 += b.f(1)? }
+    }
+    let uv = if chroma && seq.color.ss_x && seq.color.ss_y { log2 - b.f(1)? } else { log2 }
+    r.unit_log2 = [log2, uv, uv]
+    r
+}

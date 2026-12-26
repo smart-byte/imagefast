@@ -1,0 +1,249 @@
+/// The step sizes of the coefficients of a VarDCT frame, in every form in which they can be coded. Follows
+/// libjxl's quant_weights.cc (BSD-3), including its approximation of powers.
+namespace pix.jxl
+
+/// How the weights of a table are given.
+priv enum Recipe {
+    Usual,
+    Hornuss([f32; 9]),
+    Dct2([f32; 18]),
+    Dct4 { factors: [f32; 6], rings: Rings },
+    Dct4x8 { factors: [f32; 3], rings: Rings },
+    Afv { weights: [f32; 27], wide: Rings, small: Rings },
+    Dct(Rings),
+    /// The steps themselves.
+    Raw(Vec<f32>),
+}
+
+priv const TINY: f32 = 0.00000001
+
+/// Reads how the tables of a frame are made. `spread` has the tree for tables that are coded as images.
+priv fn read_recipes(mut r: Bits, spread: Spread, first_stream: u64) -> Vec<Recipe> fails { pix.Error } {
+    let out: Vec<Recipe> = []
+    if r.flag()? {
+        for _i in 0..QUANT_TABLES { out.push(.Usual) }
+        return out
+    }
+    for i in 0..QUANT_TABLES { out.push(read_recipe(mut r, i, spread, first_stream + i)?) }
+    out
+}
+
+priv fn read_recipe(mut r: Bits, table: u64, spread: Spread, stream: u64) -> Recipe fails { pix.Error } {
+    let mode = r.take(3)?
+    let (rows, cols) = TABLE_SIZES[table]
+    if mode >= 1 && mode <= 5 && rows * cols != 1 { fail .Malformed }
+    match mode {
+        0 => .Usual,
+        1 => {
+            let w: [f32; 9] = [0.0; 9]
+            for i in 0..9 { w[i] = read_weight(mut r)? * 64.0 }
+            .Hornuss(w)
+        }
+        2 => {
+            let w: [f32; 18] = [0.0; 18]
+            for i in 0..18 { w[i] = read_weight(mut r)? * 64.0 }
+            .Dct2(w)
+        }
+        3 => {
+            let factors: [f32; 6] = [0.0; 6]
+            for i in 0..6 { factors[i] = read_weight(mut r)? }
+            .Dct4 { factors, rings: read_rings(mut r)? }
+        }
+        4 => {
+            let factors: [f32; 3] = [0.0; 3]
+            for i in 0..3 { factors[i] = read_weight(mut r)? }
+            .Dct4x8 { factors, rings: read_rings(mut r)? }
+        }
+        5 => {
+            let weights: [f32; 27] = [0.0; 27]
+            for i in 0..27 { weights[i] = r.f16()? * (if i % 9 < 6 { 64.0 } else { 1.0 }) }
+            let wide = read_rings(mut r)?
+            .Afv { weights, wide, small: read_rings(mut r)? }
+        }
+        6 => .Dct(read_rings(mut r)?),
+        _ => read_raw(mut r, rows * 8, cols * 8, spread, stream)?,
+    }
+}
+
+priv fn read_weight(mut r: Bits) -> f32 fails { pix.Error } {
+    let v = r.f16()?
+    if v.abs() < TINY { fail .Malformed }
+    v
+}
+
+priv fn read_rings(mut r: Bits) -> Rings fails { pix.Error } {
+    let out = Rings { count: r.take(4)? + 1, steps: [0.0; 51] }
+    for c in 0..3 {
+        for i in 0..out.count { out.steps[c * RING_ROOM + i] = r.f16()? }
+        if out.steps[c * RING_ROOM] < TINY { fail .Malformed }
+        out.steps[c * RING_ROOM] *= 64.0
+    }
+    out
+}
+
+/// Reads a table as an image of whole numbers.
+priv fn read_raw(mut r: Bits, rows: u64, cols: u64, spread: Spread, stream: u64) -> Recipe fails { pix.Error } {
+    let unit = r.f16()?
+    if unit < TINY { fail .Malformed }
+    // The image is as wide as the rows are many: libjxl names the two sides the other way around here.
+    let m = Modular { bits: 8 }
+    for _c in 0..3 { m.planes.push(Plane { w: rows, h: cols }) }
+    decode_channels(mut m, mut r, spread.tree, stream, spread.group_dim, ANY_SIZE, ANY_SIZE)?
+    m.restore()?
+    let out: Vec<f32> = Vec.with_capacity(rows * cols * 3)
+    if m.planes.len() != 3 { fail .Malformed }
+    for p in m.planes {
+        if p.data.len() != rows * cols { fail .Malformed }
+        for v in p.data {
+            if v <= 0 { fail .Malformed }
+            // The weight is an intermediate step so that rounding is the same.
+            out.push(1.0 / (1.0 / (unit * v.to_f32())))
+        }
+    }
+    .Raw(move out)
+}
+
+/// The step sizes for the three channels one after the other, in units of the block's own step size.
+priv fn steps_of(recipe: Recipe, table: u64) -> Vec<f32> fails { pix.Error } {
+    let (rows, cols) = (TABLE_SIZES[table].0 * 8, TABLE_SIZES[table].1 * 8)
+    let w = match recipe {
+        .Usual => match table {
+            1 => hornuss_weights(HORNUSS_WEIGHTS),
+            2 => dct2_weights(DCT2_WEIGHTS),
+            3 => dct4_weights([1.0; 6], usual_rings(3))?,
+            9 => dct4x8_weights([1.0; 3], usual_rings(9))?,
+            10 => afv_weights(AFV_WEIGHTS, usual_rings(9), usual_rings(3))?,
+            _ => ring_weights(rows, cols, usual_rings(table))?,
+        },
+        .Hornuss(w) => hornuss_weights(w),
+        .Dct2(w) => dct2_weights(w),
+        .Dct4 { factors, rings } => dct4_weights(factors, rings)?,
+        .Dct4x8 { factors, rings } => dct4x8_weights(factors, rings)?,
+        .Afv { weights, wide, small } => afv_weights(weights, wide, small)?,
+        .Dct(rings) => ring_weights(rows, cols, rings)?,
+        .Raw(steps) => return steps.clone(),
+    }
+    for v in mut w {
+        if !(v >= TINY) || v >= 100000000.0 { fail .Malformed }
+        v = 1.0 / v
+    }
+    w
+}
+
+priv fn hornuss_weights(w: [f32; 9]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(192, 0.0)
+    for c in 0..3 {
+        for i in 0..64 { out[64 * c + i] = w[3 * c] }
+        out[64 * c + 1] = w[3 * c + 1]
+        out[64 * c + 8] = w[3 * c + 1]
+        out[64 * c + 9] = w[3 * c + 2]
+    }
+    out
+}
+
+/// Each square of the pyramid has a weight for its sides and one for its corner.
+priv fn dct2_weights(w: [f32; 18]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(192, 0.0)
+    for c in 0..3 {
+        for y in 0..8u64 {
+            for x in 0..8u64 {
+                let level = bit_width(std.num.max(x, y))
+                if level == 0 {
+                    out[64 * c] = 1.0
+                    continue
+                }
+                let corner: u64 = if bit_width(std.num.min(x, y)) == level { 1 } else { 0 }
+                out[64 * c + 8 * y + x] = w[6 * c + 2 * (level - 1) + corner]
+            }
+        }
+    }
+    out
+}
+
+priv fn dct4_weights(factors: [f32; 6], rings: Rings) -> Vec<f32> fails { pix.Error } {
+    let small = ring_weights(4, 4, rings)?
+    let out: Vec<f32> = Vec.with_capacity(192)
+    for c in 0..3 {
+        for y in 0..8 { for x in 0..8 { out.push(small[c * 16 + y / 2 * 4 + x / 2]) } }
+        out[c * 64 + 1] /= factors[c * 2]
+        out[c * 64 + 8] /= factors[c * 2]
+        out[c * 64 + 9] /= factors[c * 2 + 1]
+    }
+    out
+}
+
+priv fn dct4x8_weights(factors: [f32; 3], rings: Rings) -> Vec<f32> fails { pix.Error } {
+    let wide = ring_weights(4, 8, rings)?
+    let out: Vec<f32> = Vec.with_capacity(192)
+    for c in 0..3 {
+        for y in 0..8 { for x in 0..8 { out.push(wide[c * 32 + y / 2 * 8 + x]) } }
+        out[c * 64 + 8] /= factors[c]
+    }
+    out
+}
+
+/// Frequencies of the transform for corners, by which its weights are interpolated.
+priv const AFV_FREQUENCIES: [f32; 16] = [
+    0.0, 0.0, 0.8517778890324296, 5.37778436506804, 0.0, 0.0, 4.734747904497923, 5.449245381693219,
+    1.6598270267479331, 4.0, 7.275749096817861, 10.423227632456525, 2.662932286148962, 7.630657783650829, 8.962388608184032, 12.97166202570235,
+]
+
+/// The three transforms of such a block take turns: corner, square and wide coefficients.
+priv fn afv_weights(w: [f32; 27], wide: Rings, small: Rings) -> Vec<f32> fails { pix.Error } {
+    let (wide_weights, small_weights) = (ring_weights(4, 8, wide)?, ring_weights(4, 4, small)?)
+    let out: Vec<f32> = Vec.filled(192, 0.0)
+    let low = AFV_FREQUENCIES[2]
+    let range = 12.97166202570235f32 - low + 0.000001f32
+    for c in 0..3 {
+        let bands: [f32; 4] = [w[c * 9 + 5], 0.0, 0.0, 0.0]
+        for i in 1..4 { bands[i] = bands[i - 1] * growth(w[c * 9 + 5 + i]) }
+        for b in bands { if !(b >= TINY) { fail .Malformed } }
+        for y in 0..4 {
+            for x in 0..4 {
+                let v = if x < 2 && y < 2 { 1.0 } else {
+                    let at = (AFV_FREQUENCIES[y * 4 + x] - low) * 3.0 / range
+                    let i = at.to_u64()
+                    bands[i] * power(bands[i + 1] / bands[i], at - i.to_f32())
+                }
+                out[c * 64 + 16 * y + 2 * x] = v
+                if x + y > 0 { out[c * 64 + 16 * y + 2 * x + 1] = small_weights[c * 16 + y * 4 + x] }
+            }
+            for x in 0..8 { if x + y > 0 { out[c * 64 + 16 * y + 8 + x] = wide_weights[c * 32 + y * 8 + x] } }
+        }
+        out[c * 64 + 8] = w[c * 9]
+        out[c * 64 + 1] = w[c * 9 + 1]
+        out[c * 64 + 16] = w[c * 9 + 2]
+        out[c * 64 + 2] = w[c * 9 + 3]
+        out[c * 64 + 18] = w[c * 9 + 4]
+    }
+    out
+}
+
+priv fn growth(v: f32) -> f32 { if v > 0.0 { 1.0 + v } else { 1.0 / (1.0 - v) } }
+
+/// Weights that depend on the distance from the lowest frequency, interpolated between the rings.
+priv fn ring_weights(rows: u64, cols: u64, k: Rings) -> Vec<f32> fails { pix.Error } {
+    let out: Vec<f32> = Vec.with_capacity(rows * cols * 3)
+    for c in 0..3 {
+        let bands: [f32; 17] = [0.0; 17]
+        bands[0] = k.steps[c * RING_ROOM]
+        for i in 1..k.count { bands[i] = bands[i - 1] * growth(k.steps[c * RING_ROOM + i]) }
+        for i in 0..k.count { if !(bands[i] >= TINY) { fail .Malformed } }
+        let scale = (k.count - 1).to_f32() / (1.41421356237f32 + 0.000001f32)
+        let (across, down) = (scale / (cols - 1).to_f32(), scale / (rows - 1).to_f32())
+        for y in 0..rows {
+            let dy = y.to_f32() * down
+            for x in 0..cols {
+                if k.count == 1 {
+                    out.push(bands[0])
+                    continue
+                }
+                let dx = x.to_f32() * across
+                let at = pix.simd.mla1(dx, dx, dy * dy).sqrt()
+                let i = at.to_u64()
+                out.push(bands[i] * power(bands[i + 1] / bands[i], at - i.to_f32()))
+            }
+        }
+    }
+    out
+}

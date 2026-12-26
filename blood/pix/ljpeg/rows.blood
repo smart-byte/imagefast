@@ -1,0 +1,217 @@
+/// Lossless JPEG: from the true samples of units to rows, and from there to their places in the picture.
+namespace pix.ljpeg
+
+priv const CARRY: u64 = 0xFFFF_FFFF
+
+/// What the rows of a stream look like.
+@derive(Copy)
+priv struct Shape {
+    /// Samples per row of MCUs, rows, and samples per MCU.
+    row: u64,
+    down: u64,
+    values: u64,
+    /// Samples of the first component in an MCU, which predict from one another.
+    lumas: u64,
+    predictor: u8,
+    /// The prediction of the very first sample.
+    initial: u16,
+}
+
+/// Where a stream's samples go: they fill `count` columns of `width` one after another, then a last one,
+/// each from top to bottom and as high as the picture. Rows of the picture lie `stride` samples apart.
+@derive(Copy)
+priv struct Target {
+    stride: u64,
+    h: u64,
+    count: u64,
+    width: u64,
+    /// Width of the last column, and how much of that the picture has.
+    last: u64,
+    keep: u64,
+}
+
+/// A run of true samples, in `units[unit]` or, for `CARRY`, among those carried over.
+@derive(Copy)
+priv struct Span { unit: u64, piece: Piece, at: u64 }
+
+/// Whole rows whose differences are known.
+priv struct Rows {
+    shape: Shape,
+    spans: Vec<Span>,
+    /// Samples in `spans`.
+    count: u64,
+    /// The samples each row predicts its first MCU from, and those for the row behind the last.
+    starts: Vec<[u16; 4]>,
+    start: [u16; 4],
+    /// Rows finished before these, and how many these are.
+    done: u64,
+    rows: u64,
+}
+
+priv fn rows_new(shape: Shape) -> Rows {
+    Rows { shape, spans: [], count: 0, starts: [], start: [shape.initial; 4], done: 0, rows: 0 }
+}
+
+priv fn rows_push(mut r: Rows, unit: u64, piece: Piece) {
+    r.spans.push(Span { unit, piece, at: r.count })
+    r.count += piece.len
+}
+
+priv fn span_samples(units: [Unit], carry: [u16], s: Span) -> [u16] from { units, carry } {
+    if s.unit == CARRY { return carry[s.piece.from..s.piece.from + s.piece.len] }
+    let all = if s.piece.fixed { units[s.unit].fix.view_of() } else { units[s.unit].out.view_of() }
+    all[s.piece.from..s.piece.from + s.piece.len]
+}
+
+/// Counts the whole rows in the spans and finds what each starts from.
+@overflow(wrap)
+priv fn rows_start(mut r: Rows, units: [Unit], carry: [u16]) {
+    r.rows = std.num.min(r.count / r.shape.row, r.shape.down - r.done)
+    r.starts.clear()
+    let chains = if r.shape.lumas > 1 { 3 } else { r.shape.values }
+    let cursor: u64 = 0
+    for y in 0..r.rows {
+        r.starts.push(r.start)
+        // The samples of the first MCU may cross into the next span; the next row starts further on.
+        for j in 0..chains {
+            let place = y * r.shape.row + (if j > 0 { j + r.shape.lumas - 1 } else { 0 })
+            while r.spans[cursor].at + r.spans[cursor].piece.len <= place { cursor += 1 }
+            let s = r.spans[cursor]
+            r.start[j & 3] = r.start[j & 3].wrapping_add(span_samples(units, carry, s)[place - s.at])
+        }
+    }
+}
+
+/// Copies the differences from `at` on into `row`.
+priv fn rows_copy(r: Rows, units: [Unit], carry: [u16], at: u64, mut row: [u16]) {
+    let i = if r.spans.len() == 1 { 0 } else { r.spans.view_of().partition_point { s => s.at + s.piece.len <= at } }
+    let filled: u64 = 0
+    while filled < row.len() && i < r.spans.len() {
+        let s = r.spans[i]
+        let skip = at + filled - s.at
+        let n = std.num.min(s.piece.len - skip, row.len() - filled)
+        std.slice.copy_from(mut row[filled..filled + n], span_samples(units, carry, s)[skip..skip + n])
+        filled += n
+        i += 1
+    }
+}
+
+/// Makes the first samples of row `y`, for predictor 1.
+@overflow(wrap)
+priv fn row_sums(r: Rows, units: [Unit], carry: [u16], y: u64, mut row: [u16]) {
+    let at = y * r.shape.row
+    let s = r.spans[if r.spans.len() == 1 { 0 } else { r.spans.view_of().partition_point { s => s.at + s.piece.len <= at } }]
+    if at + row.len() <= s.at + s.piece.len {
+        let src = span_samples(units, carry, s)[at - s.at..at - s.at + row.len()]
+        accumulate_from(src, mut row, r.starts[y], r.shape.values, r.shape.lumas)
+        return
+    }
+    rows_copy(r, units, carry, at, mut row)
+    accumulate(mut row, r.starts[y], r.shape.values, r.shape.lumas)
+}
+
+/// The part of the rows' samples that column `s` gets: the column's own rows, from and to.
+priv fn column_rows(r: Rows, t: Target, s: u64) -> (u64, u64) {
+    let width = if s < t.count { t.width } else { t.last }
+    let from = s * t.width * t.h
+    let a = std.num.max(r.done * r.shape.row, from)
+    let b = std.num.min((r.done + r.rows) * r.shape.row, from + width * t.h)
+    if a >= b { return (0, 0) }
+    ((a - from) / width, (b - from + width - 1) / width)
+}
+
+/// Writes rows `y0` to `y1` of column `s`, as far as these rows hold them, with predictor 1. `out` starts
+/// at row `y0` of the picture.
+priv fn column_write(r: Rows, units: [Unit], carry: [u16], t: Target, s: u64, y0: u64, y1: u64, mut out: [u16]) {
+    let row = r.shape.row
+    let left = s * t.width
+    let (width, keep) = if s < t.count { (t.width, t.width) } else { (t.last, t.keep) }
+    if width == row {
+        // Rows of the stream are rows of the picture.
+        for y in y0..y1 {
+            let at = (y - y0) * t.stride + left
+            row_sums(r, units, carry, s * t.h + y - r.done, mut out[at..at + keep])
+        }
+        return
+    }
+    let first = left * t.h
+    let a = std.num.max(r.done * row, first + y0 * width)
+    let b = std.num.min((r.done + r.rows) * row, first + y1 * width)
+    let line: Vec<u16> = Vec.filled<u16>(row, 0)
+    let p = a
+    while p < b {
+        let y = p / row
+        let end = std.num.min(b, (y + 1) * row)
+        row_sums(r, units, carry, y - r.done, mut line.view_of_mut())
+        place_run(line[p - y * row..end - y * row], p - first - y0 * width, width, keep, t.stride, left, mut out)
+        p = end
+    }
+}
+
+/// Copies samples to a column from its place `at` on.
+priv fn place_run(from: [u16], at: u64, width: u64, keep: u64, stride: u64, left: u64, mut out: [u16]) {
+    let i: u64 = 0
+    while i < from.len() {
+        let (y, x) = ((at + i) / width, (at + i) % width)
+        let n = std.num.min(width - x, from.len() - i)
+        if x < keep {
+            let m = std.num.min(n, keep - x)
+            let to = y * stride + left + x
+            std.slice.copy_from(mut out[to..to + m], from[i..i + m])
+        }
+        i += n
+    }
+}
+
+/// Finishes all rows one after another, on this core.
+priv fn rows_write(r: Rows, units: [Unit], carry: [u16], t: Target, mut out: [u16]) {
+    if r.shape.predictor != 1 { rows_above(r, units, carry, t, mut out); return }
+    for s in 0..t.count + 1 {
+        let (y0, y1) = column_rows(r, t, s)
+        if y0 < y1 { column_write(r, units, carry, t, s, y0, y1, mut out[y0 * t.stride..]) }
+    }
+}
+
+/// `rows_write` for predictors that look at the row above. Needs a target whose rows are those of the stream.
+priv fn rows_above(r: Rows, units: [Unit], carry: [u16], t: Target, mut out: [u16]) {
+    let n = std.num.min(r.rows, t.h.saturating_sub(r.done))
+    let y: u64 = 0
+    while y < n {
+        let at = (r.done + y) * t.stride
+        let team = if r.done + y > 0 && y + TEAM <= n && r.shape.values == 1 && t.keep > TEAM { TEAM } else { 1 }
+        for k in 0..team {
+            rows_copy(r, units, carry, (y + k) * r.shape.row, mut out[at + k * t.stride..at + k * t.stride + t.keep])
+        }
+        if r.done + y == 0 {
+            accumulate(mut out[at..at + t.keep], r.starts[y], r.shape.values, r.shape.lumas)
+        } else if team == TEAM {
+            predict_team(mut out, at, t.stride, t.keep, r.shape.predictor)
+        } else {
+            predict_row(mut out, at, t.stride, t.keep, r.shape.values, r.shape.predictor)
+        }
+        y += team
+    }
+}
+
+/// A target whose rows are those of the stream.
+priv fn target_plain(shape: Shape, stride: u64) -> Target {
+    Target { stride, h: shape.down, count: 0, width: 0, last: shape.row, keep: shape.row }
+}
+
+/// `rows_write` on all cores.
+priv fn rows_share(r: Rows, units: [Unit], carry: [u16], t: Target, mut out: [u16]) needs { std.tasks.Tasks } {
+    if r.shape.predictor != 1 { rows_above(r, units, carry, t, mut out); return }
+    for s in 0..t.count + 1 {
+        let (y0, y1) = column_rows(r, t, s)
+        if y0 == y1 { continue }
+        let (width, keep) = if s < t.count { (t.width, t.width) } else { (t.last, t.keep) }
+        // A core decodes the rows of the stream that its band shares with others by itself, so bands hold several.
+        let least = if width == r.shape.row { 1 } else { r.shape.row * 8 / width + 1 }
+        let band = std.num.max((y1 - y0) / (std.tasks.Tasks.width() * 4), least)
+        let end = (y1 - 1) * t.stride + s * t.width + keep
+        std.tasks.par_for_chunks_mut<u16>(mut out[y0 * t.stride..end], t.stride * band) { b, mut chunk =>
+            let from = y0 + b * band
+            column_write(r, units, carry, t, s, from, std.num.min(from + band, y1), mut chunk)
+        }
+    }
+}

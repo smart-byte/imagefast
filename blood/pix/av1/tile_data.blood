@@ -1,0 +1,221 @@
+/// What parsing a tile yields: flat lists in decoding order that reconstruction walks once from front to back.
+///
+/// A block that is not skipped owns transform records in this order: for each 64x64 part of the block first its luma
+/// transforms row by row (a block predicted by motion with a split transform goes through the split tree instead), then those of U, then
+/// those of V. Transforms that start outside the picture have no record. Each record owns `Transform.count` coefficients.
+namespace pix.av1
+
+@derive(Copy, Eq, Show)
+pub struct Block {
+    /// Position in the frame in units of four pixels.
+    pub x: u16 = 0,
+    pub y: u16 = 0,
+    /// `BS_*`
+    pub size: u8 = 0,
+    pub segment: u8 = 0,
+    pub skip: bool = false,
+    /// A copy from elsewhere in the frame, displaced by `mv_x`, `mv_y`; the modes do not apply.
+    pub intrabc: bool = false,
+    /// Predicted by motion: an `intrabc` block, or one that takes the next entry of `TileData.predictions`.
+    pub inter: bool = false,
+    /// The block carries the chroma of its area. Small blocks leave that to the last one of a group.
+    pub has_chroma: bool = false,
+    /// `EDGE_*` bits
+    pub edges: u8 = 0,
+    /// Whether the block above or to the left has a smooth predictor: 1 for luma, 2 for chroma.
+    pub near_smooth: u8 = 0,
+    pub y_mode: u8 = 0,
+    /// Steps of three degrees, or the filter set of `FILTER_PRED`.
+    pub y_angle: i8 = 0,
+    pub uv_mode: u8 = 0,
+    pub uv_angle: i8 = 0,
+    /// Weights of `CFL_PRED` in eighths.
+    pub cfl_u: i8 = 0,
+    pub cfl_v: i8 = 0,
+    /// Colours of the palettes, 0 without. U and V share the size and the index map.
+    pub palette_y: u8 = 0,
+    pub palette_uv: u8 = 0,
+    /// Transform size of luma (the largest one if it is split) and of chroma.
+    pub tx: u8 = 0,
+    pub uv_tx: u8 = 0,
+    /// Splits of the luma transforms of an `inter` block: bit `row * 4 + column` for the first and second level.
+    pub split0: u8 = 0,
+    pub split1: u16 = 0,
+    /// Displacement in eighths of a pixel, always whole pixels.
+    pub mv_y: i16 = 0,
+    pub mv_x: i16 = 0,
+    /// Filter level changes for vertical luma edges, horizontal luma edges, U and V.
+    pub delta_lf: [i8; 4] = [0; 4],
+}
+
+/// Modes with one reference. `Prediction.mode` numbers the pairs of modes with two references by itself.
+priv const MODE_NEAREST: u8 = 0
+priv const MODE_NEAR: u8 = 1
+priv const MODE_GLOBAL: u8 = 2
+priv const MODE_NEW: u8 = 3
+/// Both halves follow global motion.
+priv const PAIR_GLOBAL: u8 = 6
+
+/// How the predictions from two references are joined: not at all, weighted by distance in time, averaged, by a mask from their
+/// difference, or by a wedge.
+priv const JOIN_NONE: u8 = 0
+priv const JOIN_DISTANCE: u8 = 1
+priv const JOIN_AVERAGE: u8 = 2
+priv const JOIN_DIFFERENCE: u8 = 3
+priv const JOIN_WEDGE: u8 = 4
+
+priv const MOTION_SIMPLE: u8 = 0
+/// Blended with predictions by the motion of the neighbours.
+priv const MOTION_OVERLAPPED: u8 = 1
+priv const MOTION_WARP: u8 = 2
+
+/// How a block is predicted from other frames.
+@derive(Copy, Eq, Show)
+pub struct Prediction {
+    /// Index into `InterHeader.slots`, or -1 for none.
+    pub refs: [i8; 2] = [-1; 2],
+    /// Vertical and horizontal displacement for each reference in eighths of a pixel.
+    pub mv: [[i16; 2]; 2] = [[0; 2]; 2],
+    /// `MODE_*`; a block of 8x8 pixels or more follows a global warp only with `MODE_GLOBAL` or `PAIR_GLOBAL`.
+    pub mode: u8 = 0,
+    /// `JOIN_*`
+    pub join: u8 = 0,
+    /// Shape number of the wedge mask, and whether the mask of a join is inverted.
+    pub wedge: u8 = 0,
+    pub inverted: bool = false,
+    /// Intra mode to blend in (DC, vertical, horizontal, smooth), or -1; along a wedge or fading out from the edge.
+    pub intra_mode: i8 = -1,
+    pub has_wedge: bool = false,
+    /// `MOTION_*`
+    pub motion: u8 = 0,
+    /// The model of `MOTION_WARP`, laid out like `Warp.m`. All zero if the samples gave none: then the vector counts.
+    pub warp: [i32; 6] = [0; 6],
+    /// Vertical and horizontal interpolation filter: regular, smooth, sharp, bilinear.
+    pub filter: [u8; 2] = [0; 2],
+}
+
+pub fn Prediction.set_mv(mut p: Prediction, half: u64, v: u32) { p.mv[half] = [mv_y(v).to_i16(), mv_x(v).to_i16()] }
+
+/// One coded transform.
+@derive(Copy, Eq, Show)
+pub struct Transform { bits: u32 }
+
+pub fn Transform.pack(size: u64, kind: u64, eob: u64, count: u64) -> Transform {
+    Transform { bits: (count | kind << 11 | eob << 16 | size << 26).to_u32() }
+}
+
+/// Coefficients that are not zero; 0 means that there is nothing to add.
+pub fn Transform.count(t: Transform) -> u64 { (t.bits & 2047).to_u64() }
+
+/// Transform type
+pub fn Transform.kind(t: Transform) -> u8 { ((t.bits >> 11) & 31).to_u8() }
+
+/// Scan index of the last coefficient, for choosing a partial transform.
+pub fn Transform.eob(t: Transform) -> u64 { ((t.bits >> 16) & 1023).to_u64() }
+
+/// `TX_*`
+pub fn Transform.size(t: Transform) -> u8 { (t.bits >> 26).to_u8() }
+
+@derive(Copy, Eq, Show)
+pub struct RestorationUnit {
+    pub plane: u8,
+    /// Index of the unit in its plane, across the whole frame.
+    pub col: u16,
+    pub row: u16,
+    /// `Wiener` or `SelfGuided`. Units without an entry are not filtered.
+    pub kind: RestorationType,
+    /// First three taps of the vertical and of the horizontal Wiener filter.
+    pub wiener: [i8; 6],
+    /// Strength set and weights of the self-guided filter.
+    pub set: u8 = 0,
+    pub weights: [i8; 2],
+}
+
+/// Positions in the lists of `TileData` where a superblock starts.
+@derive(Copy, Eq, Show)
+pub struct SuperblockStart {
+    pub block: u32,
+    pub transform: u32,
+    pub coef: u32,
+    pub palette: u32,
+    pub index: u32,
+    pub prediction: u32,
+}
+
+/// The lists of a tile, or of one row of its superblocks.
+@derive(Eq, Show)
+pub struct TileData {
+    /// Area of the tile in units of four pixels, cut at the picture's edge.
+    pub x0: u64 = 0,
+    pub y0: u64 = 0,
+    pub x1: u64 = 0,
+    pub y1: u64 = 0,
+    pub blocks: Vec<Block> = [],
+    /// One for each block that is `inter` but not `intrabc`.
+    pub predictions: Vec<Prediction> = [],
+    pub transforms: Vec<Transform> = [],
+    /// `value << 10 | position` with the dequantised value and the position `column * height + row`, where the height counts
+    /// at most 32 rows.
+    pub coefs: Vec<i32> = [],
+    /// Colours of each palette block: luma, then U, then V.
+    pub palettes: Vec<u16> = [],
+    /// Colour index of every pixel of palette blocks, row by row over the whole block: luma, then chroma.
+    pub indices: Vec<u8> = [],
+    /// One entry per superblock.
+    pub superblocks: Vec<SuperblockStart> = [],
+    /// Strength index of each 64x64 block, row by row; -1 where every block is skipped. The first row is row `cdef_top` of
+    /// the frame.
+    pub cdef: Vec<i8> = [],
+    pub cdef_cols: u64 = 0,
+    pub cdef_top: u64 = 0,
+    pub units: Vec<RestorationUnit> = [],
+    /// For later blocks and frames: probabilities at the end, if frames start with those of this tile; segments and motion by
+    /// position in units of four pixels.
+    pub cdfs: Vec<u8> = [],
+    pub segments: Vec<u8> = [],
+    pub motion: Motion = Motion { cols: 0, at: [] },
+}
+
+/// Width and height of a `BS_*` size in pixels.
+pub fn block_pixels(size: u8) -> (u64, u64) {
+    let d = (size & 31).to_u64() * 4
+    (BLOCK_DIM[d].to_u64() * 4, BLOCK_DIM[d + 1].to_u64() * 4)
+}
+
+/// Width and height of a `TX_*` size in pixels.
+pub fn transform_pixels(size: u8) -> (u64, u64) {
+    let d = (size & 31).to_u64() * 8
+    (TX_DIM[d].to_u64() * 4, TX_DIM[d + 1].to_u64() * 4)
+}
+
+/// Moves the lists into `spare`, whose buffers take their place. Rows `from..to` of units of four pixels were parsed.
+pub fn TileData.hand_over(mut t: TileData, mut spare: TileData, from: u64, to: u64) {
+    spare.clear()
+    spare.x0 = t.x0
+    spare.y0 = t.y0
+    spare.x1 = t.x1
+    spare.y1 = t.y1
+    std.mem.swap(mut spare.blocks, mut t.blocks)
+    std.mem.swap(mut spare.predictions, mut t.predictions)
+    std.mem.swap(mut spare.transforms, mut t.transforms)
+    std.mem.swap(mut spare.coefs, mut t.coefs)
+    std.mem.swap(mut spare.palettes, mut t.palettes)
+    std.mem.swap(mut spare.indices, mut t.indices)
+    std.mem.swap(mut spare.superblocks, mut t.superblocks)
+    std.mem.swap(mut spare.units, mut t.units)
+    spare.cdef.append_copy(t.cdef[(from / 16 - t.cdef_top) * t.cdef_cols..((to + 15) / 16 - t.cdef_top) * t.cdef_cols].to_vec())
+    spare.cdef_cols = t.cdef_cols
+    spare.cdef_top = from / 16
+}
+
+priv fn TileData.clear(mut t: TileData) {
+    t.blocks.clear()
+    t.predictions.clear()
+    t.transforms.clear()
+    t.coefs.clear()
+    t.palettes.clear()
+    t.indices.clear()
+    t.superblocks.clear()
+    t.units.clear()
+    t.cdef.clear()
+}

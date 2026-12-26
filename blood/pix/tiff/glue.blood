@@ -1,0 +1,102 @@
+/// Puts the JPEG streams of several blocks together as one stream, so that `pix.jpeg` can decode them on all cores.
+///
+/// Each block starts its entropy coding afresh, just as JPEG data does behind a restart marker. So blocks of the same size
+/// with the same tables make one picture, stacked one above the other, with a restart marker between two of them.
+namespace pix.tiff
+
+/// Where the parts of one stream are: the segments in front of the scan, the frame header among them, and the coded data.
+@derive(Copy)
+priv struct Stream { head: [u8], frame: u64, data: [u8] }
+
+/// Splits a stream. `None` for anything but one sequential scan without restarts.
+priv fn split_stream(src: [u8]) -> Option<Stream> {
+    if src.len() < 4 || src[0] != 255 || src[1] != 0xd8 { return .None }
+    let (at, frame): (u64, u64) = (2, 0)
+    loop {
+        if at + 4 > src.len() || src[at] != 255 { return .None }
+        let marker = src[at + 1]
+        if marker == 255 {
+            at += 1
+            continue
+        }
+        let len = std.bytes.load_u16_be(src, at + 2).to_u64()
+        if len < 2 || at + 2 + len > src.len() { return .None }
+        match marker {
+            0xc0 | 0xc1 => {
+                if len < 11 { return .None }
+                frame = at
+            },
+            // An interval of 0 stands for none.
+            0xdd => if len < 4 || src[at + 4] != 0 || src[at + 5] != 0 { return .None },
+            0xc4 | 0xdb | 0xda | 0xfe => {},
+            _ => if marker < 0xe0 || marker > 0xef { return .None },
+        }
+        if marker == 0xda {
+            // A scan that leaves out components is not the only one.
+            if frame == 0 || len < 3 || src[at + 4] != src[frame + 9] { return .None }
+            at += 2 + len
+            break
+        }
+        at += 2 + len
+    }
+    let end = src.len()
+    while end > at && src[end - 1] == 0 { end -= 1 }
+    if end >= at + 2 && src[end - 2] == 255 && src[end - 1] == 0xd9 { end -= 2 }
+    .Some(Stream { head: src[2..at], frame: frame - 2, data: src[at..end] })
+}
+
+/// Units of a frame along both sides, and the size of a unit in pixels.
+priv fn unit_size(head: [u8], frame: u64) -> (u64, u64) {
+    let (h, v): (u64, u64) = (1, 1)
+    let n = head[frame + 9].to_u64()
+    if n == 1 { return (8, 8) }
+    for i in 0..n {
+        let at = frame + 11 + i * 3
+        if at >= head.len() { break }
+        h = std.num.max(h, (head[at] >> 4).to_u64())
+        v = std.num.max(v, (head[at] & 15).to_u64())
+    }
+    (h * 8, v * 8)
+}
+
+/// Whether two streams differ in nothing but the height of the picture.
+priv fn alike(a: Stream, b: Stream) -> bool {
+    if a.head.len() != b.head.len() || a.frame != b.frame { return false }
+    let height = a.frame + 5
+    a.head[0..height] == b.head[0..height] && a.head[height + 2..] == b.head[height + 2..]
+}
+
+/// Bytes that the blocks of a file add up to at most, even if some of them lie in the same place.
+priv fn shared_limit(data: [u8]) -> u64 { data.len() * 4 + (1 << 20) }
+
+/// The blocks from `first` to `end` as one stream of `h` rows, or `None` if they do not fit together.
+pub fn Page.glued(p: view Page, data: [u8], first: u64, end: u64, h: u64) -> Option<Vec<u8>> {
+    let lead: Option<Stream> = .None
+    for i in first..end {
+        lead = split_stream(p.stored(data, i))
+        if lead is .Some(_) { break }
+    }
+    let lead = lead?
+    let (unit_w, unit_h) = unit_size(lead.head, lead.frame)
+    if h > 65535 || p.block_h % unit_h != 0 && end - first > 1 { return .None }
+    if std.bytes.load_u16_be(lead.head, lead.frame + 7).to_u64() != p.block_w { return .None }
+    let interval = (p.block_w + unit_w - 1) / unit_w * (p.block_h / unit_h)
+    if end - first > 1 && interval > 65535 { return .None }
+    let out: Vec<u8> = [255, 0xd8]
+    if end - first > 1 { out.append_copy([255, 0xdd, 0, 4, (interval >> 8).to_u8(), interval.to_u8()]) }
+    let head = out.len()
+    out.append_copy(lead.head.to_vec())
+    out[head + lead.frame + 5] = (h >> 8).to_u8()
+    out[head + lead.frame + 6] = h.to_u8()
+    for i in first..end {
+        if i > first { out.append_copy([255, 0xd0 | (((i - first - 1) & 7).to_u8())]) }
+        let src = p.stored(data, i)
+        // Missing blocks stay empty.
+        if src.is_empty() { continue }
+        let s = split_stream(src)?
+        if !alike(lead, s) || out.len() + s.data.len() > shared_limit(data) { return .None }
+        out.append_copy(s.data.to_vec())
+    }
+    out.append_copy([255, 0xd9])
+    .Some(out)
+}

@@ -1,0 +1,238 @@
+/// Compares whole pictures with the reference decoder, and feeds the decoder damaged streams.
+namespace pix.hevc
+
+priv fn load(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("pix/hevc/fixtures/${name}.hevc")?
+}
+
+/// Decodes on several cores.
+priv fn deep(data: [u8]) -> Deep needs { std.tasks.Tasks } fails { pix.Error } { decode_stream_deep(data, pix.Options {})? }
+
+/// FNV-1a over the planes as the reference decoder writes them: bytes, or 16-bit numbers for deeper samples.
+priv fn hash_of(d: Deep) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for c in 0..3 {
+        let samples = if c == 0 { d.y.data.view_of() } else if c == 1 { d.cb.data.view_of() } else { d.cr.data.view_of() }
+        for v in samples {
+            h = (h ^ (v & 255).to_u64()).wrapping_mul(0x100_0000_01b3)
+            if d.depth_y > 8 { h = (h ^ (v >> 8).to_u64()).wrapping_mul(0x100_0000_01b3) }
+        }
+    }
+    h
+}
+
+test "scaling lists, QP changes, transform skip and both loop filters" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs } {
+        let d = deep(load("tools")?)?
+        assert d.w == 136
+        assert d.h == 104
+        assert hash_of(d) == 0xd807_dd4c_b6f5_f495
+    }
+}
+
+test "wavefront rows cut into slices and dependent segments" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs } {
+        assert hash_of(deep(load("segments")?)?) == 0xeab6_d95a_f96a_d50a
+    }
+}
+
+test "uncompressed and lossless units are kept from the loop filters" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs } {
+        assert hash_of(deep(load("raw")?)?) == 0x9824_090c_31f1_ff8d
+    }
+}
+
+test "ten bits inside a conformance window" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs } {
+        let data = load("ten")?
+        let d = deep(data)?
+        assert d.w == 128
+        assert d.h == 98
+        assert hash_of(d) == 0x347c_a2aa_303a_50f3
+        // The 8-bit picture is the deep one, rounded.
+        let y = decode_stream(data, pix.Options {})?
+        assert y.y.data.len() == d.y.data.len()
+        for i in 0..y.y.data.len() { assert y.y.data[i].to_u16() == std.num.min((d.y.data[i] + 2) >> 2, 255) }
+    }
+}
+
+test "every range extension of intra pictures, in 4:4:4 with 8 bits" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs } {
+        let d = deep(load("full")?)?
+        assert d.cb.w == 136 && d.cb.h == 104
+        assert hash_of(d) == 0xe7f8_f3c3_9118_cb6a
+    }
+}
+
+test "4:2:2 with 12 bits" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs } {
+        let d = deep(load("wide")?)?
+        assert d.cb.w == 68 && d.cb.h == 104
+        assert hash_of(d) == 0x9dc2_8826_9fe8_da44
+    }
+}
+
+test "a gray picture has no chroma planes" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs } {
+        let d = deep(load("gray")?)?
+        assert d.cb.data.len() == 0 && d.cr.data.len() == 0
+        assert hash_of(d) == 0x0ed4_0231_216c_7043
+    }
+}
+
+/// Whether a decoded picture is `size` by `size` samples in middle gray.
+priv fn is_gray(d: Deep, size: u32) -> bool {
+    (d.w, d.h) == (size, size) && d.y.data.len() > 0 && std.slice.all(d.y.data) { v => v == 128 }
+}
+
+test "entry points count the bytes that were stuffed into the parts" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs } {
+        // Four tiles of 24 bytes and a stuffed one each.
+        let data = load("tiles")?
+        let d = Draft.read(units_of_stream(data)?, pix.Options {}, Aim {}, true)?
+        assert d.split
+        let starts: Vec<u64> = []
+        for i in d.order { if d.places[i.to_u64()].entry is .Some(at) { starts.push(at) } }
+        assert starts == [24, 48, 72]
+        assert is_gray(deep(data)?, 256)
+    }
+}
+
+test "each of very many tiles can have a dependent segment of its own" {
+    // 128x128 tiles of one tree block. All but the first segment differ only in their address.
+    let data: Vec<u8> = []
+    let sets: [[u8]; 3] = [
+        [64, 1, 12, 1, 255, 255, 4, 255, 255, 255, 255, 0, 0, 3, 0, 0, 3, 0, 0, 30, 240, 36],
+        [66, 1, 1, 4, 255, 255, 255, 255, 0, 0, 3, 0, 0, 3, 0, 0, 30, 192, 4, 0, 128, 8, 1, 101, 245, 188, 32, 128],
+        [68, 1, 224, 113, 132, 2, 0, 4, 4, 18],
+    ]
+    for set in sets {
+        data.push_bytes([0, 0, 0, 1])
+        data.push_bytes(set)
+    }
+    data.push_bytes([0, 0, 0, 1, 38, 1, 175, 128, 53, 60])
+    for i in 1..16384u32 {
+        data.push_bytes([0, 0, 0, 1, 38, 1, 0x30 | (i >> 10).to_u8(), (i >> 2 & 255).to_u8(), (i << 6 & 255).to_u8() | 0x30, 53, 60])
+    }
+    provide { std.tasks.PoolTasks } { assert is_gray(deep(data)?, 2048) }
+}
+
+test "uncompressed blocks may be smaller than the smallest coding unit" {
+    // Coding units of 64x64 and uncompressed blocks of 32x32. The one unit is predicted.
+    let data: [u8] = [
+        0, 0, 0, 1, 64, 1, 12, 1, 255, 255, 4, 255, 255, 255, 255, 0, 0, 3, 0, 0, 3, 0, 0, 30, 240, 36, 0, 0, 0, 1, 66, 1, 1, 4, 255, 255, 255, 255,
+        0, 0, 3, 0, 0, 3, 0, 0, 30, 192, 130, 4, 22, 95, 38, 74, 23, 119, 65, 0, 0, 0, 1, 68, 1, 192, 113, 128, 18, 0, 0, 0, 1, 38, 1, 175, 53, 63,
+        240,
+    ]
+    provide { std.tasks.PoolTasks } { assert is_gray(deep(data)?, 64) }
+}
+
+test "both numbers for the matrix of BT.2020 are understood" {
+    assert matrix_of(Colour { matrix: 9 }) == .Bt2020
+    assert matrix_of(Colour { matrix: 10 }) == .Bt2020
+}
+
+test "the sum of rows for WebAssembly is the same, whatever lies below them" {
+    let seed: u64 = 5
+    let src = [0i16; 1024]
+    for i in 0..1024u64 {
+        seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f)
+        src[i] = (seed >> 40).to_i16()
+    }
+    for (n, step) in [(8u64, 2u64), (8, 4), (16, 2), (16, 8), (32, 2), (32, 16)] {
+        for rows in 1..=n {
+            for first in [0u64, step / 2] {
+                let got = dot_by_pairs(src, 0, n, first, step, rows, 32 / n, rows & 3)
+                assert got.to_array() == dot(src, 0, n, first, step, rows, 32 / n, rows & 3).to_array()
+            }
+        }
+    }
+}
+
+test "slices too short for their picture are refused before planes are allocated" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs } {
+        // The first slice alone, cut after its header, cannot hold a tree block for every 64x64 square.
+        let data = load("gray")?
+        let ranges = annexb_ranges(data)
+        let last = ranges[ranges.len() - 1]
+        let short = data[0..last.0 + 6].to_vec()
+        assert (try { decode_stream(short, pix.Options {})? }) is .Err(_)
+    }
+}
+
+test "an inter picture parses to its end but does not decode" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs } {
+        let data = load("inter")?
+        let s = survey_stream(data, pix.Options {})?
+        assert s.inter
+        assert s.exact
+        assert s.read == s.blocks
+        assert (try { decode_stream(data, pix.Options {})? }) is .Err(.Unsupported)
+    }
+}
+
+test "a picture over the pixel limit is refused" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs } {
+        let data = load("tools")?
+        assert (try { decode_stream(data, pix.Options { max_pixels: 1000 })? }) is .Err(.TooLarge)
+    }
+}
+
+test "cut streams end in an error or a picture" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs } {
+        let data = load("tools")?
+        let n: u64 = 0
+        while n < data.len() {
+            let _ = try decode_stream(data[0..n], pix.Options {})
+            n += if n < 200 { 1 } else { 97 }
+        }
+        assert (try { decode_stream([], pix.Options {})? }) is .Err(.Malformed)
+    }
+}
+
+test "damaged streams end in an error or a picture" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs } {
+        let seed: u64 = 77
+        for name in ["tools", "segments", "raw", "ten", "inter", "full", "wide", "gray"] {
+            let good = load(name)?
+            for round in 0..40 {
+                let bad = good.clone()
+                for _ in 0..1 + round % 4 {
+                    seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f)
+                    // Every other round stays in the parameter sets and the first slice header.
+                    let span = if round % 2 == 0 { std.num.min(good.len(), 160) } else { good.len() }
+                    let at = (seed >> 33) % span
+                    bad[at] = bad[at] ^ (1u8 << ((seed >> 29) & 7).to_u8())
+                }
+                let _ = try decode_stream(bad, pix.Options { max_pixels: 4_000_000 })
+                let _ = try survey_stream(bad, pix.Options { max_pixels: 4_000_000 })
+            }
+        }
+    }
+}
+
+test "an item converts to a stream that decodes the same" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs } {
+        // A record with the stream's own parameter sets, and the slices with length prefixes.
+        let data = load("tools")?
+        let record: Vec<u8> = Vec.filled(23, 0)
+        record[0] = 1
+        record[21] = 3
+        let item: Vec<u8> = []
+        for range in annexb_ranges(data) {
+            let raw = data[range.0..range.1]
+            let n = raw.len()
+            let kind = (raw[0] >> 1) & 63
+            if kind >= 32 && kind <= 34 {
+                record[22] += 1
+                record.push_bytes([kind, 0, 1, (n >> 8).to_u8(), (n & 255).to_u8()])
+                record.push_bytes(raw)
+            } else {
+                item.push_bytes([0, 0, (n >> 8).to_u8(), (n & 255).to_u8()])
+                item.push_bytes(raw)
+            }
+        }
+        assert hash_of(decode_item_deep(record, item, pix.Options {})?) == 0xd807_dd4c_b6f5_f495
+        assert hash_of(deep(to_annexb(record, item)?)?) == 0xd807_dd4c_b6f5_f495
+    }
+}

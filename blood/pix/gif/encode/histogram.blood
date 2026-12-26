@@ -1,0 +1,291 @@
+/// Counts the colours of a frame in bins: finer ones where many pixels are, because the palette will be dense there.
+namespace pix.gif.encode
+
+/// Pixels that the histogram of a large picture takes, about.
+priv const SAMPLES: u64 = 400_000
+/// Cubes of 8 levels per channel that all colours fall into.
+priv const CUBES: u64 = 32768
+/// Bins that a palette colour should have to choose from, about.
+priv const BINS_PER_COLOR: f64 = 16.0
+
+/// Like colours: their mean, and how many pixels they have.
+@derive(Copy)
+pub struct Bin { r: u32, g: u32, b: u32, count: u32 }
+
+/// The colours of a frame, and how many samples each cube got. If there are few colours, each has its own bin.
+priv struct Histogram { bins: Vec<Bin>, cubes: Vec<u32>, hole: bool }
+
+/// Where the bins of each cube start, times four, and the logarithm of how many it has along each side.
+priv struct Grid { places: Vec<u32>, bins: u64 }
+
+/// For each bin the number of pixels and the sum of red, then the sums of green and blue, 32 bits each.
+priv struct Tally { cells: Vec<u64>, hole: bool }
+
+@inline(always) @overflow(wrap)
+priv fn cube_of(color: u32) -> u64 { (((color >> 3) & 0x1f) | ((color >> 6) & 0x3e0) | ((color >> 9) & 0x7c00)).to_u64() }
+
+/// Pixels of a drawing that are counted, about: the sum of a channel has to fit 32 bits.
+priv const ALL: u64 = 16_000_000
+
+/// Every how many pixels of a row are taken; all rows are, so that no line is passed over. Samples stand for a photo.
+/// In a drawing they would miss small pictures and thin lines, whose colours then have no entry in the palette, so there
+/// every pixel counts, unless the picture is very large.
+priv fn stride_of(s: Source) -> u64 {
+    let area = s.area.w * s.area.h
+    let stride = (area + SAMPLES - 1) / SAMPLES
+    if stride == 1 || !flat(s) { stride } else { (area + ALL - 1) / ALL }
+}
+
+/// Whether most pixels of every eighth row are like the one to their left.
+priv fn flat(s: Source) -> bool {
+    let row = Vec.filled<u32>(2 * s.area.w, 0)
+    let (same, seen) = (0u64, 0u64)
+    let y: u64 = 0
+    while y < s.area.h {
+        s.row(y, mut row.view_of_mut())
+        for x in 1..s.area.w { if row[x] == row[x - 1] { same += 1 } }
+        seen += s.area.w - 1
+        y += 8
+    }
+    2 * same > seen
+}
+
+/// Counts the pixels, or in a large photo every few of each row, for a palette of `most` colours.
+priv fn histogram_of(s: Source, most: u64) -> Histogram needs { std.tasks.Tasks } {
+    let stride = stride_of(s)
+    let few = few_colors(s, stride)
+    match move few {
+        .Some(all) => return all,
+        .None => {},
+    }
+    let rough = count(s, stride, Grid { places: [], bins: CUBES })
+    let cubes: Vec<u32> = [(rough.cells[2 * i] & 0xffff_ffff).to_u32() for i in 0..CUBES]
+    // A hole that no sample hit still needs its place.
+    let hole = rough.hole || (stride > 1 && has_hole(s))
+    let grid = grid_of(cubes, most)
+    let fine = if grid.bins == 0 { move rough } else { count(s, stride, grid) }
+    Histogram { bins: bins_of(fine.cells), cubes: move cubes, hole }
+}
+
+/// Different colours up to which each gets its own bin.
+priv const FEW: u64 = 4096
+
+/// Colours in a hash table, zeros being free places, and the pixels of each.
+priv struct Counted { colors: Vec<u32>, counts: Vec<u32>, number: u64, hole: bool }
+
+/// Returns false if there are too many colours, or too many that share a place.
+@inline @overflow(wrap)
+priv fn Counted.add(mut c: Counted, color: u32, pixels: u32) -> bool {
+    let at = ((color * FIB) >> 19).to_u64()
+    let end = at + 256
+    loop {
+        if at == end { return false }
+        let there = c.colors[at & 8191]
+        if there == color { break }
+        if there == 0 {
+            if c.number == FEW { return false }
+            c.number += 1
+            c.colors[at & 8191] = color
+            break
+        }
+        at += 1
+    }
+    c.counts[at & 8191] += pixels
+    true
+}
+
+/// The histogram of a picture with few colours.
+priv fn few_colors(s: Source, stride: u64) -> Option<Histogram> needs { std.tasks.Tasks } {
+    let parts = std.tasks.par_map_dynamic(bands_of(s, stride), 1) { band => colors_of(s, band, stride) }
+    let all = Counted { colors: Vec.filled<u32>(8192, 0), counts: Vec.filled<u32>(8192, 0), number: 0, hole: stride > 1 && has_hole(s) }
+    for part in parts {
+        let .Some(p) = part else { return .None }
+        if p.hole { all.hole = true }
+        for i in 0..8192u64 { if p.colors[i] != 0 && !all.add(p.colors[i], p.counts[i]) { return .None } }
+    }
+    let cubes = Vec.filled<u32>(CUBES, 0)
+    let bins: Vec<Bin> = []
+    for i in 0..8192u64 {
+        let (c, count) = (all.colors[i], all.counts[i])
+        if c == 0 { continue }
+        cubes[cube_of(c)] += count
+        bins.push(Bin { r: c & 255, g: (c >> 8) & 255, b: (c >> 16) & 255, count })
+    }
+    .Some(Histogram { bins: move bins, cubes: move cubes, hole: all.hole })
+}
+
+@overflow(wrap)
+priv fn colors_of(s: Source, band: Band, stride: u64) -> Option<Counted> {
+    let all = Counted { colors: Vec.filled<u32>(8192, 0), counts: Vec.filled<u32>(8192, 0), number: 0, hole: false }
+    let row = Vec.filled<u32>(2 * s.area.w, 0)
+    let y = band.from
+    while y < band.to {
+        s.row(y, mut row.view_of_mut())
+        let x = first_of(y, stride)
+        while x < s.area.w {
+            let c = row[x]
+            let n: u32 = 0
+            while x < s.area.w && row[x] == c {
+                n += 1
+                x += stride
+            }
+            if c == 0 { all.hole = true; continue }
+            if !all.add(c, n) { return .None }
+        }
+        y += 1
+    }
+    .Some(all)
+}
+
+/// Rows `from` up to and without `to`.
+@derive(Copy)
+priv struct Band { from: u64, to: u64 }
+
+/// The rows as they are shared between tasks, not depending on the number of threads.
+priv fn bands_of(s: Source, stride: u64) -> Vec<Band> {
+    let tasks = std.num.clamp(s.area.w * s.area.h / stride / 131_072, 1, 8)
+    let rows = (s.area.h + tasks - 1) / tasks
+    [Band { from: std.num.min(s.area.h, b * rows), to: std.num.min(s.area.h, (b + 1) * rows) } for b in 0..tasks]
+}
+
+/// The first sample of a row. It moves from row to row, so that columns are not taken or left out as a whole.
+@inline @overflow(wrap)
+priv fn first_of(y: u64, stride: u64) -> u64 { (y * 65_537) % stride }
+
+/// Shares the palette out as an optimal quantiser would, whose colours lie as densely as the number of pixels to the
+/// power of 3/5, and gives every cube bins for its share. No bins at all mean that the cubes are fine enough.
+@overflow(wrap)
+priv fn grid_of(cubes: [u32], most: u64) -> Grid {
+    let shares: Vec<f64> = [share(n) for n in cubes]
+    let whole: f64 = 0.0
+    for v in shares { whole += v }
+    let places = Vec.filled<u32>(CUBES, 0)
+    let next: u64 = 0
+    let finer = false
+    for i in 0..CUBES {
+        if cubes[i] == 0 { continue }
+        let want = shares[i] / whole * most.to_f64() * BINS_PER_COLOR
+        let sides: u32 = 0
+        while sides < 3 && (1u64 << (3 * sides)).to_f64() < want { sides += 1 }
+        if sides > 0 { finer = true }
+        places[i] = (next << 2).to_u32() | sides
+        next += 1u64 << (3 * sides)
+    }
+    if finer { Grid { places: move places, bins: next } } else { Grid { places: [], bins: 0 } }
+}
+
+/// About the power of 3/5.
+priv fn share(pixels: u32) -> f64 {
+    let half = std.f64.sqrt(pixels.to_f64())
+    half * std.f64.sqrt(std.f64.sqrt(std.f64.sqrt(pixels.to_f64())))
+}
+
+priv fn count(s: Source, stride: u64, grid: Grid) -> Tally needs { std.tasks.Tasks } {
+    let parts = std.tasks.par_map_dynamic(bands_of(s, stride), 1) { band => count_rows(s, band, stride, grid) }
+    let sum = parts.pop() ?? Tally { cells: Vec.filled<u64>(2 * grid.bins, 0), hole: false }
+    for part in parts {
+        if part.hole { sum.hole = true }
+        add(mut sum.cells.view_of_mut(), part.cells)
+    }
+    sum
+}
+
+@overflow(wrap)
+priv fn add(mut to: [u64], from: [u64]) { for i in 0..std.num.min(to.len(), from.len()) { to[i] += from[i] } }
+
+@overflow(wrap)
+priv fn count_rows(s: Source, band: Band, stride: u64, grid: Grid) -> Tally {
+    let tally = Tally { cells: Vec.filled<u64>(2 * grid.bins, 0), hole: false }
+    let row = Vec.filled<u32>(2 * s.area.w, 0)
+    let y = band.from
+    while y < band.to {
+        s.row(y, mut row.view_of_mut())
+        let first = first_of(y, stride)
+        let holes = if grid.places.is_empty() {
+            count_cubes(row.view_of()[0..s.area.w], first, stride, mut tally.cells.view_of_mut())
+        } else {
+            count_bins(row.view_of()[0..s.area.w], first, stride, grid.places, mut tally.cells.view_of_mut())
+        }
+        if holes { tally.hole = true }
+        y += 1
+    }
+    tally
+}
+
+/// Adds `n` pixels of one colour to the cell at `at`.
+@inline(always) @overflow(wrap)
+priv fn add_to(mut cells: [u64], at: u64, color: u32, n: u64) {
+    cells[at] += n | (((color & 255).to_u64() * n) << 32)
+    cells[at + 1] += ((color >> 8) & 255).to_u64() * n | ((((color >> 16) & 255).to_u64() * n) << 32)
+}
+
+/// Returns whether there was a hole. A run of one colour is added in one go, so that drawings count fast.
+@inline(never) @overflow(wrap)
+priv fn count_cubes(row: [u32], first: u64, step: u64, mut cells: [u64]) -> bool {
+    if cells.len() != 2 * CUBES { return false }
+    let hole = false
+    let x = first
+    while x < row.len() {
+        let c = row[x]
+        let n: u64 = 0
+        while x < row.len() && row[x] == c {
+            n += 1
+            x += step
+        }
+        if c == 0 { hole = true; continue }
+        add_to(mut cells, cube_of(c) * 2, c, n)
+    }
+    hole
+}
+
+@inline(never) @overflow(wrap)
+priv fn count_bins(row: [u32], first: u64, step: u64, places: [u32], mut cells: [u64]) -> bool {
+    if places.len() != CUBES { return false }
+    let hole = false
+    let x = first
+    while x < row.len() {
+        let c = row[x]
+        let n: u64 = 0
+        while x < row.len() && row[x] == c {
+            n += 1
+            x += step
+        }
+        if c == 0 { hole = true; continue }
+        let place = places[cube_of(c)]
+        let sides = place & 3
+        let (r, g, b) = ((c & 7) << sides, ((c >> 8) & 7) << sides, ((c >> 16) & 7) << sides)
+        let at = ((place >> 2) + (r >> 3) + ((g >> 3) << sides) + ((b >> 3) << (2 * sides))).to_u64() * 2
+        add_to(mut cells, at, c, n)
+    }
+    hole
+}
+
+priv fn has_hole(s: Source) -> bool needs { std.tasks.Tasks } {
+    if !s.hide && (s.now.layout is .Rgb || s.now.layout is .Gray) { return false }
+    let band = std.num.max(1, SCAN / s.area.w)
+    let bands: Vec<u64> = [b for b in 0..(s.area.h + band - 1) / band]
+    let found = std.tasks.par_map_dynamic(bands, 1) { b =>
+        let row = Vec.filled<u32>(2 * s.area.w, 0)
+        let hole = false
+        for y in b * band..std.num.min(s.area.h, (b + 1) * band) {
+            s.row(y, mut row.view_of_mut())
+            for c in row.view_of()[0..s.area.w] { if c == 0 { hole = true } }
+            if hole { break }
+        }
+        hole
+    }
+    found.contains(true)
+}
+
+@overflow(wrap)
+priv fn bins_of(cells: [u64]) -> Vec<Bin> {
+    let all: Vec<Bin> = []
+    for i in 0..cells.len() / 2 {
+        let count = (cells[2 * i] & 0xffff_ffff).to_u32()
+        if count == 0 { continue }
+        let half = count / 2
+        let (r, g, b) = ((cells[2 * i] >> 32).to_u32(), (cells[2 * i + 1] & 0xffff_ffff).to_u32(), (cells[2 * i + 1] >> 32).to_u32())
+        all.push(Bin { r: (r + half) / count, g: (g + half) / count, b: (b + half) / count, count })
+    }
+    all
+}

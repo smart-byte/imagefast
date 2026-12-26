@@ -1,0 +1,160 @@
+/// Finished pictures, and the bands in which they are made.
+namespace pix.av1
+
+pub struct Picture {
+    pub planes: Vec<Plane>,
+    pub depth: u64,
+    /// Whether chroma has half the columns and half the rows, as 1 or 0.
+    pub ss_x: u64,
+    pub ss_y: u64,
+    /// How the stream describes its colours.
+    pub color: Color,
+    grain: Option<FilmGrain>,
+}
+
+/// Rows above a band that its filters look at or still change, in luma samples.
+priv const MARGIN_ROWS: u64 = 16
+
+/// A row of superblocks, or a whole frame, from prediction to the last filter. Before the rows of its own it has room for
+/// the last ones of the band above.
+pub struct Band {
+    /// Number of the band, its first row of luma samples, and how many it has room for.
+    index: u64,
+    top: u64,
+    tall: u64,
+    planes: Vec<Plane>,
+    depth: u64,
+    /// Transform edges and filter levels by units of four samples: luma, then chroma.
+    edges: [EdgeMap; 2],
+    /// Whether an area of 8x8 pixels has a block that is not skipped; one row of the band above comes first.
+    coded: Vec<u8>,
+    /// Strength index of each 64x64 block, or -1 for no directional filter; again with one row more.
+    strengths: Vec<i8>,
+}
+
+/// One entry per 4x4 samples: `EDGE_TX_*` and the levels. One row of the band above comes first.
+pub struct EdgeMap { cols: u64 = 0, rows: u64 = 0, top: u64 = 0, units: Vec<u32> = [] }
+
+/// Logarithm of the transform's width and height in units of four samples, at most 2.
+priv const EDGE_TX_WIDTH: u32 = 3
+priv const EDGE_TX_HEIGHT_AT: u32 = 2
+/// The unit lies at the left or upper edge of a transform.
+priv const EDGE_TX_LEFT: u32 = 16
+priv const EDGE_TX_TOP: u32 = 32
+/// Position of the filter level for vertical edges of luma or for U, and for horizontal edges of luma or for V.
+priv const EDGE_LEVEL_0: u32 = 8
+priv const EDGE_LEVEL_1: u32 = 16
+
+pub fn FrameHeader.deblocks(h: FrameHeader) -> bool { h.lf.level[0] != 0 || h.lf.level[1] != 0 }
+
+/// Room for `tall` rows of a frame.
+pub fn Band.new(f: Frame, tall: u64) -> Band {
+    let h = f.header
+    let margin = MARGIN_ROWS
+    let b = Band {
+        index: 0,
+        top: 0,
+        tall,
+        planes: [Plane.part(h.width, h.height, 0, margin + tall)],
+        depth: f.seq.color.bit_depth.to_u64(),
+        edges: [EdgeMap {}, EdgeMap {}],
+        coded: Vec.filled(f.cols / 2 * (tall / 8 + 1), 0),
+        strengths: Vec.filled((f.cols + 15) / 16 * (tall / 64 + 1), -1),
+    }
+    if f.layout != 0 {
+        for _ in 0..2 {
+            b.planes.push(Plane.part((h.width + f.ss_x) >> f.ss_x, (h.height + f.ss_y) >> f.ss_y, 0, (margin + tall) >> f.ss_y))
+        }
+    }
+    if h.deblocks() {
+        let units = tall / 4
+        b.edges[0] = EdgeMap { cols: f.cols, rows: f.rows, units: Vec.filled(f.cols * (units + 1), 0) }
+        if f.layout != 0 {
+            let cols = f.cols >> f.ss_x
+            b.edges[1] = EdgeMap { cols, rows: f.rows >> f.ss_y, units: Vec.filled(cols * ((units >> f.ss_y) + 1), 0) }
+        }
+    }
+    b
+}
+
+/// Whether the buffers fit a frame, too.
+pub fn Band.fits(b: Band, f: Frame, tall: u64) -> bool {
+    let h = f.header
+    let same = b.tall == tall && b.depth == f.seq.color.bit_depth.to_u64() && b.planes[0].width == h.width && b.planes[0].height == h.height
+        && b.planes.len() == (if f.layout == 0 { 1 } else { 3 }) && (b.edges[0].cols > 0) == h.deblocks()
+    same && (f.layout == 0 || b.planes[1].width == (h.width + f.ss_x) >> f.ss_x && b.planes[1].height == (h.height + f.ss_y) >> f.ss_y)
+}
+
+/// Moves the band to row `index` of bands. Everything but the samples starts anew.
+@overflow(wrap)
+pub fn Band.place(mut b: Band, f: Frame, index: u64) {
+    b.index = index
+    b.top = index * b.tall
+    for i in 0..b.planes.len() { b.planes[i].top = (b.top.to_i64() - MARGIN_ROWS.to_i64() >> (if i > 0 { f.ss_y.to_i64() } else { 0 })).to_u64() }
+    b.edges[0].top = b.top / 4 - 1
+    b.edges[1].top = (b.top / 4 >> f.ss_y) - 1
+    std.slice.fill(mut b.coded, 0)
+    std.slice.fill(mut b.strengths, -1)
+}
+
+/// Index into `EdgeMap.units`.
+@inline(always) @overflow(wrap)
+pub fn EdgeMap.at(m: EdgeMap, x: u64, y: u64) -> u64 { (y - m.top) * m.cols + x }
+
+/// Index into `Band.coded` of the row of 8x8 areas at row `y` of the picture.
+@inline(always) @overflow(wrap)
+pub fn Band.coded_row(b: Band, f: Frame, y: u64) -> u64 { (y + 1 - b.top / 8) * (f.cols / 2) }
+
+/// Index into `Band.strengths` of the row of 64x64 areas at row `y` of the picture.
+@inline(always) @overflow(wrap)
+pub fn Band.strength_row(b: Band, f: Frame, y: u64) -> u64 { (y + 1 - b.top / 64) * ((f.cols + 15) / 16) }
+
+/// Enters a block of transforms of one size. Without `inner`, only its first ones start at an edge.
+@overflow(wrap)
+pub fn EdgeMap.mark(mut m: EdgeMap, x: u64, y: u64, w: u64, h: u64, tx: u64, inner: bool, levels: u32) {
+    let d = tx * 8 & 255
+    let (tw, th) = (TX_DIM[d].to_u64() - 1, TX_DIM[d + 1].to_u64() - 1)
+    let v = levels | std.num.min(TX_DIM[d + 2], 2).to_u32() | std.num.min(TX_DIM[d + 3], 2).to_u32() << EDGE_TX_HEIGHT_AT
+    let n = std.num.min(w, m.cols - x)
+    let row: [u32; 32] = [v; 32]
+    for i in 0..n { if i == 0 || inner && i & tw == 0 { row[i & 31] = v | EDGE_TX_LEFT } }
+    for i in 0..std.num.min(h, m.rows - y) {
+        let first = m.at(x, y + i)
+        std.slice.copy_from(mut m.units[first..first + n], row[0..n])
+        if i == 0 || inner && i & th == 0 { for k in first..first + n { m.units[k] = m.units[k] | EDGE_TX_TOP } }
+    }
+}
+
+/// What a band needs from the one above it: its last rows, whose own edges are filtered, and what the filters know of them.
+priv struct Tail {
+    samples: [Vec<i16>; 3],
+    units: [Vec<u32>; 2],
+    coded: Vec<u8>,
+    strengths: Vec<i8>,
+}
+
+/// The last rows for the band below.
+@overflow(wrap)
+pub fn Band.tail(b: Band, f: Frame) -> Tail {
+    let t = Tail { samples: [[], [], []], units: [[], []], coded: [], strengths: [] }
+    for i in 0..b.planes.len() {
+        let p = b.planes[i]
+        let ss = if i > 0 { f.ss_y } else { 0 }
+        let from = p.at(0, (b.top + b.tall - MARGIN_ROWS) >> ss)
+        t.samples[i] = p.data[from..from + (MARGIN_ROWS >> ss) * p.stride].to_vec()
+    }
+    for i in 0..2u64 {
+        let m = b.edges[i]
+        if m.cols > 0 { t.units[i] = m.units[m.units.len() - m.cols..].to_vec() }
+    }
+    t.coded = b.coded[b.coded.len() - f.cols / 2..].to_vec()
+    t.strengths = b.strengths[b.strengths.len() - (f.cols + 15) / 16..].to_vec()
+    t
+}
+
+pub fn Band.put_tail(mut b: Band, t: Tail) {
+    std.slice.copy_from(mut b.coded[0..t.coded.len()], t.coded)
+    std.slice.copy_from(mut b.strengths[0..t.strengths.len()], t.strengths)
+    for i in 0..b.planes.len() { std.slice.copy_from(mut b.planes[i].data[0..t.samples[i].len()], t.samples[i]) }
+    for i in 0..2u64 { std.slice.copy_from(mut b.edges[i].units[0..t.units[i].len()], t.units[i]) }
+}

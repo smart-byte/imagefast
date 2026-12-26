@@ -1,0 +1,170 @@
+/// Which frames an inter block is predicted from, and the contexts that neighbours give (AV1 sections 5.11.25 and 8.3.2).
+namespace pix.av1
+
+/// The neighbour above and the one to the left as `CTX_REFS` and `CTX_JOIN` describe them.
+@derive(Copy)
+pub struct RefNeighbours {
+    has_above: bool,
+    has_left: bool,
+    above: u64,
+    left: u64,
+    above_join: u64,
+    left_join: u64,
+}
+
+pub fn Tile.near_refs(t: Tile) -> RefNeighbours {
+    let (a, l) = (t.above(), t.left())
+    RefNeighbours {
+        has_above: t.y > t.out.y0,
+        has_left: t.x > t.out.x0,
+        above: t.ctx[CTX_REFS + a].to_u64(),
+        left: t.ctx[CTX_REFS + l].to_u64(),
+        above_join: t.ctx[CTX_JOIN + a].to_u64(),
+        left_join: t.ctx[CTX_JOIN + l].to_u64(),
+    }
+}
+
+/// Bits 0 to 2 hold the first reference counted from 1, or 0 for an intra block; bits 3 to 5 the second one.
+priv fn first_ref(v: u64) -> u64 { v & 7 }
+
+priv fn second_ref(v: u64) -> u64 { (v >> 3) & 7 }
+
+/// References from BWDREF on are backward ones.
+priv fn backward(r: u64) -> bool { r >= 5 }
+
+/// Both references on the same side.
+priv fn one_sided(v: u64) -> bool { backward(first_ref(v)) == backward(second_ref(v)) }
+
+/// Context of the flag that tells intra from inter blocks.
+pub fn RefNeighbours.intra_ctx(n: RefNeighbours) -> u64 {
+    let a: u64 = if n.has_above && first_ref(n.above) == 0 { 1 } else { 0 }
+    let l: u64 = if n.has_left && first_ref(n.left) == 0 { 1 } else { 0 }
+    if n.has_above && n.has_left { a + l + (if a + l == 2 { 1u64 } else { 0 }) } else { (a + l) * 2 }
+}
+
+/// Context of the flag for two references.
+pub fn RefNeighbours.compound_ctx(n: RefNeighbours) -> u64 {
+    let (a, l) = (first_ref(n.above), first_ref(n.left))
+    let (pair_a, pair_l) = (second_ref(n.above) > 0, second_ref(n.left) > 0)
+    if n.has_above && n.has_left {
+        if pair_a && pair_l { return 4 }
+        if pair_a { return if l == 0 || backward(l) { 3 } else { 2 } }
+        if pair_l { return if a == 0 || backward(a) { 3 } else { 2 } }
+        return if backward(a) != backward(l) { 1 } else { 0 }
+    }
+    if !n.has_above && !n.has_left { return 1 }
+    let v = if n.has_above { n.above } else { n.left }
+    if second_ref(v) > 0 { 3 } else if backward(first_ref(v)) { 1 } else { 0 }
+}
+
+/// Context of the flag for references on both sides.
+priv fn RefNeighbours.sides_ctx(n: RefNeighbours) -> u64 {
+    let (a, l) = (first_ref(n.above), first_ref(n.left))
+    let (pair_a, pair_l) = (second_ref(n.above) > 0, second_ref(n.left) > 0)
+    if n.has_above && n.has_left {
+        if a == 0 && l == 0 { return 2 }
+        if a == 0 || l == 0 {
+            let v = if a == 0 { n.left } else { n.above }
+            return if second_ref(v) == 0 { 2 } else if one_sided(v) { 3 } else { 1 }
+        }
+        let same: u64 = if backward(a) == backward(l) { 1 } else { 0 }
+        if !pair_a && !pair_l { return 1 + 2 * same }
+        if !pair_a || !pair_l { return if one_sided(if pair_a { n.above } else { n.left }) { 3 + same } else { 1 } }
+        let (one_a, one_l) = (one_sided(n.above), one_sided(n.left))
+        if !one_a && !one_l { return 0 }
+        if !one_a || !one_l { return 2 }
+        return if (a == 5) == (l == 5) { 4 } else { 3 }
+    }
+    if !n.has_above && !n.has_left { return 2 }
+    let v = if n.has_left { n.left } else { n.above }
+    if first_ref(v) == 0 || second_ref(v) == 0 { 2 } else if one_sided(v) { 4 } else { 0 }
+}
+
+/// How often the neighbours use each reference; index 0 counts the absent ones.
+priv fn RefNeighbours.counts(n: RefNeighbours) -> [u64; 8] {
+    let c: [u64; 8] = [0; 8]
+    if n.has_above {
+        c[first_ref(n.above)] += 1
+        c[second_ref(n.above)] += 1
+    }
+    if n.has_left {
+        c[first_ref(n.left)] += 1
+        c[second_ref(n.left)] += 1
+    }
+    c
+}
+
+/// Context of a choice between two groups of references.
+priv fn more(a: u64, b: u64) -> u64 { if a == b { 1 } else if a < b { 0 } else { 2 } }
+
+/// Contexts in the order: backward or not; LAST3 or GOLDEN; LAST2; GOLDEN; ALTREF; ALTREF2; not LAST2.
+priv fn RefNeighbours.choices(n: RefNeighbours) -> [u64; 7] {
+    let c = n.counts()
+    [
+        more(c[1] + c[2] + c[3] + c[4], c[5] + c[6] + c[7]),
+        more(c[1] + c[2], c[3] + c[4]),
+        more(c[1], c[2]),
+        more(c[3], c[4]),
+        more(c[5] + c[6], c[7]),
+        more(c[5], c[6]),
+        more(c[2], c[3] + c[4]),
+    ]
+}
+
+/// ref_frames() with one reference: an index from 0 for LAST to 6 for ALTREF.
+pub fn Tile.single_ref(mut t: Tile, data: [u8], n: RefNeighbours) -> u8 {
+    let c = n.choices()
+    if t.m.flag(data, mut t.cdf, AT_REF + c[0] * 2) {
+        if t.m.flag(data, mut t.cdf, AT_REF + 6 + c[4] * 2) { return 6 }
+        return if t.m.flag(data, mut t.cdf, AT_REF + 30 + c[5] * 2) { 5 } else { 4 }
+    }
+    if t.m.flag(data, mut t.cdf, AT_REF + 12 + c[1] * 2) {
+        return if t.m.flag(data, mut t.cdf, AT_REF + 24 + c[3] * 2) { 3 } else { 2 }
+    }
+    if t.m.flag(data, mut t.cdf, AT_REF + 18 + c[2] * 2) { 1 } else { 0 }
+}
+
+/// ref_frames() with two references.
+pub fn Tile.pair_of_refs(mut t: Tile, data: [u8], n: RefNeighbours) -> [u8; 2] {
+    let c = n.choices()
+    if t.m.flag(data, mut t.cdf, AT_COMP_DIR + n.sides_ctx() * 2) {
+        let first: u8 = if t.m.flag(data, mut t.cdf, AT_COMP_FWD_REF + c[1] * 2) {
+            if t.m.flag(data, mut t.cdf, AT_COMP_FWD_REF + 12 + c[3] * 2) { 3 } else { 2 }
+        } else {
+            if t.m.flag(data, mut t.cdf, AT_COMP_FWD_REF + 6 + c[2] * 2) { 1 } else { 0 }
+        }
+        if t.m.flag(data, mut t.cdf, AT_COMP_BWD_REF + c[4] * 2) { return [first, 6] }
+        return [first, if t.m.flag(data, mut t.cdf, AT_COMP_BWD_REF + 6 + c[5] * 2) { 5 } else { 4 }]
+    }
+    if t.m.flag(data, mut t.cdf, AT_COMP_UNI_REF + c[0] * 2) { return [4, 6] }
+    if !t.m.flag(data, mut t.cdf, AT_COMP_UNI_REF + 6 + c[6] * 2) { return [0, 1] }
+    [0, if t.m.flag(data, mut t.cdf, AT_COMP_UNI_REF + 12 + c[3] * 2) { 3 } else { 2 }]
+}
+
+/// `CTX_JOIN` holds how two predictions are joined in bits 0 to 2 and the vertical and horizontal filter above that.
+priv fn join_mark(p: Prediction) -> u8 { p.join | p.filter[0] << 3 | p.filter[1] << 5 }
+
+/// Context of the flag for a mask.
+pub fn RefNeighbours.mask_ctx(n: RefNeighbours) -> u64 { std.num.min(mask_part(n.above, n.above_join) + mask_part(n.left, n.left_join), 5) }
+
+priv fn mask_part(refs: u64, join: u64) -> u64 {
+    if join & 7 >= JOIN_DIFFERENCE.to_u64() { 1 } else if first_ref(refs) == 7 { 3 } else { 0 }
+}
+
+/// Context of the flag for a plain average instead of weights by distance.
+pub fn RefNeighbours.average_ctx(n: RefNeighbours, same_distance: bool) -> u64 {
+    (if same_distance { 3u64 } else { 0 }) + average_part(n.above, n.above_join) + average_part(n.left, n.left_join)
+}
+
+priv fn average_part(refs: u64, join: u64) -> u64 { if join & 7 >= JOIN_AVERAGE.to_u64() || first_ref(refs) == 7 { 1 } else { 0 } }
+
+/// Context of the interpolation filter in direction `dir` for a block whose first reference is `r`, counted from 1.
+pub fn RefNeighbours.filter_ctx(n: RefNeighbours, dir: u64, r: u64, pair: bool) -> u64 {
+    let a = filter_part(n.above, n.above_join, dir, r)
+    let l = filter_part(n.left, n.left_join, dir, r)
+    (if pair { 4u64 } else { 0 }) + (if a == l || l == 3 { a } else if a == 3 { l } else { 3 })
+}
+
+priv fn filter_part(refs: u64, join: u64, dir: u64, r: u64) -> u64 {
+    if first_ref(refs) == r || second_ref(refs) == r { (join >> (3 + dir * 2)) & 3 } else { 3 }
+}

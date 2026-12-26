@@ -1,0 +1,104 @@
+/// Per-macroblock prediction modes of a key frame (RFC 6386 section 11), read from the first partition.
+namespace pix.webp
+
+/// What reconstruction and filtering need to know about one macroblock. Sub-block modes use libwebp's
+/// order: 0 DC, 1 TM, 2 VE, 3 HE, 4 RD, 5 VR, 6 LD, 7 VL, 8 HD, 9 HU; whole-block modes are 0 DC, 1 TM,
+/// 2 vertical and 3 horizontal.
+@derive(Copy)
+priv struct Vp8Mb {
+    /// Sub-block modes in raster order, four bits each from the lowest up, when `i4` is set.
+    modes: u64 = 0,
+    /// Two bits for each luma block in raster order, the first block highest; see `vp8_nz_code`.
+    nz_y: u32 = 0,
+    /// The same for the four Cb and then the four Cr blocks.
+    nz_uv: u32 = 0,
+    i4: bool = false,
+    skip: bool = false,
+    ymode: u8 = 0,
+    uvmode: u8 = 0,
+    seg: u8 = 0,
+}
+
+/// The probabilities of the sub-block mode tree, 16 bytes for each pair of neighbouring modes.
+priv fn vp8_mode_table() -> Box<[u8; 4096]> {
+    let table = Box.new([0u8; 4096])
+    let out = table.view_of_mut()
+    for above in 0..10 {
+        for left in 0..10 {
+            for k in 0..9 { out[0][above * 256 + left * 16 + k] = VP8_PRED_PROB[(above * 10 + left) * 9 + k] }
+        }
+    }
+    table
+}
+
+/// One sub-block mode, read with the probabilities at `p`.
+@inline(always) @overflow(wrap)
+priv fn vp8_bmode(mut r: BoolReader, data: [u8], probs: [u8; 4096], p: u64) -> u64 {
+    if !bool_bit(mut r, data, probs[p & 4095].to_u64()) { return 0 }
+    if !bool_bit(mut r, data, probs[(p + 1) & 4095].to_u64()) { return 1 }
+    if !bool_bit(mut r, data, probs[(p + 2) & 4095].to_u64()) { return 2 }
+    if !bool_bit(mut r, data, probs[(p + 3) & 4095].to_u64()) {
+        if !bool_bit(mut r, data, probs[(p + 4) & 4095].to_u64()) { return 3 }
+        return if bool_bit(mut r, data, probs[(p + 5) & 4095].to_u64()) { 5 } else { 4 }
+    }
+    if !bool_bit(mut r, data, probs[(p + 6) & 4095].to_u64()) { return 6 }
+    if !bool_bit(mut r, data, probs[(p + 7) & 4095].to_u64()) { return 7 }
+    if bool_bit(mut r, data, probs[(p + 8) & 4095].to_u64()) { 9 } else { 8 }
+}
+
+/// Where the first partition's reader stands, with the modes above the next row: four per macroblock.
+priv struct Vp8ModeState {
+    reader: BoolReader,
+    above: Vec<u8>,
+    /// The row to read next.
+    next: u64,
+}
+
+/// Reads the modes of one macroblock row into `row`.
+@inline(never) @overflow(wrap)
+priv fn vp8_mode_row(f: Vp8Frame, data: [u8], mut state: Vp8ModeState, mut row: [Vp8Mb]) {
+    let r = state.reader
+    let probs = f.mode_prob.view()
+    let left: [u64; 4] = [0; 4]
+    for x in 0..row.len() {
+        let mb = Vp8Mb {}
+        if f.update_map {
+            mb.seg = if bool_bit(mut r, data, f.seg_prob[0]) {
+                if bool_bit(mut r, data, f.seg_prob[2]) { 3 } else { 2 }
+            } else {
+                if bool_bit(mut r, data, f.seg_prob[1]) { 1 } else { 0 }
+            }
+        }
+        mb.skip = f.skip_on && bool_bit(mut r, data, f.skip_prob)
+        mb.i4 = !bool_bit(mut r, data, 145)
+        let above = std.bytes.load_u32_le(state.above, x * 4).to_u64()
+        if mb.i4 {
+            for y in 0..4 {
+                let mode = left[y]
+                let next: u64 = 0
+                for i in 0..4 {
+                    mode = vp8_bmode(mut r, data, probs, ((above >> (8 * i)) & 15) * 256 + mode * 16)
+                    next |= mode << (8 * i)
+                    mb.modes |= mode << (16 * y + 4 * i)
+                }
+                above = next
+                left[y] = mode
+            }
+        } else {
+            let mode: u64 = if bool_bit(mut r, data, 156) {
+                if bool_bit(mut r, data, 128) { 1 } else { 3 }
+            } else {
+                if bool_bit(mut r, data, 163) { 2 } else { 0 }
+            }
+            mb.ymode = mode.to_u8()
+            above = mode * 0x0101_0101
+            left = [mode; 4]
+        }
+        std.bytes.store_u32_le_slice(mut state.above[..], x * 4, above.to_u32())
+        if bool_bit(mut r, data, 142) {
+            mb.uvmode = if !bool_bit(mut r, data, 114) { 2 } else if bool_bit(mut r, data, 183) { 1 } else { 3 }
+        }
+        row[x] = mb
+    }
+    state.reader = r
+}

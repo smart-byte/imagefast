@@ -1,0 +1,14 @@
+/// Photoshop decoding: the merged image of PSD and PSB files in every colour mode, with 1 to 32 bits.
+Package {
+    name: "pix.psd"
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.flate" }
+        Dep { name: "pix.icc" }
+        Dep { name: "pix.jpeg" }
+        Dep { name: "pix.simd" }
+        Dep { name: "pix.tiff" }
+    ]
+}

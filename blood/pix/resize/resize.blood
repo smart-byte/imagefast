@@ -1,0 +1,150 @@
+/// Resampling of decoded pixels: same layout out as in, or straight to RGBA.
+namespace pix.resize
+
+/// Resamples to `w` by `h`. Planes stay planes: each is resampled at its own size, and chroma stays as many times
+/// smaller than luma as it was, rounded up. Colour is weighted by alpha, so transparent pixels do not bleed theirs.
+pub fn resize(pixels: pix.Pixels, w: u32, h: u32, filter: Filter) -> pix.Pixels needs { std.tasks.Tasks } requires w > 0 && h > 0 {
+    match pixels {
+        .Packed(r) => .Packed(resize_raster(r, w, h, filter)),
+        .Planar(yuv) => .Planar(resize_yuv(yuv, w, h, filter, false)),
+    }
+}
+
+/// The same for pixels that are not needed any more: whatever has its new size already is handed on as it is.
+pub fn into_size(move pixels: pix.Pixels, w: u32, h: u32, filter: Filter) -> pix.Pixels needs { std.tasks.Tasks } requires w > 0 && h > 0 {
+    match move pixels {
+        .Packed(r) => .Packed(if r.w == w && r.h == h { move r } else { resize_raster(r, w, h, filter) }),
+        .Planar(yuv) => {
+            let new = new_planes(yuv, w, h, filter, false)
+            .Planar(pix.Yuv {
+                w, h,
+                y: (move new.y) ?? move yuv.y,
+                cb: (move new.cb) ?? move yuv.cb,
+                cr: (move new.cr) ?? move yuv.cr,
+                alpha: match move new.alpha { .Some(a) => .Some(move a), .None => move yuv.alpha },
+                matrix: yuv.matrix,
+                full_range: yuv.full_range,
+            })
+        },
+    }
+}
+
+/// Resamples to `w` by `h` and returns packed RGBA. Chroma is resampled straight from its stored
+/// size to the final one, so the smaller planes that `resize` would make are skipped.
+pub fn resize_to_rgba(pixels: pix.Pixels, w: u32, h: u32, filter: Filter) -> pix.Raster needs { std.tasks.Tasks } requires w > 0 && h > 0 {
+    match pixels {
+        .Packed(r) => pix.color.into_rgba(.Packed(resize_raster(r, w, h, filter))),
+        .Planar(yuv) => if yuv.w == w && yuv.h == h { pix.color.yuv_to_rgba(yuv) } else { pix.color.yuv_to_rgba(resize_yuv(yuv, w, h, filter, true)) },
+    }
+}
+
+priv fn resize_raster(r: pix.Raster, w: u32, h: u32, filter: Filter) -> pix.Raster needs { std.tasks.Tasks } {
+    resize_samples(r.layout, r.data.view_of(), r.w, r.h, w, h, filter)
+}
+
+/// Resamples interleaved samples of `layout`, `sw` by `sh` pixels, to `w` by `h`, borrowing them.
+pub fn resize_samples(layout: pix.Layout, src: [u8], sw: u32, sh: u32, w: u32, h: u32, filter: Filter) -> pix.Raster needs { std.tasks.Tasks } requires w > 0 && h > 0 {
+    let ch = layout.channels()
+    let job = Job.of(sw.to_u64(), sh.to_u64(), ch, w.to_u64(), h.to_u64(), filter, ch % 2 == 0)
+    pix.Raster { w, h, layout, data: job.run(src, sw.to_u64() * ch) }
+}
+
+/// Resamples the planes of `yuv` to `w` by `h`. With `full_chroma`, chroma gets the full size.
+priv fn resize_yuv(yuv: pix.Yuv, w: u32, h: u32, filter: Filter, full_chroma: bool) -> pix.Yuv needs { std.tasks.Tasks } {
+    let new = new_planes(yuv, w, h, filter, full_chroma)
+    pix.Yuv {
+        w, h,
+        y: (move new.y) ?? yuv.y.clone(),
+        cb: (move new.cb) ?? yuv.cb.clone(),
+        cr: (move new.cr) ?? yuv.cr.clone(),
+        alpha: match move new.alpha { .Some(a) => .Some(move a), .None => yuv.alpha.clone() },
+        matrix: yuv.matrix,
+        full_range: yuv.full_range,
+    }
+}
+
+/// The planes that have to change; None stands for those that have their size already.
+priv struct Planes { y: Option<pix.Plane>, cb: Option<pix.Plane>, cr: Option<pix.Plane>, alpha: Option<pix.Plane> }
+
+priv fn new_planes(yuv: pix.Yuv, w: u32, h: u32, filter: Filter, full_chroma: bool) -> Planes needs { std.tasks.Tasks } {
+    let (bw, bh) = if full_chroma { (w, h) } else { (as_much_smaller(yuv.cb.w, yuv.w, w), as_much_smaller(yuv.cb.h, yuv.h, h)) }
+    let (rw, rh) = if full_chroma { (w, h) } else { (as_much_smaller(yuv.cr.w, yuv.w, w), as_much_smaller(yuv.cr.h, yuv.h, h)) }
+    let clear = match yuv.alpha { .Some(alpha) => !is_opaque(alpha), .None => false }
+    let luma = Change.of(yuv.y, yuv.alpha, clear, w, h, filter)
+    let blue = Change.of(yuv.cb, yuv.alpha, clear, bw, bh, filter)
+    // Nearly always as large as the other one, and then the same goes for both.
+    let red: Option<Change> = if yuv.cb.w == yuv.cr.w && yuv.cb.h == yuv.cr.h { .None } else { .Some(Change.of(yuv.cr, yuv.alpha, clear, rw, rh, filter)) }
+    // Black where nothing is left of the colour. Chroma of 0 would tint what lies next to it.
+    let neutral: u8 = if yuv.matrix == .Identity { 0 } else { 128 }
+    Planes {
+        y: luma.apply(yuv.y, 0),
+        cb: blue.apply(yuv.cb, neutral),
+        cr: match red { .Some(change) => change.apply(yuv.cr, neutral), .None => blue.apply(yuv.cr, neutral) },
+        alpha: if yuv.alpha is .Some(_) && !luma.job.idle() { .Some(luma.job.plane(luma.alpha())) } else { .None },
+    }
+}
+
+/// The new length of a side of a chroma plane, for `luma` samples that become `new`.
+priv fn as_much_smaller(chroma: u32, luma: u32, new: u32) -> u32 {
+    let factor = std.num.max(1, (luma + chroma / 2) / std.num.max(1, chroma))
+    (new + factor - 1) / factor
+}
+
+/// What it takes to bring planes from one size to another: the tables, and alpha at both sizes where some is transparent.
+priv struct Change { job: Job, cover: Option<Cover> }
+
+priv struct Cover { now: Vec<u8>, then: Vec<u8> }
+
+priv fn Change.of(p: pix.Plane, alpha: Option<pix.Plane>, clear: bool, w: u32, h: u32, filter: Filter) -> Change needs { std.tasks.Tasks } {
+    let job = Job.of(p.w.to_u64(), p.h.to_u64(), 1, w.to_u64(), h.to_u64(), filter, false)
+    let cover: Option<Cover> = match alpha {
+        .Some(a) if clear && !job.idle() => {
+            let now = resample(a.data.view_of(), a.stride, a.w.to_u64(), a.h.to_u64(), 1, job.sw, job.sh, filter)
+            let then = job.run(now.view_of(), job.sw)
+            .Some(Cover { now: move now, then: move then })
+        },
+        _ => .None,
+    }
+    Change { job: move job, cover: move cover }
+}
+
+/// The plane at its new size, `.None` if it has that already. Transparent samples become `blank`.
+priv fn Change.apply(c: Change, p: pix.Plane, blank: u8) -> Option<pix.Plane> needs { std.tasks.Tasks } {
+    if c.job.idle() { return .None }
+    let data = match c.cover {
+        .Some(alpha) => {
+            let weighted = premultiply_plane(p.data.view_of(), p.stride, c.job.sw, c.job.sh, alpha.now.view_of())
+            unpremultiply_plane(c.job.run(weighted.view_of(), c.job.sw).view_of(), alpha.then.view_of(), blank)
+        },
+        .None => c.job.run(p.data.view_of(), p.stride),
+    }
+    .Some(c.job.plane(move data))
+}
+
+/// Alpha at the new size.
+priv fn Change.alpha(c: Change) -> Vec<u8> {
+    match c.cover { .Some(alpha) => alpha.then.clone(), .None => Vec.filled<u8>(c.job.dw * c.job.dh, 255) }
+}
+
+priv fn Job.plane(job: Job, move data: Vec<u8>) -> pix.Plane { pix.Plane { w: job.dw.to_u32(), h: job.dh.to_u32(), stride: job.dw, data: move data } }
+
+priv fn is_opaque(alpha: pix.Plane) -> bool {
+    let w = alpha.w.to_u64()
+    for y in 0..alpha.h.to_u64() {
+        let row = alpha.data[y * alpha.stride..y * alpha.stride + w]
+        if !full(row) { return false }
+    }
+    true
+}
+
+/// Whether all bytes are 255.
+priv fn full(row: [u8]) -> bool {
+    let (a, b) = (std.simd.u8x16.splat(255), std.simd.u8x16.splat(255))
+    for i in 0..row.len() / 32 {
+        a = a & std.simd.u8x16.load(row, i * 32)
+        b = b & std.simd.u8x16.load(row, i * 32 + 16)
+    }
+    let whole = row.len() / 32 * 32
+    let rest = std.simd.u8x16.load_tail(row, whole, 255) & std.simd.u8x16.load_tail(row, std.num.min(whole + 16, row.len()), 255)
+    std.simd.u8x16.popcount(a & b & rest).reduce_add() == 128
+}

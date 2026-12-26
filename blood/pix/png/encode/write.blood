@@ -1,0 +1,105 @@
+/// The file around the compressed rows.
+namespace pix.png.encode
+
+priv const CHUNK_JOIN: u64 = 262144
+
+/// Appends a chunk: length, type, body, and the CRC-32 of the last two.
+priv fn put_chunk(mut out: Vec<u8>, kind: str, body: [u8]) {
+    out.push_u32_be(body.len().to_u32())
+    let from = out.len()
+    out.push_bytes(std.bytes.of_str(kind))
+    out.push_bytes(body)
+    out.push_u32_be(std.hash.crc32(out[from..out.len()]))
+}
+
+/// Everything in front of the image data.
+priv fn head_of(r: pix.Raster, t: Target, options: Options) -> Vec<u8> {
+    let out: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+    let header = Vec.new<u8>()
+    header.push_u32_be(r.w)
+    header.push_u32_be(r.h)
+    header.push_bytes([t.depth.to_u8(), t.color, 0, 0, 0])
+    put_chunk(mut out, "IHDR", header)
+    if !options.icc.is_empty() {
+        // A name, the compression method 0 and the profile.
+        let body: Vec<u8> = [73, 67, 67, 0, 0]
+        body.push_bytes(pix.flate.zlib(options.icc, 9))
+        put_chunk(mut out, "iCCP", body)
+    }
+    if !t.palette.is_empty() { put_chunk(mut out, "PLTE", t.palette) }
+    if !t.trns.is_empty() { put_chunk(mut out, "tRNS", t.trns) }
+    if options.orientation != pix.Orientation.Up { put_chunk(mut out, "eXIf", exif_of(options.orientation)) }
+    out
+}
+
+/// A big-endian TIFF with one directory, whose only entry is the orientation.
+priv fn exif_of(o: pix.Orientation) -> Vec<u8> {
+    let value: u8 = match o {
+        .Up => 1,
+        .FlipX => 2,
+        .Rotate180 => 3,
+        .FlipY => 4,
+        .Transpose => 5,
+        .Rotate90 => 6,
+        .Transverse => 7,
+        .Rotate270 => 8,
+    }
+    [77, 77, 0, 42, 0, 0, 0, 8, 0, 1, 1, 18, 0, 3, 0, 0, 0, 1, 0, value, 0, 0, 0, 0, 0, 0]
+}
+
+/// The whole file: `head`, one chunk of image data for each part, and the end.
+priv fn join(move head: Vec<u8>, parts: [Part], level: u8) -> Vec<u8> needs { std.tasks.Tasks } {
+    let zlib = pix.flate.zlib_header(level)
+    let sum: u32 = 1
+    for p in parts { sum = pix.flate.adler32_combine(sum, p.sum, p.len) }
+    let trailer = Vec.new<u8>()
+    trailer.push_u32_be(sum)
+    let n = parts.len()
+    // Where each chunk begins.
+    let starts = Vec.with_capacity<u64>(n + 1)
+    let at = head.len()
+    for i in 0..n {
+        starts.push(at)
+        at += 12 + parts[i].packed.len() + if i == 0 { 2 } else { 0 } + if i + 1 == n { 4 } else { 0 }
+    }
+    starts.push(at)
+    let sums = std.tasks.par_map_dynamic(parts, 1) { p => std.hash.crc32(p.packed) }
+    let out = Vec.zeroed_u8(at + 12)
+    std.tasks.par_for_chunks_mut(mut out[0..at], CHUNK_JOIN) { c, mut chunk =>
+        let from = c * CHUNK_JOIN
+        place(head, 0, from, mut chunk)
+        for i in 0..n {
+            let (begin, end) = (starts[i], starts[i + 1])
+            if end <= from { continue }
+            if begin >= from + chunk.len() { break }
+            let (first, last) = (i == 0, i + 1 == n)
+            let len = end - begin - 12
+            let front: Vec<u8> = []
+            front.push_u32_be(len.to_u32())
+            front.push_bytes(std.bytes.of_str("IDAT"))
+            if first { front.push_bytes(zlib) }
+            let crc = std.hash.crc32(front[4..front.len()])
+            crc = pix.flate.crc32_combine(crc, sums[i], parts[i].packed.len())
+            place(front, begin, from, mut chunk)
+            place(parts[i].packed, begin + front.len(), from, mut chunk)
+            let back: Vec<u8> = []
+            if last {
+                back.push_bytes(trailer)
+                crc = std.hash.crc32_from(crc, trailer)
+            }
+            back.push_u32_be(crc)
+            place(back, end - back.len(), from, mut chunk)
+        }
+    }
+    let end: Vec<u8> = []
+    put_chunk(mut end, "IEND", [])
+    std.slice.copy_bytes(mut out[at..at + 12], end)
+    out
+}
+
+/// Copies the part of `bytes`, which belong at `at` of the file, that lies in `chunk`, which is there from `from` on.
+priv fn place(bytes: [u8], at: u64, from: u64, mut chunk: [u8]) {
+    let begin = std.num.max(at, from)
+    let end = std.num.min(at + bytes.len(), from + chunk.len())
+    if begin < end { let _n = std.slice.copy_bytes(mut chunk[begin - from..end - from], bytes[begin - at..end - at]) }
+}

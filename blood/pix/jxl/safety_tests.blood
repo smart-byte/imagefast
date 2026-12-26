@@ -1,0 +1,185 @@
+/// Pictures at a fraction of the size against means of the whole ones, and files that are cut short or damaged.
+namespace pix.jxl
+
+priv fn pixels_of(file: [u8], options: pix.Options) -> pix.Raster needs { std.tasks.Tasks } fails { pix.Error } {
+    let image = decode(file, options)?
+    match move image.pixels {
+        pix.Pixels.Packed(r) => move r,
+        _ => fail .Unsupported,
+    }
+}
+
+/// The mean square of the differences between a picture at `1 / factor` of the size and means of the whole one, which has
+/// no alpha. Negative if its size is wrong.
+priv fn loss(file: [u8], factor: u32) -> f64 needs { std.tasks.Tasks } fails { pix.Error } {
+    let full = pixels_of(file, pix.Options {})?
+    let small = pixels_of(file, pix.Options { long_edge: std.num.max(full.w, full.h) / factor })?
+    let k = factor.to_u64()
+    let (w, h) = (full.w.to_u64(), full.h.to_u64())
+    let n = full.data.len() / (w * h)
+    if small.w.to_u64() != div_up(w, k) || small.h.to_u64() != div_up(h, k) || small.data.len() != div_up(w, k) * div_up(h, k) * n { return -1.0 }
+    let sum: f64 = 0.0
+    for i in 0..small.data.len() {
+        let (c, x, y) = (i % n, i / n % div_up(w, k), i / n / div_up(w, k))
+        let (total, count): (u64, u64) = (0, 0)
+        for v in y * k..std.num.min(y * k + k, h) {
+            for u in x * k..std.num.min(x * k + k, w) {
+                total += full.data[(v * w + u) * n + c].to_u64()
+                count += 1
+            }
+        }
+        let gap = small.data[i].to_f64() - total.to_f64() / count.to_f64()
+        sum += gap * gap
+    }
+    sum / small.data.len().to_f64()
+}
+
+test "a reduced picture is about the mean of the whole one" {
+    provide { std.tasks.PoolTasks } {
+        // 35 dB are a mean square of 20.6.
+        for factor in [2u32, 4, 8] {
+            for file in [ALL_KINDS[0..], SMOOTHED[0..], FROM_JPEG[0..], HALVED[0..], PLAIN[0..], OWN_TABLES[0..], GLYPHS[0..], SHARP_HALVED[0..]] {
+                let gap = loss(file, factor)?
+                assert gap >= 0.0 && gap < 20.6
+            }
+        }
+    }
+}
+
+/// Decodes what may be broken, in full and reduced, and returns how often a picture came out. A trap or a hang fails the test.
+priv fn pictures_in(file: [u8]) -> u64 needs { std.tasks.Tasks } {
+    let n: u64 = 0
+    for edge in [0u32, 9] { if (try decode(file, pix.Options { max_pixels: 1 << 16, long_edge: edge })) is .Ok(_) { n += 1 } }
+    n
+}
+
+/// Small files with the features that frames may have.
+priv fn all_kinds_of_files() -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for file in [
+        PLAIN[0..], FAST[0..], FEW_COLORS[0..], GROUPS[0..], HALVED[0..], GRAY_ALPHA[0..], ALL_KINDS[0..], OWN_TABLES[0..], SMOOTHED[0..],
+        IN_PASSES[0..], FROM_JPEG[0..], PADDED_GRAY[0..], PREVIEW[0..], GRAIN[0..], STROKES[0..], BLENDED[0..], GLYPHS[0..], SUBSAMPLED[0..],
+    ] { out.push(file.to_vec()) }
+    out
+}
+
+test "files that are cut short are errors" {
+    provide { std.tasks.PoolTasks } {
+        for file in all_kinds_of_files() {
+            let step = file.len() / 30 + 1
+            for i in 0..file.len() / step { assert pictures_in(file[0..i * step]) == 0 }
+        }
+    }
+}
+
+test "damaged files end in a picture or an error" {
+    provide { std.tasks.PoolTasks } {
+        let seed: u64 = 1
+        let (tried, seen): (u64, u64) = (0, 0)
+        for file in all_kinds_of_files() {
+            for _i in 0..16 {
+                let bad = file.clone()
+                for _k in 0..1 + seed % 3 {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+                    let at = (seed >> 33) % bad.len()
+                    bad[at] = bad[at] ^ (1u64 << ((seed >> 29) & 7)).to_u8()
+                }
+                tried += 2
+                seen += pictures_in(bad.view_of())
+            }
+        }
+        // Some damage goes unnoticed, most does not.
+        assert seen > 0 && seen < tried / 2
+    }
+}
+
+/// A checkerboard of 4x4 squares, 40x24 gray, stored at half the size: `cjxl -d 1 --resampling=2`. Its stored samples are
+/// far from the means of the picture.
+const SHARP_HALVED: [u8; 148] = [
+    255, 10, 5, 8, 72, 138, 11, 1, 64, 19, 136, 2, 0, 20, 2, 181, 159, 224, 37, 140, 205, 246, 194, 32, 33, 225, 12,
+    153, 55, 79, 196, 155, 39, 229, 20, 139, 27, 13, 4, 0, 29, 2, 8, 0, 168, 144, 2, 137, 80, 100, 180, 165, 216, 24,
+    164, 24, 99, 188, 72, 199, 206, 186, 14, 0, 252, 94, 247, 203, 145, 125, 40, 45, 143, 68, 135, 83, 248, 26, 114,
+    107, 100, 187, 78, 4, 81, 138, 248, 120, 252, 37, 67, 247, 111, 80, 63, 74, 186, 45, 144, 43, 234, 66, 13, 1, 193,
+    125, 13, 22, 220, 209, 246, 154, 242, 237, 70, 120, 17, 146, 202, 243, 139, 220, 253, 153, 240, 73, 68, 224, 4, 38,
+    58, 161, 75, 39, 92, 61, 14, 170, 149, 144, 55, 115, 227, 210, 70, 105, 32, 66,
+]
+
+test "options without a limit of their own do not overflow" {
+    provide { std.tasks.PoolTasks } {
+        let all = pix.Options { max_pixels: 0xFFFFFFFFFFFFFFFF }
+        assert decode(SHARP_HALVED, all)?.full_w == 40
+        // 1 << 30 by 1 << 30 pixels.
+        let huge = pack([(0x0AFF, 16), (0, 1), (3, 2), ((1 << 30) - 1, 30), (1, 3), (1, 1), (1, 1), (0, 8)])
+        assert (try decode(huge, all)) is .Err(pix.Error.TooLarge { w: 1073741824, h: 1073741824 })
+    }
+}
+
+test "colours that are mixed many times are looked for once each" {
+    // With a list for each way to a channel this would take a day.
+    provide { std.tasks.PoolTasks } { assert pixels_of(MIXED_OFTEN, pix.Options { long_edge: 32 })?.w == 32 }
+}
+
+test "codes without bits do not make patches or strokes without end" {
+    provide { std.tasks.PoolTasks } { for file in [MANY_PATCHES[0..], MANY_STROKES[0..]] { assert (try decode(file, pix.Options {})) is .Err(pix.Error.Malformed) } }
+}
+
+test "strokes are paid from the budget" {
+    provide { std.tasks.PoolTasks } { assert (try samples(WIDE_STROKES, 1.0, pix.Options {})) is .Err(pix.Error.Unsupported) }
+}
+
+test "small pictures may have hidden lossy frames" {
+    provide { std.tasks.PoolTasks } { assert samples(HIDDEN_LOSSY, 1.0, pix.Options {})?.w == 64 }
+}
+
+test "a count of coefficients beyond all blocks is malformed" {
+    provide { std.tasks.PoolTasks } { assert (try decode(HUGE_COUNT, pix.Options {})) is .Err(pix.Error.Malformed) }
+}
+
+test "a group that reads on in the section of the next one is malformed, alone and in a pair" {
+    for edge in [512u32, 256] {
+        provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { assert (try decode(SHORT_SECTION, pix.Options { long_edge: edge })) is .Err(pix.Error.Malformed) }
+        provide { std.tasks.PoolTasks } { assert (try decode(SHORT_SECTION, pix.Options { long_edge: edge })) is .Err(pix.Error.Malformed) }
+    }
+}
+
+/// 256x256 RGB, squeezed after twenty colour transforms.
+const MIXED_OFTEN: [u8; 40] = [
+    255, 10, 248, 7, 254, 129, 72, 8, 2, 1, 0, 108, 0, 203, 231, 251, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 16,
+]
+
+/// Four million patches of one sample on 1024x1024.
+const MANY_PATCHES: [u8; 42] = [
+    255, 10, 250, 31, 232, 127, 128, 72, 12, 74, 0, 1, 5, 0, 12, 0, 203, 231, 27, 88, 96, 16, 0, 68, 0, 106, 64, 12,
+    255, 255, 133, 246, 247, 255, 63, 198, 63, 254, 255, 203, 231, 27,
+]
+
+/// 32768 strokes on 1024x1024.
+const MANY_STROKES: [u8; 29] = [
+    255, 10, 250, 31, 232, 127, 128, 72, 216, 99, 16, 0, 60, 0, 138, 39, 255, 255, 133, 161, 255, 255, 49, 140, 255,
+    255, 242, 249, 6,
+]
+
+/// Sixteen strokes on 64x64, thousands of samples long and as wide as the picture.
+const WIDE_STROKES: [u8; 32] = [
+    255, 10, 248, 1, 126, 128, 72, 216, 99, 16, 0, 76, 0, 14, 104, 225, 255, 255, 55, 156, 39, 239, 32, 78, 24, 31, 62,
+    64, 156, 203, 231, 27,
+]
+
+/// 8x8 lossy, codes with copies, and blocks that announce 0xFFFFFFFF values.
+const HUGE_COUNT: [u8; 44] = [
+    255, 10, 56, 0, 14, 128, 72, 0, 64, 0, 0, 124, 0, 249, 63, 151, 207, 135, 24, 242, 223, 66, 129, 250, 166, 1, 18,
+    22, 8, 240, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 31,
+]
+
+/// 512x8 lossy in two groups. The section of the first lacks its last byte.
+const SHORT_SECTION: [u8; 58] = [
+    255, 10, 56, 0, 254, 131, 72, 0, 64, 0, 0, 20, 0, 2, 12, 192, 2, 48, 0, 249, 63, 151, 207, 7, 136, 33, 255, 45, 20,
+    168, 239, 31, 41, 63, 148, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+/// 64x64 lossy, after a frame of the same kind that is only saved.
+const HIDDEN_LOSSY: [u8; 47] = [
+    255, 10, 248, 1, 126, 128, 72, 0, 128, 0, 0, 56, 0, 249, 63, 151, 207, 135, 24, 242, 223, 66, 129, 250, 254, 169,
+    124, 0, 64, 0, 0, 56, 0, 249, 63, 151, 207, 135, 24, 242, 223, 66, 129, 250, 254, 169, 124,
+]

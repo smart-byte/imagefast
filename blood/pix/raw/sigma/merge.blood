@@ -1,0 +1,109 @@
+/// Three layers of the same size put together: pixel by pixel, without shading and on one scale.
+namespace pix.raw.sigma
+
+/// Black and full in the finished samples. Black is not 0, so that noise around it stays, and above full there is room for
+/// what the gains against shading add.
+priv const BLACK: u16 = 2048
+priv const WHITE: u16 = 34816
+
+/// Black of each layer, and what a step of it counts if full is 1.
+@derive(Copy)
+priv struct Scale { pub black: [f32; 3], pub times: [f32; 3] }
+
+/// Sensors stop a little below the value that their files call full.
+priv const NEARLY_FULL: f32 = 0.95
+priv const FULL: f32 = 0.985
+/// Light from which on colours fade where a layer is full.
+priv const FADING: f32 = 0.7
+
+/// Rows that a thread finishes at once.
+priv const BAND: u64 = 16
+
+/// `parts` are the three layers one after the other, or a single one with all three at every pixel. `balance` are the gains
+/// after which grey has three equal values.
+priv fn merged(parts: [Vec<u16>], shape: Shape, s: Scale, shading: [Grid], balance: [f32; 3]) -> Vec<u16> needs { std.tasks.Tasks } {
+    let (w, h) = (shape.w, shape.h)
+    let out = Vec.filled<u16>(w * h * 3, 0)
+    std.tasks.par_for_chunks_mut<u16>(mut out, w * 3 * BAND) { i, mut band =>
+        let gains = [Vec.filled<f32>(w, 1.0) for _ in 0..3u64]
+        // The gains along the lines of the grid above and below the row.
+        let lines = [Vec.filled<f32>(w * 2, 1.0) for _ in 0..3u64]
+        let above: [u64; 3] = [std.u64.MAX; 3]
+        let rows = [Vec.filled<f32>(w, 0.0) for _ in 0..3u64]
+        for k in 0..band.len() / (w * 3) {
+            let y = i * BAND + k
+            for c in 0..3u64 {
+                if shading.len() == 3 {
+                    let g = shading[c]
+                    let at = y.to_f64() / h.to_f64() * (g.rows - 1).to_f64()
+                    if at.to_u64() != above[c] {
+                        above[c] = at.to_u64()
+                        along(g, above[c], mut lines[c][..w])
+                        along(g, std.num.min(above[c] + 1, g.rows - 1), mut lines[c][w..])
+                    }
+                    between(lines[c][..w], lines[c][w..], (at - above[c].to_f64()).to_f32(), mut gains[c])
+                }
+                if parts.len() == 3 {
+                    let from = y * (if c == 2 { shape.top_w } else { w })
+                    level(parts[c][from..from + w], s.black[c], s.times[c], mut rows[c])
+                } else {
+                    level_third(parts[0][y * w * 3..(y + 1) * w * 3], c, s.black[c], s.times[c], mut rows[c])
+                }
+            }
+            finish(mut rows, gains, balance, mut band[k * w * 3..(k + 1) * w * 3])
+        }
+    }
+    out
+}
+
+/// Values of the three layers, which the `gains` still have to be applied to if there are any, as finished samples pixel by pixel.
+priv fn finish(mut rows: [Vec<f32>], gains: [Vec<f32>], balance: [f32; 3], mut out: [u16]) {
+    if exceeds(rows[0], NEARLY_FULL) || exceeds(rows[1], NEARLY_FULL) || exceeds(rows[2], NEARLY_FULL) { whiten(mut rows, gains, balance) }
+    for c in 0..gains.len() { product(gains[c], mut rows[c]) }
+    weave(rows[0], rows[1], rows[2], mut out)
+}
+
+/// Takes the colour out of the brightest light. A layer that is full stands for any amount above, and as the layers see
+/// nearly the same light, a small error in one of them would be a strong colour.
+@overflow(wrap)
+priv fn whiten(mut rows: [Vec<f32>], gains: [Vec<f32>], balance: [f32; 3]) {
+    for x in 0..rows[0].len() {
+        let v = [rows[0][x], rows[1][x], rows[2][x]]
+        let highest = std.num.max(v[0], std.num.max(v[1], v[2]))
+        if highest < NEARLY_FULL { continue }
+        let light = [v[0] * balance[0], v[1] * balance[1], v[2] * balance[2]]
+        for c in 0..gains.len() { light[c] *= gains[c][x] }
+        let most = std.num.max(light[0], std.num.max(light[1], light[2]))
+        // How far all have to become grey, whether they are full or not.
+        let bright = fullness(highest) * std.num.clamp((most - FADING) / (1.0 - FADING), 0.0, 1.0)
+        for c in 0..3u64 {
+            if !(light[c] > 0.0) { continue }
+            let to = light[c] + std.num.max(fullness(v[c]), bright) * (most - light[c])
+            rows[c][x] = v[c] * to / light[c]
+        }
+    }
+}
+
+/// 0 for a value that is surely right, 1 for one that can stand for more.
+@inline(always)
+priv fn fullness(v: f32) -> f32 { std.num.clamp((v - NEARLY_FULL) / (FULL - NEARLY_FULL), 0.0, 1.0) }
+
+/// The gains along line `row` of the grid, for each column of the picture.
+@overflow(wrap)
+priv fn along(g: Grid, row: u64, mut out: [f32]) {
+    let points = g.gains[row * g.cols..(row + 1) * g.cols]
+    let (w, cells) = (out.len(), g.cols - 1)
+    let per_column = cells.to_f32() / w.to_f32()
+    if cells == 0 { for v in mut out { v = points[0] }; return }
+    for i in 0..cells {
+        // The columns from point `i` on up to the next one.
+        let from = (i * w + cells - 1) / cells
+        ramp(points[i], points[i + 1] - points[i], per_column, (from * cells - i * w).to_f32() / w.to_f32(), mut out[from..((i + 1) * w + cells - 1) / cells])
+    }
+}
+
+/// Values that rise by `step` over a width of 1, `per` of which is a column. The first column is `off` behind the begin.
+@inline(never) @overflow(wrap)
+priv fn ramp(begin: f32, step: f32, per: f32, off: f32, mut out: [f32]) {
+    for x in 0..out.len { out[x] = begin + (off + x.to_f32() * per) * step }
+}

@@ -1,0 +1,176 @@
+/// Decodes the blocks of a page on all cores, at full size or reduced.
+namespace pix.tiff
+
+/// A task smaller than this is not worth handing over.
+priv const TASK_BYTES: u64 = 65536
+
+/// All pixels of the page, reduced by `k`.
+priv fn render(p: Page, data: [u8], paint: Paint, k: u64) -> pix.Raster needs { std.tasks.Tasks } fails { pix.Error } {
+    let planes = paint.wanted.len()
+    if !p.stored_plain() && p.down == 1 && !p.tiled {
+        // One block for the whole picture: decompress first, then share out its rows.
+        p.sound(data, paint.wanted)?
+        let codec = Codec {}
+        if k == 1 && p.is_ready(paint) {
+            let out = Vec.filled<u8>(p.band_size(1), 0)
+            codec.load_wide(p, data, mut out)?
+            return pix.Raster { w: p.w.to_u32(), h: p.h.to_u32(), layout: paint.layout, data: out }
+        }
+        let room: Vec<u8> = Vec.filled<u8>(p.band_size(planes), 0)
+        let q = Page { compression: NONE, reversed: false, predictor: 1, offsets: [], counts: [], jpeg_tables: [], ..p.clone() }
+        if p.planar {
+            if !codec.load(p, data, paint.wanted, 0, mut room) { fail .Malformed }
+            for i in 0..p.samples { q.offsets.push(place_of(paint.wanted, i) * p.block_bytes(p.h)) }
+        } else {
+            codec.load_wide(p, data, mut room)?
+            q.offsets.push(0)
+        }
+        return render(q, room, paint, k)?
+    }
+    if k == 1 { render_full(p, data, paint)? } else { render_reduced(p, data, paint, k)? }
+}
+
+/// Whether the samples of a row are already its pixels.
+priv fn Page.is_ready(p: view Page, paint: view Paint) -> bool {
+    p.bits == 8 && p.format == .Unsigned && p.space != .White && !p.premultiplied && paint.plain(p)
+}
+
+/// Where `v` is in `list`, or its length.
+priv fn place_of(list: [u64], v: u64) -> u64 {
+    let i: u64 = 0
+    while i < list.len() && list[i] != v { i += 1 }
+    i
+}
+
+/// Decompresses the only block of a page, which has the size of `out`.
+priv fn Codec.load_wide(mut c: Codec, p: view Page, data: [u8], mut out: [u8]) needs { std.tasks.Tasks } fails { pix.Error } {
+    let src = p.stored(data, 0)
+    let chunk = (TASK_BYTES + p.stride() - 1) / p.stride() * p.stride()
+    if p.compression == LZW && !p.reversed && unlzw_parts(src, out.len()) is .Some(parts) {
+        let starts: Vec<u64> = []
+        let total: u64 = 0
+        for part in parts {
+            starts.push(total)
+            total += part.len()
+        }
+        std.tasks.par_for_chunks_mut(mut out, chunk) { i, mut rows =>
+            gather(parts, starts, i * chunk, mut rows)
+            if p.predictor > 1 { undo_predictor(p, mut rows) }
+        }
+        return
+    }
+    let got = if (p.compression == DEFLATE || p.compression == OLD_DEFLATE) && !p.reversed {
+        pix.flate.unzlib_parallel_into(src, mut out) catch { pix.Error.Malformed | pix.Error.Unsupported | pix.Error.TooLarge { .. } => kept(out) }
+    } else {
+        c.unpack(p, src, mut out)
+    }
+    if got == 0 { fail .Malformed }
+    if p.predictor > 1 { std.tasks.par_for_chunks_mut(mut out, chunk) { _, mut rows => undo_predictor(p, mut rows) } }
+}
+
+/// Refuses pages that take memory or time out of proportion to the picture and the file. Every block counts, even if many
+/// share the same bytes.
+pub fn Page.sound(p: view Page, data: [u8], wanted: [u64]) fails { pix.Error } {
+    // Some codecs need room for a whole row of a tile.
+    if p.block_w > p.w + 65536 { fail .Malformed }
+    let planes = if p.planar { wanted.len() } else { 1 }
+    let pixels = p.w.saturating_mul(p.h)
+    if p.band_size(planes) > pixels.saturating_mul(32).saturating_add(data.len() * 1024 + (1 << 20)) { fail .Malformed }
+    let decoded: u64 = 0
+    if !p.stored_plain() {
+        let blocks = p.across * p.down
+        for plane in 0..planes {
+            let first = if p.planar { wanted[plane] * blocks } else { 0 }
+            for i in first..std.num.min(first + blocks, p.offsets.len()) { if !p.stored(data, i).is_empty() { decoded += 1 } }
+        }
+        decoded = decoded.saturating_mul(p.block_size(0))
+    }
+    let shown = pixels.saturating_mul((p.chunk_samples() * planes * p.bits + 7) / 8)
+    if std.num.max(decoded, shown) > pixels.saturating_mul(64).saturating_add(data.len() * 4096 + (1 << 20)) { fail .Malformed }
+}
+
+/// How many bands one task takes, given the bytes that a band leads to.
+priv fn Page.bands_per_task(p: view Page, band_bytes: u64) -> u64 needs { std.tasks.Tasks } {
+    let even = p.down / (std.tasks.Tasks.width() * 6)
+    std.num.max(std.num.max(even, TASK_BYTES / std.num.max(band_bytes, 1)), 1)
+}
+
+/// Strips of the whole file that suit the number of cores.
+priv fn Page.shared_out(p: view Page) -> Page needs { std.tasks.Tasks } {
+    let q = p.to_owned()
+    q.cut_strips(std.num.clamp(p.block_bytes(p.h) / TASK_BYTES, 1, std.tasks.Tasks.width() * 6))
+    q
+}
+
+priv fn render_full(p: view Page, data: [u8], paint: Paint) -> pix.Raster needs { std.tasks.Tasks } fails { pix.Error } {
+    let q = p.shared_out()
+    q.sound(data, paint.wanted)?
+    let line = q.w * paint.layout.channels()
+    let out = Vec.filled<u8>(line * q.h, 0)
+    let used = std.sync.Atomic.new<u64>(if q.stored_plain() { 1 } else { 0 })
+    let per_task = q.bands_per_task(q.block_h * line)
+    std.tasks.par_for_chunks_mut(mut out, per_task * q.block_h * line) { task, mut part =>
+        let (codec, lines, room): (Codec, Lines, Vec<u8>) = (Codec {}, Lines {}, [])
+        let at: u64 = 0
+        for index in task * per_task..std.num.min((task + 1) * per_task, q.down) {
+            if !q.stored_plain() && codec.load(q, data, paint.wanted, index, mut room) { used.store(1, .Relaxed) }
+            let band = if q.stored_plain() { q.file_band(data, paint.wanted, index) } else { q.loaded(room, paint.wanted, index) }
+            for y in 0..q.band_rows(index) {
+                paint.row(q, band, y, mut lines, mut part[at..at + line])
+                at += line
+            }
+        }
+    }
+    if used.load(.Relaxed) == 0 { fail .Malformed }
+    pix.Raster { w: q.w.to_u32(), h: q.h.to_u32(), layout: paint.layout, data: out }
+}
+
+priv fn render_reduced(p: view Page, data: [u8], paint: Paint, k: u64) -> pix.Raster needs { std.tasks.Tasks } fails { pix.Error } {
+    let q = p.shared_out()
+    q.sound(data, paint.wanted)?
+    let r = Reducer { w: q.w, h: q.h, ch: paint.layout.channels(), k }
+    let used = std.sync.Atomic.new<u64>(if q.stored_plain() { 1 } else { 0 })
+    let per_task = q.bands_per_task(q.block_h * q.w * r.ch)
+    let parts = std.tasks.run_workers<Part>((q.down + per_task - 1) / per_task) { task =>
+        let bands = (task * per_task, std.num.min((task + 1) * per_task, q.down))
+        let (part, good) = q.reduce_bands(data, paint, r, bands.0, bands.1)
+        if good { used.store(1, .Relaxed) }
+        part
+    }
+    if used.load(.Relaxed) == 0 { fail .Malformed }
+    pix.Raster { w: r.out_w().to_u32(), h: r.out_h().to_u32(), layout: paint.layout, data: r.join(move parts) }
+}
+
+/// Averages the rows of the bands from `first` to `end`.
+priv fn Page.reduce_bands(q: view Page, data: [u8], paint: Paint, r: Reducer, first: u64, end: u64) -> (Part, bool)
+    needs { std.tasks.Tasks }
+{
+    let (codec, lines, room): (Codec, Lines, Vec<u8>) = (Codec {}, Lines {}, [])
+    let (part, good) = (Part {}, false)
+    let line = Vec.filled<u8>(q.w * r.ch, 0)
+    // Rows that need no conversion at all.
+    let ready = q.is_ready(paint) && q.across == 1
+    let y = first * q.block_h
+    let sums = r.sums(y / r.k)
+    let whole = y % r.k == 0
+    for index in first..end {
+        if !q.stored_plain() && codec.load(q, data, paint.wanted, index, mut room) { good = true }
+        let band = if q.stored_plain() { q.file_band(data, paint.wanted, index) } else { q.loaded(room, paint.wanted, index) }
+        for i in 0..q.band_rows(index) {
+            let stored = if ready { band.row(q, 0, 0, i) } else { line[0..0] }
+            if stored.len() == line.len() {
+                r.add(stored, mut sums)
+            } else {
+                paint.row(q, band, i, mut lines, mut line)
+                r.add(line, mut sums)
+            }
+            y += 1
+            if y % r.k != 0 && y != r.h { continue }
+            if whole { r.finish(sums, mut part.rows) } else { part.loose.push(std.mem.replace(mut sums, r.sums(0))) }
+            sums.restart(y / r.k)
+            whole = true
+        }
+    }
+    if y % r.k != 0 && y != r.h { part.loose.push(move sums) }
+    (part, good)
+}

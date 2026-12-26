@@ -1,0 +1,205 @@
+// Kernel: predict_span undoes one predictor mode on a stretch of a row.
+// Reference: pix/webp/lossless_kernel_tests.blood#ref_predict
+// Test: pix/webp/lossless_kernel_tests.blood#predictors equal the reference
+/// The predictor transform of VP8L (WebP lossless specification, section 4.1), undone in place. A pixel depends on
+/// its left (l), top (t), top left (tl) and top right (tr) neighbours. Modes that leave out the left one run four
+/// pixels at a time; the others are one chain along the row.
+namespace pix.webp
+
+@inline(always)
+priv fn load4(px: [u32], at: u64) -> simd<u8, 16> { as_bytes(std.simd.u32x4.load_slice(px, at)) }
+
+@inline(always)
+priv fn store4(v: simd<u8, 16>, mut px: [u32], at: u64) { std.simd.u32x4.store_slice(as_words(v), mut px, at) }
+
+@inline(always)
+priv fn low_pixel(v: simd<u8, 16>) -> u32 { as_words(v).to_array()[0] }
+
+/// The left pixel is loaded alone: the vector around it was written in pieces a moment ago, which is slow to load.
+@inline(always)
+priv fn one_pixel(p: u32) -> simd<u8, 16> { as_bytes(std.simd.u32x4.from_array([p, 0, 0, 0])) }
+
+/// Moves every pixel one place down.
+@inline(always)
+priv fn next_pixel(v: simd<u8, 16>) -> simd<u8, 16> {
+    let x = as_words(v).to_array()
+    as_bytes(std.simd.u32x4.from_array([x[1], x[2], x[3], x[3]]))
+}
+
+/// The sum of two pixels, each channel modulo 256.
+@inline(always) @overflow(wrap)
+priv fn argb_add(a: u32, b: u32) -> u32 {
+    (((a & 0xff00_ff00) + (b & 0xff00_ff00)) & 0xff00_ff00) | (((a & 0x00ff_00ff) + (b & 0x00ff_00ff)) & 0x00ff_00ff)
+}
+
+/// Adds opaque black.
+@inline(never) @overflow(wrap)
+priv fn predict_black(mut px: [u32], from: u64, to: u64) {
+    let black = std.simd.u32x4.splat(0xff00_0000)
+    let i = from
+    while i + 4 <= to {
+        std.simd.u32x4.store_slice(std.simd.u32x4.load_slice(px, i) + black, mut px, i)
+        i += 4
+    }
+    while i < to {
+        px[i] += 0xff00_0000
+        i += 1
+    }
+}
+
+/// Mode 1: a running sum.
+@inline(never) @overflow(wrap)
+priv fn predict_left(mut px: [u32], from: u64, to: u64) {
+    let last = std.simd.u8x16.from_array([12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15])
+    let l = as_bytes(std.simd.u32x4.splat(px[from - 1]))
+    let i = from
+    while i + 4 <= to {
+        let v = load4(px, i)
+        let x = as_words(v).to_array()
+        v += as_bytes(std.simd.u32x4.from_array([0, x[0], x[1], x[2]]))
+        let y = as_words(v).to_array()
+        l += v + as_bytes(std.simd.u32x4.from_array([0, 0, y[0], y[1]]))
+        store4(l, mut px, i)
+        l = std.simd.u8x16.swizzle(l, last)
+        i += 4
+    }
+    while i < to {
+        px[i] = argb_add(px[i], px[i - 1])
+        i += 1
+    }
+}
+
+/// Modes 2 to 4: the pixel `back` places before.
+@inline(never) @overflow(wrap)
+priv fn predict_copy(mut px: [u32], back: u64, from: u64, to: u64) {
+    let i = from
+    while i + 4 <= to {
+        store4(load4(px, i) + load4(px, i - back), mut px, i)
+        i += 4
+    }
+    while i < to {
+        px[i] = argb_add(px[i], px[i - back])
+        i += 1
+    }
+}
+
+/// Modes 8 and 9: the mean of the pixels `back` and `back - 1` places before.
+@inline(never) @overflow(wrap)
+priv fn predict_mean(mut px: [u32], back: u64, from: u64, to: u64) {
+    let i = from
+    while i + 4 <= to {
+        store4(load4(px, i) + pix.simd.mean_down(load4(px, i - back), load4(px, i - back + 1)), mut px, i)
+        i += 4
+    }
+    while i < to {
+        px[i] = low_pixel(load4(px, i) + pix.simd.mean_down(load4(px, i - back), load4(px, i - back + 1)))
+        i += 1
+    }
+}
+
+/// Modes 6 and 7: the mean of the left pixel and the one `back` places before.
+@inline(never) @overflow(wrap)
+priv fn predict_left_mean(mut px: [u32], back: u64, from: u64, to: u64) {
+    let l = one_pixel(px[from - 1])
+    for i in from..to {
+        l = load4(px, i) + pix.simd.mean_down(l, load4(px, i - back))
+        px[i] = low_pixel(l)
+    }
+}
+
+/// Mode 5: mean(mean(l, tr), t).
+@inline(never) @overflow(wrap)
+priv fn predict_5(mut px: [u32], w: u64, from: u64, to: u64) {
+    let l = one_pixel(px[from - 1])
+    for i in from..to {
+        let t = load4(px, i - w)
+        l = load4(px, i) + pix.simd.mean_down(pix.simd.mean_down(l, next_pixel(t)), t)
+        px[i] = low_pixel(l)
+    }
+}
+
+/// Mode 10: mean(mean(l, tl), mean(t, tr)).
+@inline(never) @overflow(wrap)
+priv fn predict_10(mut px: [u32], w: u64, from: u64, to: u64) {
+    let l = one_pixel(px[from - 1])
+    for i in from..to {
+        let tl = load4(px, i - w - 1)
+        let t = next_pixel(tl)
+        l = load4(px, i) + pix.simd.mean_down(pix.simd.mean_down(l, tl), pix.simd.mean_down(t, next_pixel(t)))
+        px[i] = low_pixel(l)
+    }
+}
+
+/// Mode 11: the top or the left pixel, whichever is nearer to l + t - tl. The distances are |l - tl| and |t - tl|,
+/// summed over the channels.
+@inline(never) @overflow(wrap)
+priv fn predict_11(mut px: [u32], w: u64, from: u64, to: u64) {
+    let l = one_pixel(px[from - 1])
+    let i = from
+    while i < to {
+        let tl = load4(px, i - w - 1)
+        let t = next_pixel(tl)
+        let pick = if channel_sum(pix.simd.distance(l, tl)) <= channel_sum(pix.simd.distance(t, tl)) { t } else { l }
+        l = load4(px, i) + pick
+        px[i] = low_pixel(l)
+        i += 1
+    }
+}
+
+/// The sum of the first four bytes.
+@inline(always) @overflow(wrap)
+priv fn channel_sum(v: simd<u8, 16>) -> u32 {
+    let x = low_pixel(v)
+    let pairs = (x & 0x00ff_00ff) + ((x >> 8) & 0x00ff_00ff)
+    (pairs & 0xffff) + (pairs >> 16)
+}
+
+/// Mode 12: l + t - tl, clamped.
+@inline(never) @overflow(wrap)
+priv fn predict_12(mut px: [u32], w: u64, from: u64, to: u64) {
+    let l = one_pixel(px[from - 1])
+    for i in from..to {
+        let tl = load4(px, i - w - 1)
+        let t = next_pixel(tl)
+        let (up, down) = (std.simd.u8x16.sat_sub(t, tl), std.simd.u8x16.sat_sub(tl, t))
+        l = load4(px, i) + std.simd.u8x16.sat_sub(std.simd.u8x16.sat_add(l, up), down)
+        px[i] = low_pixel(l)
+    }
+}
+
+/// Mode 13: a + (a - tl) / 2, clamped, with a = mean(l, t).
+@inline(never) @overflow(wrap)
+priv fn predict_13(mut px: [u32], w: u64, from: u64, to: u64) {
+    let l = one_pixel(px[from - 1])
+    let one = std.simd.u8x16.splat(1)
+    for i in from..to {
+        let tl = load4(px, i - w - 1)
+        let a = pix.simd.mean_down(l, next_pixel(tl))
+        let (up, down) = (std.simd.u8x16.sat_sub(a, tl) >> one, std.simd.u8x16.sat_sub(tl, a) >> one)
+        l = load4(px, i) + std.simd.u8x16.sat_sub(std.simd.u8x16.sat_add(a, up), down)
+        px[i] = low_pixel(l)
+    }
+}
+
+/// Undoes `mode` for pixels `from..to` of one row, not its first one; the row above starts `w` pixels before. Three
+/// pixels behind `to` must exist.
+@inline(always)
+priv fn predict_span(mut px: [u32], w: u64, from: u64, to: u64, mode: u32) {
+    match mode {
+        1 => predict_left(mut px, from, to),
+        2 => predict_copy(mut px, w, from, to),
+        3 => predict_copy(mut px, w - 1, from, to),
+        4 => predict_copy(mut px, w + 1, from, to),
+        5 => predict_5(mut px, w, from, to),
+        6 => predict_left_mean(mut px, w + 1, from, to),
+        7 => predict_left_mean(mut px, w, from, to),
+        8 => predict_mean(mut px, w + 1, from, to),
+        9 => predict_mean(mut px, w, from, to),
+        10 => predict_10(mut px, w, from, to),
+        11 => predict_11(mut px, w, from, to),
+        12 => predict_12(mut px, w, from, to),
+        13 => predict_13(mut px, w, from, to),
+        _ => predict_black(mut px, from, to),
+    }
+}
+

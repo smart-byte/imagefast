@@ -1,0 +1,28 @@
+/// Bits of a stream from any position on. Past the end of the data follow zeros.
+namespace pix.raw.stream
+
+/// The bits from position `pos` on, at least 57 of them, the first one on top.
+@inline(always) @overflow(wrap)
+pub fn bits_at(data: [u8], pos: u64) -> u64 { std.u64.swap_bytes(eight_bytes(data, pos >> 3)) << (pos & 7) }
+
+/// The same, at least 33 bits, where they come in little-endian words of 32, from the top one down.
+@inline(always) @overflow(wrap)
+pub fn word_bits(data: [u8], pos: u64) -> u64 {
+    let v = eight_bytes(data, (pos >> 5) * 4)
+    (v << 32 | v >> 32) << (pos & 31)
+}
+
+/// The eight bytes from `at` on, the first one lowest.
+@inline(always) @overflow(wrap)
+pub fn eight_bytes(data: [u8], at: u64) -> u64 {
+    if at + 8 <= data.len() { std.bytes.load_u64_le(data, at) } else { eight_near_end(data, at) }
+}
+
+@cold
+priv fn eight_near_end(data: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..8u64 {
+        if at + i < data.len() { v |= data[at + i].to_u64() << (i * 8) }
+    }
+    v
+}

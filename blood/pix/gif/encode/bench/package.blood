@@ -1,0 +1,12 @@
+/// Times GIF encoding: `gifenc LIB encode gif IN.rgba W H [--quality COLORS] [--dump OUT]`.
+Package {
+    name: "pix.gif.encode.bench"
+    entry: "pix.gif.encode.bench.main"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.gif" }
+        Dep { name: "pix.gif.encode" }
+        Dep { name: "pix.harness", caps: [.Fs, .Stdio, .Scheduler] }
+    ]
+}

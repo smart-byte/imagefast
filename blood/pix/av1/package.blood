@@ -1,0 +1,7 @@
+/// AV1 pictures: OBU framing, headers, and decoding of still and moving pictures to planes.
+Package {
+    name: "pix.av1"
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [Dep { name: "pix" }, Dep { name: "pix.resize" }, Dep { name: "pix.simd" }]
+}

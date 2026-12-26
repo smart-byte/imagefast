@@ -1,0 +1,68 @@
+/// The tables must lead to the leaf that walking the tree finds.
+namespace pix.jxl
+
+/// The leaf for the given values of the properties.
+priv fn Chooser.leaf(c: Chooser, values: [i32]) -> u64 {
+    let count: u64 = if c.wide { 14 } else { 5 }
+    let block = c.start
+    for _d in 0..c.depth {
+        let open: u64 = 0xFFFFFFFFFFFFFFFF
+        for i in 0..count {
+            let property = if i < 5 { USUAL[i] } else { OTHERS[i - 5] }
+            let v = values[property.to_u64()].to_i64()
+            let at = (std.num.max(std.num.min(v, c.range - 1), -c.range) + c.range).to_u64()
+            open = open & c.masks[(block & 0xFFFFFFFF) + c.ranks[at][i].to_u64()]
+        }
+        block = c.exits[(block >> 32) + open.trailing_zeros()]
+    }
+    (block >> 32) - c.first_leaf
+}
+
+priv fn next(mut seed: u64, limit: u64) -> u64 {
+    seed = (seed * 48271) % 2147483647
+    seed % limit
+}
+
+/// A tree with `size` decisions on values of less than `limit`.
+priv fn random_tree(mut seed: u64, size: u64, limit: u64) -> Reach {
+    let r = Reach { nodes: [Node { value: 0, property: LEAF, at: 0 }] }
+    for _i in 0..size {
+        // Splits some leaf of the tree so far.
+        let at = next(mut seed, r.nodes.len())
+        while r.nodes[at].property != LEAF { at = r.nodes[at].at.to_u64() + next(mut seed, 2) }
+        let child = r.nodes.len().to_u32()
+        r.nodes[at] = Node { value: next(mut seed, 2 * limit).to_i32() - limit.to_i32(), property: (2 + next(mut seed, 14)).to_u32(), at: child }
+        r.nodes.push(Node { value: 0, property: LEAF, at: 0 })
+        r.nodes.push(Node { value: 0, property: LEAF, at: 0 })
+    }
+    for i in 0..r.nodes.len() {
+        if r.nodes[i].property == LEAF {
+            r.nodes[i] = Node { value: 0, property: LEAF, at: r.leaves.len().to_u32() }
+            r.leaves.push(Leaf { cluster: 0, predictor: 0, offset: 0, scale: 1 })
+        }
+    }
+    r
+}
+
+test "a chooser finds the leaves that walking the tree finds" {
+    let seed: u64 = 7
+    for size in [1u64, 5, 63, 64, 200, 900] {
+        let r = random_tree(mut seed, size, 300)
+        let made = Chooser.new(r, false)
+        assert made.is_some()
+        if made is .Some(c) {
+            for _i in 0..500 {
+                let values: [i32; 16] = [0; 16]
+                for k in 0..16 { values[k] = next(mut seed, 1400).to_i32() - 700 }
+                let n = r.nodes[0]
+                while n.property != LEAF { n = r.nodes[(n.at + (if values[n.property.to_u64()] > n.value { 0 } else { 1 })).to_u64()] }
+                assert c.leaf(values[0..]) == n.at.to_u64()
+            }
+        }
+    }
+}
+
+test "a tree whose tables would take a hundred megabytes has none" {
+    let seed: u64 = 7
+    assert Chooser.new(random_tree(mut seed, 12000, 8000), false).is_none()
+}

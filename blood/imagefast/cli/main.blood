@@ -1,0 +1,150 @@
+/// `imagefast`: sizes, thumbnails and conversions from the shell.
+namespace imagefast.cli
+
+priv const USAGE: str = "usage:
+  imagefast info FILE...
+  imagefast convert IN OUT [--width N] [--height N] [--cover] [--quality 0-100] [--lossless] [--level 0-9]
+
+The name of OUT says the format: .jpg, .webp, .avif, .jxl, .png, .gif, .bmp, .qoi, .pnm or .tga. Without --width
+the picture keeps its size. --quality is for the first four, --lossless for .webp and .jxl, --level for PNG:
+1 is fastest, 9 smallest."
+
+@derive(Eq, Show)
+priv enum Problem { Usage, Read(str), Write(str), Image { path: str, error: pix.Error } }
+
+priv fn explain(p: Problem) -> str {
+    match p {
+        .Usage => USAGE,
+        .Read(path) => "cannot read $path",
+        .Write(path) => "cannot write $path",
+        .Image { path, error } => match error {
+            .Malformed => "$path: the file is damaged",
+            .Unsupported => "$path: no format that this program reads",
+            .TooLarge { w, h } => "$path: ${w}x$h is too large",
+        },
+    }
+}
+
+priv struct Request {
+    paths: Vec<str>,
+    b: imagefast.Box,
+    quality: Option<u32>,
+    lossless: bool,
+    level: u8,
+}
+
+priv fn number(words: [str], i: u64) -> u32 fails { Problem } {
+    if i >= words.len() { fail .Usage }
+    let n = std.num.parse_u64(words[i]) catch { _ => fail Problem.Usage }
+    if n > std.u32.MAX.to_u64() { fail .Usage }
+    n.to_u32()
+}
+
+priv fn parse(words: [str]) -> Request fails { Problem } {
+    let r = Request { paths: [], b: imagefast.Box { width: std.u32.MAX }, quality: .None, lossless: false, level: 6 }
+    let i: u64 = 0
+    while i < words.len() {
+        let word = words[i]
+        i += 1
+        match word {
+            "--width" => { r.b.width = number(words, i)?; i += 1 },
+            "--height" => { r.b.height = number(words, i)?; i += 1 },
+            "--quality" => { r.quality = .Some(number(words, i)?); i += 1 },
+            "--level" => { r.level = std.num.min(number(words, i)?, 9).to_u8(); i += 1 },
+            "--cover" => r.b.fit = .Cover,
+            "--lossless" => r.lossless = true,
+            _ => { if word.starts_with("--") { fail .Usage }; r.paths.push(word.clone()) },
+        }
+    }
+    if r.b.width == 0 { fail .Usage }
+    r
+}
+
+priv fn encoding(path: str, r: Request) -> imagefast.Encoding fails { Problem } {
+    let extension = std.path.extension(path) catch { _ => fail .Usage }
+    let quality = r.quality ?? 85
+    match std.text.ascii_lower_str(extension) {
+        "jpg" | "jpeg" => .Jpeg { quality },
+        "webp" => if r.lossless { .WebpLossless } else { .Webp { quality } },
+        // The usual scale of AVIF is another one: 60 looks like 85 in JPEG.
+        "avif" => .Avif { quality: r.quality ?? 60 },
+        "jxl" => if r.lossless { .JxlLossless } else { .Jxl { quality } },
+        "png" => .Png { level: r.level },
+        "gif" => .Gif,
+        "bmp" => .Bmp,
+        "qoi" => .Qoi,
+        "pnm" | "ppm" | "pgm" | "pam" => .Pnm,
+        "tga" => .Tga,
+        _ => fail .Usage,
+    }
+}
+
+priv fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.read(path) catch { _ => fail Problem.Read(path.clone()) }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { Problem } {
+    std.sys.Stdio.write_out(line) catch { _ => fail Problem.Write("to standard output") }
+}
+
+/// Format and upright size of a file, and the camera if it is a RAW file.
+priv fn describe(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let bytes = read(path)?
+    let i = imagefast.probe(bytes) catch { e => fail Problem.Image { path: path.clone(), error: e } }
+    let .Some(format) = imagefast.detect(bytes) else { fail .Image { path: path.clone(), error: .Unsupported } }
+    let (w, h) = i.upright()
+    let camera = if format == .Raw { pix.raw.camera(bytes) } else { "" }
+    "$path: ${format.name()} ${w}x$h${if camera.is_empty() { "" } else { ", " }}$camera\n"
+}
+
+/// Describes each file. One that cannot be read does not stop the others.
+priv fn info(paths: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    if paths.is_empty() { fail .Usage }
+    let status: u8 = 0
+    for path in paths {
+        match try describe(path) {
+            .Ok(line) => say(line)?,
+            .Err(problem) => {
+                std.sys.Stdio.eprintln(explain(problem))
+                status = 1
+            },
+        }
+    }
+    status
+}
+
+priv fn convert(r: Request) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Problem } {
+    if r.paths.len() != 2 { fail .Usage }
+    let source = r.paths[0]
+    let target = r.paths[1]
+    let to = encoding(target, r)?
+    let bytes = read(source)?
+    let start = std.perf.now_ns()
+    let file = {
+        let p = imagefast.thumbnail(bytes, imagefast.Box { packed: !to.takes_planes(), ..r.b })?
+        (p.w, p.h, imagefast.encode(p.pixels, to)?)
+    } catch { e => fail Problem.Image { path: source.clone(), error: e } }
+    let us = (std.perf.now_ns() - start) / 1000
+    std.sys.Fs.write_atomic(target, file.2) catch { _ => fail Problem.Write(target.clone()) }
+    say("$target: ${file.0}x${file.1}, ${file.2.len()} bytes, ${us / 1000}.${us / 100 % 10} ms\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let words = std.os.args()
+    provide { std.tasks.PoolTasks } {
+        try {
+            if words.is_empty() { fail Problem.Usage }
+            let r = parse(words[1..])?
+            match words[0] {
+                "info" => info(r.paths)?,
+                "convert" => { convert(r)?; 0 },
+                _ => fail Problem.Usage,
+            }
+        } catch {
+            problem => {
+                std.sys.Stdio.eprintln(explain(problem))
+                if problem is .Usage { 2 } else { 1 }
+            },
+        }
+    }
+}

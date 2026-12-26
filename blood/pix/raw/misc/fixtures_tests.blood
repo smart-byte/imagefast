@@ -1,0 +1,116 @@
+namespace pix.raw.misc
+
+const FIXTURES: [str; 11] = [
+    "format4.rw2", "format6-12.rw2", "format6-14.rw2", "format7.rw2", "format8.rw2", "stream.orf", "stream.pef",
+    "stream.srw", "blocks1.srw", "blocks3-0.srw", "blocks3-7.srw",
+]
+
+const HASHES: [u64; 11] = [
+    0x7e80_5d8c_9502_17aa, 0xa8c3_85a6_8e11_72bb, 0x0588_607d_39e1_05a4, 0xf301_3049_6b75_8434, 0x3ab3_5fac_6991_2af8,
+    0xb3e6_c4aa_c36e_03f1, 0x6016_85bd_d0a9_9e80, 0x895e_bbc8_b709_8f0e, 0xe3c2_a24e_b36c_e111, 0x9bab_9c16_6687_7532,
+    0xdd6a_2fe7_89c3_5460,
+]
+
+priv fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("pix/raw/misc/fixtures/$name")?
+}
+
+@overflow(wrap)
+priv fn fnv1a(samples: [u16]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for s in samples {
+        h = (h ^ (s & 255).to_u64()) * 0x100_0000_01b3
+        h = (h ^ (s >> 8).to_u64()) * 0x100_0000_01b3
+    }
+    h
+}
+
+test "every compression gives the samples of the reference" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs } {
+        for i in 0..FIXTURES.len() {
+            let bytes = fixture(FIXTURES[i])?
+            assert sniff(bytes)
+            assert fnv1a(read(bytes)?.samples) == HASHES[i]
+        }
+    }
+}
+
+test "levels, balance and crop come from the tags" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs } {
+        let panasonic = read(fixture("format4.rw2")?)?
+        assert panasonic.black == [143, 142, 142, 141] && panasonic.white == 4095
+        assert panasonic.gains == [1.953125, 1.0, 1.5625]
+        let c = panasonic.crop
+        assert (c.x, c.y, c.w, c.h) == (4, 4, 104, 56)
+        let olympus = read(fixture("stream.orf")?)?
+        assert olympus.black == [256, 255, 255, 254] && olympus.gains == [1.71875, 1.0, 1.953125]
+        let d = olympus.crop
+        assert (d.x, d.y, d.w, d.h) == (8, 6, 80, 48)
+        let pentax = read(fixture("stream.pef")?)?
+        assert pentax.black == [64, 65, 66, 67] && pentax.white == 16383
+        // The numbers of a third tag are added to those of balance and black in Samsung files.
+        let samsung = read(fixture("stream.srw")?)?
+        assert samsung.black == [128; 4]
+        assert samsung.gains == [1.8007812, 1.0, 1.7578125]
+        assert samsung.mosaic == .Bayer([1, 0, 2, 1])
+    }
+}
+
+/// Whether reading ends in an error or in a whole image, and the headers alone tell the same of it.
+priv fn survives(bytes: [u8]) -> bool needs { std.tasks.Tasks } {
+    let f = try probe(bytes)
+    match try read(bytes) {
+        .Ok(s) => {
+            let told = f == .Ok(pix.raw.sensor.Frame { w: s.w.to_u64(), h: s.h.to_u64(), crop: s.crop, orientation: s.orientation })
+            told && s.samples.len() == s.w.to_u64() * s.h.to_u64() && s.crop.x + s.crop.w <= s.w && s.crop.y + s.crop.h <= s.h
+        },
+        .Err(e) => e != .Unsupported || f.is_err(),
+    }
+}
+
+test "damaged files end in a value or an error" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs } {
+        let d = Dice { state: 4711 }
+        for name in FIXTURES {
+            let whole = fixture(name)?
+            for n in 0..whole.len() / 97 { assert survives(whole[..n * 97]) }
+            for _ in 0..80 {
+                let bad = whole.clone()
+                for _ in 0..=roll(mut d, 3) {
+                    // Half of the changes hit the directories.
+                    let at = roll(mut d, if roll(mut d, 2) == 0 { 1024 } else { bad.len() })
+                    bad[at] = [0u8, 255, 1, roll(mut d, 256).to_u8()][roll(mut d, 4)]
+                }
+                assert survives(bad)
+            }
+        }
+    }
+}
+
+/// The file with the field `tag` of its first directory, which is little-endian, turned into one of eight bytes that has
+/// all bits set.
+priv fn widened(whole: [u8], tag: u16) -> Vec<u8> {
+    let out = whole.to_vec()
+    let first = std.bytes.load_u32_le(whole, 4).to_u64()
+    for i in 0..std.bytes.load_u16_le(whole, first).to_u64() {
+        let at = first + 2 + i * 12
+        if std.bytes.load_u16_le(whole, at) != tag { continue }
+        // The type, one value, and where it is.
+        out[at + 2] = 16
+        for k in 0..4u64 {
+            out[at + 4 + k] = if k == 0 { 1 } else { 0 }
+            out[at + 8 + k] = (whole.len() >> (k * 8).to_u32() & 255).to_u8()
+        }
+    }
+    for _ in 0..8 { out.push(255) }
+    out
+}
+
+test "numbers of eight bytes with all bits set do not trap" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs } {
+        // Where the strip starts, and a black level that a constant is added to.
+        assert survives(widened(fixture("stream.orf")?, 273))
+        assert survives(widened(fixture("stream.pef")?, 273))
+        assert survives(widened(fixture("format4.rw2")?, 0x1c))
+    }
+}

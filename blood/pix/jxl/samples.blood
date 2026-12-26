@@ -1,0 +1,124 @@
+/// From decoded integers to samples from 0 to 1 or to bytes.
+namespace pix.jxl
+
+/// What a picture is given out as: bytes, or whole numbers of 16 bits as in `numbers.blood`.
+priv trait Sample {
+    fn zero() -> Self;
+    /// Packs the rows `from..from + rows` of the planes that `p` asks for. The planes lie at `(x0, y0)` in the picture.
+    fn pack_rows(m: Modular, p: Packing, x0: u64, y0: u64, from: u64, rows: u64, mut out: [Self]);
+    /// The same rows of tile `i`, which other cores may be looking at; none if it is broken.
+    fn rows_of_tile(shelf: Shelf, i: u64, p: Packing, x0: u64, y0: u64, from: u64, rows: u64) -> Vec<Self>;
+    /// Turns a line into the picture's colours and packs them as the `w` pixels from `(x, y)` on.
+    fn draw_line(paint: Paint, p: Packing, mut l: Line, w: u64, x: u64, y: u64, mut out: [Self]);
+}
+
+impl Sample for u8 {
+    fn zero() -> u8 { 0 }
+    fn pack_rows(m: Modular, p: Packing, x0: u64, y0: u64, from: u64, rows: u64, mut out: [u8]) { pack_bytes(m, p, x0, y0, from, rows, mut out) }
+    fn rows_of_tile(shelf: Shelf, i: u64, p: Packing, x0: u64, y0: u64, from: u64, rows: u64) -> Vec<u8> { tile_bytes(shelf, i, p, x0, y0, from, rows) }
+    fn draw_line(paint: Paint, p: Packing, mut l: Line, w: u64, x: u64, y: u64, mut out: [u8]) { draw_bytes(paint, p, mut l, w, x, y, mut out) }
+}
+
+/// Turns stored integers into numbers from 0 to 1. `precise` is needed for more than 22 bits.
+priv fn to_floats(src: [i32], d: Depth, precise: bool, mut out: [f32]) {
+    if d.exponent > 0 {
+        for i in 0..src.len() { out[i] = unpack_float(src[i].to_u32(), d) }
+        return
+    }
+    let factor = 1.0f64 / ((1u64 << d.bits) - 1).to_f64()
+    if precise {
+        for i in 0..src.len() { out[i] = (src[i].to_f64() * factor).to_f32() }
+        return
+    }
+    let single = factor.to_f32()
+    for i in 0..src.len() { out[i] = src[i].to_f32() * single }
+}
+
+/// A number with fewer exponent or mantissa bits than usual.
+@overflow(wrap)
+priv fn unpack_float(v: u32, d: Depth) -> f32 {
+    if d.bits == 32 { return std.f32.from_bits(v) }
+    let mantissa_bits = (d.bits - d.exponent - 1).to_u32()
+    let sign = ((v >> (d.bits.to_u32() - 1)) & 1) << 31u32
+    let mantissa = (v & ((1u32 << mantissa_bits) - 1)) << (23 - mantissa_bits)
+    let top = (1u32 << d.exponent.to_u32()) - 1
+    let exponent = (v >> mantissa_bits) & top
+    if exponent == top { return std.f32.from_bits(sign | 0x7F800000 | mantissa) }
+    if exponent == 0 && (mantissa == 0 || d.exponent >= 8) { return std.f32.from_bits(sign | mantissa) }
+    let biased = exponent.to_i32() + 127 - (top >> 1).to_i32()
+    if exponent == 0 {
+        // Without the implicit one, the leading one has to be found.
+        let shift = mantissa.leading_zeros() - 8
+        mantissa = (mantissa << shift) & 0x7FFFFF
+        biased += 1 - shift.to_i32()
+    }
+    std.f32.from_bits(sign | (biased.to_u32() << 23u32) | mantissa)
+}
+
+/// What to multiply integer samples with to get bytes, if that is exact.
+priv fn byte_factor(d: Depth) -> Option<i32> {
+    if d.exponent == 0 && (d.bits == 8 || d.bits == 4 || d.bits == 2 || d.bits == 1) { .Some((255 / ((1u64 << d.bits) - 1)).to_i32()) } else { .None }
+}
+
+priv fn tile_bytes(shelf: Shelf, i: u64, p: Packing, x0: u64, y0: u64, from: u64, rows: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    shelf.tiles[i].with { mut t =>
+        if t.image is .Some(m) {
+            out = Vec.zeroed_u8(m.planes[0].w * rows * p.n)
+            pack_bytes(m, p, x0, y0, from, rows, mut out[0..])
+        }
+    }
+    out
+}
+
+priv fn pack_bytes(m: Modular, p: Packing, x0: u64, y0: u64, from: u64, rows: u64, mut out: [u8]) {
+    let w = m.planes[0].w
+    let stride = w * p.n
+    let floats: Vec<f32> = Vec.filled(w, 0.0)
+    for y in from..from + rows {
+        let to = (y - from) * stride
+        for c in 0..p.n {
+            let is_alpha = c == p.colors
+            let depth = if is_alpha { p.alpha_depth } else { p.depth }
+            let at = if is_alpha { p.colors + (p.alpha ?? 0) } else { c }
+            let row = m.planes[at].data[y * w..(y + 1) * w]
+            if c < p.colors && p.n >= 3 && byte_factor(depth) == .Some(1) {
+                if c == 0 { pack_colors(row, m.planes[1].data[y * w..(y + 1) * w], m.planes[2].data[y * w..(y + 1) * w], p.n, mut out[to..to + stride]) }
+                continue
+            }
+            pack_channel(row, depth, m.bits >= 23, place_of(p, x0, y0 + y, c), p.n, mut floats, mut out[to + c..to + stride])
+        }
+    }
+}
+
+/// Packs a row of one channel into every `step`-th byte. `floats` is memory for the row.
+priv fn pack_channel(row: [i32], depth: Depth, precise: bool, place: Place, step: u64, mut floats: Vec<f32>, mut out: [u8]) {
+    if byte_factor(depth) is .Some(k) {
+        put_ints(row, k, step, mut out)
+        return
+    }
+    to_floats(row, depth, precise, mut floats[0..])
+    put_floats(floats.view_of(), place, step, mut out)
+}
+
+@inline(always)
+priv fn to_byte(v: i32) -> u8 { std.num.max(std.num.min(v, 255), 0).to_u8() }
+
+@overflow(wrap)
+priv fn put_ints(src: [i32], factor: i32, step: u64, mut out: [u8]) {
+    if step == 1 {
+        for i in 0..std.num.min(src.len(), out.len()) { out[i] = to_byte(src[i] * factor) }
+        return
+    }
+    for i in 0..src.len() { out[i * step] = to_byte(src[i] * factor) }
+}
+
+/// Packs three 8-bit planes, leaving a gap for alpha if `n` is 4.
+@overflow(wrap)
+priv fn pack_colors(r: [i32], g: [i32], b: [i32], n: u64, mut out: [u8]) {
+    for i in 0..r.len() {
+        out[i * n] = to_byte(r[i])
+        out[i * n + 1] = to_byte(g[i])
+        out[i * n + 2] = to_byte(b[i])
+    }
+}

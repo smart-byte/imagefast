@@ -1,0 +1,264 @@
+/// Writing one block: the smallest of the three kinds, with its header and codes. Bits are collected in a word and
+/// stored eight bytes at a time.
+namespace pix.flate
+
+/// The compressed stream. `buf` holds the last `n` bits, fewer than 8 between two calls; `out` is long enough for
+/// the worst case and is cut at the end.
+priv struct Sink { out: Vec<u8>, at: u64, buf: u64, n: u64 }
+
+/// Longest literal code: four of them and seven bits that are left over fit into a word.
+priv const LIT_LIMIT: u64 = 14
+priv const STORED_MOST: u64 = 65535
+
+/// Most bytes that `len` bytes take, with the headers of stored blocks and what surrounds the stream.
+priv fn sink_for(len: u64) -> Sink { Sink { out: Vec.zeroed_u8(len + (len / LEAST_BYTES + 2) * 6 + 64), at: 0, buf: 0, n: 0 } }
+
+@inline(always) @overflow(wrap)
+priv fn put(mut s: Sink, bits: u64, n: u64) {
+    s.buf |= bits << s.n
+    s.n += n
+}
+
+@inline(always) @overflow(wrap)
+priv fn flush(mut s: Sink) {
+    std.bytes.store_u64_le_slice(mut s.out, s.at, s.buf)
+    s.at += s.n >> 3
+    s.buf >>= s.n & 56
+    s.n &= 7
+}
+
+/// Fills up the last byte with zeros.
+@overflow(wrap)
+priv fn align(mut s: Sink) {
+    s.n = (s.n + 7) & 56
+    flush(mut s)
+}
+
+/// Cuts the stream to its length and hands it over.
+priv fn finish(move s: Sink) -> Vec<u8> {
+    let out = move s.out
+    out.truncate(s.at)
+    out
+}
+
+/// The codes of a block: `code << 8 | length` for each symbol.
+priv struct Codes { lit_lens: [u8; 288], dist_lens: [u8; 32], lits: [u32; 288], dists: [u32; 32] }
+
+priv const FIXED: Codes = fixed_codes()
+
+priv fn fixed_codes() -> Codes {
+    let c = Codes { lit_lens: [8; 288], dist_lens: [5; 32], lits: [0; 288], dists: [0; 32] }
+    for i in 144..256u64 { c.lit_lens[i] = 9 }
+    for i in 256..280u64 { c.lit_lens[i] = 7 }
+    make_words(c.lit_lens, mut c.lits)
+    make_words(c.dist_lens, mut c.dists)
+    c
+}
+
+/// The code lengths of a dynamic block as the header stores them: symbols of the code length code with their
+/// repeat counts, `symbol | extra << 5`.
+priv struct Header { items: [u16; 320], count: u64, lens: [u8; 19], words: [u32; 19], lits: u64, dists: u64, explicit: u64, bits: u64 }
+
+@overflow(wrap)
+priv fn plan_header(c: Codes) -> Header {
+    let h = Header { items: [0; 320], count: 0, lens: [0; 19], words: [0; 19], lits: 286, dists: 30, explicit: 19, bits: 0 }
+    while h.lits > 257 && c.lit_lens[h.lits - 1] == 0 { h.lits -= 1 }
+    while h.dists > 1 && c.dist_lens[h.dists - 1] == 0 { h.dists -= 1 }
+    let all: [u8; 320] = [0; 320]
+    for i in 0..h.lits { all[i] = c.lit_lens[i] }
+    for i in 0..h.dists { all[h.lits + i] = c.dist_lens[i] }
+    let total = h.lits + h.dists
+    let freq: [u32; 19] = [0; 19]
+    let i: u64 = 0
+    while i < total {
+        let v = all[i].to_u64()
+        let run: u64 = 1
+        while i + run < total && all[i + run].to_u64() == v { run += 1 }
+        i += run
+        if v == 0 {
+            while run >= 11 {
+                let n = std.num.min(run, 138)
+                add_item(mut h, mut freq, 18 | (n - 11) << 5)
+                run -= n
+            }
+            if run >= 3 {
+                add_item(mut h, mut freq, 17 | (run - 3) << 5)
+                run = 0
+            }
+        } else if run >= 4 {
+            add_item(mut h, mut freq, v)
+            run -= 1
+            while run >= 3 {
+                let n = std.num.min(run, 6)
+                add_item(mut h, mut freq, 16 | (n - 3) << 5)
+                run -= n
+            }
+        }
+        for _k in 0..run { add_item(mut h, mut freq, v) }
+    }
+    make_lengths(freq, 7, mut h.lens)
+    make_words(h.lens, mut h.words)
+    while h.explicit > 4 && h.lens[CLEN_ORDER[h.explicit - 1].to_u64()] == 0 { h.explicit -= 1 }
+    h.bits = 14 + 3 * h.explicit
+    for s in 0..19u64 { h.bits += freq[s].to_u64() * (h.lens[s].to_u64() + repeat_bits(s)) }
+    h
+}
+
+@inline @overflow(wrap)
+priv fn add_item(mut h: Header, mut freq: [u32; 19], item: u64) {
+    h.items[h.count] = item.to_u16()
+    h.count += 1
+    freq[item & 31] += 1
+}
+
+@inline
+priv fn repeat_bits(symbol: u64) -> u64 { if symbol < 16 { 0 } else if symbol == 16 { 2 } else if symbol == 17 { 3 } else { 7 } }
+
+/// Writes `raw`, whose symbols are in `b`, as the smallest kind of block.
+@overflow(wrap)
+priv fn write_block(raw: [u8], mut b: Block, mut s: Sink, last: bool) {
+    b.lits[256] = 1
+    let codes = Codes { lit_lens: [0; 288], dist_lens: [0; 32], lits: [0; 288], dists: [0; 32] }
+    make_lengths(b.lits[0..286], LIT_LIMIT, mut codes.lit_lens)
+    make_lengths(b.dists[0..30], 15, mut codes.dist_lens)
+    let header = plan_header(codes)
+    let extra: u64 = 0
+    for i in 0..29u64 { extra += b.lits[257 + i].to_u64() * LEN_EXTRA[i].to_u64() }
+    for i in 0..30u64 { extra += b.dists[i].to_u64() * DIST_EXTRA[i].to_u64() }
+    let own = header.bits + extra + code_bits(b, codes)
+    let fixed = extra + code_bits(b, FIXED)
+    let stored = ((~(s.n + 3) + 1) & 7) + 32 + 8 * raw.len() + 40 * ((raw.len() + STORED_MOST - 1) / STORED_MOST - 1)
+    let final_bit: u64 = if last { 1 } else { 0 }
+    if stored <= own && stored <= fixed {
+        write_stored(raw, mut s, last)
+    } else if fixed <= own {
+        put(mut s, final_bit | 2, 3)
+        flush(mut s)
+        write_symbols(raw, b, FIXED, mut s)
+    } else {
+        put(mut s, final_bit | 4, 3)
+        write_header(header, mut s)
+        make_words(codes.lit_lens, mut codes.lits)
+        make_words(codes.dist_lens, mut codes.dists)
+        write_symbols(raw, b, codes, mut s)
+    }
+}
+
+@overflow(wrap)
+priv fn code_bits(b: Block, c: Codes) -> u64 {
+    let sum: u64 = 0
+    for i in 0..288u64 { sum += b.lits[i].to_u64() * c.lit_lens[i].to_u64() }
+    for i in 0..32u64 { sum += b.dists[i].to_u64() * c.dist_lens[i].to_u64() }
+    sum
+}
+
+@overflow(wrap)
+priv fn write_header(h: Header, mut s: Sink) {
+    put(mut s, (h.lits - 257) | (h.dists - 1) << 5 | (h.explicit - 4) << 10, 14)
+    flush(mut s)
+    for i in 0..h.explicit {
+        put(mut s, h.lens[CLEN_ORDER[i].to_u64()].to_u64(), 3)
+        if s.n > 48 { flush(mut s) }
+    }
+    flush(mut s)
+    for i in 0..h.count {
+        let item = h.items[i].to_u64()
+        let symbol = item & 31
+        let w = h.words[symbol % 19].to_u64()
+        put(mut s, w >> 8, w & 255)
+        put(mut s, item >> 5, repeat_bits(symbol))
+        flush(mut s)
+    }
+}
+
+/// Writes `raw` without compression.
+@overflow(wrap)
+priv fn write_stored(raw: [u8], mut s: Sink, last: bool) {
+    let i: u64 = 0
+    loop {
+        let n = std.num.min(raw.len() - i, STORED_MOST)
+        put(mut s, if last && i + n == raw.len() { 1 } else { 0 }, 3)
+        align(mut s)
+        put(mut s, n | (n ^ 0xffff) << 16, 32)
+        flush(mut s)
+        std.slice.copy_bytes(mut s.out[s.at..s.at + n], raw[i..i + n])
+        s.at += n
+        i += n
+        if i >= raw.len() { return }
+    }
+}
+
+/// Writes the literals and matches of a block and its end.
+@inline(never) @overflow(wrap)
+priv fn write_symbols(raw: [u8], b: Block, c: Codes, mut s: Sink) {
+    // Codes of all match lengths with their extra bits.
+    let lengths: [u32; 512] = [0; 512]
+    for slot in 0..29u64 {
+        let w = c.lits[257 + slot]
+        let n = LEN_EXTRA[slot].to_u32()
+        for k in 0..1u32 << n { lengths[(LEN_BASE[slot] + k).to_u64()] = (((k << (w & 255)) | w >> 8) << 8) | ((w & 255) + n) }
+    }
+    lengths[258] = c.lits[285]
+    let (buf, n, at) = (s.buf, s.n, s.at)
+    let room = s.out.len()
+    let from: u64 = 0
+    for k in 0..b.count + 1 {
+        let q = if k < b.count { b.sequences[k] } else { b.run }
+        let left = q & RUN_MASK
+        while left >= 4 && from + 4 <= raw.len() && at + 8 <= room {
+            let four = std.bytes.load_u32_le(raw, from)
+            let w0 = c.lits[(four & 255).to_u64()].to_u64()
+            let w1 = c.lits[((four >> 8) & 255).to_u64()].to_u64()
+            let w2 = c.lits[((four >> 16) & 255).to_u64()].to_u64()
+            let w3 = c.lits[(four >> 24).to_u64()].to_u64()
+            // Joined in pairs, so that the processor can work on both at once.
+            let low = (w0 >> 8) | (w1 >> 8) << (w0 & 63)
+            let high = (w2 >> 8) | (w3 >> 8) << (w2 & 63)
+            let low_n = (w0 + w1) & 63
+            buf |= (low | high << low_n) << n
+            n += low_n + ((w2 + w3) & 63)
+            std.bytes.store_u64_le_slice(mut s.out, at, buf)
+            at += n >> 3
+            buf >>= n & 56
+            n &= 7
+            from += 4
+            left -= 4
+        }
+        while left > 0 {
+            let w = c.lits[raw[from].to_u64()].to_u64()
+            buf |= (w >> 8) << n
+            n += w & 63
+            from += 1
+            left -= 1
+        }
+        if k < b.count {
+            let length = (q >> 32) & 511
+            let distance = (q >> 41) & 0xffff
+            let slot = q >> 57
+            std.bytes.store_u64_le_slice(mut s.out, at, buf)
+            at += n >> 3
+            buf >>= n & 56
+            n &= 7
+            let w = lengths[length].to_u64()
+            buf |= (w >> 8) << n
+            n += w & 63
+            let w = c.dists[slot & 31].to_u64()
+            buf |= (w >> 8) << n
+            n += w & 63
+            buf |= (distance - DIST_BASE[slot % 30].to_u64()) << n
+            n += DIST_EXTRA[slot % 30].to_u64()
+            from += length
+        } else {
+            let w = c.lits[256].to_u64()
+            buf |= (w >> 8) << n
+            n += w & 63
+        }
+        std.bytes.store_u64_le_slice(mut s.out, at, buf)
+        at += n >> 3
+        buf >>= n & 56
+        n &= 7
+    }
+    s.buf = buf
+    s.n = n
+    s.at = at
+}

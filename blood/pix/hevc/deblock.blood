@@ -1,0 +1,287 @@
+/// The deblocking filter (H.265 section 8.7.2) for pictures without inter prediction, where every transform edge on the
+/// 8x8 grid has the strongest boundary strength.
+///
+/// A band filters its own upright edges, then the lying ones inside of it. The edge between two bands comes last, when both
+/// have got that far.
+namespace pix.hevc
+
+priv const BETA: [u8; 52] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 22, 24, 26, 28, 30, 32, 34,
+    36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64,
+]
+priv const TC: [u8; 54] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 5, 5, 6, 6, 7,
+    8, 9, 10, 11, 13, 14, 16, 18, 20, 22, 24,
+]
+
+/// How the edge at one side of a cell is filtered.
+@derive(Copy)
+priv struct Edge {
+    beta: i16,
+    tc: i16,
+    /// Limits of both chroma planes.
+    tc_chroma: [i16; 2],
+    /// Sides that must stay as they are.
+    keep_p: bool,
+    keep_q: bool,
+}
+
+/// The settings for the edge between a cell and the one before it, whose QPs and marks these are.
+@inline(always) @overflow(wrap)
+priv fn Edge.of(b: Board, set: Filters, qp_p: i8, qp_q: i8, mark_p: u8, mark_q: u8) -> Edge {
+    let s = b.setup
+    let qp = (qp_p.to_i32() + qp_q.to_i32() + 1) >> 1
+    let up_y = (s.sps.depth_y - 8).to_i32()
+    let up_c = (s.sps.depth_c - 8).to_i32()
+    let chroma = [0i16; 2]
+    if b.shape.cw > 0 {
+        for i in 0..2u64 {
+            let at = chroma_qp(s, qp + if i == 0 { s.pps.cb_offset } else { s.pps.cr_offset }) + 2 + set.tc_offset
+            chroma[i] = (TC[std.num.clamp(at, 0, 53).to_u64()].to_i32() << up_c).to_i16()
+        }
+    }
+    Edge {
+        beta: (BETA[std.num.clamp(qp + set.beta_offset, 0, 51).to_u64()].to_i32() << up_y).to_i16(),
+        tc: (TC[std.num.clamp(qp + 2 + set.tc_offset, 0, 53).to_u64()].to_i32() << up_y).to_i16(),
+        tc_chroma: chroma,
+        keep_p: mark_p & MARK_KEEP != 0,
+        keep_q: mark_q & MARK_KEEP != 0,
+    }
+}
+
+/// Filters the edges inside the band of row `y`.
+@overflow(wrap)
+priv fn deblock_band(b: Board, y: u64, mut band: Band) {
+    let p = b.shape
+    let any: u8 = 0
+    for m in band.marks { any |= m }
+    if any & (MARK_LEFT | MARK_TOP) == 0 { return }
+    let rows = (p.rows_of(y, 0) + 7) >> 3
+    let top_y = (1i16 << b.setup.sps.depth_y.to_i16()) - 1
+    let top_c = (1i16 << b.setup.sps.depth_c.to_i16()) - 1
+    let small = 8u64 >> p.down
+    for r in 0..rows {
+        for c in 1..p.cells {
+            let at = r * p.cells + c
+            if band.marks[at] & MARK_LEFT == 0 { continue }
+            let e = Edge.of(b, b.filters_at(y, c), band.qp[at - 1], band.qp[at], band.marks[at - 1], band.marks[at])
+            if e.beta > 0 && e.tc > 0 { upright_luma(mut band.planes[0], (1 + r * 8) * p.w + c * 8 - 4, p.w, e, top_y) }
+            if p.cw > 0 && c & p.right == 0 {
+                let from = (1 + r * small) * p.cw + c * (8 >> p.right) - 2
+                for i in 0..2u64 {
+                    if e.tc_chroma[i] > 0 { upright_chroma(mut band.planes[i + 1], from, p.cw, small, e.tc_chroma[i], e, top_c) }
+                }
+            }
+        }
+    }
+    for r in 1..rows {
+        for c in 0..p.cells {
+            let at = r * p.cells + c
+            if band.marks[at] & MARK_TOP == 0 { continue }
+            let e = Edge.of(b, b.filters_at(y, c), band.qp[at - p.cells], band.qp[at], band.marks[at - p.cells], band.marks[at])
+            if e.beta > 0 && e.tc > 0 { lying_luma(mut band.planes[0], (1 + r * 8) * p.w + c * 8, p.w, e, top_y) }
+            if p.cw > 0 && r & p.down == 0 {
+                let from = (1 + r * small) * p.cw + c * (8 >> p.right)
+                for i in 0..2u64 {
+                    if e.tc_chroma[i] > 0 { lying_chroma(mut band.planes[i + 1], from, p.cw, 8 >> p.right, e.tc_chroma[i], e, top_c) }
+                }
+            }
+        }
+    }
+}
+
+/// Filters the edges between the band of row `y` and the one above it.
+@overflow(wrap)
+priv fn deblock_seam(b: Board, y: u64, mut above: Band, mut band: Band) {
+    let p = b.shape
+    let top_y = (1i16 << b.setup.sps.depth_y.to_i16()) - 1
+    let top_c = (1i16 << b.setup.sps.depth_c.to_i16()) - 1
+    let last = above.marks.len() - p.cells
+    let (rows, small) = (p.rows_of(y - 1, 0), p.rows_of(y - 1, 1))
+    let n = 8u64 >> p.right
+    for c in 0..p.cells {
+        if band.marks[c] & MARK_TOP == 0 { continue }
+        let e = Edge.of(b, b.filters_at(y, c), above.qp[last + c], band.qp[c], above.marks[last + c], band.marks[c])
+        if e.beta > 0 && e.tc > 0 {
+            let up = (rows - 3) * p.w + c * 8
+            let low = p.w + c * 8
+            let v = [std.simd.i16x8.splat(0); 8]
+            for i in 0..4u64 {
+                v[i] = std.simd.i16x8.load_slice(above.planes[0], up + i * p.w)
+                v[4 + i] = std.simd.i16x8.load_slice(band.planes[0], low + i * p.w)
+            }
+            if luma_lines(mut v, e, top_y) {
+                for i in 0..4u64 {
+                    std.simd.i16x8.store_slice(v[i], mut above.planes[0], up + i * p.w)
+                    std.simd.i16x8.store_slice(v[4 + i], mut band.planes[0], low + i * p.w)
+                }
+            }
+        }
+        if p.cw == 0 { continue }
+        for i in 0..2u64 {
+            if e.tc_chroma[i] == 0 { continue }
+            let up = (small - 1) * p.cw + c * n
+            let low = p.cw + c * n
+            let v = [std.simd.i16x8.splat(0); 4]
+            for k in 0..2u64 {
+                v[k] = load_lanes(above.planes[i + 1], up + k * p.cw, n)
+                v[2 + k] = load_lanes(band.planes[i + 1], low + k * p.cw, n)
+            }
+            chroma_lines(mut v, e.tc_chroma[i], e, top_c)
+            store_lanes(mut above.planes[i + 1], up + p.cw, v[1], n)
+            store_lanes(mut band.planes[i + 1], low, v[2], n)
+        }
+    }
+}
+
+/// Eight luma lines across an upright edge; `at` is the sample of the first line four before it.
+@inline(never) @overflow(wrap)
+priv fn upright_luma(mut d: [i16], at: u64, stride: u64, e: Edge, top: i16) {
+    let rows = [std.simd.i16x8.splat(0); 8]
+    for i in 0..8u64 { rows[i] = std.simd.i16x8.load_slice(d, at + i * stride) }
+    let v = pix.simd.transpose8(rows)
+    if !luma_lines(mut v, e, top) { return }
+    let out = pix.simd.transpose8(v)
+    for i in 0..8u64 { std.simd.i16x8.store_slice(out[i], mut d, at + i * stride) }
+}
+
+/// Eight luma lines across a lying edge; `at` is the first sample below it.
+@inline(never) @overflow(wrap)
+priv fn lying_luma(mut d: [i16], at: u64, stride: u64, e: Edge, top: i16) {
+    let v = [std.simd.i16x8.splat(0); 8]
+    let from = at - 4 * stride
+    for i in 0..8u64 { v[i] = std.simd.i16x8.load_slice(d, from + i * stride) }
+    if !luma_lines(mut v, e, top) { return }
+    for i in 1..7u64 { std.simd.i16x8.store_slice(v[i], mut d, from + i * stride) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn magnitude(v: simd<i16, 8>) -> simd<i16, 8> { std.simd.i16x8.max(v, std.simd.i16x8.splat(0) - v) }
+
+@inline(always) @overflow(wrap)
+priv fn distance(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 8> { magnitude(a - b) }
+
+/// The sum of the first and the last lane of each half, in all lanes of that half.
+@inline(always) @overflow(wrap)
+priv fn ends(v: simd<i16, 8>) -> simd<i16, 8> {
+    let x = v.to_array()
+    let y = (v + std.simd.i16x8.from_array([x[3], x[2], x[1], x[0], x[7], x[6], x[5], x[4]])).to_array()
+    std.simd.i16x8.from_array([y[0], y[0], y[0], y[0], y[4], y[4], y[4], y[4]])
+}
+
+@inline(always)
+priv fn within(v: simd<i16, 8>, low: simd<i16, 8>, high: simd<i16, 8>) -> simd<i16, 8> {
+    std.simd.i16x8.min(std.simd.i16x8.max(v, low), high)
+}
+
+@inline(always)
+priv fn any_lane(m: simd<bool, 8>) -> bool {
+    std.simd.i16x8.reduce_add(std.simd.i16x8.select(m, std.simd.i16x8.splat(1), std.simd.i16x8.splat(0))) != 0
+}
+
+/// Filters eight lines across a luma edge, in two groups of four that decide for themselves. `v` holds the samples from
+/// four before the edge to four behind it. Returns whether any of them may have changed.
+@inline(always) @overflow(wrap)
+priv fn luma_lines(mut v: [simd<i16, 8>; 8], e: Edge, top: i16) -> bool {
+    let (p3, p2, p1, p0, q0, q1, q2, q3) = (v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7])
+    let zero = std.simd.i16x8.splat(0)
+    let one = std.simd.i16x8.splat(1)
+    let two = std.simd.i16x8.splat(2)
+    let dp = magnitude(p2 - p1 - p1 + p0)
+    let dq = magnitude(q2 - q1 - q1 + q0)
+    let on = ends(dp + dq) < std.simd.i16x8.splat(e.beta)
+    if !any_lane(on) { return false }
+    let tc = std.simd.i16x8.splat(e.tc)
+    let keep_p = std.simd.boolx8.splat(e.keep_p)
+    let keep_q = std.simd.boolx8.splat(e.keep_q)
+
+    let rough = (dp + dq + dp + dq >= std.simd.i16x8.splat(e.beta >> 2))
+        | (distance(p3, p0) + distance(q0, q3) >= std.simd.i16x8.splat(e.beta >> 3))
+        | (distance(p0, q0) >= std.simd.i16x8.splat((5 * e.tc + 1) >> 1))
+    let strong = on & (ends(std.simd.i16x8.select(rough, one, zero)) == zero)
+
+    // Lines with a large step hold a real edge and are left alone.
+    let a = q0 - p0
+    let half = a >> one
+    let raw = half + ((half + half + (a & one) * std.simd.i16x8.splat(9) - (q1 - p1) * std.simd.i16x8.splat(3) + std.simd.i16x8.splat(8)) >> std.simd.i16x8.splat(4))
+    let weak = on & (magnitude(raw) < std.simd.i16x8.splat(10 * e.tc))
+    let delta = within(raw, zero - tc, tc)
+    let most = std.simd.i16x8.splat(top)
+    let side = std.simd.i16x8.splat((e.beta + (e.beta >> 1)) >> 3)
+    let less = std.simd.i16x8.splat(e.tc >> 1)
+    let more_p = within((((p2 + p0 + one) >> one) - p1 + delta) >> one, zero - less, less)
+    let more_q = within((((q2 + q0 + one) >> one) - q1 - delta) >> one, zero - less, less)
+    let n2 = p2
+    let n1 = std.simd.i16x8.select(weak & (ends(dp) < side), within(p1 + more_p, zero, most), p1)
+    let n0 = std.simd.i16x8.select(weak, within(p0 + delta, zero, most), p0)
+    let m0 = std.simd.i16x8.select(weak, within(q0 - delta, zero, most), q0)
+    let m1 = std.simd.i16x8.select(weak & (ends(dq) < side), within(q1 + more_q, zero, most), q1)
+    let m2 = q2
+    if any_lane(strong) {
+        let three = std.simd.i16x8.splat(3)
+        let four = std.simd.i16x8.splat(4)
+        let wide = tc + tc
+        let mid = p0 + q0
+        // Results stay within the range of the samples they average, so only the distance needs a limit.
+        n0 = std.simd.i16x8.select(strong, within((p2 + p1 + p1 + mid + mid + q1 + four) >> three, p0 - wide, p0 + wide), n0)
+        n1 = std.simd.i16x8.select(strong, within((p2 + p1 + mid + two) >> two, p1 - wide, p1 + wide), n1)
+        n2 = std.simd.i16x8.select(strong, within((p3 + p3 + p2 + p2 + p2 + p1 + mid + four) >> three, p2 - wide, p2 + wide), n2)
+        m0 = std.simd.i16x8.select(strong, within((q2 + q1 + q1 + mid + mid + p1 + four) >> three, q0 - wide, q0 + wide), m0)
+        m1 = std.simd.i16x8.select(strong, within((q2 + q1 + mid + two) >> two, q1 - wide, q1 + wide), m1)
+        m2 = std.simd.i16x8.select(strong, within((q3 + q3 + q2 + q2 + q2 + q1 + mid + four) >> three, q2 - wide, q2 + wide), m2)
+    }
+    v = [
+        p3, std.simd.i16x8.select(keep_p, p2, n2), std.simd.i16x8.select(keep_p, p1, n1), std.simd.i16x8.select(keep_p, p0, n0),
+        std.simd.i16x8.select(keep_q, q0, m0), std.simd.i16x8.select(keep_q, q1, m1), std.simd.i16x8.select(keep_q, q2, m2), q3,
+    ]
+    true
+}
+
+/// Filters lines across a chroma edge: `v` holds two samples before the edge and two behind it.
+@inline(always) @overflow(wrap)
+priv fn chroma_lines(mut v: [simd<i16, 8>; 4], tc: i16, e: Edge, top: i16) {
+    let (p1, p0, q0, q1) = (v[0], v[1], v[2], v[3])
+    let zero = std.simd.i16x8.splat(0)
+    let limit = std.simd.i16x8.splat(tc)
+    let most = std.simd.i16x8.splat(top)
+    let step = q0 - p0
+    let delta = within((step + step + step + step + p1 - q1 + std.simd.i16x8.splat(4)) >> std.simd.i16x8.splat(3), zero - limit, limit)
+    if !e.keep_p { v[1] = within(p0 + delta, zero, most) }
+    if !e.keep_q { v[2] = within(q0 - delta, zero, most) }
+}
+
+/// `n` lines, 4 or 8, across an upright chroma edge; `at` is the sample of the first line two before it.
+@inline(never) @overflow(wrap)
+priv fn upright_chroma(mut d: [i16], at: u64, stride: u64, n: u64, tc: i16, e: Edge, top: i16) {
+    let t = [[0i16; 8]; 4]
+    for i in 0..n {
+        let row = d[at + i * stride..][0..4]
+        for k in 0..4u64 { t[k][i & 7] = row[k] }
+    }
+    let v = [std.simd.i16x8.from_array(t[0]), std.simd.i16x8.from_array(t[1]), std.simd.i16x8.from_array(t[2]), std.simd.i16x8.from_array(t[3])]
+    chroma_lines(mut v, tc, e, top)
+    let (p, q) = (v[1].to_array(), v[2].to_array())
+    for i in 0..n {
+        d[at + i * stride + 1] = p[i & 7]
+        d[at + i * stride + 2] = q[i & 7]
+    }
+}
+
+/// `n` lines, 4 or 8, across a lying chroma edge; `at` is the first sample below it.
+@inline(never) @overflow(wrap)
+priv fn lying_chroma(mut d: [i16], at: u64, stride: u64, n: u64, tc: i16, e: Edge, top: i16) {
+    let v = [std.simd.i16x8.splat(0); 4]
+    let from = at - 2 * stride
+    for i in 0..4u64 { v[i] = load_lanes(d, from + i * stride, n) }
+    chroma_lines(mut v, tc, e, top)
+    store_lanes(mut d, from + stride, v[1], n)
+    store_lanes(mut d, at, v[2], n)
+}
+
+/// `n` samples, 4 or 8.
+@inline(always)
+priv fn load_lanes(d: [i16], at: u64, n: u64) -> simd<i16, 8> {
+    if n == 8 { return std.simd.i16x8.load_slice(d, at) }
+    let r = d[at..][0..4]
+    std.simd.i16x8.from_array([r[0], r[1], r[2], r[3], 0, 0, 0, 0])
+}

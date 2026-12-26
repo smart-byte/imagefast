@@ -1,0 +1,21 @@
+/// DNG: blocks that are JPEG XL pictures, of whole numbers or half floats, stored exactly or not.
+namespace pix.raw.dng
+
+/// Decodes a block. Its depth is that of the codestream, whatever the tags say; the numbers are on the scale of the tags.
+priv fn decode_jxl(src: [u8], l: Layout) -> pix.jxl.Samples needs { std.tasks.Tasks } fails { pix.Error } {
+    let s = pix.jxl.samples(src, l.scale.to_f32(), pix.Options { max_pixels: l.full_w * l.full_h })?
+    if s.channels != l.spp { fail .Malformed }
+    s
+}
+
+/// Copies the visible part of a block to its place.
+priv fn place_jxl(s: pix.jxl.Samples, l: Layout, c: Chunk, mut out: [u16], stride: u64) {
+    let (row, n) = (s.w.to_u64() * l.spp, c.w * l.spp)
+    for y in 0..c.h { std.slice.copy_from(mut out[y * stride..y * stride + n], s.data[y * row..y * row + n]) }
+}
+
+/// Whether a picture has at least the visible part of the block and at most the whole block.
+priv fn fits(info: pix.Info, l: Layout, c: Chunk) -> bool {
+    let (w, h) = (info.w.to_u64(), info.h.to_u64())
+    w >= c.w && h >= c.h && w <= l.full_w && h <= l.full_h
+}

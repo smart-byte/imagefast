@@ -1,0 +1,34 @@
+/// PNG encoding: the smallest colour type that holds the pixels, filters for each row, and compression on all cores.
+namespace pix.png.encode
+
+@derive(Eq, Show)
+pub struct Options {
+    /// From 0 (no compression) over 1 (fastest) to 9 (smallest).
+    pub level: u8 = 6,
+    /// Whether a picture with at most 256 colours may get a palette, and one of few grays less than 8 bits a pixel.
+    pub palette: bool = true,
+    /// Written as an eXIf chunk unless upright.
+    pub orientation: pix.Orientation = pix.Orientation.Up,
+    /// An ICC profile to embed; empty for none.
+    pub icc: Vec<u8> = [],
+}
+
+/// The format stores sizes in 31 bits.
+priv const MOST_SIDE: u32 = 0x7fff_ffff
+
+/// Encodes a picture without loss. The file does not depend on the number of cores.
+pub fn encode(pixels: pix.Pixels, options: Options) -> Vec<u8> needs { std.tasks.Tasks } fails { pix.Error } {
+    let (w, h) = pixels.size()?
+    if w > MOST_SIDE || h > MOST_SIDE { fail .TooLarge { w, h } }
+    match pixels {
+        .Packed(r) => encode_raster(r, options),
+        .Planar(yuv) => encode_raster(pix.color.yuv_to_rgba(yuv), options),
+    }
+}
+
+priv fn encode_raster(r: pix.Raster, options: Options) -> Vec<u8> needs { std.tasks.Tasks } {
+    let level = std.num.min(options.level, 9)
+    let target = target_of(r, options.palette)
+    let parts = compress_best(r, target, shape_of(r, target), level)
+    join(head_of(r, target, options), parts, level)
+}

@@ -1,0 +1,237 @@
+// Kernel: predicted_row decodes samples coded as differences to the median predictor of JPEG-LS.
+// Reference: pix/raw/canon/crx_coder_tests.blood#plain_predicted
+// Test: pix/raw/canon/crx_tests.blood#lossless files give the samples that a plain encoder saw
+/// CR3: the lossless planes, and the coarsest band of C-RAW, which is coded in the same way.
+namespace pix.raw.canon
+
+/// The first row, each sample predicted from the one before it, the first from 0. Row 0 of `out` is a place
+/// for the sample before the first.
+@inline(never)
+@overflow(wrap)
+priv fn first_row(mut c: Coder, src: [u8], mut out: [i32]) requires src.len >= 8 && out.len > 1 {
+    let n = out.len() - 1
+    c.k = 0
+    c.run = 0
+    out[0] = 0
+    let left: i32 = 0
+    let i: u64 = 0
+    while i < n && !c.broken {
+        fill(mut c.bits, src)
+        if left == 0 && i + 1 < n && take(mut c.bits, 1) == 1 {
+            let run = run_of(mut c, src, n - i)
+            for j in i..i + run { out[j + 1] = 0 }
+            i += run
+            if i == n { break }
+            fill(mut c.bits, src)
+        }
+        let v = golomb(mut c, src, c.k)
+        c.k = next_k(c.k, 2 * v)
+        left += alternating(v)
+        out[i + 1] = left
+        i += 1
+    }
+}
+
+/// Where a row below another is being decoded. The sample to come has the number `at`, the ones next to it are
+/// left, above and above left.
+@derive(Copy)
+priv struct Spot { c: Coder, at: u64, left: i32, up: i32, corner: i32 }
+
+/// The start of a row. Entry 0 of rows is a place for the sample before the first.
+@inline(always)
+priv fn row_start(c: Coder, above: [i32]) -> Spot requires above.len > 1 {
+    Spot { c, at: 1, left: above[1], up: above[1], corner: above[1] }
+}
+
+@inline(never)
+priv fn predicted_row(mut state: Coder, src: [u8], above: [i32], mut out: [i32]) requires src.len >= 8 && out.len > 1 && above.len == out.len {
+    let s = row_start(state, above)
+    row_rest(mut s, src, above, mut out)
+    state = s.c
+}
+
+/// The rows of two planes at the same time.
+@inline(never)
+@overflow(wrap)
+priv fn predicted_rows(mut a: Coder, src_a: [u8], above_a: [i32], mut out_a: [i32], mut b: Coder, src_b: [u8], above_b: [i32], mut out_b: [i32])
+    requires src_a.len >= 8 && src_b.len >= 8 && out_a.len > 1 && above_a.len == out_a.len && out_b.len > 1 && above_b.len == out_b.len
+{
+    let s = row_start(a, above_a)
+    let t = row_start(b, above_b)
+    while s.at + 2 < out_a.len() && t.at + 2 < out_b.len() {
+        fill(mut s.c.bits, src_a)
+        fill(mut t.c.bits, src_b)
+        next_sample(false, mut s, src_a, above_a, mut out_a)
+        next_sample(false, mut t, src_b, above_b, mut out_b)
+        if s.at + 1 < out_a.len() { next_sample(false, mut s, src_a, above_a, mut out_a) }
+        if t.at + 1 < out_b.len() { next_sample(false, mut t, src_b, above_b, mut out_b) }
+    }
+    row_rest(mut s, src_a, above_a, mut out_a)
+    row_rest(mut t, src_b, above_b, mut out_b)
+    a = s.c
+    b = t.c
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn row_rest(mut spot: Spot, src: [u8], above: [i32], mut out: [i32]) requires src.len >= 8 && out.len > 1 && above.len == out.len {
+    let s = spot
+    while s.at + 2 < out.len() {
+        // A refill serves two samples, as `short_golomb` takes half of it at most.
+        fill(mut s.c.bits, src)
+        next_sample(true, mut s, src, above, mut out)
+        if s.at + 1 < out.len() { next_sample(true, mut s, src, above, mut out) }
+    }
+    if s.at + 1 < out.len() {
+        fill(mut s.c.bits, src)
+        next_sample(true, mut s, src, above, mut out)
+    }
+    if s.at + 1 == out.len() {
+        fill(mut s.c.bits, src)
+        let v = golomb(mut s.c, src, s.c.k)
+        s.c.k = next_k(s.c.k, 2 * v)
+        out[s.at] = median(s.left, s.up, s.corner) + alternating(v)
+    }
+    spot = s
+}
+
+/// Decodes a sample that is not the last of its row, or a run and the one behind it. `alone` tells whether
+/// another stream is decoded at the same time.
+@inline(always)
+@overflow(wrap)
+priv fn next_sample(alone: bool, mut s: Spot, src: [u8], above: [i32], mut out: [i32]) requires src.len >= 8 && above.len == out.len {
+    if s.at + 1 >= out.len() { return }
+    let next = above[s.at + 1]
+    if s.left == s.up && s.up == next {
+        let copy = s
+        let go_on = flat_place(mut copy, src, above, mut out)
+        s = copy
+        if !go_on { return }
+        next = above[s.at + 1]
+    }
+    let v = if alone { quick_golomb(mut s.c, src) } else { short_golomb(mut s.c, src) }
+    // A steep place in the row above calls for a larger parameter.
+    let turn = next - s.up
+    let sum = v + 2 * std.num.max(turn, -turn).to_u64()
+    s.c.k = if alone { next_k(s.c.k, sum) } else { next_k_in_turn(s.c.k, sum) }
+    s.left = beside(s.left, s.up, s.up - s.corner, alternating(v))
+    out[s.at] = s.left
+    s.corner = s.up
+    s.up = next
+    s.at += 1
+}
+
+/// Flat surroundings: a one announces that the sample repeats. Returns false when the run leaves less than two
+/// samples of the row, else leaves enough bits for two.
+@inline(never)
+@overflow(wrap)
+priv fn flat_place(mut s: Spot, src: [u8], above: [i32], mut out: [i32]) -> bool requires src.len >= 8 && above.len == out.len {
+    fill(mut s.c.bits, src)
+    if take(mut s.c.bits, 1) == 1 {
+        let run = run_of(mut s.c, src, out.len() - s.at)
+        for j in s.at..s.at + run { out[j] = s.left }
+        s.at += run
+        if s.at >= out.len() { return false }
+        s.up = above[s.at]
+        s.corner = s.left
+        fill(mut s.c.bits, src)
+        if s.at + 1 == out.len() { return false }
+    }
+    // The guess is the sample above, also behind a run.
+    s.left = s.up
+    s.corner = s.up
+    fill(mut s.c.bits, src)
+    true
+}
+
+/// `median(left, up, left + slope) + difference`, where only two steps wait for `left`.
+@inline(always)
+@overflow(wrap)
+priv fn beside(left: i32, up: i32, slope: i32, difference: i32) -> i32 {
+    let value = up + difference
+    let low = left + (std.num.min(slope, 0) + difference)
+    let high = left + (std.num.max(slope, 0) + difference)
+    let v = if value > high { high } else { value }
+    if value < low { low } else { v }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn median(left: i32, up: i32, corner: i32) -> i32 {
+    let low = std.num.min(left, up)
+    let high = std.num.max(left, up)
+    std.num.max(std.num.min(left + up - corner, high), low)
+}
+
+/// Calls `row` with every row of a band that is coded like a lossless plane.
+@inline(always)
+priv fn predicted_band(src: [u8], b: Band, row: (u64, [i32]) -> ()) fails { pix.Error } {
+    let above: Vec<i32> = Vec.filled<i32>(b.w + 1, 0)
+    let line: Vec<i32> = Vec.filled<i32>(b.w + 1, 0)
+    let c = coder_at(src, b.from)
+    for y in 0..b.h {
+        if y == 0 {
+            first_row(mut c, src, mut line.view_of_mut())
+        } else {
+            predicted_row(mut c, src, above, mut line.view_of_mut())
+        }
+        if c.broken || bit_at(c.bits) > b.to * 8 { fail .Malformed }
+        row(y, line.view_of()[1..b.w + 1])
+        std.mem.swap(mut above, mut line)
+    }
+}
+
+/// The coarsest band of a C-RAW plane.
+priv fn coarse_band(src: [u8], b: Band) -> Vec<i32> fails { pix.Error } {
+    let out: Vec<i32> = Vec.filled<i32>(b.w * b.h, 0)
+    if b.from == b.to { return out }
+    let to = out.view_of_mut()
+    predicted_band(src, b) { y, r => let _ = std.slice.copy_from(mut to[y * b.w..y * b.w + b.w], r) }?
+    out
+}
+
+/// A lossless plane, whose samples are stored around the middle of their range.
+priv fn lossless_plane(src: [u8], b: Band, bits: u32) -> Vec<u16> fails { pix.Error } {
+    if b.from == b.to { fail .Malformed }
+    let largest = (1i32 << bits.to_i32()) - 1
+    let out: Vec<u16> = Vec.filled<u16>(b.w * b.h, 0)
+    let to = out.view_of_mut()
+    predicted_band(src, b) { y, r => shift_up(r, largest, mut to[y * b.w..y * b.w + b.w]) }?
+    out
+}
+
+/// Two lossless planes on one core.
+priv fn lossless_pair(src: [u8], a: Band, b: Band, bits: u32) -> (Vec<u16>, Vec<u16>) fails { pix.Error } {
+    if a.from == a.to || b.from == b.to || a.w != b.w || a.h != b.h { return (lossless_plane(src, a, bits)?, lossless_plane(src, b, bits)?) }
+    let largest = (1i32 << bits.to_i32()) - 1
+    let (w, h) = (a.w, a.h)
+    let out_a: Vec<u16> = Vec.filled<u16>(w * h, 0)
+    let out_b: Vec<u16> = Vec.filled<u16>(w * h, 0)
+    let (c, d) = (coder_at(src, a.from), coder_at(src, b.from))
+    let above_a: Vec<i32> = Vec.filled<i32>(w + 1, 0)
+    let above_b: Vec<i32> = Vec.filled<i32>(w + 1, 0)
+    let row_a: Vec<i32> = Vec.filled<i32>(w + 1, 0)
+    let row_b: Vec<i32> = Vec.filled<i32>(w + 1, 0)
+    for y in 0..h {
+        if y == 0 {
+            first_row(mut c, src, mut row_a.view_of_mut())
+            first_row(mut d, src, mut row_b.view_of_mut())
+        } else {
+            predicted_rows(mut c, src, above_a, mut row_a.view_of_mut(), mut d, src, above_b, mut row_b.view_of_mut())
+        }
+        if c.broken || bit_at(c.bits) > a.to * 8 || d.broken || bit_at(d.bits) > b.to * 8 { fail .Malformed }
+        let (to_a, to_b) = (out_a.view_of_mut(), out_b.view_of_mut())
+        shift_up(row_a.view_of()[1..w + 1], largest, mut to_a[y * w..y * w + w])
+        shift_up(row_b.view_of()[1..w + 1], largest, mut to_b[y * w..y * w + w])
+        std.mem.swap(mut above_a, mut row_a)
+        std.mem.swap(mut above_b, mut row_b)
+    }
+    (move out_a, move out_b)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn shift_up(r: [i32], largest: i32, mut out: [u16]) requires r.len == out.len {
+    let middle = (largest + 1) >> 1
+    for i in 0..r.len() { out[i] = std.num.max(std.num.min(r[i] + middle, largest), 0).to_u16() }
+}

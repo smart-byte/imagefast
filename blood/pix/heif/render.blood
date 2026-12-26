@@ -1,0 +1,258 @@
+/// Builds the picture of a plan from its coded items. The caller brings the codec.
+namespace pix.heif
+
+/// A coded picture for `render_with`: its size as the file states it, the codec's configuration record, and its bytes.
+pub struct Coded {
+    pub w: u32,
+    pub h: u32,
+    pub config: Config,
+    pub record: Vec<u8>,
+    pub data: Vec<u8>,
+}
+
+/// The most samples that the decoder may accept. The coded picture is the item's size or a little more, which its
+/// conformance window cuts off. Without this limit a small item could be decoded at any size before the mismatch shows.
+pub fn Coded.max_pixels(c: Coded, options: pix.Options) -> u64 {
+    std.num.min(options.max_pixels, (c.w.to_u64() + CODED_MARGIN) * (c.h.to_u64() + CODED_MARGIN))
+}
+
+/// How coded pictures of the same size form a larger one: `cols` of them to a row, from the top left on. The last row and
+/// column may be cut.
+@derive(Copy)
+pub struct Mosaic {
+    pub cols: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// Samples per side that a coded picture may have beyond the size its item states.
+priv const CODED_MARGIN: u64 = 128
+
+/// The size, alpha and orientation of a plan's picture.
+pub fn Plan.info(p: Plan) -> pix.Info {
+    let (w, h) = p.picture.size()
+    pix.Info { w, h, has_alpha: p.picture.has_alpha(), orientation: p.picture.transform.orientation }
+}
+
+priv fn Picture.has_alpha(p: Picture) -> bool {
+    if p.alpha.len() > 0 { return true }
+    match p.shape {
+        .Overlay { fill, .. } => fill[3] < 0xffff,
+        .Identity(inner) => inner[0].has_alpha(),
+        _ => false,
+    }
+}
+
+/// Pixels of all coded items and canvases that the picture is made of, counted as often as they are used.
+priv fn Picture.work(p: Picture) -> u64 {
+    let sum: u64 = 0
+    match p.shape {
+        .Coded(_) => sum = p.w.to_u64() * p.h.to_u64(),
+        .Identity(inner) => sum = inner[0].work(),
+        .Grid { tiles, .. } => for t in tiles { sum = sum.saturating_add(t.work()) },
+        .Overlay { parts, .. } => {
+            sum = p.w.to_u64() * p.h.to_u64()
+            for q in parts { sum = sum.saturating_add(q.picture.work()) }
+        },
+    }
+    for a in p.alpha { sum = sum.saturating_add(a.work()) }
+    sum
+}
+
+/// Decodes the picture, or the smallest stored copy of it that `options.long_edge` accepts. Crops are applied, the
+/// orientation is left to the caller. Matrix and range that the file states replace those of the coded data.
+///
+/// `decode` returns either one picture for each that it gets, or a single one that already is the mosaic. If its options
+/// have a `long_edge`, every size may be divided by 2, 4 or 8, rounded up. Chroma planes are empty for gray pictures.
+pub fn render_with(
+    file: [u8], plan: Plan, options: pix.Options, decode: ([Coded], Mosaic, pix.Options) -> std.Result<Vec<pix.Yuv>, pix.Error> from {},
+) -> pix.Image needs { std.tasks.Tasks } fails { pix.Error } {
+    options.admit(plan.picture.w, plan.picture.h)?
+    // Layers can hide each other, so the size of the picture does not bound the work: one canvas, and layers of twice that.
+    if plan.picture.work() > options.max_pixels.saturating_mul(3).saturating_add(0x400_0000) {
+        fail .TooLarge { w: plan.picture.w, h: plan.picture.h }
+    }
+    let (full_w, full_h) = plan.picture.size()
+    let pixels: Option<pix.Pixels> = .None
+    if plan.pick(options) is .Some(i) {
+        // A broken copy is no reason to give up the picture.
+        if (try stored(file, plan.smaller[i], reducible(plan.smaller[i], options), decode)) is .Ok(p) { pixels = .Some(move p) }
+    }
+    let pixels = match move pixels {
+        .Some(p) => p,
+        .None => stored(file, plan.picture, reducible(plan.picture, options), decode)?,
+    }
+    let icc = match (plan.picture.icc, plan.picture.nclx) {
+        (.Some(r), _) => r.view(file)?.to_vec(),
+        (.None, .Some(n)) => n.profile(),
+        _ => plan.picture.inherited_icc(file)?,
+    }
+    pix.Image { pixels, full_w, full_h, orientation: plan.picture.transform.orientation, icc }
+}
+
+/// The options for the outermost picture. The decoder may reduce it if nothing is done to its samples afterwards.
+priv fn reducible(p: Picture, options: pix.Options) -> pix.Options {
+    let plain = p.alpha.len() == 0 && p.transform.crop is .None && match p.shape {
+        .Coded(_) => true,
+        .Grid { tiles, .. } => {
+            let all = true
+            for t in tiles { all = all && t.shape is .Coded(_) && t.transform == (Transform {}) }
+            all
+        },
+        _ => false,
+    }
+    if plain { options } else { pix.Options { long_edge: 0, ..options } }
+}
+
+/// The smallest copy that is still large enough.
+priv fn Plan.pick(p: Plan, options: pix.Options) -> Option<u64> {
+    if options.long_edge == 0 { return .None }
+    let best: Option<u64> = .None
+    let least = std.u32.MAX
+    let full = p.picture.work()
+    for i in 0..p.smaller.len() {
+        // A copy that takes more work than the picture itself is no help.
+        if p.smaller[i].work() > full { continue }
+        let (w, h) = p.smaller[i].size()
+        let edge = std.num.max(w, h)
+        if edge >= options.long_edge && edge < least {
+            best = .Some(i)
+            least = edge
+        }
+    }
+    best
+}
+
+/// The colour profile of the first input, which stands for a derived picture that has no colour of its own.
+priv fn Picture.inherited_icc(p: Picture, file: [u8]) -> Vec<u8> fails { pix.Error } {
+    if p.icc is .Some(r) { return r.view(file)?.to_vec() }
+    if p.nclx is .Some(n) { return n.profile() }
+    match p.shape {
+        .Coded(_) => [],
+        .Identity(inner) => inner[0].inherited_icc(file)?,
+        .Grid { tiles, .. } => tiles[0].inherited_icc(file)?,
+        .Overlay { parts, .. } => if parts.len() > 0 { parts[0].picture.inherited_icc(file)? } else { [] },
+    }
+}
+
+/// The picture with its alpha, cropped but not turned.
+priv fn stored(file: [u8], p: Picture, options: pix.Options, decode: ([Coded], Mosaic, pix.Options) -> std.Result<Vec<pix.Yuv>, pix.Error> from {}) -> pix.Pixels
+    needs { std.tasks.Tasks } fails { pix.Error }
+{
+    let pixels = painted(file, p, options, decode)?
+    if p.alpha.len() > 0 {
+        let alpha = luma_of(painted(file, p.alpha[0], options, decode)?)
+        pixels = with_alpha(move pixels, fitted(move alpha, p.w, p.h))
+        if p.premultiplied {
+            let r = pix.color.into_rgba(move pixels)
+            let row = r.w.to_u64() * 4
+            std.tasks.par_for_chunks_mut<u8>(mut r.data.view_of_mut(), row * 32) { _, mut rows =>
+                pix.resize.unpremultiply_interleaved(mut rows, 4)
+            }
+            pixels = .Packed(move r)
+        }
+    }
+    match p.transform.crop {
+        .Some(r) => cropped(move pixels, r),
+        .None => pixels,
+    }
+}
+
+/// The picture as an input of a derived one: cropped and upright.
+priv fn upright(file: [u8], p: Picture, options: pix.Options, decode: ([Coded], Mosaic, pix.Options) -> std.Result<Vec<pix.Yuv>, pix.Error> from {}) -> pix.Pixels
+    needs { std.tasks.Tasks } fails { pix.Error }
+{
+    let pixels = stored(file, p, options, decode)?
+    if p.transform.orientation == .Up { return pixels }
+    .Packed(pix.resize.orient(pix.color.into_rgba(move pixels), p.transform.orientation))
+}
+
+/// The picture before its own alpha and transforms.
+priv fn painted(file: [u8], p: Picture, options: pix.Options, decode: ([Coded], Mosaic, pix.Options) -> std.Result<Vec<pix.Yuv>, pix.Error> from {}) -> pix.Pixels
+    needs { std.tasks.Tasks } fails { pix.Error }
+{
+    options.admit(p.w, p.h)?
+    match p.shape {
+        .Coded(item) => {
+            let parts: Vec<Coded> = [coded(file, item)?]
+            let done = decode(parts, Mosaic { cols: 1, w: item.w, h: item.h }, options)?
+            let yuv = done.try_pop() ?? fail .Malformed
+            coloured(move yuv, p.nclx, item.w, item.h, options)?
+        },
+        .Identity(inner) => upright(file, inner[0], options, decode)?,
+        .Grid { cols, tiles } => grid(file, p, cols, tiles, options, decode)?,
+        .Overlay { fill, parts } => {
+            let canvas = pix.Raster { w: p.w, h: p.h, layout: .Rgba, data: filled_canvas(p.w.to_u64() * p.h.to_u64(), fill) }
+            for part in parts {
+                let above = pix.color.into_rgba(upright(file, part.picture, options, decode)?)
+                draw(mut canvas, above, part.x, part.y)
+            }
+            .Packed(move canvas)
+        },
+    }
+}
+
+/// The tiles of `p`, which take its colour description if there is one.
+priv fn grid(
+    file: [u8], p: Picture, cols: u32, tiles: [Picture], options: pix.Options,
+    decode: ([Coded], Mosaic, pix.Options) -> std.Result<Vec<pix.Yuv>, pix.Error> from {},
+) -> pix.Pixels needs { std.tasks.Tasks } fails { pix.Error } {
+    let parts: Vec<Coded> = []
+    for t in tiles {
+        // Each tile is checked against the grid first, so all of them together stay near its size.
+        options.admit(t.w, t.h)?
+        if t.shape is .Coded(item) && t.transform == (Transform {}) { parts.push(coded(file, item)?) }
+    }
+    let whole: Vec<pix.Pixels> = []
+    if parts.len() == tiles.len() {
+        let done = decode(parts, Mosaic { cols, w: p.w, h: p.h }, options)?
+        // For a single tile the one picture can be the mosaic or the tile as coded, which the grid may still have to cut.
+        if done.len() == 1 && (tiles.len() > 1 || done[0].w <= p.w && done[0].h <= p.h) {
+            return coloured(done.try_pop() ?? fail .Malformed, if p.nclx is .Some(_) { p.nclx } else { tiles[0].nclx }, p.w, p.h, options)?
+        }
+        let i: u64 = 0
+        for yuv in move done {
+            whole.push(coloured(move yuv, if p.nclx is .Some(_) { p.nclx } else { tiles[i].nclx }, tiles[i].w, tiles[i].h, options)?)
+            i += 1
+        }
+    } else {
+        for t in tiles { whole.push(upright(file, t, options, decode)?) }
+    }
+    joined_tiles(move whole, cols.to_u64(), p.w, p.h)?
+}
+
+priv fn coded(file: [u8], item: Item) -> Coded fails { pix.Error } {
+    let .Some(config) = item.config else { fail .Malformed }
+    let record = match config { .Hevc(r) | .Av1(r) => r.view(file)? }
+    Coded { w: item.w, h: item.h, config, record: record.to_vec(), data: joined(file, item.ranges)? }
+}
+
+/// Checks the size of a decoded picture. The file's colour description counts more than that of the coded data.
+priv fn coloured(move yuv: pix.Yuv, nclx: Option<Nclx>, w: u32, h: u32, options: pix.Options) -> pix.Pixels
+    needs { std.tasks.Tasks } fails { pix.Error }
+{
+    let k: u32 = 1
+    // The longer side tells the factor: one of a few pixels comes out the same for several.
+    let (long, got) = if w > h { (w, yuv.w) } else { (h, yuv.h) }
+    while options.long_edge > 0 && k < 8 && (long - 1) / k + 1 > got { k *= 2 }
+    if yuv.w != (w - 1) / k + 1 || yuv.h != (h - 1) / k + 1 { fail .Malformed }
+    if nclx is .Some(n) {
+        yuv.full_range = n.full_range
+        // 2 leaves the matrix open.
+        if n.matrix != 2 { yuv.matrix = matrix_of(n.matrix) }
+    }
+    if yuv.cb.data.len() > 0 { return .Planar(move yuv) }
+    let gray = luma_of(.Planar(move yuv))
+    .Packed(pix.Raster { w: gray.w, h: gray.h, layout: .Gray, data: move gray.data })
+}
+
+/// The matrix of an H.273 code point.
+pub fn matrix_of(code: u32) -> pix.Matrix {
+    match code {
+        0 => .Identity,
+        1 => .Bt709,
+        8 => .YCgCo,
+        9 | 10 => .Bt2020,
+        _ => .Bt601,
+    }
+}

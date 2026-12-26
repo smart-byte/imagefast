@@ -1,0 +1,199 @@
+/// Colour data of camera models, and a stand-in for models that are not listed.
+namespace pix.raw.matrix
+
+/// Levels and colour of a camera. `black` and `white` are 0 when the model's data does not give
+/// them; the reader then uses the file's own tags or the sensor's range.
+@derive(Eq, Show)
+pub struct Camera {
+    pub model: str,
+    pub black: [u16; 4],
+    pub white: u16,
+    /// CIE XYZ under D65 to camera RGB, row by row.
+    pub from_xyz: [f32; 9],
+}
+
+/// A row of the tables. `xyz` counts in ten thousandths.
+priv struct Entry { name: str, black: u16, white: u16, xyz: [i16; 9] }
+
+priv fn Entry.camera(e: Entry) -> Camera {
+    let from_xyz: [f32; 9] = [0.0; 9]
+    for i in 0..9u64 { from_xyz[i] = e.xyz[i].to_f32() / 10000.0 }
+    Camera { model: e.name.clone(), black: [e.black; 4], white: e.white, from_xyz }
+}
+
+/// Matrices that DNG files of these models record for D65.
+priv const TABLE_DNG: [Entry; 3] = [
+    Entry { name: "Leica M8", black: 0, white: 0, xyz: [7675, -2195, -305, -5860, 14118, 1857, -2425, 4007, 6578] },
+    Entry { name: "Leica M9", black: 0, white: 0, xyz: [6260, -1019, -470, -3730, 11450, 1930, -1409, 2950, 6210] },
+    Entry { name: "Apple iPhone SE", black: 0, white: 0, xyz: [7093, -2276, -213, -6052, 12490, 3011, -1127, 1317, 5887] },
+]
+
+/// Names under which the same camera was sold elsewhere, as its files spell them.
+priv const ALIASES: [(str, str); 45] = [
+    ("Minolta ALPHA-7", "Minolta DYNAX 7"),
+    ("Minolta MAXXUM 7", "Minolta DYNAX 7"),
+    ("Minolta ALPHA SWEET", "Minolta DYNAX 5"),
+    ("Minolta MAXXUM 5", "Minolta DYNAX 5"),
+    ("Canon EOS DIGITAL REBEL", "Canon EOS 300D"),
+    ("Canon EOS DIGITAL REBEL XT", "Canon EOS 350D"),
+    ("Canon EOS DIGITAL REBEL XTi", "Canon EOS 400D"),
+    ("Canon EOS DIGITAL REBEL XSi", "Canon EOS 450D"),
+    ("Canon EOS DIGITAL REBEL XS", "Canon EOS 1000D"),
+    ("Canon EOS REBEL T1i", "Canon EOS 500D"),
+    ("Canon EOS REBEL T2i", "Canon EOS 550D"),
+    ("Canon EOS REBEL T3i", "Canon EOS 600D"),
+    ("Canon EOS REBEL T3", "Canon EOS 1100D"),
+    ("Canon EOS REBEL T4i", "Canon EOS 650D"),
+    ("Canon EOS REBEL T5i", "Canon EOS 700D"),
+    ("Canon EOS REBEL T5", "Canon EOS 1200D"),
+    ("Canon EOS REBEL T6i", "Canon EOS 750D"),
+    ("Canon EOS REBEL T6s", "Canon EOS 760D"),
+    ("Canon EOS REBEL T6", "Canon EOS 1300D"),
+    ("Canon EOS REBEL T7i", "Canon EOS 800D"),
+    ("Canon EOS REBEL T7", "Canon EOS 1500D"),
+    ("Canon EOS REBEL SL1", "Canon EOS 100D"),
+    ("Canon EOS REBEL SL2", "Canon EOS 200D"),
+    ("Canon EOS Kiss Digital", "Canon EOS 300D"),
+    ("Canon EOS Kiss Digital N", "Canon EOS 350D"),
+    ("Canon EOS Kiss Digital X", "Canon EOS 400D"),
+    ("Canon EOS Kiss X2", "Canon EOS 450D"),
+    ("Canon EOS Kiss F", "Canon EOS 1000D"),
+    ("Canon EOS Kiss X3", "Canon EOS 500D"),
+    ("Canon EOS Kiss X4", "Canon EOS 550D"),
+    ("Canon EOS Kiss X5", "Canon EOS 600D"),
+    ("Canon EOS Kiss X7", "Canon EOS 100D"),
+    // Younger than dcraw's data: an older camera with a sensor of the same size stands in.
+    ("Nikon D3500", "Nikon D3400"),
+    ("Nikon D6", "Nikon D5"),
+    ("Nikon D780", "Nikon D750"),
+    ("Nikon Z 5", "Nikon D750"),
+    ("Nikon Z 6", "Nikon D750"),
+    ("Nikon Z f", "Nikon D750"),
+    ("Nikon Z 7", "Nikon D850"),
+    ("Nikon Z 8", "Nikon D850"),
+    ("Nikon Z 9", "Nikon D850"),
+    ("Nikon Z 30", "Nikon D500"),
+    ("Nikon Z 50", "Nikon D500"),
+    ("Nikon Z fc", "Nikon D500"),
+    ("Nikon COOLPIX P950", "Nikon COOLPIX B700"),
+]
+
+/// Panasonic bodies that dcraw.c (panalias) reads with another body's data: that body, then their names.
+priv const PANASONIC: [(str, str); 13] = [
+    ("DC-FZ80", "DC-FZ82 DC-FZ85"),
+    ("DC-GF9", "DC-GX800 DC-GX850"),
+    ("DC-GX9", "DC-GX7MK3"),
+    ("DMC-FZ40", "DMC-FZ45"),
+    ("DMC-FZ2500", "DMC-FZ2000 DMC-FZH1"),
+    ("DMC-G8", "DMC-G80 DMC-G81 DMC-G85"),
+    ("DMC-GX85", "DMC-GX80 DMC-GX7MK2"),
+    ("DMC-LX9", "DMC-LX10 DMC-LX15"),
+    ("DMC-ZS40", "DMC-TZ60 DMC-TZ61"),
+    ("DMC-ZS50", "DMC-TZ70 DMC-TZ71"),
+    ("DMC-ZS60", "DMC-TZ80 DMC-TZ81 DMC-TZ85"),
+    ("DMC-ZS100", "DMC-ZS110 DMC-TZ100 DMC-TZ101 DMC-TZ110 DMC-TX1"),
+    ("DC-ZS200", "DC-TX2 DC-TZ200 DC-TZ202 DC-TZ220 DC-ZS220"),
+]
+
+/// Camera RGB equal to linear sRGB, for samples that already are.
+pub fn srgb() -> Camera {
+    Camera {
+        model: "sRGB",
+        black: [0; 4],
+        white: 0,
+        from_xyz: [3.2406, -1.5372, -0.4986, -0.9689, 1.8758, 0.0415, 0.0557, -0.2040, 1.0570],
+    }
+}
+
+/// A typical camera for models that are not listed: the median, entry by entry, of what the listed
+/// cameras need from white balanced camera RGB to linear sRGB.
+pub fn typical() -> Camera {
+    Camera {
+        model: "",
+        black: [0; 4],
+        white: 0,
+        from_xyz: [0.8355, -0.2609, -0.0817, -0.4559, 1.2104, 0.2047, -0.0979, 0.1888, 0.5863],
+    }
+}
+
+/// The camera data for a maker and model string such as the one a RAW file stores ("Canon EOS
+/// 5D Mark III", "NIKON CORPORATION NIKON D500"). Case, spaces and punctuation do not matter. The
+/// longest listed name wins, and it may be the beginning of the model's: "Sony ILCE-7" stands in for
+/// a later body of that line.
+pub fn find(maker_and_model: str) -> Option<Camera> {
+    let wanted = Words.of(maker_and_model)
+    let best = Found { score: 0, camera: .None }
+    best.search(wanted, TABLE_CANON)
+    best.search(wanted, TABLE_A_L)
+    best.search(wanted, TABLE_M_O)
+    best.search(wanted, TABLE_P_Z)
+    best.search(wanted, TABLE_DNG)
+    let alias = ""
+    for a in ALIASES {
+        let s = wanted.score(a.0)
+        if s > best.score { best.score = s; alias = a.1.clone() }
+    }
+    for body in PANASONIC {
+        for name in body.1.split(" ") {
+            let s = wanted.score("Panasonic $name")
+            if s > best.score { best.score = s; alias = "Panasonic ${body.0}" }
+        }
+    }
+    if alias.len() > 0 { find(alias) } else { best.camera }
+}
+
+priv struct Found { score: u64, camera: Option<Camera> }
+
+priv fn Found.search(mut f: Found, wanted: Words, table: [Entry]) {
+    for e in table {
+        let s = wanted.score(e.name)
+        if s > f.score { f.score = s; f.camera = .Some(e.camera()) }
+    }
+}
+
+/// The letters and digits of a name in lower case, and for each whether it begins a word.
+priv struct Words { text: Vec<u8>, starts: Vec<bool> }
+
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+priv fn is_word(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') }
+
+priv fn Words.of(s: str) -> Words {
+    let w = Words { text: [], starts: [] }
+    let gap = true
+    for i in 0..s.len() {
+        let c = lower(s.byte(i))
+        if is_word(c) { w.text.push(c); w.starts.push(gap) }
+        gap = !is_word(c)
+    }
+    w
+}
+
+/// Whether the letters and digits of `part` follow each other from `at` on, and how many they are.
+priv fn Words.match_at(w: Words, at: u64, part: [u8]) -> Option<u64> {
+    let n: u64 = 0
+    for raw in part {
+        let c = lower(raw)
+        if !is_word(c) { continue }
+        if at + n >= w.text.len() || w.text[at + n] != c { return .None }
+        n += 1
+    }
+    .Some(n)
+}
+
+/// 0, or how much of `name` was found: its first word, the maker, as a whole word, and the rest
+/// from the beginning of any word.
+priv fn Words.score(w: Words, name: str) -> u64 {
+    let bytes: [u8] = name
+    let split = bytes.find_byte(0, bytes.len(), ' ')
+    let maker: u64 = 0
+    let model: Option<u64> = if split >= bytes.len() - 1 { .Some(0) } else { .None }
+    for at in 0..w.text.len() {
+        if !w.starts[at] { continue }
+        if maker == 0 && w.match_at(at, bytes[..split]) is .Some(n) {
+            if at + n == w.text.len() || w.starts[at + n] { maker = n }
+        }
+        if model.is_none() { model = w.match_at(at, bytes[split..]) }
+    }
+    if maker > 0 && model is .Some(n) { maker + n } else { 0 }
+}

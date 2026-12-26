@@ -1,0 +1,157 @@
+/// QOI (Quite OK Image): a 14-byte header, opcodes with a 64-entry colour index, and an 8-byte end marker.
+namespace pix.basic.qoi
+
+@derive(Copy)
+priv struct Header { w: u32, h: u32, channels: u8 }
+
+priv fn header(b: [u8]) -> Header fails { pix.Error } {
+    pix.basic.need(b, 0, 22)?
+    let h = Header { w: std.bytes.load_u32_be(b, 4), h: std.bytes.load_u32_be(b, 8), channels: b[12] }
+    if !sniff(b) || (h.channels != 3 && h.channels != 4) || b[13] > 1 || h.w == 0 || h.h == 0 { fail .Malformed }
+    h
+}
+
+/// True when the bytes start with the QOI signature.
+pub fn sniff(bytes: [u8]) -> bool { bytes.starts_with(b"qoif") }
+
+pub fn probe(bytes: [u8]) -> pix.Info fails { pix.Error } {
+    let h = header(bytes)?
+    pix.Info { w: h.w, h: h.h, has_alpha: h.channels == 4 }
+}
+
+/// Decodes to RGBA. If the data ends early, the last colour fills the rest.
+pub fn decode(bytes: [u8], options: pix.Options) -> pix.Image needs { std.tasks.Tasks } fails { pix.Error } {
+    let h = header(bytes)?
+    let p = pix.basic.plan(h.w, h.h, .Rgba, options)?
+    // A byte stands for 62 pixels at most.
+    if p.w * p.h / 62 > bytes.len() { fail .Malformed }
+    let opaque = h.channels == 3
+    let fixed = if opaque { pix.basic.OPAQUE } else { 0 }
+    if bytes.len() >= std.num.max(PARALLEL, p.w * p.h / 4) && std.tasks.Tasks.width() > 1 {
+        if side_by_side(bytes, p, fixed) is .Some(image) { return image }
+    }
+    let s = State.first()
+    let row = p.w * 4
+    let (w, out_h) = ((p.w + p.step - 1) / p.step, (p.h + p.step - 1) / p.step)
+    let data = Vec.filled<u8>(w * out_h * 4, 0)
+    if p.step == 1 {
+        s.pixels(bytes, fixed, mut data.view_of_mut())
+    } else {
+        let full = Vec.filled<u8>(std.num.min(p.rows, p.h) * row + pix.basic.SPARE, 0)
+        let first: u64 = 0
+        while first < p.h {
+            let rows = std.num.min(p.rows, p.h - first)
+            s.pixels(bytes, fixed, mut full.slice_mut(0, rows * row))
+            let to = first / p.step * w * 4
+            pix.basic.shrink(full, p, rows, .Rgba, mut data.slice_mut(to, std.num.min(to + p.rows / p.step * w * 4, data.len())))
+            first += p.rows
+        }
+    }
+    pix.Image { pixels: .Packed(pix.Raster { w: w.to_u32(), h: out_h.to_u32(), layout: .Rgba, data: move data }), full_w: h.w, full_h: h.h }
+}
+
+/// Encoder settings. `linear` only marks the colour space in the header.
+@derive(Copy)
+pub struct Options { pub linear: bool = false }
+
+/// Encodes packed RGB or RGBA pixels. Gray and planar input fail `Unsupported`.
+pub fn encode(pixels: pix.Pixels, options: Options) -> Vec<u8> needs { std.tasks.Tasks } fails { pix.Error } {
+    let .Packed(r) = pixels else { fail .Unsupported }
+    let channels: u64 = match r.layout { .Rgb => 3, .Rgba => 4, _ => fail .Unsupported }
+    if !r.is_whole() { fail .Malformed }
+    let out = Vec.with_capacity<u8>(64)
+    out.push_bytes(b"qoif")
+    for v in [r.w, r.h] { out.push_u32_be(v) }
+    out.push_bytes([channels.to_u8(), if options.linear { 1 } else { 0 }])
+    pix.basic.append_parts(Pixels { data: r.data.view_of(), channels }, r.data.len() / channels, CHUNK, mut out)
+    out.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x01")
+    out
+}
+
+/// Pixels that are encoded together. Every chunk starts with an empty index, which costs next to nothing.
+priv const CHUNK: u64 = 262_144
+
+@derive(Copy)
+priv struct Pixels { data: [u8], channels: u64 }
+
+/// Pixel `i` as a number, opaque if there is no alpha.
+@inline(always) @overflow(wrap)
+priv fn Pixels.at(d: Pixels, i: u64) -> u32 {
+    if d.channels == 4 { return std.bytes.load_u32_le(d.data, i * 4) }
+    pix.basic.OPAQUE | if i * 3 + 4 <= d.data.len() { std.bytes.load_u32_le(d.data, i * 3) & 0xff_ffff } else { std.bytes.load_u24_le(d.data, i * 3) }
+}
+
+/// How many pixels from `i` on have this colour.
+@inline(never) @overflow(wrap)
+priv fn Pixels.run(d: Pixels, i: u64, end: u64, color: u32) -> u64 {
+    let k = i + 1
+    let two = color.to_u64() | (color.to_u64() << 32)
+    while d.channels == 4 && k + 2 <= end && std.bytes.load_u64_le(d.data, k * 4) == two { k += 2 }
+    while k < end && d.at(k) == color { k += 1 }
+    k - i
+}
+
+impl pix.basic.Packer for Pixels {
+    @inline(never) @overflow(wrap)
+    fn pack(d: Pixels, first: u64, end: u64) -> Vec<u8> {
+        let out = Vec.filled<u8>((end - first) * 5 + 16, 0)
+        let to: u64 = 0
+        // No colour has a bit above the lowest eight in each of its words, so this one is never met.
+        let seen: [u64; 64] = [std.u64.MAX; 64]
+        let last = if first == 0 { pix.basic.OPAQUE } else { d.at(first - 1) }
+        let before = spread(last)
+        let i = first
+        while i < end {
+            let color = d.at(i)
+            if color == last {
+                let run = d.run(i, end, color)
+                i += run
+                while run >= 62 {
+                    out[to] = 0xfd
+                    to += 1
+                    run -= 62
+                }
+                if run > 0 {
+                    out[to] = (0xbf + run).to_u8()
+                    to += 1
+                }
+                continue
+            }
+            i += 1
+            let wide = spread(color)
+            let place = slot(wide)
+            // The difference of each channel, modulo 256.
+            let change = (wide + (0x0100_0100_0100_0100 - before)) & EACH
+            let green = (change >> 16) & 255
+            let luma = (change + 0x0108_0020_0108 - green * 0x0001_0000_0001) & EACH
+            let small = (change + 0x0002_0002_0002) & EACH
+            if color ^ last >= 0x100_0000 && seen[place] != wide {
+                std.bytes.store_u64_le_slice(mut out, to, 0xff | (color.to_u64() << 8))
+                to += 5
+            } else {
+                // Which kind comes next is hard to foresee, so all are made and the shortest one is taken.
+                let code = 0xfe | (color << 8)
+                let size: u64 = 4
+                if luma & 0xffff_fff0_ffc0_fff0 == 0 {
+                    code = (0x80 | (luma >> 16) | (luma << 12) | (luma >> 24)).to_u32()
+                    size = 2
+                }
+                if small & 0xffff_fffc_fffc_fffc == 0 {
+                    code = (0x40 | (small << 4) | (small >> 14) | (small >> 32)).to_u32()
+                    size = 1
+                }
+                if seen[place] == wide {
+                    code = place.to_u32()
+                    size = 1
+                }
+                std.bytes.store_u32_le_slice(mut out, to, code)
+                to += size
+            }
+            seen[place] = wide
+            last = color
+            before = wide
+        }
+        out.truncate(to)
+        out
+    }
+}

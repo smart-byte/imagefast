@@ -1,0 +1,59 @@
+/// How the colours of a picture are meant, as an ICC profile.
+namespace pix.png
+
+/// Profiles above this size are left out.
+priv const MOST_PROFILE: u64 = 16_777_216
+
+/// By the first chunk that says something about colours, in the order of the PNG specification. Empty for sRGB.
+priv fn profile_of(parts: Parts) -> Vec<u8> {
+    let c = parts.code_points
+    // Red, green and blue in the full range of values.
+    if !c.is_empty() && c[2] == 0 && c[3] == 1 {
+        return named(parts.header, pix.icc.Primaries.from_code(c[0].to_u32()), pix.icc.Tone.from_code(c[1].to_u32()))
+    }
+    if !parts.profile.is_empty() { return embedded(parts.profile) }
+    // As in browsers, cHRM without gAMA says nothing.
+    if parts.srgb || parts.gamma.is_empty() { return [] }
+    named(parts.header, primaries_of(parts.chroma), tone_of(parts.gamma))
+}
+
+priv fn named(h: Header, space: pix.icc.Primaries, tone: pix.icc.Tone) -> Vec<u8> {
+    if h.color == 0 || h.color == 4 { tone.gray_profile() } else { space.profile(tone) }
+}
+
+/// From a cHRM chunk: white, red, green and blue.
+priv fn primaries_of(chroma: [u8]) -> pix.icc.Primaries {
+    if chroma.is_empty() { return pix.icc.SRGB }
+    let xy: [[f64; 2]; 4] = [[0.0; 2]; 4]
+    for i in 0..4u64 { for k in 0..2u64 { xy[i][k] = std.bytes.load_u32_be(chroma, i * 8 + k * 4).to_f64() / 100000.0 } }
+    pix.icc.Primaries { white: xy[0], red: xy[1], green: xy[2], blue: xy[3] }
+}
+
+/// From a gAMA chunk.
+priv fn tone_of(gamma: [u8]) -> pix.icc.Tone {
+    let g = std.bytes.load_u32_be(gamma, 0)
+    // Writers that mean sRGB put down 1 / 2.2, or nearly so. Numbers beyond reason mean nothing.
+    if g > 43000 && g < 48000 || g < 10000 || g > 1000000 { .Srgb } else { .Gamma(100000.0 / g.to_f64()) }
+}
+
+/// The profile in an iCCP chunk: a name, a zero, the compression method 0 and a zlib stream. Anything else leaves it out.
+priv fn embedded(body: [u8]) -> Vec<u8> {
+    let name = body.find_byte(0, body.len(), 0)
+    if name == 0 || name + 2 > body.len() || body[name + 1] != 0 { return [] }
+    let packed = body[name + 2..body.len()]
+    // A profile starts with its length.
+    let head = inflated(packed, 4) ?? []
+    if head.len() < 4 { return [] }
+    let len = std.bytes.load_u32_be(head, 0).to_u64()
+    if len < 128 || len > std.num.min(MOST_PROFILE, packed.len() * MOST_RATIO) { return [] }
+    inflated(packed, len) ?? []
+}
+
+/// The first `len` bytes of a zlib stream.
+priv fn inflated(packed: [u8], len: u64) -> Vec<u8> fails { pix.Error } {
+    let z = pix.flate.Unzlib.new(packed)?
+    let out = Vec.zeroed_u8(len + pix.flate.ROOM)
+    if z.run(packed, mut out.view_of_mut(), 0, len)? < len { fail .Malformed }
+    out.truncate(len)
+    out
+}

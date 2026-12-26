@@ -1,0 +1,194 @@
+/// The tree of a channel for the loops that nearly all photos need, in tables of fixed size: one address leads to
+/// everything, and no index has to be checked.
+namespace pix.jxl
+
+priv const NEAR_RANGE: i64 = 512
+priv const LOOKUP_MASKS: u64 = 16384
+priv const LOOKUP_EXITS: u64 = 4096
+
+pub struct Lookup {
+    /// For values from -512 to 511 the ranks of the gradient, of west minus north-west and of the error, see `Chooser`.
+    near: [[u16; 4]; 1024],
+    /// The same for north-west minus north, and north minus north-east.
+    above: [[u16; 2]; 1024],
+    /// The masks of all blocks, from the first one on, then those of the leaves.
+    masks: [u64; 16384],
+    /// For each way out where the masks of the next block begin (16 bits) and its ways out (16 bits). Leaves lead to
+    /// themselves and have from bit 32 on what `leaf_word` puts there.
+    exits: [u64; 4096],
+    /// The leaves by the rank of the error, for a tree that looks at nothing else.
+    direct: [u64; 1024],
+}
+
+/// What a loop needs to know of a leaf: from bit 32 on where the entries of its cluster begin (16 bits), from bit 48 on
+/// the cluster, and at bit 56 whether it uses the weighted predictor and not the gradient.
+priv fn leaf_word(root: u64, l: Leaf) -> u64 {
+    (root << 32) | (l.cluster.to_u64() << 48) | (if l.predictor == PREDICT_WEIGHTED { 1u64 << 56 } else { 0 })
+}
+
+/// Makes the tables, if the tree fits. `words` are those of the leaves.
+pub fn Lookup.new(c: Chooser, words: Vec<u64>, by_error: bool) -> Option<Box<Lookup>> {
+    let blocks = c.first_leaf / MAX_WAYS
+    let stride = c.start
+    if c.wide || c.range != NEAR_RANGE || (blocks + 1) * stride > LOOKUP_MASKS || c.first_leaf + words.len() > LOOKUP_EXITS { return .None }
+    let made = Box.new(Lookup { near: [[0; 4]; 1024], above: [[0; 2]; 1024], masks: [0; 16384], exits: [0; 4096], direct: [0; 1024] })
+    let g = made.view_of_mut()
+    if by_error {
+        for i in 0..1024 {
+            let way = c.masks[stride + c.ranks[i][4].to_u64()].trailing_zeros()
+            g[0].direct[i] = words[(c.exits[way] >> 32) - c.first_leaf]
+        }
+    }
+    for i in 0..1024 {
+        g[0].near[i] = [c.ranks[i][0], c.ranks[i][1], c.ranks[i][4], 0]
+        g[0].above[i] = [c.ranks[i][2], c.ranks[i][3]]
+    }
+    for i in 0..blocks * stride { g[0].masks[i] = c.masks[stride + i] }
+    for i in 0..stride { g[0].masks[blocks * stride + i] = c.masks[i] }
+    for i in 0..c.first_leaf + words.len() {
+        let e = c.exits[i]
+        let slot = e >> 32
+        g[0].exits[i] = if slot >= c.first_leaf {
+            words[slot - c.first_leaf] | (slot << 16) | (blocks * stride)
+        } else {
+            (slot << 16) | ((e & 0xFFFFFFFF) - std.num.min(e & 0xFFFFFFFF, stride))
+        }
+    }
+    .Some(move made)
+}
+
+@inline(always) @overflow(wrap)
+priv fn near_rank(v: i32) -> u64 {
+    let at = (v + 512).to_u32()
+    let border = ((v >> 31) ^ -1).to_u32()
+    ((if at < 1024 { at } else { border }) & 1023).to_u64()
+}
+
+/// Fills in what the rows above say to the tree about four samples.
+@inline(always) @overflow(wrap)
+pub fn Lookup.note_four(t: Lookup, r: Above, mut out: [Ahead]) {
+    let (nw, n, ne) = (std.simd.i32x4.load_slice(r.row, 0), std.simd.i32x4.load_slice(r.row, 1), std.simd.i32x4.load_slice(r.row, 2))
+    let (a, b) = (near_ranks(nw - n), near_ranks(n - ne))
+    for i in 0..4 {
+        let (r11, r12) = (t.above[(a[i] & 1023).to_u64()][0], t.above[(b[i] & 1023).to_u64()][1])
+        out[i].ranks[0] = r11
+        out[i].ranks[1] = r12
+        out[i].open = t.masks[r11.to_u64() & (LOOKUP_MASKS - 1)] & t.masks[r12.to_u64() & (LOOKUP_MASKS - 1)]
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn near_ranks(v: simd<i32, 4>) -> [i32; 4] {
+    let kept = std.simd.i32x4.max(std.simd.i32x4.min(v, std.simd.i32x4.splat(511)), std.simd.i32x4.splat(-512))
+    (kept + std.simd.i32x4.splat(512)).to_array()
+}
+
+/// Walks the tree with the values of the current sample and returns the word of the leaf.
+@inline(always) @overflow(wrap)
+pub fn Lookup.find(g: Lookup, depth: u64, a: Ahead, worst: i32, gradient: i32, west_step: i32) -> u64 {
+    let r9 = g.near[near_rank(gradient)][0].to_u64()
+    let r10 = g.near[near_rank(west_step)][1].to_u64()
+    let r15 = g.near[near_rank(worst)][2].to_u64()
+    let limit = LOOKUP_MASKS - 1
+    let open = (a.open & g.masks[r9 & limit]) & (g.masks[r10 & limit] & g.masks[r15 & limit])
+    let word = g.exits[open.trailing_zeros() & (LOOKUP_EXITS - 1)]
+    let (r11, r12) = (a.ranks[0].to_u64(), a.ranks[1].to_u64())
+    for _d in 1..depth {
+        let at = word & 0xFFFF
+        open = (g.masks[(at + r9) & limit] & g.masks[(at + r10) & limit]) & (g.masks[(at + r11) & limit] & g.masks[(at + r12) & limit]) & g.masks[(at + r15) & limit]
+        word = g.exits[(((word >> 16) & 0xFFFF) + open.trailing_zeros()) & (LOOKUP_EXITS - 1)]
+    }
+    word
+}
+
+/// Second step of a sample, see `lanes`: finds the leaf.
+@inline(always) @overflow(wrap)
+priv fn choose_by_lookup(lookup: Lookup, depth: u64, a: Ahead, l: Lane, mut g: Glance, by_error: bool) {
+    g.leaf = if by_error { lookup.direct[near_rank(g.worst)] } else { lookup.find(depth, a, g.worst, g.gradient, l.west - l.nw) }
+}
+
+priv fn one_lookup_row(j: Channel, mut s: Source, ahead: [Ahead], mut row: Row, by_error: bool) {
+    let w = ahead.len()
+    if j.plan.lookup is .Some(made) {
+        if by_error { lookup_row(j, made.view(), mut s, ahead, mut row.samples[0..w], mut row.memory.errors[1..w + 1], mut row.memory.misses[1..w + 1], true) }
+        else { lookup_row(j, made.view(), mut s, ahead, mut row.samples[0..w], mut row.memory.errors[1..w + 1], mut row.memory.misses[1..w + 1], false) }
+    }
+}
+
+@inline(never)
+priv fn two_by_error(ja: Channel, mut sa: Source, ahead_a: [Ahead], mut a: Row, jb: Channel, mut sb: Source, ahead_b: [Ahead], mut b: Row) {
+    let w = ahead_a.len()
+    if ja.plan.lookup is .Some(la) {
+        if jb.plan.lookup is .Some(lb) {
+            lookup_rows(
+                ja, la.view(), mut sa, ahead_a, mut a.samples[0..w], mut a.memory.errors[1..w + 1], mut a.memory.misses[1..w + 1],
+                jb, lb.view(), mut sb, ahead_b, mut b.samples[0..w], mut b.memory.errors[1..w + 1], mut b.memory.misses[1..w + 1], true,
+            )
+        }
+    }
+}
+
+@inline(never)
+priv fn two_usual(ja: Channel, mut sa: Source, ahead_a: [Ahead], mut a: Row, jb: Channel, mut sb: Source, ahead_b: [Ahead], mut b: Row) {
+    let w = ahead_a.len()
+    if ja.plan.lookup is .Some(la) {
+        if jb.plan.lookup is .Some(lb) {
+            lookup_rows(
+                ja, la.view(), mut sa, ahead_a, mut a.samples[0..w], mut a.memory.errors[1..w + 1], mut a.memory.misses[1..w + 1],
+                jb, lb.view(), mut sb, ahead_b, mut b.samples[0..w], mut b.memory.errors[1..w + 1], mut b.memory.misses[1..w + 1], false,
+            )
+        }
+    }
+}
+
+/// A row of one tile.
+@inline(always) @overflow(wrap)
+priv fn lookup_row(j: Channel, lookup: Lookup, mut s: Source, ahead: [Ahead], mut samples: [i32], mut errors: [i32], mut misses: [[u32; 4]], by_error: bool) {
+    let kind: Kind = if by_error { .ByError } else { .Usual }
+    let w = samples.len()
+    let t = track_of(j)
+    let l = lane_of(s, ahead[0].sides[1])
+    let notes = ahead[0..w]
+    for (from, to) in [(0u64, w - 1), (w - 1, w)] {
+        for x in from..to {
+            let g = look(t, notes[x], l, true, true)
+            choose_by_lookup(lookup, t.depth, notes[x], l, mut g, by_error)
+            read_difference(t, mut l, mut g, false)
+            settle(t, notes[x], mut l, g, 0, x, mut samples, mut errors, mut misses, true, true, kind)
+        }
+        l.near_end()
+    }
+    let (pos, buf, cnt) = position_at(l.data, l.at)
+    s.keep_position(pos, buf, cnt, l.state)
+}
+
+/// A row each of two tiles, like `two_rows`.
+@inline(always) @overflow(wrap)
+priv fn lookup_rows(
+    ja: Channel, lookup_a: Lookup, mut sa: Source, ahead_a: [Ahead], mut samples_a: [i32], mut errors_a: [i32], mut misses_a: [[u32; 4]], jb: Channel,
+    lookup_b: Lookup, mut sb: Source, ahead_b: [Ahead], mut samples_b: [i32], mut errors_b: [i32], mut misses_b: [[u32; 4]], by_error: bool,
+) {
+    let kind: Kind = if by_error { .ByError } else { .Usual }
+    let w = samples_a.len()
+    if samples_b.len() != w || errors_a.len() != w || errors_b.len() != w || misses_a.len() != w || misses_b.len() != w { return }
+    let (ta, tb) = (track_of(ja), track_of(jb))
+    let (a, b) = (lane_of(sa, ahead_a[0].sides[1]), lane_of(sb, ahead_b[0].sides[1]))
+    let (notes_a, notes_b) = (ahead_a[0..w], ahead_b[0..w])
+    for (from, to) in [(0u64, w - 1), (w - 1, w)] {
+        for x in from..to {
+            let ga = look(ta, notes_a[x], a, true, false)
+            let gb = look(tb, notes_b[x], b, true, false)
+            choose_by_lookup(lookup_a, ta.depth, notes_a[x], a, mut ga, by_error)
+            choose_by_lookup(lookup_b, tb.depth, notes_b[x], b, mut gb, by_error)
+            read_difference(ta, mut a, mut ga, false)
+            read_difference(tb, mut b, mut gb, false)
+            settle(ta, notes_a[x], mut a, ga, 0, x, mut samples_a, mut errors_a, mut misses_a, true, false, kind)
+            settle(tb, notes_b[x], mut b, gb, 0, x, mut samples_b, mut errors_b, mut misses_b, true, false, kind)
+        }
+        a.near_end()
+        b.near_end()
+    }
+    let (pa, pb) = (position_at(a.data, a.at), position_at(b.data, b.at))
+    sa.keep_position(pa.0, pa.1, pa.2, a.state)
+    sb.keep_position(pb.0, pb.1, pb.2, b.state)
+}

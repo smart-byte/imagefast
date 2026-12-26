@@ -1,0 +1,145 @@
+/// The loops for channels whose tree looks at one simple property. Either that is the gradient and all leaves predict by
+/// it, as fast encoders write them, or it is the size of the sample above or to the west and the samples are coded as they
+/// are, as in the finer channels of squeezed images. Then a sample needs no more than the ones to the west, north and
+/// north-west.
+namespace pix.jxl
+
+/// What the tree looks at.
+@derive(Copy, Eq)
+priv enum Look { Gradient, North, West }
+
+/// For properties from -512 to 511 what a loop needs to know of the leaf, see `leaf_word`. Beyond that all are alike.
+/// The leaves have one factor and offset.
+priv struct Slope { words: [u64; 1024], look: Look, scale: i32, offset: i32 }
+
+/// Makes the table, if the tree is of that kind.
+priv fn slope_of(codes: Codes, reach: Reach) -> Option<Box<Slope>> {
+    if codes.prefix || codes.copies.is_some() { return .None }
+    let look: Look = .Gradient
+    if reach.only is .Some(p) {
+        if p == PROPERTY_NORTH { look = .North } else if p == PROPERTY_WEST { look = .West } else if p != PROPERTY_GRADIENT { return .None }
+    } else { return .None }
+    let first = reach.leaves[0]
+    if look == .Gradient && (first.offset != 0 || first.scale != 1) { return .None }
+    for l in reach.leaves {
+        if l.predictor != (if look == .Gradient { PREDICT_GRADIENT } else { PREDICT_ZERO }) || l.offset != first.offset || l.scale != first.scale { return .None }
+    }
+    for n in reach.nodes { if n.property != LEAF && (n.value < -512 || n.value > 510) { return .None } }
+    let made = Box.new(Slope { words: [0; 1024], look, scale: first.scale, offset: first.offset })
+    let g = made.view_of_mut()
+    for i in 0..1024 {
+        let n = reach.nodes[0]
+        while n.property != LEAF { n = reach.nodes[n.at.to_u64() + (if i.to_i32() - 512 > n.value { 0 } else { 1 })] }
+        let leaf = reach.leaves[n.at.to_u64()]
+        g[0].words[i] = leaf_word(root_of(view_codes(codes), false, leaf.cluster.to_u64()), leaf)
+    }
+    .Some(move made)
+}
+
+/// Where a tile's reader stands, and the samples around.
+@derive(Copy)
+pub struct Trail { data: [u8], at: u64, state: u64, west: i32, nw: i32 }
+
+@inline(always)
+pub fn Trail.new(s: Source, north: i32) -> Trail { Trail { data: s.bits.data, at: s.bits.at(), state: s.state, west: north, nw: north } }
+
+/// `look` is that of `g`, but a constant.
+@inline(always) @overflow(wrap)
+pub fn Trail.leaf(t: Trail, g: Slope, n: i32, look: Look) -> u64 {
+    g.words[near_rank(match look { .Gradient => t.west + n - t.nw, .North => size_of(n), .West => size_of(t.west) })]
+}
+
+@inline(always) @overflow(wrap)
+pub fn Trail.step(mut t: Trail, g: Slope, v: u32, n: i32, look: Look) -> i32 {
+    let value = if look == .Gradient { unpack_signed(v) + gradient32(n, t.west, t.nw) } else { unpack_signed(v) * g.scale + g.offset }
+    t.west = value
+    t.nw = n
+    value
+}
+
+/// A row of one tile. In the first one the sample to the west counts for those above.
+@inline(always) @overflow(wrap)
+priv fn slope_row(codes: Codes, g: Slope, mut s: Source, above: [i32], mut out: [i32], first: bool) {
+    let c = view_codes(codes)
+    let w = out.len()
+    let north = above[0..if first { 0 } else { w }]
+    let t = Trail.new(s, if first { 0 } else { north[0] })
+    for x in 0..w {
+        if first { t.nw = t.west }
+        let n = if first { t.west } else { north[x] }
+        let leaf = t.leaf(g, n, g.look)
+        let v = read_by(c, t.data, mut t.at, mut t.state, leaf, false)
+        out[x] = t.step(g, v, n, g.look)
+    }
+    let (pos, buf, cnt) = position_at(t.data, t.at)
+    s.keep_position(pos, buf, cnt, t.state)
+}
+
+/// What the two lanes work with.
+@derive(Copy)
+priv struct SlopeLane { codes: view Codes, slope: view Slope, above: [i32] }
+
+/// A row each of two tiles, which are not the first ones.
+@inline(always) @overflow(wrap)
+priv fn two_slope_rows(ja: SlopeLane, mut sa: Source, mut out_a: [i32], jb: SlopeLane, mut sb: Source, mut out_b: [i32], look: Look) {
+    let (va, vb) = (view_codes(ja.codes), view_codes(jb.codes))
+    let w = out_a.len()
+    if out_b.len() != w { return }
+    let (above_a, above_b) = (ja.above[0..w], jb.above[0..w])
+    let (a, b) = (Trail.new(sa, above_a[0]), Trail.new(sb, above_b[0]))
+    for x in 0..w {
+        let (na, nb) = (above_a[x], above_b[x])
+        let leaf_a = a.leaf(ja.slope, na, look)
+        let leaf_b = b.leaf(jb.slope, nb, look)
+        let v = read_by(va, a.data, mut a.at, mut a.state, leaf_a, false)
+        let u = read_by(vb, b.data, mut b.at, mut b.state, leaf_b, false)
+        out_a[x] = a.step(ja.slope, v, na, look)
+        out_b[x] = b.step(jb.slope, u, nb, look)
+    }
+    let (pa, pb) = (position_at(a.data, a.at), position_at(b.data, b.at))
+    sa.keep_position(pa.0, pa.1, pa.2, a.state)
+    sb.keep_position(pb.0, pb.1, pb.2, b.state)
+}
+
+@inline(never)
+priv fn two_by_gradient(ja: SlopeLane, mut sa: Source, mut out_a: [i32], jb: SlopeLane, mut sb: Source, mut out_b: [i32]) {
+    two_slope_rows(ja, mut sa, mut out_a, jb, mut sb, mut out_b, .Gradient)
+}
+
+@inline(never)
+priv fn two_by_north(ja: SlopeLane, mut sa: Source, mut out_a: [i32], jb: SlopeLane, mut sb: Source, mut out_b: [i32]) {
+    two_slope_rows(ja, mut sa, mut out_a, jb, mut sb, mut out_b, .North)
+}
+
+@inline(never)
+priv fn two_by_west(ja: SlopeLane, mut sa: Source, mut out_a: [i32], jb: SlopeLane, mut sb: Source, mut out_b: [i32]) {
+    two_slope_rows(ja, mut sa, mut out_a, jb, mut sb, mut out_b, .West)
+}
+
+/// Decodes a channel of one tile.
+priv fn decode_slope(codes: Codes, g: Slope, mut s: Source, w: u64, mut out: [i32]) {
+    slope_row(codes, g, mut s, [], mut out[0..w], true)
+    let above: Vec<i32> = Vec.filled(w, 0)
+    for y in 1..out.len() / w {
+        std.slice.copy_from(mut above[0..], out[(y - 1) * w..y * w])
+        slope_row(codes, g, mut s, above.view_of(), mut out[y * w..(y + 1) * w], false)
+    }
+}
+
+/// Decodes a channel of two tiles of one size, whose trees look at the same.
+priv fn decode_two_slopes(ca: Codes, ga: Slope, mut sa: Source, mut out_a: [i32], cb: Codes, gb: Slope, mut sb: Source, mut out_b: [i32], w: u64) {
+    if out_a.len() != out_b.len() { return }
+    slope_row(ca, ga, mut sa, [], mut out_a[0..w], true)
+    slope_row(cb, gb, mut sb, [], mut out_b[0..w], true)
+    let (above_a, above_b): (Vec<i32>, Vec<i32>) = (Vec.filled(w, 0), Vec.filled(w, 0))
+    for y in 1..out_a.len() / w {
+        std.slice.copy_from(mut above_a[0..], out_a[(y - 1) * w..y * w])
+        std.slice.copy_from(mut above_b[0..], out_b[(y - 1) * w..y * w])
+        let (ja, jb) = (SlopeLane { codes: ca, slope: ga, above: above_a.view_of() }, SlopeLane { codes: cb, slope: gb, above: above_b.view_of() })
+        match ga.look {
+            .Gradient => two_by_gradient(ja, mut sa, mut out_a[y * w..(y + 1) * w], jb, mut sb, mut out_b[y * w..(y + 1) * w]),
+            .North => two_by_north(ja, mut sa, mut out_a[y * w..(y + 1) * w], jb, mut sb, mut out_b[y * w..(y + 1) * w]),
+            .West => two_by_west(ja, mut sa, mut out_a[y * w..(y + 1) * w], jb, mut sb, mut out_b[y * w..(y + 1) * w]),
+        }
+    }
+}

@@ -1,0 +1,93 @@
+/// The noise of the lower layers. What differs there and not in the top layer shows as specks of strong colour, so detail
+/// that the top layer does not have is kept only as far as it is larger than the noise.
+namespace pix.raw.sigma
+
+/// Light at which the noise that is always there is as large as that of the light itself, full being 1.
+priv const DIM: f32 = 0.02
+
+/// Detail with less than this many times the variance of the noise goes.
+priv const CERTAIN: f32 = 3.0
+
+/// Share of the top layer's variance at an edge that the others can be off by.
+priv const UNEQUAL: f32 = 0.05
+
+/// Rows that a thread finishes at once.
+priv const ROWS_CALMED: u64 = 32
+
+/// What the noise grows with: its variance is a constant of the picture times this.
+@inline(always)
+priv fn lit(t: f32) -> f32 { std.num.max(t, 0.0) + DIM }
+
+/// That constant for lower layer `c`: the variance around the line that follows the top layer, where there is little else.
+priv fn noise_of(parts: [Vec<u16>], c: u64, s: Shape, scale: Scale) -> f32 {
+    let step = std.num.max(s.w / 256, 3)
+    // In steps of 1e-10.
+    let found: Vec<u64> = []
+    for row in s.h / 10 / step + 1..s.h * 9 / 10 / step {
+        for column in s.w / 10 / step + 1..s.w * 9 / 10 / step {
+            let (t, v, tt, vv, tv): (f32, f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0, 0.0)
+            for k in 0..9u64 {
+                let (x, y) = (column * step + k % 3 - 1, row * step + k / 3 - 1)
+                let at = (y * s.top_w + x) * 2
+                let four = parts[2][at].to_f32() + parts[2][at + 1].to_f32() + parts[2][at + s.top_w].to_f32() + parts[2][at + s.top_w + 1].to_f32()
+                let a = (four * 0.25 - scale.black[2]) * scale.times[2]
+                let b = (parts[c][y * s.w + x].to_f32() - scale.black[c]) * scale.times[c]
+                t += a / 9.0
+                v += b / 9.0
+                tt += a * a / 9.0
+                vv += b * b / 9.0
+                tv += a * b / 9.0
+            }
+            let (spread, common) = (tt - t * t, tv - t * v)
+            let along = if spread > 0.0 { common * common / spread } else { 0.0 }
+            // Nine values, less two for the line.
+            if t < NEARLY_FULL { found.push((std.num.max(vv - v * v - along, 0.0) * (9.0 / 7.0) / lit(t) * 1e10).to_u64()) }
+        }
+    }
+    if found.is_empty() { return 0.0 }
+    found.sort()
+    // A quarter of such small samples of noise has less than 0.6 of its variance.
+    found[found.len() / 4].to_f32() / (0.6 * 1e10)
+}
+
+/// Lower layer `c` without its noise.
+priv fn calmed(parts: [Vec<u16>], c: u64, s: Shape, scale: Scale, noise: f32, grey: f32) -> Vec<u16> needs { std.tasks.Tasks } {
+    let w = s.w
+    let out = Vec.filled<u16>(w * s.h, 0)
+    std.tasks.par_for_chunks_mut<u16>(mut out, w * ROWS_CALMED) { i, mut band =>
+        let count = band.len() / w
+        let from = (i * ROWS_CALMED).to_i64() - 3
+        let own = rows_of(parts, c, s, scale, from, count + 6)
+        let top = rows_of(parts, 2, s, scale, from, count + 6)
+        // The lines, and how far a sample can be from them without a meaning.
+        let slopes = Rows.new(count + 4, w)
+        let heights = Rows.new(count + 4, w)
+        let doubts = Rows.new(count + 4, w)
+        let sums = sums_for(w)
+        for k in 0..count + 4 {
+            sum_up(mut sums, own, top, k)
+            let to = own.place(k)
+            slopes_of(sums.light, sums.squares, sums.values, sums.products, grey, noise, mut slopes.at[to..to + w])
+            heights_of(sums.light, sums.values, slopes.inner(k), mut heights.at[to..to + w])
+            doubt(sums.light, sums.squares, grey, noise, mut doubts.at[to..to + w])
+            slopes.close(k)
+            heights.close(k)
+        }
+        let expected = Rows.new(count + 2, w)
+        let off = Rows.new(count + 2, w)
+        let (slope, height) = (Vec.filled<f32>(w + 2, 0.0), Vec.filled<f32>(w + 2, 0.0))
+        for k in 0..count + 2 {
+            add3(slopes.row(k), slopes.row(k + 1), slopes.row(k + 2), mut slope)
+            add3(heights.row(k), heights.row(k + 1), heights.row(k + 2), mut height)
+            let to = own.place(k)
+            expect(top.inner(k + 2), slope, height, mut expected.at[to..to + w])
+            distances(own.inner(k + 2), expected.inner(k), mut off.at[to..to + w])
+            off.close(k)
+        }
+        for k in 0..count {
+            add3(off.row(k), off.row(k + 1), off.row(k + 2), mut slope)
+            settle(own.inner(k + 3), expected.inner(k + 1), slope, doubts.inner(k + 2), scale.black[c], 1.0 / scale.times[c], mut band[k * w..(k + 1) * w])
+        }
+    }
+    out
+}

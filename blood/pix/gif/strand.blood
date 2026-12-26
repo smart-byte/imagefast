@@ -1,0 +1,169 @@
+/// Turns the codes of one frame into palette indices. A clear code starts a new table, so a long stream is cut at
+/// clear codes and its parts are decoded at the same time. Encoders clear a full table, which puts the clear codes at
+/// even distances: the places are guessed from the first two, and a part counts only if the one before it ends there.
+namespace pix.gif
+
+/// The indices of a frame in stream order. Each part starts with the literals, which do not count.
+priv struct Strand {
+    parts: Vec<Part>,
+    /// How many indices come before each part.
+    before: Vec<u64>,
+    len: u64,
+}
+
+priv struct Part {
+    pixels: Vec<u8>,
+    len: u64,
+    /// Where decoding stopped and why.
+    end: u64,
+    halt: Halt,
+}
+
+/// Compressed bits per part, at least.
+priv const PART_BITS: u64 = 8 * 65536
+/// First size of a part's buffer, in pixels per compressed byte.
+priv const GUESS: u64 = 3
+
+/// Decodes up to `want` indices.
+priv fn unpack(codes: [u8], min_code: u64, want: u64) -> Strand needs { std.tasks.Tasks } {
+    let end = (codes.len() - CODE_PAD) * 8
+    let starts = if std.tasks.Tasks.width() > 1 && end >= 2 * PART_BITS { cuts(codes, end, min_code) } else { Vec.filled<u64>(1, 0) }
+    let count = starts.len()
+    let budget = std.sync.Atomic.new<i64>((4 * want + count * (SLACK + PART_BITS)).to_i64())
+    let all: Vec<u64> = [i for i in 0..count]
+    let parts = std.tasks.par_map_dynamic(all, 1) { i =>
+        part(codes, starts[i], if i + 1 < count { starts[i + 1] } else { std.u64.MAX }, min_code, want, budget)
+    }
+    // Parts behind the first one that does not end where the next one starts are worthless.
+    for i in 0..count {
+        let (halt, stop) = (parts[i].halt, parts[i].end)
+        if halt is .Clear && i + 1 < count && stop == starts[i + 1] { continue }
+        let starved = halt is .Room && parts[i].len < want
+        parts.truncate(if starved { i } else { i + 1 })
+        if starved || halt is .Clear {
+            let unlimited = std.sync.Atomic.new<i64>(std.i64.MAX)
+            parts.push(part(codes, if starved { starts[i] } else { stop }, std.u64.MAX, min_code, want, unlimited))
+        }
+        break
+    }
+    let before: Vec<u64> = []
+    let len: u64 = 0
+    for p in parts {
+        before.push(len)
+        len += p.len
+    }
+    Strand { parts: move parts, before: move before, len: std.num.min(len, want) }
+}
+
+/// Decodes from bit `start`, where a table starts, up to the first clear code that ends at or behind bit `until`.
+/// Stops with `Room` when `want` pixels are there, or earlier when the budget of all parts is used up.
+priv fn part(codes: [u8], start: u64, until: u64, min_code: u64, want: u64, budget: std.sync.Atomic<i64>) -> Part {
+    let end = (codes.len() - CODE_PAD) * 8
+    let most = LITERALS + want + SLACK
+    let guess = (std.num.min(until, end) - std.num.min(start, end)) / 8 * GUESS
+    let size = std.num.min(most, LITERALS + guess + SLACK)
+    let pixels = Vec.filled<u8>(size, 0)
+    let made = speller(min_code, start, mut pixels.view_of_mut())
+    let s = made.view_of_mut()
+    loop {
+        let halt = spell(codes, end, until, mut pixels.view_of_mut(), mut s[0])
+        if halt is .Room && size < most {
+            let next = std.num.min(most, 2 * size)
+            if budget.fetch_sub((next - size).to_i64(), .Relaxed) >= (next - size).to_i64() {
+                size = next
+                pixels.resize_u8(size, 0)
+                continue
+            }
+        }
+        return Part { pixels: move pixels, len: s[0].at - LITERALS, end: s[0].bit, halt }
+    }
+}
+
+/// Bits at which parts start: 0, and places right behind clear codes.
+priv fn cuts(codes: [u8], end: u64, min_code: u64) -> Vec<u64> {
+    let starts: Vec<u64> = [0]
+    let first = next_clear(codes, 0, end, min_code)
+    if first == std.u64.MAX { return starts }
+    if first <= min_code + 1 { first = next_clear(codes, first, end, min_code) }
+    let second = if first == std.u64.MAX { first } else { next_clear(codes, first, end, min_code) }
+    if second == std.u64.MAX { return starts }
+    let period = second - first
+    let clear = 1u64 << min_code
+    let step = (PART_BITS + period - 1) / period * period
+    let at = first + step
+    while at + PART_BITS < end {
+        if (std.bytes.load_u64_le(codes, (at - 12) >> 3) >> ((at - 12) & 7)) & (CODES - 1) != clear {
+            return found_cuts(codes, second, end, min_code)
+        }
+        starts.push(at)
+        at += step
+    }
+    starts
+}
+
+/// The same for streams whose clear codes come at uneven distances: looks at every code.
+priv fn found_cuts(codes: [u8], from: u64, end: u64, min_code: u64) -> Vec<u64> {
+    let starts: Vec<u64> = [0]
+    let at = from
+    // Behind the last clear code `at` is the largest number.
+    while at < end && at + PART_BITS < end {
+        if at >= starts[starts.len() - 1] + PART_BITS { starts.push(at) }
+        at = next_clear(codes, at, end, min_code)
+    }
+    starts
+}
+
+/// The bit behind the next clear code of a stream whose table starts at bit `from`, or the largest number if none
+/// follows. The code width depends on the number of codes alone, so no string is looked at.
+@overflow(wrap)
+priv fn next_clear(codes: [u8], from: u64, end: u64, min_code: u64) -> u64 {
+    let clear = 1u64 << min_code
+    let bit = from
+    let known: u64 = 0
+    loop {
+        let width = if known == 0 { min_code + 1 } else { 64 - std.num.min(known, CODES - 1).leading_zeros() }
+        let mask = (1u64 << width) - 1
+        let same = if known == 0 { 1u64 } else if known < CODES { (1u64 << width) - known } else { std.u64.MAX }
+        while same >= 4 && bit + 4 * width <= end {
+            let window = std.bytes.load_u64_le(codes, bit >> 3) >> (bit & 7)
+            let (a, b) = (window & mask, (window >> width) & mask)
+            let (c, d) = ((window >> (2 * width)) & mask, (window >> (3 * width)) & mask)
+            if a == clear || b == clear || c == clear || d == clear {
+                let skip: u64 = if a == clear { 1 } else if b == clear { 2 } else if c == clear { 3 } else { 4 }
+                return bit + skip * width
+            }
+            bit += 4 * width
+            known += 4
+            same -= 4
+        }
+        while same > 0 && (same < 4 || bit + 4 * width > end) {
+            if bit + width > end { return std.u64.MAX }
+            let code = (std.bytes.load_u64_le(codes, bit >> 3) >> (bit & 7)) & mask
+            bit += width
+            if code == clear { return bit }
+            known = if known == 0 { clear + 2 } else { known + 1 }
+            same -= 1
+        }
+    }
+}
+
+/// Calls `f` with every run of indices among the `count` from `from` on, and with its distance from `from`.
+@inline
+priv fn each_run(s: Strand, from: u64, count: u64, f: ([u8], u64) -> ()) {
+    let to = std.num.min(from + count, s.len)
+    if from >= to { return }
+    let lo: u64 = 0
+    let hi = s.parts.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if s.before[mid] <= from { lo = mid } else { hi = mid }
+    }
+    let at = from
+    while at < to {
+        let first = at - s.before[lo]
+        let n = std.num.min(to - at, s.parts[lo].len - first)
+        if n > 0 { f(s.parts[lo].pixels[LITERALS + first..LITERALS + first + n], at - from) }
+        at += n
+        lo += 1
+    }
+}

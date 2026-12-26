@@ -1,0 +1,94 @@
+/// Parts of the sensor that the settings name: the picture and the shielded photosites that see no light.
+namespace pix.raw.sigma
+
+/// First and last column and row of a part, both inside.
+@derive(Copy)
+priv struct Rect { x0: u64, y0: u64, x1: u64, y1: u64 }
+
+/// How much brighter than the darkest one a shielded part can be, of the full range. The files of some cameras also name
+/// rows that lie in the picture, or columns where the sensor itself glows.
+priv const LEAK: f64 = 0.002
+
+priv fn Settings.rect(s: Settings, name: str) -> Option<Rect> {
+    let t = s.table(name)?
+    if t.values.len() != 4 { return .None }
+    .Some(Rect { x0: t.values[0].to_u64(), y0: t.values[1].to_u64(), x1: t.values[2].to_u64(), y1: t.values[3].to_u64() })
+}
+
+/// The part of the sensor that the samples show, for a layer of `w` by `h`.
+pub fn Settings.kept(s: Settings, w: u64, h: u64) -> Rect { s.rect("KeepImageArea") ?? Rect { x0: 0, y0: 0, x1: w - 1, y1: h - 1 } }
+
+/// The part `r` of the sensor in a layer of `w` by `h` samples. Layers with fewer samples show the same area.
+priv fn Rect.within(r: Rect, kept: Rect, w: u64, h: u64) -> Option<Rect> {
+    if kept.x1 < kept.x0 || kept.y1 < kept.y0 { return .None }
+    let (wide, high) = (kept.x1 - kept.x0 + 1, kept.y1 - kept.y0 + 1)
+    let (x0, y0) = (std.num.max(r.x0, kept.x0), std.num.max(r.y0, kept.y0))
+    let (x1, y1) = (std.num.min(r.x1, kept.x1), std.num.min(r.y1, kept.y1))
+    if x0 > x1 || y0 > y1 { return .None }
+    // The top layer can have further columns that belong to no picture.
+    let (sx, sy) = (std.num.min(w, wide), std.num.min(h, high))
+    let out = Rect { x0: (x0 - kept.x0) * sx / wide, y0: (y0 - kept.y0) * sy / high, x1: (x1 - kept.x0) * sx / wide, y1: (y1 - kept.y0) * sy / high }
+    if out.x1 < w && out.y1 < h { .Some(out) } else { .None }
+}
+
+/// The picture in a frame of `w` by `h`. The cameras of the last generations let the shape of the picture be chosen, and
+/// only their own one, of which `ratio` tells, shows how.
+pub fn Settings.picture(s: Settings, ratio: Option<f64>, w: u64, h: u64) -> pix.raw.sensor.Area {
+    let whole = pix.raw.sensor.Area.whole(w, h)
+    let r = (s.rect("ActiveImageArea") ?? { return whole }).within(s.kept(w, h), w, h) ?? { return whole }
+    let (x, y, wide, high) = (r.x0, r.y0, r.x1 - r.x0 + 1, r.y1 - r.y0 + 1)
+    let have = wide.to_f64() / high.to_f64()
+    let wanted = ratio ?? have
+    // A difference of a few rows is only how that picture was reduced.
+    if wanted < have * 0.985 {
+        let less = (wide - std.num.min((high.to_f64() * wanted).round().to_u64(), wide)) / 4 * 2
+        x += less
+        wide -= less * 2
+    } else if wanted > have * 1.015 {
+        let less = (high - std.num.min((wide.to_f64() / wanted).round().to_u64(), high)) / 4 * 2
+        y += less
+        high -= less * 2
+    }
+    pix.raw.sensor.Area.inside(w, h, x, y, wide, high) ?? whole
+}
+
+/// The mean of the shielded samples of a layer that is full at `full`, `.None` if the file does not say where they are.
+pub fn Settings.black(s: Settings, samples: [u16], step: u64, w: u64, h: u64, full: f64) -> Option<f64> {
+    let kept = s.kept(w, h)
+    let parts: Vec<Option<Rect>> = [s.rect("DarkShieldTop"), s.rect("DarkShieldBottom")]
+    if s.table("DarkShieldColRange") is .Some(t) && t.values.len() == 4 {
+        for i in [0u64, 2] { parts.push(.Some(Rect { x0: t.values[i].to_u64(), x1: t.values[i + 1].to_u64(), ..kept })) }
+    }
+    // Sum and count of each part.
+    let found: Vec<(f64, f64)> = []
+    let least = std.f64.INFINITY
+    for part in parts {
+        let r = (part ?? { continue }).within(kept, w, h) ?? { continue }
+        let sum: u64 = 0
+        for y in r.y0..=r.y1 {
+            let row = samples[(y * w + r.x0) * step..=(y * w + r.x1) * step]
+            sum += if step == 1 { sum_of(row) } else { sum_of_thirds(row) }
+        }
+        let count = ((r.y1 - r.y0 + 1) * (r.x1 - r.x0 + 1)).to_f64()
+        found.push((sum.to_f64(), count))
+        least = std.num.min(least, sum.to_f64() / count)
+    }
+    let (sum, count): (f64, f64) = (0.0, 0.0)
+    for (v, n) in found { if v / n <= least + full * LEAK { sum += v; count += n } }
+    if count == 0.0 { .None } else { .Some(sum / count) }
+}
+
+@inline(never) @overflow(wrap)
+priv fn sum_of(row: [u16]) -> u64 {
+    let sum: u64 = 0
+    for x in 0..row.len { sum += row[x].to_u64() }
+    sum
+}
+
+/// The same for every third sample.
+@inline(never) @overflow(wrap)
+priv fn sum_of_thirds(row: [u16]) -> u64 {
+    let sum: u64 = 0
+    for x in 0..(row.len + 2) / 3 { sum += row[x * 3].to_u64() }
+    sum
+}

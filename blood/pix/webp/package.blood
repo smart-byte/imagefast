@@ -1,0 +1,8 @@
+/// WebP: VP8 lossy with ALPH, VP8L lossless, the RIFF container, ICC and EXIF chunks, and animation frames.
+Package {
+    name: "pix.webp"
+    caps: []
+    test_caps: [.Scheduler, .Fs]
+    deps: [Dep { name: "pix" }, Dep { name: "pix.simd" }]
+    test_deps: [Dep { name: "pix.color" }]
+}

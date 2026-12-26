@@ -1,0 +1,48 @@
+/// What symbols cost, in bits.
+namespace pix.av1.encode
+
+pub struct Prices {
+    /// Price of a probability in 1024ths.
+    of: [f32; 1032],
+    /// `n * log2(n)`
+    spread: [f32; 2048],
+}
+
+// As a part of its caller, its loops over logarithms do not become vectors.
+@inline(never)
+pub fn Prices.new() -> Box<Prices> {
+    let made = Box.new(Prices { of: [0.0; 1032], spread: [0.0; 2048] })
+    let p = made.view_of_mut()
+    p[0].of[0] = 10.0
+    for i in 1..1024 { p[0].of[i] = 10.0 - std.f32.log2(i.to_f32()) }
+    for i in 1..2048 { p[0].spread[i] = i.to_f32() * std.f32.log2(i.to_f32()) }
+    made
+}
+
+/// Price of the value `v` of a symbol whose largest one is `top`.
+@inline(always) @overflow(wrap)
+pub fn Prices.symbol(p: Prices, cdf: pix.av1.Cdfs, at: u64, top: u64, v: u64) -> f32 {
+    let upper = if v == 0 { 32768 } else { cdf.get(at + v - 1) }
+    let lower = if v == top { 0 } else { cdf.get(at + v) }
+    p.of[((upper - lower) >> 5) & 1023 | (upper - lower) >> 15 << 10]
+}
+
+/// Price of the angle of a mode.
+pub fn Prices.angle(p: Prices, cdf: pix.av1.Cdfs, mode: u8, angle: i8) -> f32 { p.symbol(cdf, angle_row(mode), 6, (angle + 3).to_u64()) }
+
+@inline(always)
+priv fn Prices.spread_of(p: Prices, n: u64) -> f32 {
+    if n < 2048 { p.spread[n] } else {
+        // The logarithm of a number that is halved often enough to be in the table.
+        let shift = 53 - n.leading_zeros()
+        let v = n.to_f32()
+        v * (p.spread[(n >> shift) & 2047] / (n >> shift).to_f32() + shift.to_f32())
+    }
+}
+
+/// Guess at the bits of the coefficients of a transform. The probabilities adapt, so the price of a level is about its share of the
+/// entropy of a geometric distribution with the same mean. Then come a sign for each and what says how many there are.
+@inline(always)
+pub fn Prices.levels(p: Prices, q: Quantised) -> f32 {
+    p.spread_of(q.sum + q.count) - p.spread_of(q.sum) - p.spread_of(q.count) + q.some.to_f32() + 5.0
+}

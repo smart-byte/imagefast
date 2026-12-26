@@ -1,0 +1,61 @@
+[package]
+name = "refrs"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+zune-jpeg = "0.5"
+zune-core = "0.5"
+jpeg-encoder = { version = "0.7", features = ["simd"] }
+jpeg-decoder = "0.3"
+png = "0.18"
+zune-png = "0.5"
+mtpng = "0.4"
+fast_image_resize = { version = "6", features = ["image", "rayon"] }
+rayon = "1"
+pic-scale = "0.7"
+image-webp = "0.2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "tiff", "qoi", "webp", "bmp"] }
+tiff = "0.11"
+gif = "0.14"
+qoi = "0.4"
+psd = "0.3"
+rawler = "0.8"
+rawloader = "0.37"
+jxl-oxide = "0.12"
+zune-jpegxl = "0.5"
+jixel = "0.5"
+ravif = "0.13"
+gamut-avif = "3"
+gamut-core = "4"
+heif-oxide = "0.4"
+heic-rs = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+
+# Iteration profile: same optimisation level, no fat LTO, so rebuilds finish in minutes.
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+
+[dependencies.rav1d]
+version = "1.1"
+default-features = false
+features = ["bitdepth_8", "bitdepth_16"]
+
+[dependencies.avif-parse]
+version = "2.1"
+
+[dependencies.jxl]
+version = "0.8"
+
+[dependencies.heic]
+version = "0.2"
+features = ["backend-rust"]

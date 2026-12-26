@@ -1,0 +1,169 @@
+/// Huffman-coded scans that begin with DC values, one symbol after the other: those of progressive files, and all of
+/// small ones. For the other progressive scans see [[run_stages]].
+namespace pix.jpeg
+
+/// One scan with everything that its decoder needs.
+pub struct Pass {
+    pub scan: Scan,
+    pub spans: Vec<Span>,
+    /// For each component of the scan. Empty when the scan does not use it.
+    pub dc: Vec<Symbols> = [],
+    pub ac: Vec<Symbols> = [],
+    /// Conditioning for arithmetic coding, as in [[Headers]]; none for Huffman coding.
+    pub arithmetic: bool = false,
+    pub dc_bounds: [u8; 4] = [0; 4],
+    pub ac_threshold: [u8; 4] = [0; 4],
+}
+
+/// Number of MCUs in each row of them.
+pub fn Pass.across(p: view Pass, fields: [Field]) -> u64 {
+    let f = fields[p.scan.parts[0].comp.to_u64()]
+    if p.scan.parts.len() == 1 { f.own_wide } else { f.wide / f.h }
+}
+
+/// Reads `n` bits, which must be there.
+@inline(always) @overflow(wrap)
+pub fn Lane.take(mut l: Lane, n: u64) -> u64 {
+    let v = l.bits >> 1 >> (63 - (n & 63))
+    l.bits <<= n
+    v
+}
+
+/// A block of an MCU: its component, its place in the scan's list of them, and where it is among the component's blocks.
+/// The next MCU has it `step` further on, and the next row of MCUs `line`.
+@derive(Copy)
+priv struct Post { pub comp: u64 = 0, pub part: u64 = 0, pub first: u64 = 0, pub step: u64 = 1, pub line: u64 = 0 }
+
+/// The posts of an MCU and how many there are.
+@overflow(wrap)
+pub fn Pass.posts(p: view Pass, fields: [Field]) -> ([Post; 16], u64) {
+    let out: [Post; 16] = [Post {}; 16]
+    let n: u64 = 0
+    for part in 0..p.scan.parts.len() {
+        let comp = p.scan.parts[part].comp.to_u64()
+        let f = fields[comp]
+        let (h, v) = if p.scan.parts.len() == 1 { (1u64, 1u64) } else { (f.h, f.v) }
+        for y in 0..v {
+            for x in 0..h {
+                out[n & 15] = Post { comp, part, first: y * f.wide + x, step: h, line: v * f.wide }
+                n += 1
+            }
+        }
+    }
+    (out, n)
+}
+
+/// Scans that begin with DC values: progressive ones have only those, sequential ones everything. Those get one slab for
+/// each component in `ac`.
+@overflow(wrap)
+pub fn Pass.dc_scan(p: view Pass, bytes: [u8], fields: [Field], slots: [u8; 256], size: u64, mut dc: Vec<Vec<i16>>, mut ac: Vec<Slab>) {
+    let (posts, count) = p.posts(fields)
+    let across = p.across(fields)
+    let clean = Clean {}
+    let drops: Vec<u32> = []
+    for span in p.spans {
+        clean.used = 0
+        drops.clear()
+        let _ = clean.add(bytes[span.from..span.to], mut drops)
+        let src = clean.bytes[0..clean.used]
+        let lane = Lane {}
+        let before: [i64; 4] = [0; 4]
+        let (n, end) = (span.first / count, (span.first + span.count) / count)
+        // One row of MCUs after the other.
+        while n < end && lane.at + SLACK <= src.len() {
+            let (y, x) = (n / across, n % across)
+            let some = std.num.min(across - x, end - n)
+            if p.scan.high != 0 {
+                lane = refined_dc(src, lane.apart(), posts, count, y, x, some, p.scan.low.to_i16(), mut dc)
+            } else if p.scan.to == 0 {
+                lane = first_dc(p.dc, src, lane.apart(), posts, count, y, x, some, p.scan.low.to_i64(), mut before, mut dc)
+            } else {
+                lane = whole_blocks(p, src, lane.apart(), posts, count, y, x, some, slots, size, mut before, mut dc, mut ac)
+            }
+            n += some
+        }
+    }
+}
+
+@inline(never) @overflow(wrap)
+priv fn first_dc(
+    tables: [Symbols], src: [u8], lane: Lane, posts: [Post; 16], count: u64, y: u64, x: u64, some: u64, low: i64,
+    mut before: [i64; 4], mut dc: Vec<Vec<i16>>,
+) -> Lane {
+    let l = lane
+    l.refill(src)
+    for mcu in x..x + some {
+        if l.at + SLACK > src.len() { break }
+        for i in 0..count {
+            let post = posts[i & 15]
+            l.need(src)
+            let s = symbol_at(tables[post.part].entries.view(), l.bits)
+            l.bits <<= (s >> 8) & 63
+            before[post.part & 3] += value_at(l.bits, s & 15)
+            l.bits <<= s & 15
+            dc[post.comp][y * post.line + mcu * post.step + post.first] = (before[post.part & 3] << low).to_i16()
+        }
+    }
+    l
+}
+
+@inline(never) @overflow(wrap)
+priv fn refined_dc(src: [u8], lane: Lane, posts: [Post; 16], count: u64, y: u64, x: u64, some: u64, low: i16, mut dc: Vec<Vec<i16>>) -> Lane {
+    let l = lane
+    l.refill(src)
+    for mcu in x..x + some {
+        if l.at + SLACK > src.len() { break }
+        l.need(src)
+        for i in 0..count {
+            let post = posts[i & 15]
+            dc[post.comp][y * post.line + mcu * post.step + post.first] |= l.take(1).to_i16() << low
+        }
+    }
+    l
+}
+
+/// More than a block takes: 64 codes of 16 bits with values of 15, and what is loaded around them.
+priv const BLOCK_BYTES: u64 = 272
+
+@inline(never) @overflow(wrap)
+priv fn whole_blocks(
+    p: view Pass, src: [u8], lane: Lane, posts: [Post; 16], count: u64, y: u64, x: u64, some: u64, slots: [u8; 256], size: u64,
+    mut before: [i64; 4], mut dc: Vec<Vec<i16>>, mut ac: Vec<Slab>,
+) -> Lane {
+    let l = lane
+    for mcu in x..x + some {
+        if l.at + SLACK > src.len() { break }
+        for i in 0..count {
+            // Damaged data can take far more in an MCU than what follows the data holds.
+            if l.at + BLOCK_BYTES > src.len() { break }
+            let post = posts[i & 15]
+            let at = y * post.line + mcu * post.step + post.first
+            l.refill(src)
+            let s = symbol_at(p.dc[post.part].entries.view(), l.bits)
+            l.bits <<= (s >> 8) & 63
+            before[post.part & 3] += value_at(l.bits, s & 15)
+            l.bits <<= s & 15
+            dc[post.comp][at] = before[post.part & 3].to_i16()
+            read_ac(p.ac[post.part].entries.view(), src, mut l, slots, mut ac[post.comp].ac[at * size..at * size + size])
+        }
+    }
+    l
+}
+
+/// The AC values of a block in a sequential scan.
+@inline(always) @overflow(wrap)
+priv fn read_ac(entries: [u16; 6144], src: [u8], mut l: Lane, slots: [u8; 256], mut out: [i16]) {
+    let k: u64 = 1
+    while k < 64 {
+        l.need(src)
+        let s = symbol_at(entries, l.bits)
+        let (zeros, bits) = ((s >> 4) & 15, s & 15)
+        l.bits <<= (s >> 8) & 63
+        if bits == 0 && zeros < 15 { break }
+        k += zeros
+        // As in libjpeg, a run that leaves the block ends at its last coefficient.
+        if bits != 0 { out[slots[std.num.min(k, 63)].to_u64()] = value_at(l.bits, bits).to_i16() }
+        l.bits <<= bits
+        k += 1
+    }
+}

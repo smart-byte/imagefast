@@ -1,0 +1,120 @@
+/// Which contexts of a picture share a code.
+namespace pix.jxl.encode
+
+/// What a code costs in bits, apart from its use: a part for all, and one for each token that occurs.
+priv const PER_CODE: f32 = 200.0
+priv const PER_USED: f32 = 5.0
+
+/// Contexts that are coded together: how often each token occurs, and what they cost.
+priv struct Cluster { sum: [f32; 64], bits: f32 }
+
+/// `n log2(n)`, to within a thousandth of `n`, and zero for zero.
+@inline(always) @overflow(wrap)
+priv fn weight_of_counts(n: simd<f32, 8>) -> simd<f32, 8> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.f32x8.store(n, mut t, 0)
+    let bits = std.simd.i32x8.load(t, 0)
+    // The significand, from 1 to 2, and what is left are the exponent.
+    let low = bits & std.simd.i32x8.splat(0x7FFFFF)
+    std.simd.i32x8.store(low + std.simd.i32x8.splat(0x3F800000), mut t, 0)
+    let m = std.simd.f32x8.load(t, 0)
+    let exponent = pix.simd.mla(std.simd.i32x8.to_f32(bits - low), std.simd.f32x8.splat(0.00000011920929), std.simd.f32x8.splat(-127.0))
+    let curve = pix.simd.mla(
+        pix.simd.mla(pix.simd.mla(m, std.simd.f32x8.splat(0.15638611), std.simd.f32x8.splat(-1.0464090)), m, std.simd.f32x8.splat(3.0445242)), m,
+        std.simd.f32x8.splat(-2.1545013),
+    )
+    n * (exponent + curve)
+}
+
+/// What two clusters cost as one.
+@inline(always) @overflow(wrap)
+priv fn cost_together(a: Cluster, b: Cluster) -> f32 {
+    let zero = std.simd.f32x8.splat(0.0)
+    let (total, used, inner) = (zero, zero, zero)
+    for i in 0..TOKENS / 8 {
+        let n = std.simd.f32x8.load_slice(a.sum, 8 * i) + std.simd.f32x8.load_slice(b.sum, 8 * i)
+        total = total + n
+        used = used + std.simd.f32x8.select(n > zero, std.simd.f32x8.splat(PER_USED), zero)
+        inner = inner + weight_of_counts(n)
+    }
+    let all = std.simd.f32x8.reduce_add(total)
+    if all == 0.0 { return 0.0 }
+    PER_CODE + std.simd.f32x8.reduce_add(used) - std.simd.f32x8.reduce_add(inner) + std.simd.f32x8.lane(weight_of_counts(std.simd.f32x8.splat(all)), 0)
+}
+
+/// The cluster behind `a` that is best joined with it.
+@overflow(wrap)
+priv fn best_of(saved: [f32], a: u64, n: u64) -> u64 {
+    let (own, best) = (saved[a * n..a * n + n], a)
+    for b in a + 1..n { if own[b] > own[best] { best = b } }
+    best
+}
+
+/// The cluster of each context: they are joined two by two as long as that saves bits, the best first. Clusters are numbered
+/// in the order of their first context.
+@overflow(wrap)
+priv fn cluster(counts: [u32], contexts: u64) -> Vec<u8> {
+    let tokens = tokens_of(counts)
+    let nothing = Cluster { sum: [0.0; 64], bits: 0.0 }
+    let all: Vec<Cluster> = []
+    let map: Vec<u8> = Vec.filled(contexts, 0)
+    // The contexts that begin a cluster. Those that do not occur go with the first one.
+    let own: Vec<u64> = []
+    for c in 0..contexts {
+        let sum: [u32; 64] = [0; 64]
+        add_tokens(tokens, c, mut sum)
+        let made = Cluster { sum: [0.0; 64], bits: 0.0 }
+        for t in 0..TOKENS { made.sum[t] = sum[t].to_f32() }
+        made.bits = cost_together(made, nothing)
+        if made.bits == 0.0 { continue }
+        map[c] = all.len().to_u8()
+        own.push(c)
+        all.push(move made)
+    }
+    let n = all.len()
+    // What joining cluster `a` with a later one `b` saves.
+    let saved: Vec<f32> = Vec.filled(n * n, 0.0)
+    for a in 0..n { for b in a + 1..n { saved[a * n + b] = all[a].bits + all[b].bits - cost_together(all[a], all[b]) } }
+    let into: Vec<u64> = [i for i in 0..n]
+    // The best partner behind each cluster.
+    let partner: Vec<u64> = [best_of(saved, i, n) for i in 0..n]
+    while n > 1 {
+        let a: u64 = 0
+        for i in 1..n { if saved[i * n + partner[i]] > saved[a * n + partner[a]] { a = i } }
+        let b = partner[a]
+        let most = saved[a * n + b]
+        if most <= 0.0 { break }
+        for t in 0..TOKENS { all[a].sum[t] += all[b].sum[t] }
+        all[a].bits += all[b].bits - most
+        for i in 0..n {
+            if into[i] == b { into[i] = a }
+            saved[std.num.min(i, b) * n + std.num.max(i, b)] = 0.0
+        }
+        for i in 0..n { if into[i] == i && i != a { saved[std.num.min(a, i) * n + std.num.max(a, i)] = all[a].bits + all[i].bits - cost_together(all[a], all[i]) } }
+        for i in 0..n {
+            if i == a || i == b || partner[i] == a || partner[i] == b {
+                partner[i] = best_of(saved, i, n)
+            } else if i < a && saved[i * n + a] > saved[i * n + partner[i]] {
+                partner[i] = a
+            }
+        }
+    }
+    let numbers: Vec<u8> = Vec.filled(n, 0)
+    let next: u8 = 0
+    for i in 0..n {
+        if into[i] == i {
+            numbers[i] = next
+            next += 1
+        }
+    }
+    for k in 0..own.len() { map[own[k]] = numbers[into[map[own[k]].to_u64()]] }
+    map
+}
+
+test "contexts with alike numbers share a code" {
+    let counts: Vec<u32> = Vec.filled(SYMBOLS, 0)
+    for c in 0..12u64 { for v in 0..8u64 { counts[(v << CONTEXT_BITS) | c] = if c % 4 == 3 { 0 } else if c % 4 == 1 { 5000u32 >> v.to_u32() } else { 700 } } }
+    let map = cluster(counts, 12)
+    for c in 0..12 { if c % 4 != 3 { assert map[c] == map[c % 4] } }
+    assert map[0] != map[1] && map[0] == map[2]
+}

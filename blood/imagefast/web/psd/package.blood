@@ -1,0 +1,10 @@
+/// WebAssembly module that reads PSD files and nothing else.
+Package {
+    name: "imagefast.web.psd"
+    caps: []
+    deps: [
+        Dep { name: "imagefast" }
+        Dep { name: "pix.psd" }
+    ]
+    ffi: Ffi { symbols: ["imagefast_*"] }
+}

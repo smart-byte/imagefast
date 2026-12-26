@@ -1,0 +1,230 @@
+/// What containers do to decoded pixels: crop them, lay tiles side by side, draw layers and attach alpha.
+namespace pix.heif
+
+/// Rows that a worker handles at a time.
+priv const BAND: u64 = 32
+
+/// Copies a `w` by `h` window that starts `from` bytes into rows of `stride` bytes.
+priv fn window(src: [u8], stride: u64, from: u64, w: u64, h: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let out = Vec.filled<u8>(w * h, 0)
+    std.tasks.par_for_chunks_mut<u8>(mut out.view_of_mut(), w * BAND) { band, mut rows =>
+        for r in 0..rows.len() / w {
+            let at = from + (band * BAND + r) * stride
+            let _ = std.slice.copy_bytes(mut rows[r * w..(r + 1) * w], src[at..at + w])
+        }
+    }
+    out
+}
+
+priv fn cut_plane(p: pix.Plane, x: u32, y: u32, w: u32, h: u32) -> pix.Plane needs { std.tasks.Tasks } {
+    let data = window(p.data, p.stride, y.to_u64() * p.stride + x.to_u64(), w.to_u64(), h.to_u64())
+    pix.Plane { w, h, stride: w.to_u64(), data }
+}
+
+/// How far luma positions shift to give chroma positions in x and y.
+priv fn shifts_of(y: pix.Yuv) -> (u32, u32) { (if y.cb.w < y.w { 1 } else { 0 }, if y.cb.h < y.h { 1 } else { 0 }) }
+
+/// Cuts a window that lies inside the picture. Planes stay planes unless the window splits a chroma sample.
+priv fn cropped(move pixels: pix.Pixels, r: Rect) -> pix.Pixels needs { std.tasks.Tasks } {
+    match move pixels {
+        .Planar(yuv) => {
+            let (sx, sy) = shifts_of(yuv)
+            if r.x & sx != 0 || r.y & sy != 0 { return cropped(.Packed(pix.color.yuv_to_rgba(yuv)), r) }
+            let (cw, ch) = ((r.w + sx) >> sx, (r.h + sy) >> sy)
+            .Planar(pix.Yuv {
+                w: r.w,
+                h: r.h,
+                y: cut_plane(yuv.y, r.x, r.y, r.w, r.h),
+                cb: cut_plane(yuv.cb, r.x >> sx, r.y >> sy, cw, ch),
+                cr: cut_plane(yuv.cr, r.x >> sx, r.y >> sy, cw, ch),
+                alpha: match yuv.alpha { .Some(a) => .Some(cut_plane(a, r.x, r.y, r.w, r.h)), .None => .None },
+                matrix: yuv.matrix,
+                full_range: yuv.full_range,
+            })
+        },
+        .Packed(p) => {
+            let ch = p.layout.channels()
+            let from = r.y.to_u64() * p.stride() + r.x.to_u64() * ch
+            let data = window(p.data, p.stride(), from, r.w.to_u64() * ch, r.h.to_u64())
+            .Packed(pix.Raster { w: r.w, h: r.h, layout: p.layout, data })
+        },
+    }
+}
+
+/// Luma as 0..=255 samples without padding between rows.
+priv fn luma_of(move pixels: pix.Pixels) -> pix.Plane needs { std.tasks.Tasks } {
+    match move pixels {
+        .Planar(yuv) => {
+            let y = move yuv.y
+            if y.stride != y.w.to_u64() { y = cut_plane(y, 0, 0, y.w, y.h) }
+            if !yuv.full_range {
+                std.tasks.par_for_chunks_mut<u8>(mut y.data.view_of_mut(), 65536) { _, mut part =>
+                    for v in mut part { v = (((std.num.clamp(v.to_u32(), 16, 235) - 16) * 255 + 109) / 219).to_u8() }
+                }
+            }
+            y
+        },
+        .Packed(r) => {
+            if r.layout == .Gray { return pix.Plane { w: r.w, h: r.h, stride: r.w.to_u64(), data: move r.data } }
+            // Alpha pictures are gray, so any colour channel will do.
+            let step = r.layout.channels()
+            let data = Vec.filled<u8>(r.w.to_u64() * r.h.to_u64(), 0)
+            for i in 0..data.len() { data[i] = r.data[i * step] }
+            pix.Plane { w: r.w, h: r.h, stride: r.w.to_u64(), data }
+        },
+    }
+}
+
+/// A plane resampled to the size of the picture it belongs to.
+priv fn fitted(move p: pix.Plane, w: u32, h: u32) -> pix.Plane needs { std.tasks.Tasks } {
+    if p.w == w && p.h == h { return p }
+    let r = pix.resize.resize_samples(.Gray, p.data, p.w, p.h, w, h, .Bilinear)
+    pix.Plane { w, h, stride: w.to_u64(), data: move r.data }
+}
+
+/// Replaces the alpha of a picture of the same size. `alpha` has no padding.
+priv fn with_alpha(move pixels: pix.Pixels, move alpha: pix.Plane) -> pix.Pixels needs { std.tasks.Tasks } {
+    match move pixels {
+        .Planar(yuv) => {
+            yuv.alpha = .Some(move alpha)
+            .Planar(move yuv)
+        },
+        .Packed(r) => {
+            let from = r.layout.channels()
+            let to: u64 = if from <= 2 { 2 } else { 4 }
+            let w = r.w.to_u64()
+            let data = Vec.filled<u8>(w * r.h.to_u64() * to, 0)
+            std.tasks.par_for_chunks_mut<u8>(mut data.view_of_mut(), w * to * BAND) { band, mut out =>
+                let first = band * BAND * w
+                for i in 0..out.len() / to {
+                    for c in 0..to - 1 { out[i * to + c] = r.data[(first + i) * from + c] }
+                    out[i * to + to - 1] = alpha.data[first + i]
+                }
+            }
+            .Packed(pix.Raster { w: r.w, h: r.h, layout: if to == 2 { .GrayAlpha } else { .Rgba }, data })
+        },
+    }
+}
+
+/// One plane of a grid: `at(i)` lends tile i's rows and their stride, `tw` by `th` bytes of each are used.
+priv fn paved(tiles: [([u8], u64)], cols: u64, tw: u64, th: u64, w: u64, h: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let out = Vec.filled<u8>(w * h, 0)
+    std.tasks.par_for_chunks_mut<u8>(mut out.view_of_mut(), w * BAND) { band, mut rows =>
+        for r in 0..rows.len() / w {
+            let y = band * BAND + r
+            for c in 0..cols {
+                let x = c * tw
+                if x >= w { break }
+                let n = std.num.min(tw, w - x)
+                let (src, stride) = tiles[y / th * cols + c]
+                let at = y % th * stride
+                let _ = std.slice.copy_bytes(mut rows[r * w + x..r * w + x + n], src[at..at + n])
+            }
+        }
+    }
+    out
+}
+
+/// Whether tiles can be joined plane by plane: same colour and chroma format, and no chroma sample across a seam.
+priv fn planes_match(tiles: [pix.Pixels]) -> bool {
+    let .Planar(first) = tiles[0] else { return false }
+    let (sx, sy) = shifts_of(first)
+    if first.w & sx != 0 || first.h & sy != 0 { return false }
+    for t in tiles {
+        let .Planar(y) = t else { return false }
+        if y.matrix != first.matrix || y.full_range != first.full_range || y.cb.w != first.cb.w || y.cb.h != first.cb.h { return false }
+        if y.alpha is .Some(_) { return false }
+    }
+    true
+}
+
+/// Lays equal tiles side by side, `cols` to a row, and cuts the result to `w` by `h`.
+priv fn joined_tiles(move tiles: Vec<pix.Pixels>, cols: u64, w: u32, h: u32) -> pix.Pixels needs { std.tasks.Tasks } fails { pix.Error } {
+    if planes_match(tiles) {
+        let .Planar(first) = tiles[0] else { fail .Malformed }
+        let (sx, sy) = shifts_of(first)
+        let planes: Vec<pix.Plane> = []
+        for c in 0..3 {
+            let (sx, sy) = if c == 0 { (0u32, 0u32) } else { (sx, sy) }
+            let views: Vec<([u8], u64)> = []
+            for t in tiles {
+                let .Planar(y) = t else { continue }
+                views.push(match c {
+                    0 => (y.y.data.view_of(), y.y.stride),
+                    1 => (y.cb.data.view_of(), y.cb.stride),
+                    _ => (y.cr.data.view_of(), y.cr.stride),
+                })
+            }
+            let (pw, ph) = ((w + sx) >> sx, (h + sy) >> sy)
+            let data = paved(views, cols, (first.w >> sx).to_u64(), (first.h >> sy).to_u64(), pw.to_u64(), ph.to_u64())
+            planes.push(pix.Plane { w: pw, h: ph, stride: pw.to_u64(), data })
+        }
+        let cr = planes.pop() ?? fail .Malformed
+        let cb = planes.pop() ?? fail .Malformed
+        let y = planes.pop() ?? fail .Malformed
+        return .Planar(pix.Yuv { w, h, y, cb, cr, matrix: first.matrix, full_range: first.full_range })
+    }
+    let gray = true
+    for t in tiles {
+        let .Packed(r) = t else {
+            gray = false
+            break
+        }
+        gray = gray && r.layout == .Gray
+    }
+    let rasters: Vec<pix.Raster> = []
+    for t in move tiles {
+        rasters.push(match move t {
+            .Packed(r) => if gray { move r } else { pix.color.into_rgba(.Packed(move r)) },
+            .Planar(y) => pix.color.yuv_to_rgba(y),
+        })
+    }
+    let layout = rasters[0].layout
+    let ch = layout.channels()
+    let views: Vec<([u8], u64)> = []
+    for r in rasters { views.push((r.data.view_of(), r.stride())) }
+    let data = paved(views, cols, rasters[0].stride(), rasters[0].h.to_u64(), w.to_u64() * ch, h.to_u64())
+    .Packed(pix.Raster { w, h, layout, data })
+}
+
+/// Pixels of one colour, given with 16 bits per channel.
+priv fn filled_canvas(count: u64, fill: [u32; 4]) -> Vec<u8> needs { std.tasks.Tasks } {
+    let out = Vec.filled<u8>(count * 4, 0)
+    let pixel: [u8; 4] = [0; 4]
+    for c in 0..4 { pixel[c] = ((fill[c] + 128) / 257).to_u8() }
+    std.tasks.par_for_chunks_mut<u8>(mut out.view_of_mut(), 65536) { _, mut part =>
+        for i in 0..part.len() { part[i] = pixel[i % 4] }
+    }
+    out
+}
+
+/// Draws RGBA pixels over an RGBA canvas at a signed offset. What falls outside is cut off.
+priv fn draw(mut canvas: pix.Raster, above: pix.Raster, x: i64, y: i64) needs { std.tasks.Tasks } {
+    let (left, right) = (std.num.max(x, 0), std.num.min(x + above.w.to_i64(), canvas.w.to_i64()))
+    let (top, bottom) = (std.num.max(y, 0), std.num.min(y + above.h.to_i64(), canvas.h.to_i64()))
+    if left >= right || top >= bottom { return }
+    let row = canvas.stride()
+    let (from, to) = (left.to_u64() * 4, right.to_u64() * 4)
+    let (skip, first) = ((left - x).to_u64() * 4, (top - y).to_u64())
+    std.tasks.par_for_chunks_mut<u8>(mut canvas.data[top.to_u64() * row..bottom.to_u64() * row], row * BAND) { band, mut part =>
+        for r in 0..part.len() / row {
+            let at = (first + band * BAND + r) * above.stride() + skip
+            blend(mut part[r * row + from..r * row + to], above.data[at..at + to - from])
+        }
+    }
+}
+
+/// Source over destination, neither of them premultiplied.
+priv fn blend(mut below: [u8], above: [u8]) {
+    for i in 0..below.len() / 4 {
+        let a = above[i * 4 + 3].to_u32()
+        if a == 0 { continue }
+        let under = below[i * 4 + 3].to_u32() * (255 - a)
+        let whole = a * 255 + under
+        for c in 0..3 {
+            let v = above[i * 4 + c].to_u32() * a * 255 + below[i * 4 + c].to_u32() * under
+            below[i * 4 + c] = ((v + whole / 2) / whole).to_u8()
+        }
+        below[i * 4 + 3] = ((whole + 127) / 255).to_u8()
+    }
+}

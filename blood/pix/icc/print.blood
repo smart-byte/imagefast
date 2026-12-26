@@ -1,0 +1,70 @@
+/// CMYK without a profile: the colours of offset printing on coated paper.
+///
+/// A halftone shows its 16 possible overprints side by side, so the light of a colour is the mean of theirs, weighted by
+/// the area that each covers (Neugebauer's equations). Dots cover more than their nominal area.
+namespace pix.icc
+
+/// L*a*b* of paper and of solid inks after ISO 12647-2. Cyan counts 1, magenta 2 and yellow 4 in the index.
+priv const SOLIDS: [[f64; 3]; 8] = [
+    [95.0, 0.0, -2.0], [55.0, -37.0, -50.0], [48.0, 74.0, -3.0], [24.0, 17.0, -46.0],
+    [89.0, -5.0, 93.0], [50.0, -68.0, 33.0], [47.0, 68.0, 48.0], [23.0, 0.0, 0.0],
+]
+
+/// L* of solid black alone, and of all four inks, which becomes sRGB's black.
+priv const BLACK: f64 = 16.0
+priv const DARKEST: f64 = 9.0
+
+/// How much a dot of half tone grows, for the colours and for black.
+priv const GAIN: f64 = 0.14
+priv const BLACK_GAIN: f64 = 0.16
+
+/// The conversion for CMYK pixels without a profile.
+pub fn Transform.offset_print() -> Transform needs { std.tasks.Tasks } fails { pix.Error } {
+    let e = Encoder.new()
+    let inks = overprints(xyz_to_srgb()?)
+    let grid = Grid.new(4, CMYK_POINTS) { _, v => v }
+    let values: Vec<f64> = []
+    for _ in 0..4u64 { for i in 0..CMYK_POINTS { values.push(i.to_f64() / (CMYK_POINTS - 1).to_f64()) } }
+    let slab = CMYK_POINTS * CMYK_POINTS * CMYK_POINTS
+    std.tasks.par_for_chunks_mut<u8>(mut grid.nodes.slice_mut(0, CMYK_POINTS * slab * 8), slab * 8) { first, mut nodes =>
+        fill_slab(e, CMYK_POINTS, values, first, mut nodes) { v => halftone(inks, v) }
+    }
+    Transform { kind: .Table(grid) }
+}
+
+/// Linear sRGB of the 16 overprints, relative to paper. Black counts 8 in the index.
+priv fn overprints(srgb: Mat3) -> [[f64; 3]; 16] {
+    let paper = lab_to_xyz(SOLIDS[0][0], SOLIDS[0][1], SOLIDS[0][2])
+    let black = lab_to_xyz(BLACK, 0.0, 0.0)[1] / paper[1]
+    let dark = lab_to_xyz(DARKEST, 0.0, 0.0)[1] / paper[1]
+    let out: [[f64; 3]; 16] = [[0.0; 3]; 16]
+    for i in 0..8u64 {
+        let xyz = lab_to_xyz(SOLIDS[i][0], SOLIDS[i][1], SOLIDS[i][2])
+        let over: [f64; 3] = [0.0; 3]
+        for c in 0..3u64 {
+            let part = xyz[c] / paper[c]
+            // Black ink lets a little of what is below through.
+            over[c] = (black - dark) * part / (1.0 - dark) * D50[c]
+            xyz[c] = (part - dark) / (1.0 - dark) * D50[c]
+        }
+        out[i] = srgb.apply(xyz)
+        out[i + 8] = srgb.apply(over)
+    }
+    out
+}
+
+/// Linear sRGB of four nominal dot areas.
+priv fn halftone(inks: [[f64; 3]; 16], dots: [f64; 4]) -> [f64; 3] {
+    let area = dots
+    for i in 0..4u64 {
+        let gain = if i == 3 { BLACK_GAIN } else { GAIN }
+        area[i] += 4.0 * gain * dots[i] * (1.0 - dots[i])
+    }
+    let out: [f64; 3] = [0.0; 3]
+    for i in 0..16u64 {
+        let part = 1.0f64
+        for ink in 0..4u64 { part *= if i >> ink & 1 == 1 { area[ink] } else { 1.0 - area[ink] } }
+        for c in 0..3u64 { out[c] += inks[i][c] * part }
+    }
+    out
+}
