@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { gzipSync } from 'node:zlib';
 import { createServer } from 'vite';
-import { load } from '../../blood/imagefast/web/loader.js';
+import { load } from '../../imagefast/web/loader.js';
 
 const { values, positionals } = parseArgs({ allowPositionals: true, options: { rounds: { type: 'string', default: '5' } } });
 const { IFX_WEB, IFX_CORPUS } = process.env;
@@ -106,7 +106,7 @@ async function timed(f) {
 
 const kb = (parts) => `${Math.round(parts.reduce((sum, p) => sum + gzipSync(p).length, 0) / 1024)} KB`;
 const cache = {};
-console.log('| File | Today | Blood | Speedup | Blood, 1024 px | Speedup | To load, gzip: today / Blood |');
+console.log('| File | npm package | Library | Speedup | Library, 1024 px | Speedup | To load, gzip: package / library |');
 console.log('|---|---|---|---|---|---|---|');
 for (const [name, kind, path] of jobs) {
   const module = join(IFX_WEB, `${kind}.wasm`);

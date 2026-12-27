@@ -1,8 +1,8 @@
 # Patents
 
-The [MIT licence](LICENSE) is about copyright. It covers all of the code in this folder, the decoder for HEIC included, but
-it gives no rights under patents of third parties and does not promise that none are needed. For three formats there is more
-to say. This is neither a patent search nor legal advice.
+The [MIT licence](LICENSE) is about copyright. It covers all code of this library, the decoder for HEIC included, but it gives
+no rights under patents of third parties and does not promise that none are needed. For three formats there is more to say.
+This is neither a patent search nor legal advice.
 
 ## HEVC, for HEIC files
 
@@ -15,6 +15,9 @@ The decoder is the package `pix.hevc`, and it is an option. These contain it: `p
 C, WebAssembly module and command line tool, the browser module `imagefast.web.heic`, and the benchmark programs. `imagefast`
 and all that is built from it without `heic` in the name do not contain it. They only recognise HEIC files and read their size
 from the header.
+
+The npm package in `js/` has a decoder for HEVC too, libde265, in its plugin `imagefast/heic`. The same applies to that:
+[js/THIRD_PARTY_NOTICES.md](js/THIRD_PARTY_NOTICES.md).
 
 ## AV1, for AVIF files
 

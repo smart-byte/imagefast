@@ -2,7 +2,7 @@
 // Turns a folder of files in all kinds of formats into small JPEGs: always the same call of this library, against the
 // fastest other library for each file.
 //
-//   node blood/bench/mixed.mjs FOLDER [--width 1024] [--quality 80] [--rounds 3] [--json FILE]
+//   node bench/mixed.mjs FOLDER [--width 1024] [--quality 80] [--rounds 3] [--json FILE]
 //
 // tools.mjs says what the environment has to name and how the other side is put together. Both sides may shrink while they
 // decode and may take the JPEG that a camera left in a RAW file. With --rounds 0 it only prints the table of FILE.

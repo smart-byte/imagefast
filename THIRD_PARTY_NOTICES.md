@@ -1,7 +1,8 @@
-# Third-party notices for the Blood packages
+# Third-party notices
 
-Code in this folder that was adapted from other projects, and their licences. This file, [LICENSE](LICENSE) and
-[PATENTS.md](PATENTS.md) have to go along with every build.
+Code in the library that was adapted from other projects, and their licences. This file, [LICENSE](LICENSE) and
+[PATENTS.md](PATENTS.md) have to go along with every build. The npm package has
+[a list of its own](js/THIRD_PARTY_NOTICES.md).
 
 | Project | Licence | Used in |
 |---|---|---|
@@ -158,7 +159,7 @@ OF THIS SOFTWARE.
 
 ## libjpeg-turbo
 
-This software is based in part on the work of the Independent JPEG Group. Its files in this folder are not the
+This software is based in part on the work of the Independent JPEG Group. The files of this library are not the
 originals: they were written anew in Blood after them.
 
 ```

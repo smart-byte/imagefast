@@ -8,11 +8,11 @@ export IFX_TOOL=...    # `imagefast.bench`, built as below
 export IFX_REFC=...    # reference/c
 export IFX_REFRS=...   # reference/rust
 export IFX_CORPUS=...  # folder with the test files that jobs.json names
-node blood/bench/compare.mjs [NAME...] [--rounds 3] [--budget 400] [--json FILE]
+node bench/compare.mjs [NAME...] [--rounds 3] [--budget 400] [--json FILE]
 ```
 
 ```bash
-cd blood && blood build imagefast.bench.main -o imagefast-bench --opt 3 --lto thin
+blood build imagefast.bench.main -o imagefast-bench --opt 3 --lto thin
 IFX_REF=/path/to/libraries sh bench/reference/c/build.sh
 cd bench/reference/rust && CFLAGS="-I/path/to/rav1d" RUSTFLAGS="-C target-cpu=native" cargo build --release
 ```
@@ -25,7 +25,7 @@ same commands and print the same JSON; `pix/harness/harness.blood` lists them.
 one side and the fastest library for each file on the other. It takes the same environment.
 
 ```bash
-node blood/bench/mixed.mjs FOLDER [--width 1024] [--rounds 3]
+node bench/mixed.mjs FOLDER [--width 1024] [--rounds 3]
 ```
 
 `web.mjs` in `js/bench` compares the browser modules with what the npm package ships today, in Node on one thread: libheif-js,

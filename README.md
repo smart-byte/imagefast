@@ -1,4 +1,4 @@
-# imagefast in Blood
+# imagefast
 
 One library that turns images of 15 formats into smaller ones. It reads camera RAW, JPEG, PNG, WebP, HEIC, AVIF, JPEG
 XL, TIFF, PSD, GIF, BMP, ICO, QOI, PNM and TGA, and writes JPEG, WebP, AVIF, JPEG XL, PNG, GIF, BMP, QOI, PNM and TGA.
@@ -9,6 +9,9 @@ and, as WebAssembly, for browsers. HEIC is [an option](#heic-files), because its
 let picture = imagefast.thumbnail(bytes, imagefast.Box { width: 1024 })?
 let file = imagefast.encode(picture.pixels, .Webp { quality: 80 })?
 ```
+
+The library is new: it has no release yet, and names can still change. For web pages there is the npm package
+[`imagefast`](js/README.md), which has been released and leaves most of the work to the browser.
 
 ## Use it
 
@@ -178,7 +181,7 @@ Sixty files in twelve formats, in random order, become JPEGs of 1024 pixels in 3
 library for each step of each file, fourteen in all, takes 1451 ms, although choosing them and handing pixels from one to the
 next costs nothing there. On one core that is 2.3 times as much.
 
-WebAssembly runs on one thread. Against what the imagefast package ships today, in Node:
+WebAssembly runs on one thread. Against what the npm package ships today, in Node:
 
 | File | Today | These modules | Faster | Resized to 1024 px | To load, gzip: today / new |
 |---|--:|--:|--:|--:|--:|

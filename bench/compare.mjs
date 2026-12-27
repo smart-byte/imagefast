@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Runs this library and the C and Rust reference tools on the same jobs, in turns, and prints one row per job.
 //
-//   node blood/bench/compare.mjs [NAME...] [--rounds 3] [--budget 400] [--json FILE]
+//   node bench/compare.mjs [NAME...] [--rounds 3] [--budget 400] [--json FILE]
 //
 // NAME picks jobs whose name contains it. tools.mjs says what the environment has to name.
 //

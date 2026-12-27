@@ -27,8 +27,8 @@ jobs:
       - run: npm run type-check
       - run: npm run format:check
       # The JavaScript of the library beside this package.
-      - run: npx prettier --check ../blood/imagefast/web/*.{js,mjs} ../blood/bench/*.{mjs,json}
-      - run: node --test ../blood/imagefast/web/loader.test.mjs
+      - run: npx prettier --check ../imagefast/web/*.{js,mjs} ../bench/*.{mjs,json}
+      - run: node --test ../imagefast/web/loader.test.mjs
       - run: npm run build # the browser suite also smoke-tests dist/
       - run: npm test
       - run: npm run site:build

@@ -5,3 +5,10 @@ js/bench/results/*.tmp
 site-dist
 .wrangler
 video
+
+# What the commands in README.md write
+/imagefast-cli
+/imagefast-bench
+/imagefast.h
+/imagefast.wasm
+/libimagefast.*

@@ -9,6 +9,10 @@ with opt-in decoders for camera RAW, HEIC, TIFF and PSD.
 
 **[Live demo at imagefast.dev](https://imagefast.dev)**
 
+This is the package for web pages. Its repository also holds the
+[imagefast library](https://github.com/smart-byte/imagefast) for C, Swift, Python and the shell, which reads and writes the
+formats by itself.
+
 ```bash
 npm install imagefast
 ```
