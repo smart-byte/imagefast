@@ -44,9 +44,10 @@ alone. `imagefast` is the front door; `pix.*` are the parts.
 | `pix.ljpeg` | lossless JPEG, as RAW files have it |
 | `pix.raw.*` | one reader per maker, `sensor` (what they return), `packed` (samples that are not compressed), `stream` (bits and Huffman codes), `matrix` (colours by camera), `develop` (sensor to RGB) |
 | `pix.raw` | ties those together, finds the camera's own JPEGs and its name |
-| `imagefast` | finds the format and calls the right package; `imagefast.abi` is what the next two share |
+| `imagefast` | finds the format and calls the right package; `imagefast.abi` is what the modules for C and WebAssembly share |
 | `imagefast.cabi`, `imagefast.web.*` | the C interface; WebAssembly modules for one format each, and `loader.js` |
 | `imagefast.cli` | the program for the shell |
+| `imagefast.heic`, `.heic.cabi`, `.heic.cli` | the same with HEIC files, which `imagefast` only recognises and measures |
 | `pix.harness`, `*.bench` | benchmark programs, not part of the library |
 
 A package depends on the ones it needs and on nothing else, so a program that only reads JPEG links only JPEG.
@@ -106,4 +107,5 @@ thumbnail functions of libvips and ImageIO take the camera's JPEG by themselves.
 - A comment states what the code cannot. Tuned kernels carry the three-line `Kernel / Reference / Test` header.
 - Code adapted from a permissively licensed project is listed in `THIRD_PARTY_NOTICES.md`. Nothing is ported from GPL or
   LGPL code.
-- Only `pix.heic` uses `pix.hevc`, because `PATENTS.md` promises that packages and modules for other formats are free of HEVC.
+- Only `pix.heic` uses `pix.hevc`, and only `imagefast.heic` and `imagefast.web.heic` use `pix.heic`, because `PATENTS.md`
+  promises that nothing else contains the HEVC decoder. A test in `imagefast` watches over that.

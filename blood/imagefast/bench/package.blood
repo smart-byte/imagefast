@@ -5,6 +5,7 @@ Package {
     caps: [.Env, .Fs, .Stdio, .Scheduler]
     deps: [
         Dep { name: "imagefast" }
+        Dep { name: "imagefast.heic" }
         Dep { name: "pix" }
         Dep { name: "pix.color" }
         Dep { name: "pix.harness", caps: [.Fs, .Stdio, .Scheduler] }

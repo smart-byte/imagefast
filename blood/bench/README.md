@@ -57,10 +57,12 @@ IFX_REF=/path/to/libraries SRC=/path/to/headers OUT=/folder/to/build/in sh bench
 OUT=/folder/for/results /folder/to/build/in/try FILE...
 ```
 
-| Compiled for | The seventeen, with gzip | This library, with gzip |
-|---|--:|--:|
-| speed: `-O3`, `--opt 3` | 7.5 MB, 3.6 MB | 5.9 MB, 3.1 MB |
-| size: `-Os`, `--opt s` | 5.7 MB, 2.8 MB | 4.3 MB, 2.3 MB |
+| Compiled for | The seventeen, with gzip | This library, with gzip | The same without HEIC |
+|---|--:|--:|--:|
+| speed: `-O3`, `--opt 3` | 7.5 MB, 3.6 MB | 5.9 MB, 3.1 MB | 5.6 MB, 2.9 MB |
+| size: `-Os`, `--opt s` | 5.7 MB, 2.8 MB | 4.3 MB, 2.3 MB | 4.1 MB, 2.2 MB |
+
+The seventeen read HEIC with libheif and libde265, so they stand against `imagefast.heic.cabi`.
 
 For the second row all of the seventeen were compiled with `-Os`, not only the five that `build.sh` compiles. They read
 a little less: no PAM, no BMP with run lengths or 2 bits, no PSD beyond RGB with 8 or 16 bits, no Sigma X3F.

@@ -33,7 +33,7 @@ pub fn detect(bytes: [u8]) -> Option<Format> {
     if pix.psd.sniff(bytes) { return .Some(.Psd) }
     if pix.jxl.sniff(bytes) { return .Some(.Jxl) }
     if pix.avif.sniff(bytes) { return .Some(.Avif) }
-    if pix.heic.sniff(bytes) { return .Some(.Heic) }
+    if pix.heif.sniff(bytes) { return .Some(.Heic) }
     // Most RAW files are TIFF files too, so they come first.
     if pix.raw.sniff(bytes) { return .Some(.Raw) }
     if pix.tiff.sniff(bytes) { return .Some(.Tiff) }
@@ -61,14 +61,14 @@ pub fn probe(bytes: [u8]) -> pix.Info fails { pix.Error } {
         .Tga => pix.basic.tga.probe(bytes)?,
         .Tiff => pix.tiff.probe(bytes)?,
         .Psd => pix.psd.probe(bytes)?,
-        .Heic => pix.heic.probe(bytes)?,
+        .Heic => pix.heif.info_of(bytes, try pix.heif.open(bytes))?,
         .Avif => pix.avif.probe(bytes)?,
         .Jxl => pix.jxl.probe(bytes)?,
         .Raw => pix.raw.probe(bytes)?,
     }
 }
 
-/// Reads any supported file. The pixels are as stored: see `pix.Image.orientation`.
+/// Reads any supported file but HEIC, which `imagefast.heic` adds. The pixels are as stored: see `pix.Image.orientation`.
 pub fn decode(bytes: [u8], options: pix.Options) -> pix.Image needs { std.tasks.Tasks } fails { pix.Error } {
     let .Some(format) = detect(bytes) else { fail .Unsupported }
     match format {
@@ -86,7 +86,7 @@ pub fn decode(bytes: [u8], options: pix.Options) -> pix.Image needs { std.tasks.
         .Tga => pix.basic.tga.decode(bytes, options)?,
         .Tiff => pix.tiff.decode(bytes, options)?,
         .Psd => pix.psd.decode(bytes, options)?,
-        .Heic => pix.heic.decode(bytes, options)?,
+        .Heic => fail .Unsupported,
         .Avif => pix.avif.decode(bytes, options)?,
         .Jxl => pix.jxl.decode(bytes, options)?,
         .Raw => pix.raw.decode(bytes, options)?,

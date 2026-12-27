@@ -1,0 +1,10 @@
+/// The program for the shell with HEIC files.
+Package {
+    name: "imagefast.heic.cli"
+    entry: "imagefast.heic.cli.main"
+    caps: [.Env, .Fs, .Stdio, .Scheduler]
+    deps: [
+        Dep { name: "imagefast.cli", caps: [.Env, .Fs, .Stdio, .Scheduler] }
+        Dep { name: "imagefast.heic" }
+    ]
+}

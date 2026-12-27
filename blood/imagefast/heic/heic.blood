@@ -1,0 +1,12 @@
+/// `imagefast` with HEIC files: the same calls, and the HEVC decoder that `PATENTS.md` is about.
+namespace imagefast.heic
+
+/// Reads any supported file, HEIC included. The pixels are as stored: see `pix.Image.orientation`.
+pub fn decode(bytes: [u8], options: pix.Options) -> pix.Image needs { std.tasks.Tasks } fails { pix.Error } {
+    if imagefast.detect(bytes) == .Some(.Heic) { pix.heic.decode(bytes, options)? } else { imagefast.decode(bytes, options)? }
+}
+
+/// Reads any supported file, HEIC included, into a picture for the box, as `imagefast.thumbnail` does.
+pub fn thumbnail(bytes: [u8], b: imagefast.Box) -> imagefast.Picture needs { std.tasks.Tasks } fails { pix.Error } {
+    imagefast.thumbnail_with(bytes, b, imagefast.probe(bytes)?) { data, options => try decode(data, options) }?
+}

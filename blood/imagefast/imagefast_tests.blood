@@ -119,3 +119,32 @@ test "thumbnails take the camera's JPEG unless the caller asks for the sensor, d
         }
     }
 }
+
+test "HEIC files are recognised and measured, and left to `imagefast.heic`" {
+    let file = provide { std.sys.SystemFs } { std.sys.Fs.read("pix/heic/fixtures/turned.heic")? }
+    assert detect(file) == .Some(.Heic)
+    assert probe(file)? == (pix.Info { w: 88, h: 120, orientation: .Rotate270 })
+    provide { std.tasks.PoolTasks } {
+        assert (try decode(file, pix.Options {})) is .Err(.Unsupported)
+        assert (try thumbnail(file, Box {})) is .Err(.Unsupported)
+    }
+}
+
+test "the HEVC decoder is in no other package than PATENTS.md says" {
+    let found: Vec<str> = [
+        "imagefast.cabi", "imagefast.cli", "imagefast.web.avif", "imagefast.web.jxl", "imagefast.web.psd", "imagefast.web.raw", "imagefast.web.tiff",
+    ]
+    provide { std.sys.SystemFs } {
+        let i: u64 = 0
+        while i < found.len() {
+            assert found[i] != "pix.hevc"
+            let manifest = std.sys.Fs.read_text("${std.text.replace(found[i], ".", "/")}/package.blood")?
+            for dependency in std.text.split(manifest, "Dep { name: \"")[1..] {
+                let name = std.text.split(dependency, "\"")[0]
+                if !found.contains(name) { found.push(name.clone()) }
+            }
+            i += 1
+        }
+    }
+    assert found.contains("imagefast") && found.contains("pix.heif")
+}

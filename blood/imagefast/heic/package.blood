@@ -1,0 +1,11 @@
+/// `imagefast` with HEIC files, for programs that may carry the HEVC decoder: see `PATENTS.md`.
+Package {
+    name: "imagefast.heic"
+    caps: []
+    test_caps: [.Fs, .Scheduler]
+    deps: [
+        Dep { name: "imagefast" }
+        Dep { name: "pix" }
+        Dep { name: "pix.heic" }
+    ]
+}

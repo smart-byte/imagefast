@@ -38,7 +38,7 @@ priv fn or_nothing(move made: Result<pix.harness.Output, pix.Error>) -> pix.harn
 }
 
 priv fn thumb(bytes: [u8], b: imagefast.Box, to: imagefast.Encoding) -> pix.harness.Output needs { std.tasks.Tasks } fails { pix.Error } {
-    let p = imagefast.thumbnail(bytes, b)?
+    let p = imagefast.heic.thumbnail(bytes, b)?
     let (w, h) = (p.w, p.h)
     pix.harness.Output { w, h, bytes: imagefast.encode(p.pixels, to)? }
 }
@@ -52,7 +52,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std
     provide { std.tasks.PoolTasks } {
         let job = pix.harness.Job.parse(std.os.args())?
         match job.args[0] {
-            "decode" | "fuzz" | "tags" => pix.harness.decode(job, "imagefast") { bytes, options => try imagefast.decode(bytes, options) }?,
+            "decode" | "fuzz" | "tags" => pix.harness.decode(job, "imagefast") { bytes, options => try imagefast.heic.decode(bytes, options) }?,
             "encode" => {
                 let to = encoding(job.args[1], job.quality)?
                 let pixels: pix.Pixels = .Packed(pix.harness.read_rgba(job, 2)?)

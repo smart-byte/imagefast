@@ -3,7 +3,7 @@
 One library that turns images of 15 formats into smaller ones. It reads camera RAW, JPEG, PNG, WebP, HEIC, AVIF, JPEG
 XL, TIFF, PSD, GIF, BMP, ICO, QOI, PNM and TGA, and writes JPEG, WebP, AVIF, JPEG XL, PNG, GIF, BMP, QOI, PNM and TGA.
 Written in [Blood](https://github.com/anomalyco/blood) without C code and without dependencies, for desktops, servers
-and, as WebAssembly, for browsers.
+and, as WebAssembly, for browsers. HEIC is [an option](#heic-files), because its decoder may need a patent licence.
 
 ```blood
 let picture = imagefast.thumbnail(bytes, imagefast.Box { width: 1024 })?
@@ -14,8 +14,8 @@ let file = imagefast.encode(picture.pixels, .Webp { quality: 80 })?
 
 Needs [Blood](https://github.com/anomalyco/blood) 0.0.23, pinned in `workspace.blood`, and Clang. All commands run here.
 
-**From Blood.** `imagefast` has everything; each format is a package of its own (`pix.jpeg`, `pix.heic`, ...), so a program
-links only what it names. Add the folders `imagefast` and `pix` to your workspace, and the packages to your manifest:
+**From Blood.** `imagefast` has every format but HEIC; each one is a package of its own (`pix.jpeg`, `pix.raw`, ...), so a
+program links only what it names. Add the folders `imagefast` and `pix` to your workspace, and the packages to your manifest:
 
 ```blood
 Package {
@@ -48,7 +48,7 @@ Everything fails with a `pix.Error`: `Malformed` for a broken file, `Unsupported
 ```bash
 blood build imagefast.cli.main -o imagefast-cli --opt 3 --lto thin
 ./imagefast-cli info photo.nef
-./imagefast-cli convert photo.heic small.webp --width 1024 --quality 80
+./imagefast-cli convert photo.nef small.webp --width 1024 --quality 80
 ```
 
 **From C, Swift, Python and others.** Functions over buffers that the caller owns, to be called from any thread:
@@ -82,7 +82,7 @@ blood build imagefast.cabi -o imagefast.wasm --target wasm32-unknown-unknown --e
 import { load } from './imagefast/web/loader.js';
 
 const images = await load(fetch('imagefast.wasm')); // or the bytes: `await readFile('imagefast.wasm')` in Node
-const bytes = await (await fetch('photo.heic')).arrayBuffer();
+const bytes = await (await fetch('photo.nef')).arrayBuffer();
 const { file, width, height } = await images.transcode(bytes, { width: 1024, type: 'image/webp', quality: 80 });
 const { data } = await images.thumbnail(bytes, { width: 256, height: 256, cover: true }); // RGBA, also in the small modules
 ```
@@ -94,10 +94,28 @@ the camera. If that was set to Adobe RGB, browsers show the JPEG a little dull; 
 `image/png`, `image/png;fast`, `image/gif`, `image/bmp`, `image/qoi`, `image/x-portable-anymap` and `image/x-tga`. Errors
 have a `code` such as `malformed` or `unsupported`. A call keeps its thread busy until it is done, so pages use a worker.
 
-**RAW files** hold what the sensor saw and nearly always a JPEG that the camera made of it. As usual, decoders and converters
+### HEIC files
+
+Every build recognises them and tells their size, but only packages with `heic` in their name decode them, because you may
+need a licence for the patents on HEVC: see [PATENTS.md](PATENTS.md). Everything else is the same with them, down to the names
+of the functions, and all other files give the same pictures.
+
+| Without HEIC | With HEIC |
+|---|---|
+| `imagefast.decode`, `imagefast.thumbnail` | `imagefast.heic.decode`, `imagefast.heic.thumbnail` |
+| `blood build imagefast.cli.main` | `blood build imagefast.heic.cli.main` |
+| `blood build imagefast.cabi`, for C and for WebAssembly | `blood build imagefast.heic.cabi` |
+
+A page that has the module without HEIC can load the small one, `imagefast.web.heic`, once `probe` says `heic`.
+
+### RAW files
+
+They hold what the sensor saw and nearly always a JPEG that the camera made of it. As usual, decoders and converters
 develop the sensor (`decode`, `convert` in the shell), while thumbnails take the camera's JPEG if it is large enough
 (`thumbnail`, `transcode`), which is two to five times faster. `camera_jpeg` in `pix.Options` and in `imagefast.Box` changes that,
 `--camera-jpeg` in the shell, `cameraJpeg: false` in JavaScript, and 2 among the flags in C.
+
+### Build options
 
 Build native code with `--lto thin`: without it the compiler cannot inline across object files, which costs up to 40 % of the
 speed. On Intel Macs it has to be `--lto full`, because Blood 0.0.23 fails to link anything else for them.
@@ -175,10 +193,10 @@ WebAssembly runs on one thread. Against what the imagefast package ships today, 
 
 ## Size
 
-The library for C with everything in it is one file of 5.9 MB for Apple silicon after `strip -x`, or 3.1 MB with gzip.
-It needs nothing but the system's C library. Seventeen libraries that are usual for the same formats, trimmed to this
-job and linked into one file, take 7.5 MB, or 3.6 MB with gzip. Compiled for size, with `--opt s`, it is 4.3 MB against
-5.7 MB ([bench/README.md](bench/README.md#size)). The WebAssembly module with everything is 5.6 MB, or 2.1 MB with gzip.
+The library for C is one file of 5.6 MB for Apple silicon after `strip -x`, or 2.9 MB with gzip. HEIC adds 0.3 MB. It
+needs nothing but the system's C library. Seventeen libraries that are usual for the same formats, trimmed to this job and
+linked into one file, take 7.5 MB against 5.9 MB for this library, both with HEIC. Compiled for size, with `--opt s`, it is
+5.7 MB against 4.3 MB ([bench/README.md](bench/README.md#size)). The full WebAssembly module is 5.3 MB, or 2.0 MB with gzip.
 
 ## Limits
 
@@ -209,7 +227,7 @@ The code is under the [MIT licence](LICENSE). Parts were adapted from other proj
 
 The MIT licence gives no rights under patents of third parties, and that matters for HEIC: its pictures are compressed with
 HEVC, which is covered by patents of many companies. If you distribute a product with the HEIC decoder, or offer it as a
-service, you may need a licence from them. [PATENTS.md](PATENTS.md) says which packages and builds contain the decoder, and
-holds the patent licence for AV1. Pass on these three files with every build.
+service, you may need a licence from them. That is why the decoder is [an option](#heic-files). [PATENTS.md](PATENTS.md) says
+which packages contain it, and holds the patent licence for AV1. Pass on these three files with every build.
 
 This product includes DNG technology under license by Adobe.

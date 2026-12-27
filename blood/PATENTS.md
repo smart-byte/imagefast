@@ -11,9 +11,10 @@ these patents comes with this library. If you distribute a product that contains
 may need one from the patent holders, many of whom are represented by pools such as
 [Access Advance](https://accessadvance.com). Finding that out and getting the licence is your responsibility.
 
-The decoder is the package `pix.hevc`. `pix.heic` contains it, and so does everything that reads all formats: `imagefast`,
-the library for C, the command line tool and the full WebAssembly module. The packages and browser modules for other single
-formats do not.
+The decoder is the package `pix.hevc`, and it is an option. These contain it: `pix.heic`, `imagefast.heic` with its library for
+C, WebAssembly module and command line tool, the browser module `imagefast.web.heic`, and the benchmark programs. `imagefast`
+and all that is built from it without `heic` in the name do not contain it. They only recognise HEIC files and read their size
+from the header.
 
 ## AV1, for AVIF files
 

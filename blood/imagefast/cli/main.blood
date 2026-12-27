@@ -12,7 +12,7 @@ the picture keeps its size. --quality is for the first four, --lossless for .web
 in them is taken instead if it is large enough, which is many times faster."
 
 @derive(Eq, Show)
-priv enum Problem { Usage, Read(str), Write(str), Image { path: str, error: pix.Error } }
+priv enum Problem { Usage, Read(str), Write(str), Image { path: str, error: pix.Error }, NoHeic(str) }
 
 priv fn explain(p: Problem) -> str {
     match p {
@@ -24,6 +24,7 @@ priv fn explain(p: Problem) -> str {
             .Unsupported => "$path: no format that this program reads",
             .TooLarge { w, h } => "$path: ${w}x$h is too large",
         },
+        .NoHeic(path) => "$path: only the program built from imagefast.heic.cli.main reads HEIC. PATENTS.md says why.",
     }
 }
 
@@ -117,7 +118,9 @@ priv fn info(paths: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Pro
     status
 }
 
-priv fn convert(r: Request) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Problem } {
+priv fn convert(r: Request, heic: bool, read_image: ([u8], pix.Options) -> Result<pix.Image, pix.Error> from {})
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Problem }
+{
     if r.paths.len() != 2 { fail .Usage }
     let source = r.paths[0]
     let target = r.paths[1]
@@ -125,30 +128,39 @@ priv fn convert(r: Request) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     let bytes = read(source)?
     let start = std.perf.now_ns()
     let file = {
-        let p = imagefast.thumbnail(bytes, imagefast.Box { packed: !to.takes_planes(), ..r.b })?
+        let b = imagefast.Box { packed: !to.takes_planes(), ..r.b }
+        let p = imagefast.thumbnail_with(bytes, b, imagefast.probe(bytes)?, read_image)?
         (p.w, p.h, imagefast.encode(p.pixels, to)?)
-    } catch { e => fail Problem.Image { path: source.clone(), error: e } }
+    } catch {
+        e => fail if !heic && imagefast.detect(bytes) == .Some(.Heic) { Problem.NoHeic(source.clone()) } else {
+            Problem.Image { path: source.clone(), error: e }
+        },
+    }
     let us = (std.perf.now_ns() - start) / 1000
     std.sys.Fs.write_atomic(target, file.2) catch { _ => fail Problem.Write(target.clone()) }
     say("$target: ${file.0}x${file.1}, ${file.2.len()} bytes, ${us / 1000}.${us / 100 % 10} ms\n")?
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let words = std.os.args()
-    provide { std.tasks.PoolTasks } {
-        try {
-            if words.is_empty() { fail Problem.Usage }
-            let r = parse(words[1..])?
-            match words[0] {
-                "info" => info(r.paths)?,
-                "convert" => { convert(r)?; 0 },
-                _ => fail Problem.Usage,
-            }
-        } catch {
-            problem => {
-                std.sys.Stdio.eprintln(explain(problem))
-                if problem is .Usage { 2 } else { 1 }
-            },
+/// The program, with the caller's decoder and whether that one reads HEIC.
+pub fn run(words: [str], heic: bool, read_image: ([u8], pix.Options) -> Result<pix.Image, pix.Error> from {}) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+{
+    try {
+        if words.is_empty() { fail Problem.Usage }
+        let r = parse(words[1..])?
+        match words[0] {
+            "info" => info(r.paths)?,
+            "convert" => { convert(r, heic, read_image)?; 0 },
+            _ => fail Problem.Usage,
         }
+    } catch {
+        problem => {
+            std.sys.Stdio.eprintln(explain(problem))
+            if problem is .Usage { 2 } else { 1 }
+        },
     }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } { run(std.os.args(), false) { data, options => try imagefast.decode(data, options) } }
 }

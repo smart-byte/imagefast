@@ -41,7 +41,7 @@ pub fn Box.scale(b: Box, w: u32, h: u32) -> (u32, u32) {
     (std.num.max(1, (fw * s).round().to_u32()), std.num.max(1, (fh * s).round().to_u32()))
 }
 
-/// Reads any supported file into a picture for the box. Profiles other than sRGB are applied, so nothing is left to do.
+/// Reads any supported file but HEIC into a picture for the box. Profiles other than sRGB are applied, so nothing is left to do.
 pub fn thumbnail(bytes: [u8], b: Box) -> Picture needs { std.tasks.Tasks } fails { pix.Error } {
     thumbnail_with(bytes, b, probe(bytes)?) { data, options => try decode(data, options) }?
 }
