@@ -106,3 +106,4 @@ thumbnail functions of libvips and ImageIO take the camera's JPEG by themselves.
 - A comment states what the code cannot. Tuned kernels carry the three-line `Kernel / Reference / Test` header.
 - Code adapted from a permissively licensed project is listed in `THIRD_PARTY_NOTICES.md`. Nothing is ported from GPL or
   LGPL code.
+- Only `pix.heic` uses `pix.hevc`, because `PATENTS.md` promises that packages and modules for other formats are free of HEVC.

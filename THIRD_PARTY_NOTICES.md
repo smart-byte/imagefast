@@ -21,6 +21,8 @@ components are compiled or bundled into the distributed files. Their licences ap
 
 Not enabled in this build: the Adobe DNG SDK, LibRaw demosaic packs (GPL), RawSpeed, LCMS.
 
+LibRaw reads DNG files by itself: this product includes DNG technology under license by Adobe.
+
 ## `dist/assets/worker-tiff-*.js` (used by `imagefast/tiff`)
 
 - **UTIF.js 3.1.0** — Copyright (c) 2017 Photopea, MIT licence. Text: `dist/utif.LICENSE.txt`.
@@ -37,6 +39,12 @@ Not enabled in this build: the Adobe DNG SDK, LibRaw demosaic packs (GPL), RawSp
   `dist/libheif.LICENSE.txt`; the corresponding sources are libheif
   (https://github.com/strukturag/libheif/releases/tag/v1.23.5) and libde265
   (https://github.com/strukturag/libde265/releases/tag/v1.0.15).
+
+**Patents.** libde265 decodes HEVC (H.265), which is covered by patents of many companies. Neither the LGPL nor imagefast's
+MIT licence gives rights under patents of third parties. If you ship or host an app that uses `imagefast/heic`, you may need
+a licence from the patent holders, many of whom are represented by pools such as Access Advance (https://accessadvance.com).
+Finding that out and getting the licence is your responsibility. Apps that do not import `imagefast/heic` never load this
+file.
 
 ## Landing page only (not in the npm package)
 

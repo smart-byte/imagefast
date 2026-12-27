@@ -200,5 +200,16 @@ blood check && blood test
 node --test imagefast/web/loader.test.mjs
 ```
 
-[DESIGN.md](DESIGN.md) explains the structure and the contracts, [bench/README.md](bench/README.md) the measurements,
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists the projects that code was adapted from.
+[DESIGN.md](DESIGN.md) explains the structure and the contracts, [bench/README.md](bench/README.md) the measurements.
+
+## Licence and patents
+
+The code is under the [MIT licence](LICENSE). Parts were adapted from other projects, which
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists with their licences.
+
+The MIT licence gives no rights under patents of third parties, and that matters for HEIC: its pictures are compressed with
+HEVC, which is covered by patents of many companies. If you distribute a product with the HEIC decoder, or offer it as a
+service, you may need a licence from them. [PATENTS.md](PATENTS.md) says which packages and builds contain the decoder, and
+holds the patent licence for AV1. Pass on these three files with every build.
+
+This product includes DNG technology under license by Adobe.

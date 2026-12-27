@@ -238,3 +238,7 @@ imagefast is [MIT](LICENSE). The distributed files also contain third-party code
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md): LibRaw 0.22.1 (CDDL 1.0) in `imagefast/raw`, UTIF and pako (MIT)
 in `imagefast/tiff`, and libheif with libde265 (LGPL-3), which `imagefast/heic` loads from `dist/libheif.js`, a
 separate and replaceable file with its licence next to it.
+
+These licences give no rights under patents of third parties, and that matters for HEIC: its pictures are compressed with
+HEVC, which is covered by patents of many companies. If you ship or host an app with `imagefast/heic`, you may need a
+licence from them. This product includes DNG technology under license by Adobe.
