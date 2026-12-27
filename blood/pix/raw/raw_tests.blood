@@ -215,14 +215,17 @@ test "a preview stands in for the picture if it is large enough and has its shap
         for (edge, w) in [(20u32, 24u32), (25, 72), (100, 72)] {
             assert if preview(other, edge) is .Some(p) { p.w == w } else { false }
         }
-        assert sizes_of(decode(other, pix.Options { long_edge: 60 })?) == (88, 56, 88, 56)
+        assert sizes_of(decode(other, pix.Options { long_edge: 60, camera_jpeg: true })?) == (88, 56, 88, 56)
         let nef = file_of(Shot { maker: "NIKON CORPORATION", model: "NIKON X1", bits: 12, previews: [72, 24] })?
         let info = probe(nef)?
-        assert sizes_of(decode(nef, pix.Options { long_edge: 60 })?) == (72, 48, info.w, info.h)
-        assert sizes_of(decode(nef, pix.Options {})?) == (info.w, info.h, info.w, info.h)
+        assert sizes_of(decode(nef, pix.Options { long_edge: 60, camera_jpeg: true })?) == (72, 48, info.w, info.h)
+        // Only if the caller allows it, and never one that is too small.
+        for options in [pix.Options { long_edge: 60 }, pix.Options { long_edge: 80, camera_jpeg: true }, pix.Options { camera_jpeg: true }, pix.Options {}] {
+            assert sizes_of(decode(nef, options)?) == (info.w, info.h, info.w, info.h)
+        }
         // This preview has the wrong first byte.
         assert previews(mrw()?).len() == 1
-        assert sizes_of(decode(mrw()?, pix.Options { long_edge: 40 })?) == (48, 24, 32, 16)
+        for long_edge in [0u32, 40] { assert sizes_of(decode(mrw()?, pix.Options { long_edge, camera_jpeg: true })?) == (48, 24, 32, 16) }
     }
 }
 
@@ -232,7 +235,7 @@ test "a preview in JPEG XL counts like a JPEG, but is not the camera's" {
         let shot = Shot { maker: "NIKON CORPORATION", model: "NIKON X1", bits: 12, previews: [72, 24], drawings: [4, 2, LINEAR] }
         let nef = file_of(shot)?
         assert [(p.w, p.h, p.jxl) for p in previews(nef)] == [(24, 16, false), (48, 32, true), (72, 48, false)]
-        let image = decode(nef, pix.Options { long_edge: 30 })?
+        let image = decode(nef, pix.Options { long_edge: 30, camera_jpeg: true })?
         assert sizes_of(image) == (48, 32, 96, 64)
         let .Packed(r) = image.pixels else { assert false; return }
         // Lossless, and one of the grays; the block in the corner is red.
@@ -397,14 +400,15 @@ test "a preview in Adobe RGB brings a profile that says so" {
             if rules != "" { exif.push(long(TAG_INTEROPERABILITY, plain.len() + 2 + 24 + 4)) }
             let bytes = with_exif(move plain, exif)
             if rules != "" { bytes.push_bytes(directory(bytes.len(), [words(1, rules)])) }
-            let image = decode(bytes, pix.Options { long_edge: 60 })?
+            let image = decode(bytes, pix.Options { long_edge: 60, camera_jpeg: true })?
             assert image.icc.is_empty() != adobe
             assert image.full_w == 96
         }
         // A converter's preview, in a file whose camera was set to Adobe RGB.
         for (space, adobe) in [(0u64, true), (2, false), (3, true)] {
             let plain = file_of(Shot { previews: [72], photometric: 6, space, fields: [long(TAG_EXIF, 0)] })?
-            assert decode(with_exif(move plain, [short(TAG_COLOR_SPACE, UNCALIBRATED)]), pix.Options { long_edge: 60 })?.icc.is_empty() != adobe
+            let bytes = with_exif(move plain, [short(TAG_COLOR_SPACE, UNCALIBRATED)])
+            assert decode(bytes, pix.Options { long_edge: 60, camera_jpeg: true })?.icc.is_empty() != adobe
         }
         // The purest green of Adobe RGB lies outside of sRGB, white is the same.
         let r = pix.Raster { w: 3, h: 1, layout: .Rgb, data: [0, 255, 0, 255, 255, 255, 128, 128, 128] }
@@ -451,7 +455,7 @@ test "a DNG file can ask to be straightened" {
 /// Decodes the beginnings of a file: every length near both ends, where headers and directories are, and some in the samples.
 priv fn cut_down(whole: [u8]) needs { std.tasks.Tasks } {
     for cut in 0..whole.len {
-        if cut < 1000 || cut + 1000 > whole.len || cut % 16 == 0 { let _ = try decode(whole[..cut], pix.Options { long_edge: 16 }) }
+        if cut < 1000 || cut + 1000 > whole.len || cut % 16 == 0 { let _ = try decode(whole[..cut], pix.Options { long_edge: 16, camera_jpeg: true }) }
     }
 }
 
@@ -474,7 +478,7 @@ test "cut and damaged files end in a picture or an error" {
                 let at = if s >> 63 == 0 { (s >> 16) % bytes.len() } else if i % sources.len() == 1 { (s >> 16) % near } else { bytes.len() - 1 - (s >> 16) % near }
                 bytes[at] = (s >> 48).to_u8()
             }
-            let options = pix.Options { long_edge: if i % 2 == 0 { 0 } else { 20 }, max_pixels: 100_000 }
+            let options = pix.Options { long_edge: if i % 2 == 0 { 0 } else { 20 }, camera_jpeg: i % 2 == 1, max_pixels: 100_000 }
             if (try decode(bytes, options)).is_ok() { good += 1 }
         }
         assert good > 500

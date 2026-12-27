@@ -44,9 +44,15 @@ priv fn format_index(f: imagefast.Format) -> u32 {
     }
 }
 
-/// The box that a caller asks for, for a picture without planes.
-pub fn box_of(width: u32, height: u32, cover: bool) -> imagefast.Box {
-    imagefast.Box { width, height, fit: if cover { .Cover } else { .Contain }, packed: true }
+/// The sum of these is what callers pass as `flags`.
+const COVER: u32 = 1
+const NO_CAMERA_JPEG: u32 = 2
+
+/// The box that a caller asks for, for a picture without planes. `flags` 1 fills the box and cuts off what sticks out, 2 develops
+/// RAW files from the sensor even if the JPEG that the camera left in them is large enough.
+pub fn box_of(width: u32, height: u32, flags: u32) -> imagefast.Box {
+    let fit: imagefast.Fit = if flags & COVER != 0 { .Cover } else { .Contain }
+    imagefast.Box { width, height, fit, packed: true, camera_jpeg: flags & NO_CAMERA_JPEG == 0 }
 }
 
 /// Turns a probed header into `info`; the stored size appears twice.

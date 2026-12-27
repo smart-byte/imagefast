@@ -2,8 +2,9 @@
  * Runs the WebAssembly modules built from `imagefast.cabi` (every format, with encoders) and `imagefast.web.*` (one
  * format each, decoding only) in browsers, workers, Node, Deno and Bun.
  *
- * @typedef {{ width: number, height?: number, cover?: boolean }} Box Box in pixels; never enlarges. Without `height` only
- * the width counts. `cover` fills the box and cuts off what sticks out.
+ * @typedef {{ width: number, height?: number, cover?: boolean, cameraJpeg?: boolean }} Box Box in pixels; never enlarges.
+ * Without `height` only the width counts. `cover` fills the box and cuts off what sticks out. RAW files give the JPEG that the
+ * camera left in them if it is large enough; `cameraJpeg: false` always develops the sensor, which takes longer.
  * @typedef {{ width: number, height: number, sourceWidth: number, sourceHeight: number, orientation: number, format: string }} Info
  */
 
@@ -155,12 +156,12 @@ export async function load(source) {
   const side = (n) => Math.min(Math.max(Math.floor(n), 1), 2 ** 32 - 1);
 
   /** The box in the numbers that the module takes: whole, below 2^32, and 0 for an open height. @param {Box} box */
-  function whole({ width, height = 0, cover = false }) {
+  function whole({ width, height = 0, cover = false, cameraJpeg = true }) {
     if (!(width >= 1) || !(height >= 0)) throw new RangeError('imagefast: a box needs a width of at least 1');
-    return { width: side(width), height: height && side(height), cover: !!cover };
+    return { width: side(width), height: height && side(height), flags: (cover ? 1 : 0) + (cameraJpeg ? 0 : 2) };
   }
 
-  /** Most bytes that the picture in this box can take as RGBA. @param {Info} i @param {Required<Box>} box */
+  /** Most bytes that the picture in this box can take as RGBA. @param {Info} i @param {{ width: number, height: number }} box */
   function room(i, box) {
     const [w, h] = i.orientation >= 5 ? [i.height, i.width] : [i.width, i.height];
     const width = Math.min(box.width, w);
@@ -177,14 +178,14 @@ export async function load(source) {
      * @returns {Promise<Info & { data: Uint8ClampedArray }>}
      */
     async thumbnail(bytes, box) {
-      const { width, height, cover } = whole(box);
+      const { width, height, flags } = whole(box);
       const source = await probe(bytes);
-      const size = room(source, { width, height, cover });
+      const size = room(source, { width, height });
       return run(
         bytes,
         size,
         need(bytes, source, size),
-        (e, input, length, output, info) => e.imagefast_thumbnail(input, length, width, height, cover, output, size, info, 6),
+        (e, input, length, output, info) => e.imagefast_thumbnail(input, length, width, height, flags, output, size, info, 6),
         (_, output, info) => ({ ...info, data: new Uint8ClampedArray(output.slice(0, info.width * info.height * 4).buffer) }),
       );
     },
@@ -201,17 +202,17 @@ export async function load(source) {
       demand('imagefast_transcode');
       const encoding = Object.hasOwn(ENCODINGS, type) ? ENCODINGS[type] : undefined;
       if (encoding === undefined) throw new ImageFastWasmError('unsupported');
-      const { width, height, cover } = whole(options);
+      const { width, height, flags } = whole(options);
       const source = await probe(bytes);
       // Files take less room than RGBA, except for noise, where some need up to twice as much.
-      for (let size = room(source, { width, height, cover }) + 65536; ; size *= 2) {
+      for (let size = room(source, { width, height }) + 65536; ; size *= 2) {
         try {
           return await run(
             bytes,
             size,
             need(bytes, source, size),
             (e, input, length, output, info) =>
-              e.imagefast_transcode(input, length, width, height, cover, encoding, Math.min(Math.max(quality, 0), 100), output, size, info, 6),
+              e.imagefast_transcode(input, length, width, height, flags, encoding, Math.min(Math.max(quality, 0), 100), output, size, info, 6),
             (written, output, info) => ({ ...info, file: output.slice(0, written) }),
           );
         } catch (error) {

@@ -9,11 +9,13 @@ pub fn c_probe(bytes: [u8], mut info: [u32]) -> i32 {
     imagefast.abi.probe(try imagefast.probe(bytes), format, mut info)
 }
 
-/// Decodes into an upright RGBA picture that fits the box, or with `cover` fills it. `height` 0 leaves the height open.
-/// Pictures are never enlarged, so four bytes for each pixel of the box, or of the source if that is smaller, are enough.
+/// Decodes into an upright RGBA picture that fits the box. `height` 0 leaves the height open. `flags` is the sum of 1, to fill
+/// the box and cut off what sticks out, and 2, to develop RAW files from the sensor even if the JPEG that the camera left in
+/// them is large enough. Pictures are never enlarged, so four bytes for each pixel of the box, or of the source if that is
+/// smaller, are enough.
 @export("imagefast_thumbnail")
-pub fn c_thumbnail(bytes: [u8], width: u32, height: u32, cover: bool, mut rgba: [u8], mut info: [u32]) -> i32 {
-    let b = imagefast.abi.box_of(width, height, cover)
+pub fn c_thumbnail(bytes: [u8], width: u32, height: u32, flags: u32, mut rgba: [u8], mut info: [u32]) -> i32 {
+    let b = imagefast.abi.box_of(width, height, flags)
     // WebAssembly has no threads. Without the pool and the parallel branches its module is a tenth smaller.
     if std.os.target() is .Wasm {
         provide { std.tasks.Tasks.Deterministic } { thumbnail(bytes, b, mut rgba, mut info) }
@@ -27,15 +29,15 @@ priv fn thumbnail(bytes: [u8], b: imagefast.Box, mut rgba: [u8], mut info: [u32]
     imagefast.abi.thumbnail(try imagefast.thumbnail(bytes, b), format, mut rgba, mut info)
 }
 
-/// Decodes, scales and encodes into `out`. `encoding` is 0 JPEG, 1 WebP, 2 lossless WebP, 3 PNG, 4 PNG
+/// The same as a file in `out`. `encoding` is 0 JPEG, 1 WebP, 2 lossless WebP, 3 PNG, 4 PNG
 /// written several times faster and a little larger, 5 GIF, 6 BMP, 7 QOI, 8 PNM, 9 TGA, 10 AVIF, 11 JPEG XL,
 /// 12 lossless JPEG XL. `quality` matters to 0, 1, 10 and 11.
 @export("imagefast_transcode")
 pub fn c_transcode(
-    bytes: [u8], width: u32, height: u32, cover: bool, encoding: u32, quality: u32, mut out: [u8], mut info: [u32],
+    bytes: [u8], width: u32, height: u32, flags: u32, encoding: u32, quality: u32, mut out: [u8], mut info: [u32],
 ) -> i64 {
     let .Some(target) = imagefast.abi.encoding(encoding, quality) else { return imagefast.abi.UNSUPPORTED.to_i64() }
-    let b = imagefast.Box { packed: !target.takes_planes(), ..imagefast.abi.box_of(width, height, cover) }
+    let b = imagefast.Box { packed: !target.takes_planes(), ..imagefast.abi.box_of(width, height, flags) }
     if std.os.target() is .Wasm {
         provide { std.tasks.Tasks.Deterministic } { transcode(bytes, b, target, mut out, mut info) }
     } else {

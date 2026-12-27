@@ -73,8 +73,10 @@ pub fn encode(pixels: pix.Pixels, options: Options) -> Vec<u8> needs { std.tasks
 
 The readers for RAW files have `sniff` too. Their `probe` gives a `pix.raw.sensor.Frame` and their `read` a
 `pix.raw.sensor.Sensor`, which both name the same crop. `previews` finds the JPEGs that only the maker's notes lead to.
-`pix.raw.decode` takes the camera's JPEG if it is large enough and develops the sensor otherwise; `pix.raw.decode_sensor`
-always develops.
+`pix.raw.decode` develops the sensor, or with `options.camera_jpeg` takes the camera's JPEG if it is large enough. Of a sensor
+that it cannot read it gives the largest preview, where `pix.raw.decode_sensor` fails. Decoders leave `camera_jpeg` off and
+`imagefast.Box` turns it on, as other software does: dcraw, LibRaw and ImageMagick develop unless told otherwise, while the
+thumbnail functions of libvips and ImageIO take the camera's JPEG by themselves.
 
 - `probe` reads headers only and gives the stored size plus orientation. It costs microseconds, and the first 64 KB of a file
   nearly always suffice, so a caller can ask before the rest has arrived. TIFF and RAW files are the exception: their

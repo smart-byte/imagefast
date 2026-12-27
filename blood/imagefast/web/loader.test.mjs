@@ -115,7 +115,16 @@ test('unknown types and boxes without a width are refused, and numbers are kept 
   for (const box of [{}, { width: 0 }, { width: -5 }, { width: 5, height: -1 }]) await assert.rejects(images.thumbnail(EMPTY, box), RangeError);
   assert.equal(calls.length, 0);
   await images.transcode(EMPTY, { width: Infinity, height: 0.5, quality: -1 });
-  assert.deepEqual(calls.at(-1).rest.slice(0, 5), [2 ** 32 - 1, 1, false, 0, 0]);
+  assert.deepEqual(calls.at(-1).rest.slice(0, 5), [2 ** 32 - 1, 1, 0, 0, 0]);
+  for (const [options, flags] of [
+    [{ cover: true }, 1],
+    [{ cameraJpeg: false }, 2],
+    [{ cover: true, cameraJpeg: false }, 3],
+    [{ cameraJpeg: true }, 0],
+  ]) {
+    await images.thumbnail(EMPTY, { width: 10, ...options });
+    assert.equal(calls.at(-1).rest[2], flags);
+  }
 });
 
 test('files come as any kind of buffer', async (t) => {

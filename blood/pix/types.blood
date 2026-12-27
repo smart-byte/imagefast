@@ -17,6 +17,9 @@ pub struct Options {
     /// Shortest acceptable longest edge. The codec takes its cheapest reduction that stays at or
     /// above it, so the result can be larger. 0 asks for full size.
     pub long_edge: u32 = 0,
+    /// Lets the JPEG that the camera left in a RAW file stand in for the picture if it is as large as `long_edge` asks for.
+    /// That is faster than developing the sensor, but shows what the camera made of it.
+    pub camera_jpeg: bool = false,
     /// Larger images fail before anything is allocated for them.
     pub max_pixels: u64 = 268_435_456,
 }

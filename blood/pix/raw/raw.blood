@@ -1,5 +1,5 @@
-/// The entrance to camera RAW files. The maker's package reads the sensor and `pix.raw.develop` makes the picture; for a small
-/// one, and for files that no package can read, the preview that the camera or a converter left in the file does.
+/// The entrance to camera RAW files. The maker's package reads the sensor and `pix.raw.develop` makes the picture. The preview
+/// that the camera or a converter left in the file does if the caller allows it, and for files that no package can read.
 namespace pix.raw
 
 /// Whether the bytes are a RAW file. A TIFF file that a program saved from one is not, though it names the same camera.
@@ -26,21 +26,22 @@ priv fn info_of(maker: Maker, bytes: [u8], options: pix.Options) -> pix.Info fai
     info
 }
 
-/// The picture before its orientation is applied. With `options.long_edge` it is the preview of the camera or converter if
-/// there is one of that size and shape; one in other colours than sRGB comes with a profile. Otherwise it is developed from
-/// the sensor, in sRGB, or if that cannot be read, the largest preview.
+/// The picture before its orientation is applied: developed from the sensor, in sRGB, or if that cannot be read, the largest
+/// preview. With `options.camera_jpeg` it is a preview at once if one is as large as asked for and has the right shape. One in
+/// other colours than sRGB comes with a profile.
 pub fn decode(bytes: [u8], options: pix.Options) -> pix.Image needs { std.tasks.Tasks } fails { pix.Error } {
     let maker = maker_of(bytes) ?? { fail .Malformed }
     let info = info_of(maker, bytes, options)?
-    let all = previews(bytes)
-    if options.long_edge != 0 {
-        for p in all {
-            if p.edge() < options.long_edge || !has_shape_of(p, info) { continue }
+    if options.camera_jpeg {
+        let least = if options.long_edge == 0 { std.num.max(info.w, info.h) } else { options.long_edge }
+        for p in previews(bytes) {
+            if p.edge() < least || !has_shape_of(p, info) { continue }
             if shown(bytes, p, info, options) is .Some(image) { return image }
         }
     }
     let r = developed(maker, bytes, options) catch {
         pix.Error.Unsupported => {
+            let all = previews(bytes)
             if all.is_empty() { fail .Unsupported }
             return shown(bytes, all[all.len() - 1], info, options) ?? { fail .Unsupported }
         },

@@ -17,6 +17,9 @@ pub struct Box {
     /// Never planes, for screens and lossless files: chroma then goes straight to its final size and keeps more detail.
     /// Otherwise pictures from JPEG, WebP, HEIC and AVIF files stay planes, which is what a lossy encoder wants.
     pub packed: bool = false,
+    /// Whether the JPEG that the camera left in a RAW file will do if it is large enough, as usual for thumbnails. `false`
+    /// always develops the sensor, which takes many times longer.
+    pub camera_jpeg: bool = true,
     pub max_pixels: u64 = 268_435_456,
 }
 
@@ -50,7 +53,7 @@ pub fn thumbnail_with(
     if b.width == 0 { fail .Unsupported }
     let (source_w, source_h) = info.upright()
     let (tw, th) = b.scale(source_w, source_h)
-    let image = match read(bytes, pix.Options { long_edge: std.num.max(tw, th), max_pixels: b.max_pixels }) {
+    let image = match read(bytes, pix.Options { long_edge: std.num.max(tw, th), camera_jpeg: b.camera_jpeg, max_pixels: b.max_pixels }) {
         .Ok(image) => image,
         .Err(e) => fail e,
     }

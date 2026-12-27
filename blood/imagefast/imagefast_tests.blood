@@ -101,3 +101,21 @@ test "colours stay in place when planes of an odd size are turned" {
         }
     }
 }
+
+test "thumbnails take the camera's JPEG unless the caller asks for the sensor, decoders only if asked to" {
+    provide { std.tasks.PoolTasks } {
+        assert !(pix.Options {}).camera_jpeg
+        for (b, fit, allowed) in [
+            (Box {}, Fit.Contain, true), (abi.box_of(10, 0, 0), .Contain, true), (abi.box_of(10, 0, 1), .Cover, true),
+            (abi.box_of(10, 0, 2), .Contain, false), (abi.box_of(10, 0, 3), .Cover, false),
+        ] {
+            assert b.fit == fit
+            let seen = false
+            let made = try thumbnail_with([], b, pix.Info { w: 20, h: 20 }) { _, options =>
+                seen = options.camera_jpeg
+                .Err(.Unsupported)
+            }
+            assert made is .Err(.Unsupported) && seen == allowed
+        }
+    }
+}

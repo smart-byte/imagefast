@@ -1,7 +1,7 @@
 /// Benchmark and check programs of pix.raw.
 ///
-///     PROGRAM LIB decode FILE [--want N]     as an application calls it: the preview if one is large enough
-///     PROGRAM LIB sensor FILE [--want N]     always from the sensor
+///     PROGRAM LIB decode FILE [--want N] [--camera-jpeg]     as an application calls it
+///     PROGRAM LIB sensor FILE [--want N]     fails if the sensor cannot be read
 ///     PROGRAM LIB develop FILE [--want N]    the same without reading the samples
 ///     PROGRAM LIB preview FILE [--want N]    the preview that `pix.raw.preview` picks
 ///     PROGRAM LIB probe FILE                 times the look at the headers
@@ -11,7 +11,7 @@
 ///     PROGRAM LIB sniff FILE...              names the files that are RAW
 ///     PROGRAM LIB camera FILE...             names the cameras
 ///     PROGRAM LIB cut FILE FROM TO           decodes the file cut at each of these lengths
-///     PROGRAM LIB fuzz|tags FILE COUNT [FIRST]     decodes damaged copies; `--want 1` goes to the previews
+///     PROGRAM LIB fuzz|tags FILE COUNT [FIRST]     decodes damaged copies; `--want 1 --camera-jpeg` goes to the previews
 namespace pix.raw.bench
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, pix.harness.Error } {
@@ -132,7 +132,7 @@ priv fn cut(job: pix.harness.Job) needs { std.sys.Fs, std.sys.Stdio, std.tasks.T
     let (good, slowest): (u64, u64) = (0, 0)
     for n in from..=to {
         let start = std.perf.now_ns()
-        if (try pix.raw.decode(whole[..n], pix.Options { long_edge: job.want })).is_ok() { good += 1 }
+        if (try pix.raw.decode(whole[..n], job.options())).is_ok() { good += 1 }
         slowest = std.num.max(slowest, std.perf.now_ns() - start)
     }
     std.sys.Stdio.write_out("$good of ${to + 1 - from} lengths gave a picture, slowest ${slowest / 1_000_000} ms\n")?

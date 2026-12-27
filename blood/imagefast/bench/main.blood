@@ -37,8 +37,8 @@ priv fn or_nothing(move made: Result<pix.harness.Output, pix.Error>) -> pix.harn
     }
 }
 
-priv fn thumb(bytes: [u8], width: u32, to: imagefast.Encoding) -> pix.harness.Output needs { std.tasks.Tasks } fails { pix.Error } {
-    let p = imagefast.thumbnail(bytes, imagefast.Box { width, packed: !to.takes_planes() })?
+priv fn thumb(bytes: [u8], b: imagefast.Box, to: imagefast.Encoding) -> pix.harness.Output needs { std.tasks.Tasks } fails { pix.Error } {
+    let p = imagefast.thumbnail(bytes, b)?
     let (w, h) = (p.w, p.h)
     pix.harness.Output { w, h, bytes: imagefast.encode(p.pixels, to)? }
 }
@@ -71,10 +71,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std
             },
             "thumb" => {
                 let to = encoding(job.to, job.quality)?
-                let width = job.number(2)?
+                let b = imagefast.Box { width: job.number(2)?, packed: !to.takes_planes(), camera_jpeg: job.camera_jpeg }
                 let bytes = std.sys.Fs.read(job.args[1])?
-                let _ = thumb(bytes, width, to) catch { e => fail pix.harness.refused(e) }
-                pix.harness.run(job, "imagefast") { or_nothing(try thumb(bytes, width, to)) }?
+                let _ = thumb(bytes, b, to) catch { e => fail pix.harness.refused(e) }
+                pix.harness.run(job, "imagefast") { or_nothing(try thumb(bytes, b, to)) }?
             },
             _ => fail pix.harness.Error.Usage,
         }

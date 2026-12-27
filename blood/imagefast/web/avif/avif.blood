@@ -5,10 +5,10 @@ namespace imagefast.web.avif
 pub fn c_probe(bytes: [u8], mut info: [u32]) -> i32 { imagefast.abi.probe(try pix.avif.probe(bytes), .Avif, mut info) }
 
 @export("imagefast_thumbnail")
-pub fn c_thumbnail(bytes: [u8], width: u32, height: u32, cover: bool, mut rgba: [u8], mut info: [u32]) -> i32 {
+pub fn c_thumbnail(bytes: [u8], width: u32, height: u32, flags: u32, mut rgba: [u8], mut info: [u32]) -> i32 {
     provide { std.tasks.Tasks.Deterministic } {
         let made = try {
-            imagefast.thumbnail_with(bytes, imagefast.abi.box_of(width, height, cover), pix.avif.probe(bytes)?) { data, options =>
+            imagefast.thumbnail_with(bytes, imagefast.abi.box_of(width, height, flags), pix.avif.probe(bytes)?) { data, options =>
                 try pix.avif.decode(data, options)
             }?
         }

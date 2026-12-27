@@ -7,7 +7,8 @@
 ///     PROGRAM LIB fuzz FILE COUNT [FIRST]
 ///     PROGRAM LIB tags FILE COUNT [FIRST]
 ///
-/// Each also takes `--budget MS` and `--dump FILE`, and prints one JSON line. Cycles and instructions
+/// Each also takes `--budget MS` and `--dump FILE`, and here `--camera-jpeg` too, which lets RAW files answer with the JPEG
+/// that the camera left in them. They print one JSON line. Cycles and instructions
 /// cover all threads, so they compare single-core cost even on a busy machine. `BLOOD_THREADS` sets
 /// the number of threads; `--threads` is only for the reference tools and does nothing here.
 namespace pix.harness
@@ -16,6 +17,7 @@ namespace pix.harness
 pub struct Job {
     pub args: Vec<str>,
     pub want: u32 = 0,
+    pub camera_jpeg: bool = false,
     pub quality: u32 = 85,
     pub filter: str = "lanczos3",
     pub to: str = "jpeg",
@@ -40,6 +42,7 @@ pub fn Job.parse(words: [str]) -> Job fails { Error } {
         let word = words[i]
         i += 1
         if !word.starts_with("--") { job.args.push(word.clone()); continue }
+        if word == "--camera-jpeg" { job.camera_jpeg = true; continue }
         if i == words.len() { fail .Usage }
         let value = words[i]
         i += 1
@@ -57,6 +60,9 @@ pub fn Job.parse(words: [str]) -> Job fails { Error } {
     if job.args.len() < 2 { fail .Usage }
     job
 }
+
+/// What a decoder is asked for.
+pub fn Job.options(job: Job) -> pix.Options { pix.Options { long_edge: job.want, camera_jpeg: job.camera_jpeg } }
 
 priv fn number(text: str) -> u64 fails { Error } { std.num.parse_u64(text) catch { _ => fail .Usage } }
 
@@ -113,12 +119,12 @@ pub fn decode(job: Job, lib: str, f: ([u8], pix.Options) -> std.Result<pix.Image
         let good: u32 = 0
         for n in first..first + job.number(2)? {
             let copy = if job.args[0] == "tags" { misled(data, n) } else { damaged(data, n) }
-            if f(copy, pix.Options { long_edge: job.want, max_pixels: 50_000_000 }) is .Ok(_) { good += 1 }
+            if f(copy, pix.Options { max_pixels: 50_000_000, ..job.options() }) is .Ok(_) { good += 1 }
         }
         std.sys.Stdio.write_out("$good of ${job.number(2)?} damaged files gave a picture, none a trap\n")?
         return
     }
-    let options = pix.Options { long_edge: job.want }
+    let options = job.options()
     if f(data, options) is .Err(e) { fail refused(e) }
     run(job, lib) {
         match f(data, options) {
