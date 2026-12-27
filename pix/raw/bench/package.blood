@@ -5,11 +5,11 @@ Package {
     caps: [.Fs, .Stdio, .Env, .Scheduler]
     deps: [
         Dep { name: "pix" }
-        Dep { name: "pix.color" }
-        Dep { name: "pix.jpeg" }
-        Dep { name: "pix.jxl" }
-        Dep { name: "pix.raw" }
-        Dep { name: "pix.raw.develop" }
+        Dep { name: "pix.color", caps: [.Scheduler] }
+        Dep { name: "pix.jpeg", caps: [.Scheduler] }
+        Dep { name: "pix.jxl", caps: [.Scheduler] }
+        Dep { name: "pix.raw", caps: [.Scheduler] }
+        Dep { name: "pix.raw.develop", caps: [.Scheduler] }
         Dep { name: "pix.raw.sensor" }
         Dep { name: "pix.harness", caps: [.Fs, .Stdio, .Scheduler] }
     ]

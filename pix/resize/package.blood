@@ -1,11 +1,10 @@
 /// Resamples and reorients decoded pixels.
 Package {
     name: "pix.resize"
-    caps: []
-    test_caps: [.Scheduler]
+    caps: [.Scheduler]
     deps: [
         Dep { name: "pix" }
-        Dep { name: "pix.color" }
+        Dep { name: "pix.color", caps: [.Scheduler] }
         Dep { name: "pix.simd" }
     ]
 }

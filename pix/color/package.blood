@@ -1,8 +1,7 @@
 /// Turns luma and chroma planes into RGB, and any decoded image into packed RGBA.
 Package {
     name: "pix.color"
-    caps: []
-    test_caps: [.Scheduler]
+    caps: [.Scheduler]
     deps: [
         Dep { name: "pix" }
         Dep { name: "pix.simd" }

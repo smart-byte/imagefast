@@ -3,8 +3,8 @@ Package {
     name: "imagefast.heic.cabi"
     caps: [.Scheduler]
     deps: [
-        Dep { name: "imagefast" }
-        Dep { name: "imagefast.heic" }
+        Dep { name: "imagefast", caps: [.Scheduler] }
+        Dep { name: "imagefast.heic", caps: [.Scheduler] }
     ]
     ffi: Ffi { symbols: ["imagefast_*"] }
 }

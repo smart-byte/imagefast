@@ -5,10 +5,10 @@ Package {
     caps: [.Fs, .Stdio, .Env, .Scheduler]
     deps: [
         Dep { name: "pix" }
-        Dep { name: "pix.color" }
-        Dep { name: "pix.heic" }
-        Dep { name: "pix.icc" }
-        Dep { name: "pix.resize" }
+        Dep { name: "pix.color", caps: [.Scheduler] }
+        Dep { name: "pix.heic", caps: [.Scheduler] }
+        Dep { name: "pix.icc", caps: [.Scheduler] }
+        Dep { name: "pix.resize", caps: [.Scheduler] }
         Dep { name: "pix.harness", caps: [.Fs, .Stdio, .Scheduler] }
     ]
 }

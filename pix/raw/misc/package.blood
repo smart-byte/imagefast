@@ -1,18 +1,18 @@
 /// Camera RAW readers for the less common makers: Minolta, Olympus, Panasonic, Pentax, Samsung, Phase One, Hasselblad, Kodak, Epson, Mamiya and Leaf.
 Package {
     name: "pix.raw.misc"
-    caps: []
-    test_caps: [.Scheduler, .Fs]
+    caps: [.Scheduler]
+    test_caps: [.Fs]
     deps: [
         Dep { name: "pix" }
-        Dep { name: "pix.color" }
-        Dep { name: "pix.icc" }
-        Dep { name: "pix.jpeg" }
-        Dep { name: "pix.ljpeg" }
+        Dep { name: "pix.color", caps: [.Scheduler] }
+        Dep { name: "pix.icc", caps: [.Scheduler] }
+        Dep { name: "pix.jpeg", caps: [.Scheduler] }
+        Dep { name: "pix.ljpeg", caps: [.Scheduler] }
         Dep { name: "pix.simd" }
         Dep { name: "pix.raw.sensor" }
         Dep { name: "pix.raw.matrix" }
-        Dep { name: "pix.raw.packed" }
-        Dep { name: "pix.raw.stream" }
+        Dep { name: "pix.raw.packed", caps: [.Scheduler] }
+        Dep { name: "pix.raw.stream", caps: [.Scheduler] }
     ]
 }

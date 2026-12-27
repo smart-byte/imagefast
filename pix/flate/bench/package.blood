@@ -7,6 +7,6 @@ Package {
     caps: [.Fs, .Stdio, .Env, .Scheduler]
     deps: [
         Dep { name: "pix" }
-        Dep { name: "pix.flate" }
+        Dep { name: "pix.flate", caps: [.Scheduler] }
     ]
 }

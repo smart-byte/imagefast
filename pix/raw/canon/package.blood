@@ -1,13 +1,13 @@
 /// Canon camera raw files: CR2 with full-size, sRAW and mRAW pictures, CR3 with lossless and C-RAW ones.
 Package {
     name: "pix.raw.canon"
-    caps: []
-    test_caps: [.Scheduler, .Fs]
+    caps: [.Scheduler]
+    test_caps: [.Fs]
     deps: [
         Dep { name: "pix" }
-        Dep { name: "pix.ljpeg" }
+        Dep { name: "pix.ljpeg", caps: [.Scheduler] }
         Dep { name: "pix.raw.matrix" }
-        Dep { name: "pix.raw.packed" }
+        Dep { name: "pix.raw.packed", caps: [.Scheduler] }
         Dep { name: "pix.raw.sensor" }
         Dep { name: "pix.simd" }
     ]

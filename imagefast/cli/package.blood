@@ -4,8 +4,8 @@ Package {
     entry: "imagefast.cli.main"
     caps: [.Env, .Fs, .Stdio, .Scheduler]
     deps: [
-        Dep { name: "imagefast" }
+        Dep { name: "imagefast", caps: [.Scheduler] }
         Dep { name: "pix" }
-        Dep { name: "pix.raw" }
+        Dep { name: "pix.raw", caps: [.Scheduler] }
     ]
 }

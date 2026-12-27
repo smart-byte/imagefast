@@ -1,23 +1,22 @@
 /// Camera RAW files of every maker: which package reads them, and when the camera's own preview is enough.
 Package {
     name: "pix.raw"
-    caps: []
-    test_caps: [.Scheduler]
-    test_deps: [Dep { name: "pix.jpeg.encode" }]
+    caps: [.Scheduler]
+    test_deps: [Dep { name: "pix.jpeg.encode", caps: [.Scheduler] }]
     deps: [
         Dep { name: "pix" }
-        Dep { name: "pix.icc" }
-        Dep { name: "pix.jpeg" }
-        Dep { name: "pix.jxl" }
-        Dep { name: "pix.raw.canon" }
-        Dep { name: "pix.raw.crw" }
-        Dep { name: "pix.raw.develop" }
-        Dep { name: "pix.raw.dng" }
-        Dep { name: "pix.raw.fuji" }
-        Dep { name: "pix.raw.misc" }
-        Dep { name: "pix.raw.nikon" }
+        Dep { name: "pix.icc", caps: [.Scheduler] }
+        Dep { name: "pix.jpeg", caps: [.Scheduler] }
+        Dep { name: "pix.jxl", caps: [.Scheduler] }
+        Dep { name: "pix.raw.canon", caps: [.Scheduler] }
+        Dep { name: "pix.raw.crw", caps: [.Scheduler] }
+        Dep { name: "pix.raw.develop", caps: [.Scheduler] }
+        Dep { name: "pix.raw.dng", caps: [.Scheduler] }
+        Dep { name: "pix.raw.fuji", caps: [.Scheduler] }
+        Dep { name: "pix.raw.misc", caps: [.Scheduler] }
+        Dep { name: "pix.raw.nikon", caps: [.Scheduler] }
         Dep { name: "pix.raw.sensor" }
-        Dep { name: "pix.raw.sigma" }
-        Dep { name: "pix.raw.sony" }
+        Dep { name: "pix.raw.sigma", caps: [.Scheduler] }
+        Dep { name: "pix.raw.sony", caps: [.Scheduler] }
     ]
 }

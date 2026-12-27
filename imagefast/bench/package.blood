@@ -4,11 +4,11 @@ Package {
     entry: "imagefast.bench.main"
     caps: [.Env, .Fs, .Stdio, .Scheduler]
     deps: [
-        Dep { name: "imagefast" }
-        Dep { name: "imagefast.heic" }
+        Dep { name: "imagefast", caps: [.Scheduler] }
+        Dep { name: "imagefast.heic", caps: [.Scheduler] }
         Dep { name: "pix" }
-        Dep { name: "pix.color" }
+        Dep { name: "pix.color", caps: [.Scheduler] }
         Dep { name: "pix.harness", caps: [.Fs, .Stdio, .Scheduler] }
-        Dep { name: "pix.resize" }
+        Dep { name: "pix.resize", caps: [.Scheduler] }
     ]
 }

@@ -2,8 +2,7 @@
 /// animations that store only what changed.
 Package {
     name: "pix.gif.encode"
-    caps: []
-    test_caps: [.Scheduler]
+    caps: [.Scheduler]
     deps: [Dep { name: "pix" }]
-    test_deps: [Dep { name: "pix.gif" }]
+    test_deps: [Dep { name: "pix.gif", caps: [.Scheduler] }]
 }

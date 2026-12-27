@@ -4,6 +4,6 @@ Package {
     caps: [.Fs, .Stdio, .Scheduler]
     deps: [
         Dep { name: "pix" }
-        Dep { name: "pix.color" }
+        Dep { name: "pix.color", caps: [.Scheduler] }
     ]
 }

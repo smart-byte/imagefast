@@ -1,29 +1,29 @@
 /// One entrance to every format: find it, read it, scale it, write it.
 Package {
     name: "imagefast"
-    caps: []
-    test_caps: [.Fs, .Scheduler]
+    caps: [.Scheduler]
+    test_caps: [.Fs]
     deps: [
         Dep { name: "pix" }
-        Dep { name: "pix.avif" }
-        Dep { name: "pix.avif.encode" }
-        Dep { name: "pix.basic" }
-        Dep { name: "pix.color" }
-        Dep { name: "pix.gif" }
-        Dep { name: "pix.gif.encode" }
-        Dep { name: "pix.heif" }
-        Dep { name: "pix.icc" }
-        Dep { name: "pix.jpeg" }
-        Dep { name: "pix.jpeg.encode" }
-        Dep { name: "pix.jxl" }
-        Dep { name: "pix.jxl.encode" }
-        Dep { name: "pix.png" }
-        Dep { name: "pix.png.encode" }
-        Dep { name: "pix.psd" }
-        Dep { name: "pix.raw" }
-        Dep { name: "pix.resize" }
-        Dep { name: "pix.tiff" }
-        Dep { name: "pix.webp" }
-        Dep { name: "pix.webp.encode" }
+        Dep { name: "pix.avif", caps: [.Scheduler] }
+        Dep { name: "pix.avif.encode", caps: [.Scheduler] }
+        Dep { name: "pix.basic", caps: [.Scheduler] }
+        Dep { name: "pix.color", caps: [.Scheduler] }
+        Dep { name: "pix.gif", caps: [.Scheduler] }
+        Dep { name: "pix.gif.encode", caps: [.Scheduler] }
+        Dep { name: "pix.heif", caps: [.Scheduler] }
+        Dep { name: "pix.icc", caps: [.Scheduler] }
+        Dep { name: "pix.jpeg", caps: [.Scheduler] }
+        Dep { name: "pix.jpeg.encode", caps: [.Scheduler] }
+        Dep { name: "pix.jxl", caps: [.Scheduler] }
+        Dep { name: "pix.jxl.encode", caps: [.Scheduler] }
+        Dep { name: "pix.png", caps: [.Scheduler] }
+        Dep { name: "pix.png.encode", caps: [.Scheduler] }
+        Dep { name: "pix.psd", caps: [.Scheduler] }
+        Dep { name: "pix.raw", caps: [.Scheduler] }
+        Dep { name: "pix.resize", caps: [.Scheduler] }
+        Dep { name: "pix.tiff", caps: [.Scheduler] }
+        Dep { name: "pix.webp", caps: [.Scheduler] }
+        Dep { name: "pix.webp.encode", caps: [.Scheduler] }
     ]
 }

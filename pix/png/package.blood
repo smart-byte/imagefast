@@ -1,13 +1,12 @@
 /// PNG decoding: every colour type and bit depth, tRNS, palettes, Adam7, eXIf, iCCP and APNG's first frame.
 Package {
     name: "pix.png"
-    caps: []
-    test_caps: [.Scheduler]
+    caps: [.Scheduler]
     deps: [
         Dep { name: "pix" }
-        Dep { name: "pix.flate" }
-        Dep { name: "pix.icc" }
-        Dep { name: "pix.resize" }
+        Dep { name: "pix.flate", caps: [.Scheduler] }
+        Dep { name: "pix.icc", caps: [.Scheduler] }
+        Dep { name: "pix.resize", caps: [.Scheduler] }
         Dep { name: "pix.simd" }
     ]
 }

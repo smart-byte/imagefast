@@ -5,6 +5,6 @@ Package {
     caps: [.Fs, .Stdio, .Env, .Scheduler]
     deps: [
         Dep { name: "pix" }
-        Dep { name: "pix.icc" }
+        Dep { name: "pix.icc", caps: [.Scheduler] }
     ]
 }

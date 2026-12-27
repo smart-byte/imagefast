@@ -5,8 +5,8 @@ Package {
     caps: [.Fs, .Stdio, .Env, .Scheduler]
     deps: [
         Dep { name: "pix" }
-        Dep { name: "pix.basic" }
-        Dep { name: "pix.png" }
+        Dep { name: "pix.basic", caps: [.Scheduler] }
+        Dep { name: "pix.png", caps: [.Scheduler] }
         Dep { name: "pix.harness", caps: [.Fs, .Stdio, .Scheduler] }
     ]
 }

@@ -15,21 +15,20 @@ The library is new: it has no release yet, and names can still change. For web p
 
 ## Use it
 
-Needs [Blood](https://github.com/anomalyco/blood) 0.0.23, pinned in `workspace.blood`, and Clang. All commands run here.
+Needs [Blood](https://github.com/anomalyco/blood) 0.0.23 and Clang. Apart from the first, all commands run here.
 
-**From Blood.** `imagefast` has every format but HEIC; each one is a package of its own (`pix.jpeg`, `pix.raw`, ...), so a
-program links only what it names. Add the folders `imagefast` and `pix` to your workspace, and the packages to your manifest:
+**From Blood.** Add the library to your project by a commit or tag:
 
-```blood
-Package {
-    name: "app"
-    entry: "app.main"
-    caps: [.Env, .Fs, .Stdio, .Scheduler]
-    deps: [Dep { name: "imagefast" }, Dep { name: "pix" }, Dep { name: "pix.color" }]
-}
+```bash
+blood pkg add github:smart-byte/imagefast@COMMIT --path imagefast --caps Scheduler
 ```
 
-The work runs on all cores through `std.tasks.Tasks`:
+Blood lets fetched packages use several threads only if you allow it, one by one. The command prints a `Grant` line for each:
+put them into `grants: [...]` of your `workspace.blood`, or of `package.blood` if there is no workspace, and run it again.
+`imagefast` has every format but HEIC. Each one is also a package of its own, so a program that only reads JPEG files takes
+`--path pix/jpeg --name pix.jpeg` and links nothing else.
+
+The work runs on all cores through `std.tasks.Tasks`, which `main` provides:
 
 ```blood
 provide { std.tasks.PoolTasks } {

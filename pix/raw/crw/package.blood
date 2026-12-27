@@ -1,8 +1,7 @@
 /// Canon CRW: the CIFF files of the PowerShot G1 to G6, S30 to S70, Pro1 and Pro90 and of the EOS D30, D60, 10D and 300D.
 Package {
     name: "pix.raw.crw"
-    caps: []
-    test_caps: [.Scheduler]
+    caps: [.Scheduler]
     deps: [
         Dep { name: "pix" }
         Dep { name: "pix.raw.matrix" }

@@ -1,10 +1,10 @@
 /// WebAssembly module that reads HEIC files and nothing else.
 Package {
     name: "imagefast.web.heic"
-    caps: []
+    caps: [.Scheduler]
     deps: [
-        Dep { name: "imagefast" }
-        Dep { name: "pix.heic" }
+        Dep { name: "imagefast", caps: [.Scheduler] }
+        Dep { name: "pix.heic", caps: [.Scheduler] }
     ]
     ffi: Ffi { symbols: ["imagefast_*"] }
 }

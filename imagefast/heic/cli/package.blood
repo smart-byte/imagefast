@@ -5,6 +5,6 @@ Package {
     caps: [.Env, .Fs, .Stdio, .Scheduler]
     deps: [
         Dep { name: "imagefast.cli", caps: [.Env, .Fs, .Stdio, .Scheduler] }
-        Dep { name: "imagefast.heic" }
+        Dep { name: "imagefast.heic", caps: [.Scheduler] }
     ]
 }

@@ -3,7 +3,7 @@ Package {
     name: "imagefast.cabi"
     caps: [.Scheduler]
     deps: [
-        Dep { name: "imagefast" }
+        Dep { name: "imagefast", caps: [.Scheduler] }
     ]
     ffi: Ffi { symbols: ["imagefast_*"] }
 }

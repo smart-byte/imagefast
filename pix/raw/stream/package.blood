@@ -1,8 +1,7 @@
 /// Long streams of Huffman coded differences, as many makers store the samples of a sensor, read on all cores.
 Package {
     name: "pix.raw.stream"
-    caps: []
-    test_caps: [.Scheduler]
+    caps: [.Scheduler]
     deps: [
         Dep { name: "pix" }
         Dep { name: "pix.simd" }
