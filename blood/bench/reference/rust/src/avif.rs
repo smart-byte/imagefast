@@ -1,5 +1,5 @@
-//! AVIF still decode: avif-parse for the HEIF/ISOBMFF container, rav1d (pure Rust
-//! dav1d port, built without asm) for the AV1 bitstream, then a BT.601
+//! AVIF still decode: avif-parse for the HEIF/ISOBMFF container, rav1d (a Rust
+//! port of dav1d with its assembler code) for the AV1 bitstream, then a BT.601
 //! limited-range YUV to RGBA conversion with nearest-neighbour chroma.
 //! The alpha auxiliary item is not decoded (alpha is written as 255).
 

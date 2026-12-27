@@ -29,6 +29,7 @@ const LIST: &[&str] = &[
     "png encode png-default",
     "zune-png decode png",
     "mtpng encode png",
+    "mtpng-z6 encode png",
     "fast_image_resize resize rgba",
     "pic-scale resize rgba",
     "image-webp decode webp",
@@ -78,7 +79,7 @@ fn fail(msg: &str) -> ! {
 fn dispatch(lib: &str, op: &str, pos: &[String], o: &Opts) -> Result<Job, String> {
     match lib {
         "zune-jpeg" | "jpeg-decoder" | "jpeg-encoder" => jpeg::job(lib, op, pos, o),
-        "png" | "zune-png" | "mtpng" => png::job(lib, op, pos, o),
+        "png" | "zune-png" | "mtpng" | "mtpng-z6" => png::job(lib, op, pos, o),
         "fast_image_resize" | "pic-scale" => resize::job(lib, op, pos, o),
         "image-webp" => webp::job(lib, op, pos, o),
         "rawler" | "rawler-unpack" | "rawloader" => raw::job(lib, op, pos, o),
@@ -145,6 +146,7 @@ fn lib_crate(lib: &str) -> &str {
         "rav1d-avif" => "rav1d",
         "jxl-rs" => "jxl",
         "jixel-fast" => "jixel",
+        "mtpng-z6" => "mtpng",
         other => other,
     }
 }

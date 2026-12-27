@@ -56,9 +56,11 @@ const entry_t *raw_entries(size_t *n);
 const entry_t *tiff_gif_entries(size_t *n);
 const entry_t *resize_entries(size_t *n);
 const entry_t *imageio_entries(size_t *n);
+const entry_t *coreimage_entries(size_t *n);
 const entry_t *best_entries(size_t *n);
 const entry_t *jxl_entries(size_t *n);
 const entry_t *avif_heif_entries(size_t *n);
+const entry_t *single_entries(size_t *n);
 
 /* Shared helpers (io.c). */
 /* Decode any JPEG to RGBA8 (libjpeg-turbo); used by LibRaw preview. */

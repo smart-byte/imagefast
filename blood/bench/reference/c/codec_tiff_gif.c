@@ -110,8 +110,11 @@ static int decode_gif(const job_t *job, result_t *res) {
         ColorMapObject *cm = g->Image.ColorMap ? g->Image.ColorMap : g->SColorMap;
         if (!cm) goto done;
         idx = malloc((size_t)fw * fh);
-        for (int y = 0; y < fh; y++)
-            if (DGifGetLine(g, idx + (size_t)y * fw, fw) != GIF_OK) goto done;
+        /* Interlaced frames store every eighth row first, then those in between. */
+        static const int from[] = {0, 4, 2, 1}, step[] = {8, 8, 4, 2};
+        for (int pass = 0; pass < (g->Image.Interlace ? 4 : 1); pass++)
+            for (int y = from[pass]; y < fh; y += g->Image.Interlace ? step[pass] : 1)
+                if (DGifGetLine(g, idx + (size_t)y * fw, fw) != GIF_OK) goto done;
         out = calloc((size_t)cw * ch, 4);
         for (int y = 0; y < fh; y++) {
             int oy = g->Image.Top + y;

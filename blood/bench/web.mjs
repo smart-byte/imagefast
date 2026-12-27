@@ -120,8 +120,9 @@ for (const [name, kind, path] of jobs) {
   for (let i = 0; i < Number(values.rounds); i++) {
     const a = await timed(() => old.decode(bytes));
     if (kind === 'raw') width = a.result.width;
-    const b = await timed(() => ours.thumbnail(bytes, { width }));
-    const c = await timed(() => ours.thumbnail(bytes, { width: 1024 }));
+    // Both sides develop the sensor of a RAW file.
+    const b = await timed(() => ours.thumbnail(bytes, { width, cameraJpeg: false }));
+    const c = await timed(() => ours.thumbnail(bytes, { width: 1024, cameraJpeg: false }));
     best.old = Math.min(best.old, a.ms);
     best.full = Math.min(best.full, b.ms);
     best.small = Math.min(best.small, c.ms);

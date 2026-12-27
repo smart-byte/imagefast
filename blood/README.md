@@ -1,9 +1,9 @@
 # imagefast in Blood
 
-One library that turns any image into a smaller one. It reads camera RAW, JPEG, PNG, WebP, HEIC, AVIF, JPEG XL, TIFF, PSD,
-GIF, BMP, ICO, QOI, PNM and TGA, and writes JPEG, WebP, AVIF, JPEG XL, PNG, GIF, BMP, QOI, PNM and TGA. Written in
-[Blood](https://github.com/anomalyco/blood) without C code and without dependencies, for desktops, servers and, as
-WebAssembly, for browsers.
+One library that turns images of 15 formats into smaller ones. It reads camera RAW, JPEG, PNG, WebP, HEIC, AVIF, JPEG
+XL, TIFF, PSD, GIF, BMP, ICO, QOI, PNM and TGA, and writes JPEG, WebP, AVIF, JPEG XL, PNG, GIF, BMP, QOI, PNM and TGA.
+Written in [Blood](https://github.com/anomalyco/blood) without C code and without dependencies, for desktops, servers
+and, as WebAssembly, for browsers.
 
 ```blood
 let picture = imagefast.thumbnail(bytes, imagefast.Box { width: 1024 })?
@@ -63,11 +63,11 @@ blood build imagefast.cabi -o libimagefast.dylib --emit cdylib --emit-header=ima
 uint32_t info[6];                                /* width, height, source width and height, orientation, format */
 size_t room = 1024 * 1024 * 4 + 65536;           /* for a picture of up to 1024 by 1024 pixels */
 uint8_t *out = malloc(room);
-int64_t size = imagefast_transcode(bytes, length, 1024, 1024, false, 1 /* WebP */, 80, out, room, info, 6);
+int64_t size = imagefast_transcode(bytes, length, 1024, 1024, 0 /* flags */, 1 /* WebP */, 80, out, room, info, 6);
 if (size <= 0) { /* -1 malformed, -2 unsupported, -3 too large, -4 `out` is too small, 0 a wrong pointer or a defect */ }
 ```
 
-[imagefast/cabi/cabi.blood](imagefast/cabi/cabi.blood) lists the encodings, [imagefast/abi.blood](imagefast/abi.blood)
+[imagefast/cabi/cabi.blood](imagefast/cabi/cabi.blood) lists the flags and encodings, [imagefast/abi.blood](imagefast/abi.blood)
 describes the buffers and results.
 
 **In the browser, in Node, Deno and Bun.** `imagefast.cabi` is also the full WebAssembly module. `imagefast.web.raw`,
@@ -88,73 +88,97 @@ const { data } = await images.thumbnail(bytes, { width: 256, height: 256, cover:
 ```
 
 For RAW files, `cameraJpeg(bytes, 1600)` gives the JPEG that the camera left in the file, untouched, and `cameraName(bytes)`
-the camera.
+the camera. If that was set to Adobe RGB, browsers show the JPEG a little dull; `thumbnail` converts it.
 
 `transcode` writes `image/jpeg`, `image/webp`, `image/webp;lossless`, `image/avif`, `image/jxl`, `image/jxl;lossless`,
 `image/png`, `image/png;fast`, `image/gif`, `image/bmp`, `image/qoi`, `image/x-portable-anymap` and `image/x-tga`. Errors
 have a `code` such as `malformed` or `unsupported`. A call keeps its thread busy until it is done, so pages use a worker.
+
+**RAW files** hold what the sensor saw and nearly always a JPEG that the camera made of it. As usual, decoders and converters
+develop the sensor (`decode`, `convert` in the shell), while thumbnails take the camera's JPEG if it is large enough
+(`thumbnail`, `transcode`), which is two to five times faster. `camera_jpeg` in `pix.Options` and in `imagefast.Box` changes that,
+`--camera-jpeg` in the shell, `cameraJpeg: false` in JavaScript, and 2 among the flags in C.
 
 Build native code with `--lto thin`: without it the compiler cannot inline across object files, which costs up to 40 % of the
 speed. On Intel Macs it has to be `--lto full`, because Blood 0.0.23 fails to link anything else for them.
 
 ## Platforms
 
-Tested on Apple silicon, on Intel under Rosetta and as WebAssembly. All three write the same bytes, except for developed RAW
-files and lossy JPEG XL: WebAssembly cannot multiply and add without rounding in between, so single samples differ by one
-level there. Intel builds need a processor with AVX2 and FMA, and browsers need SIMD: Chrome 91, Firefox 89, Safari 16.4 or
-later. Static libraries for iOS and Linux build and link but have not been run, and Windows is untested.
+Tested on Apple silicon, on Intel under Rosetta, on Linux for ARM with glibc and with musl, and as WebAssembly. All write the
+same bytes, with three exceptions in WebAssembly: developed RAW files, lossy JPEG XL and a few AVIF files. It cannot multiply
+and add without rounding in between, so single samples differ slightly there. Static libraries for iOS build and link but have
+not been run, and Windows is untested.
+
+Intel builds need a processor with AVX2 and FMA, builds for Linux on ARM one with ARMv8.2 and dot product, and browsers need
+SIMD: Chrome 91, Firefox 89, Safari 16.4 or later. With musl, as on Alpine, a picture takes about twice as long as with glibc.
 
 ## Speed
 
-Each row names the fastest of 41 C, C++ and Rust libraries for that job, with its best time on one core or all. "Ours" uses
-all cores. "On one core" compares processor cycles and so leaves out what threads gain. Decoding ends in RGBA pixels.
-Measured on an Apple M3 Max that was busy with other work: [bench/RESULTS.md](bench/RESULTS.md) has all jobs,
-[bench/README.md](bench/README.md) the rules.
+Each row names the fastest of 44 other libraries for that job, with its best time on one core or all. "Ours" uses all cores.
+"On one core" compares processor cycles and so leaves out what threads gain. Decoding ends in RGBA pixels. Measured on an
+Apple M3 Max: [bench/RESULTS.md](bench/RESULTS.md) has all jobs, [bench/README.md](bench/README.md) the libraries and rules.
 
 | Job | Fastest other library | Its time | Ours | Faster | On one core |
 |---|---|--:|--:|--:|--:|
-| JPEG decode, 12 MP | libjpeg-turbo | 39.3 ms | 3.59 ms | 11x | 1.3x |
-| JPEG decode, 24 MP for 512 px | ImageIO | 41.7 ms | 1.66 ms | 25x | 2.7x |
-| JPEG encode, 12 MP | libjpeg-turbo | 24.6 ms | 1.74 ms | 14x | 1.3x |
-| PNG decode, 12 MP photo | zune-png | 91.4 ms | 16.5 ms | 5.6x | 1.5x |
-| PNG encode, 12 MP, fastest level | png | 54.5 ms | 4.87 ms | 11x | 1.6x |
-| PNG encode, 12 MP, level 6 | mtpng | 151 ms | 118 ms | 1.3x | 0.9x |
-| WebP decode, 12 MP lossy | libwebp | 135 ms | 109 ms | 1.2x | 1.1x |
-| WebP encode, 12 MP lossy | libwebp | 966 ms | 31.3 ms | 31x | 4.1x |
-| AVIF decode, 12 MP in 48 tiles | libavif with dav1d | 364 ms | 38.5 ms | 9.5x | 1.1x |
-| AVIF encode, 12 MP | libaom, speed 9 | 144 ms | 42.8 ms | 3.4x | 1.2x |
-| HEIC decode, 12 MP in 48 tiles | heic-rs | 36.0 ms | 26.1 ms | 1.4x | 1.9x |
-| JPEG XL decode, 12 MP lossy | libjxl | 29.4 ms | 38.2 ms | 0.8x | 1.3x |
-| JPEG XL encode, 12 MP lossless | libjxl, effort 1 | 6.70 ms | 13.1 ms | 0.5x | 0.4x |
-| JPEG XL encode, 12 MP lossless, small files | libjxl, effort 3 | 116 ms | 18.4 ms | 6.3x | 11x |
-| GIF decode, 12 MP | image | 74.4 ms | 2.23 ms | 33x | 5.8x |
-| TIFF decode, 12 MP LZW | ImageIO | 120 ms | 12.5 ms | 9.6x | 3.4x |
-| RAW to RGB, CR2, 24 MP | rawler | 481 ms | 20.2 ms | 24x | 6.3x |
-| RAW to RGB, CR3, 32 MP | rawler | 532 ms | 51.3 ms | 10x | 3.4x |
-| RAW to RGB, RW2, 20 MP | rawler | 141 ms | 9.03 ms | 16x | 5.3x |
-| Resize 12 MP to 1024 px, Lanczos3 | pic-scale | 2.40 ms | 0.63 ms | 3.8x | 2.6x |
-| 12 MP JPEG to 1024 px JPEG | C libraries combined | 39.1 ms | 2.90 ms | 13x | 1.6x |
-| 24 MP JPEG to 512 px WebP | C libraries combined | 56.1 ms | 3.94 ms | 14x | 3.1x |
+| JPEG decode, 12 MP | ImageIO, with the chip's JPEG decoder | 25.6 ms | 3.42 ms | 7.5x | 1.3x |
+| JPEG decode, 24 MP for 512 px | ImageIO, with the chip's JPEG decoder | 35.9 ms | 1.64 ms | 22x | 3.0x |
+| JPEG encode, 12 MP | libjpeg-turbo | 23.7 ms | 1.64 ms | 14x | 1.3x |
+| PNG decode, 12 MP photo | zune-png | 86.2 ms | 15.2 ms | 5.7x | 1.5x |
+| PNG encode, 12 MP, fastest level | png | 54.1 ms | 4.38 ms | 12x | 1.6x |
+| PNG encode, 12 MP, level 6 | mtpng, level 6 | 307 ms | 46.1 ms | 6.7x | 0.9x |
+| WebP decode, 12 MP lossy | libwebp | 116 ms | 96.2 ms | 1.2x | 1.1x |
+| WebP encode, 12 MP lossy | libwebp, method 4 | 817 ms | 21.1 ms | 39x | 4.1x |
+| AVIF decode, 12 MP | libavif with dav1d | 28.4 ms | 20.9 ms | 1.4x | 0.8x |
+| AVIF decode, 12 MP in 48 tiles | libheif with dav1d | 46.8 ms | 24.8 ms | 1.9x | 0.9x |
+| AVIF encode, 12 MP | libaom, speed 9 | 51.8 ms | 33.1 ms | 1.6x | 1.0x |
+| HEIC decode, 12 MP in 48 tiles | heic-rs | 29.6 ms | 14.1 ms | 2.1x | 1.9x |
+| JPEG XL decode, 12 MP lossy | libjxl | 27.1 ms | 22.6 ms | 1.2x | 1.2x |
+| JPEG XL encode, 12 MP lossless | libjxl, effort 1 | 6.21 ms | 10.5 ms | 0.6x | 0.4x |
+| JPEG XL encode, 12 MP lossless, small files | libjxl, effort 3 | 95.6 ms | 18.2 ms | 5.3x | 11x |
+| GIF decode, 12 MP | wuffs | 34.0 ms | 2.05 ms | 17x | 2.6x |
+| TIFF decode, 12 MP LZW | ImageIO | 105 ms | 11.1 ms | 9.4x | 3.4x |
+| RAW to RGB, CR2, 24 MP | Core Image, with the GPU | 113 ms | 18.7 ms | 6.0x | 6.5x |
+| RAW to RGB, CR3, 32 MP | rawler | 247 ms | 40.3 ms | 6.1x | 3.4x |
+| RAW to RGB, RW2, 20 MP | rawler | 79.7 ms | 8.41 ms | 9.5x | 5.2x |
+| RAW for 1024 px, CR2, from the sensor | Core Image, with the GPU | 85.9 ms | 6.41 ms | 13x | 10x |
+| RAW for 1024 px, CR2, the camera's JPEG | ImageIO | 32.9 ms | 2.42 ms | 14x | 1.9x |
+| Resize 12 MP to 1024 px, Lanczos3 | pic-scale | 2.29 ms | 0.59 ms | 3.9x | 2.6x |
+| 12 MP JPEG to 1024 px JPEG | ImageIO + libjpeg-turbo | 28.0 ms | 2.67 ms | 10x | 1.6x |
+| 24 MP JPEG to 512 px WebP | ImageIO + libwebp | 49.4 ms | 3.70 ms | 13x | 3.1x |
 
-22 of 51 jobs run at least ten times as fast as with the best other library. Most of that comes from using every core
-for one image, where most libraries use one. On one core the lead is mostly 1.1 to 3 times, and 3 to 6 times for RAW, for GIF
-and for writing lossy WebP. Libraries that use all cores themselves come close, as with HEIC and with PNG at level 6. Slower
-than the best are reading JPEG XL on all cores and writing it without loss, there against files that are 18 % larger.
+16 of 54 jobs run at least ten times as fast as with the best other library. Most of that comes from using every core
+for one image, where most libraries use one. On one core the lead is mostly 1.1 to 3 times, and 3 to 11 times for RAW and for
+writing lossy WebP; in seven jobs, reading AVIF among them, another library needs fewer cycles. A server that keeps every
+core busy with a file of its own gains that much and no more.
+
+Not every row is a clear win. Reading ordinary WebP photos, JPEG XL and AVIF is less than twice as fast, and libjxl at effort 1
+writes lossless JPEG XL 1.7 times as fast as this library, in files that are 18 % larger. ImageIO reads large JPEG files with
+a decoder in the chip. Against libjpeg-turbo, the fastest one in software, the lead is 11 times. libwebp is set to its
+default method 4. With its fastest, method 0, it needs 315 ms, for files that are 9 % larger than ours.
+
+Sixty files in twelve formats, in random order, become JPEGs of 1024 pixels in 372 ms with the same call for all. The fastest
+library for each step of each file, fourteen in all, takes 1451 ms, although choosing them and handing pixels from one to the
+next costs nothing there. On one core that is 2.3 times as much.
 
 WebAssembly runs on one thread. Against what the imagefast package ships today, in Node:
 
 | File | Today | These modules | Faster | Resized to 1024 px | To load, gzip: today / new |
 |---|--:|--:|--:|--:|--:|
-| HEIC, 12 MP in 48 tiles | 599 ms | 247 ms | 2.4x | 226 ms | 697 KB / 231 KB |
-| HEIC, 1280x720 | 47 ms | 15 ms | 3.1x | 15 ms | 697 KB / 231 KB |
-| TIFF, 12 MP LZW | 533 ms | 91 ms | 5.8x | 137 ms | 19 KB / 344 KB |
-| TIFF, 1080p Deflate | 142 ms | 23 ms | 6.0x | 30 ms | 19 KB / 344 KB |
-| PSD, 1080p | 41 ms | 9 ms | 4.8x | 20 ms | 3 KB / 192 KB |
-| RAW, CR2, half size | 658 ms | 94 ms | 7.0x | 67 ms | 398 KB / 957 KB |
-| RAW, NEF, half size | 273 ms | 38 ms | 7.1x | 18 ms | 398 KB / 957 KB |
-| RAW, ARW, half size | 197 ms | 41 ms | 4.8x | 20 ms | 398 KB / 957 KB |
+| HEIC, 12 MP in 48 tiles | 594 ms | 257 ms | 2.3x | 217 ms | 697 KB / 231 KB |
+| HEIC, 1280x720 | 33 ms | 13 ms | 2.6x | 15 ms | 697 KB / 231 KB |
+| TIFF, 12 MP LZW | 446 ms | 99 ms | 4.5x | 114 ms | 19 KB / 344 KB |
+| TIFF, 1080p Deflate | 97 ms | 16 ms | 6.1x | 24 ms | 19 KB / 344 KB |
+| PSD, 1080p | 28 ms | 6 ms | 4.9x | 13 ms | 3 KB / 192 KB |
+| RAW, CR2, half size | 598 ms | 97 ms | 6.2x | 86 ms | 398 KB / 958 KB |
+| RAW, NEF, half size | 222 ms | 35 ms | 6.3x | 33 ms | 398 KB / 958 KB |
+| RAW, ARW, half size | 112 ms | 33 ms | 3.3x | 30 ms | 398 KB / 958 KB |
 
-The module with everything is 5.6 MB, or 2 MB with gzip.
+## Size
+
+The library for C with everything in it is one file of 5.9 MB for Apple silicon after `strip -x`, or 3.1 MB with gzip.
+It needs nothing but the system's C library. Seventeen libraries that are usual for the same formats, trimmed to this
+job and linked into one file, take 7.5 MB, or 3.6 MB with gzip. Compiled for size, with `--opt s`, it is 4.3 MB against
+5.7 MB ([bench/README.md](bench/README.md#size)). The WebAssembly module with everything is 5.6 MB, or 2.1 MB with gzip.
 
 ## Limits
 
@@ -163,8 +187,10 @@ The module with everything is 5.6 MB, or 2 MB with gzip.
 - Written files carry no metadata: thumbnails are upright and in sRGB, so they need none.
 - Developed RAW files get the camera's white balance and one tone curve for all makers, not the camera's own style. Only
   the tone maps and tone curves that phones store in their DNG files are applied.
-- Not read: Nikon's High Efficiency files, compressed files of the Sony A7 V, Hasselblad multi-shot files, video frames in
-  HEIC, PSD files without a merged picture (they give the small preview inside), and TIFF with LogLuv, ThunderScan or LZMA.
+- RAW files that are not developed give the JPEG inside, which can be small: Nikon's High Efficiency files, compressed files
+  of the Sony A7 V, Hasselblad multi-shot files, and files of the Nikon E5700 and the Sony F828.
+- Not read: video frames in HEIC, PSD files without a merged picture (they give the small preview inside), and TIFF with
+  LogLuv, ThunderScan or LZMA.
 - Not written: HEIC, TIFF, PSD, RAW.
 
 ## Test

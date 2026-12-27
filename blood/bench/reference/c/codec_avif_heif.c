@@ -2,11 +2,13 @@
  *  libavif 1.4.2 with libaom 3.14.1 and SVT-AV1 4.3.0 as encoders, in 4:2:0 with 8 bits. The name says the speed;
  *  presets of SVT-AV1 above 10 write the same stills as 10.
  *  libavif 1.4.2 with dav1d 1.5.1 (AV1 decoder selected explicitly, NEON asm on).
- *  libheif 1.20.2 with the built-in libde265 1.0.16 HEVC decoder (HEIC).
+ *  It converts between RGBA and 4:2:0 with libyuv 1999, by its defaults: chroma averaged one way, bilinear the other.
+ *  libheif 1.20.2 with the built-in libde265 1.0.16 HEVC decoder (HEIC), and with dav1d for AVIF: unlike libavif it decodes
+ *  the tiles of a grid side by side.
  * --want: libheif takes the smallest embedded thumbnail whose longest edge is >= want;
  *         libavif has no reduced-size path here and ignores it.
- * --threads: libavif maxThreads (dav1d frame threads); libheif max decoding threads.
- *            0 lets each library pick. */
+ * --threads: libavif maxThreads, for dav1d, the encoders and the conversion to RGBA. That one stays on one thread for 4:2:0
+ *            with bilinear chroma, and so does the conversion from RGBA. libheif max decoding threads. 0 is every core. */
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -16,10 +18,11 @@
 
 #include "refc.h"
 
-#define AVIF_VER "1.4.2+dav1d-1.5.1"
-#define AOM_VER "3.14.1+libavif-1.4.2"
-#define SVT_VER "4.3.0+libavif-1.4.2"
+#define AVIF_VER "1.4.2+dav1d-1.5.1+libyuv-1999"
+#define AOM_VER "3.14.1+libavif-1.4.2+libyuv-1999"
+#define SVT_VER "4.3.0+libavif-1.4.2+libyuv-1999"
 #define HEIF_VER "1.20.2+libde265-1.0.16"
+#define HEIF_AVIF_VER "1.20.2+dav1d-1.5.1"
 
 static int is_avif(const uint8_t *p, size_t n) { return n >= 12 && !memcmp(p + 4, "ftypavif", 8); }
 static int is_heic(const uint8_t *p, size_t n) {
@@ -33,7 +36,6 @@ static int decode_avif(const job_t *job, result_t *res) {
     if (!dec) return 6;
     int rc = 6;
     avifRGBImage rgb;
-    memset(&rgb, 0, sizeof rgb);
     dec->codecChoice = AVIF_CODEC_CHOICE_DAV1D;
     dec->maxThreads = job->threads == 1 ? 1 : (job->threads > 0 ? job->threads : (int)sysconf(_SC_NPROCESSORS_ONLN));
     if (avifDecoderSetIOMemory(dec, job->in, job->in_len) != AVIF_RESULT_OK) goto done;
@@ -42,27 +44,27 @@ static int decode_avif(const job_t *job, result_t *res) {
     avifRGBImageSetDefaults(&rgb, dec->image);
     rgb.format = AVIF_RGB_FORMAT_RGBA;
     rgb.depth = 8;
-    rgb.rowBytes = (uint32_t)rgb.width * 4;
-    if (avifRGBImageAllocatePixels(&rgb) != AVIF_RESULT_OK) goto done;
-    if (avifImageYUVToRGB(dec->image, &rgb) != AVIF_RESULT_OK) goto done;
-    size_t n = (size_t)rgb.width * rgb.height * 4;
-    res->out = malloc(n);
-    if (!res->out) goto done;
-    for (uint32_t y = 0; y < rgb.height; y++)
-        memcpy(res->out + (size_t)y * rgb.width * 4, rgb.pixels + (size_t)y * rgb.rowBytes, (size_t)rgb.width * 4);
+    rgb.maxThreads = dec->maxThreads;
+    rgb.rowBytes = rgb.width * 4;
+    size_t n = (size_t)rgb.rowBytes * rgb.height;
+    rgb.pixels = malloc(n);
+    if (!rgb.pixels) goto done;
+    if (avifImageYUVToRGB(dec->image, &rgb) != AVIF_RESULT_OK) {
+        free(rgb.pixels);
+        goto done;
+    }
+    res->out = rgb.pixels;
     res->out_len = n;
     res->w = (int)rgb.width;
     res->h = (int)rgb.height;
     res->threads_used = dec->maxThreads;
     rc = 0;
 done:
-    avifRGBImageFreePixels(&rgb);
     avifDecoderDestroy(dec);
     return rc;
 }
 
-static int decode_heic(const job_t *job, result_t *res) {
-    if (!is_heic(job->in, job->in_len)) return REFC_UNSUPPORTED;
+static int decode_heif(const job_t *job, result_t *res) {
     struct heif_context *ctx = heif_context_alloc();
     if (!ctx) return 6;
     int rc = 6;
@@ -118,6 +120,12 @@ done:
     return rc;
 }
 
+static int decode_heic(const job_t *j, result_t *r) { return is_heic(j->in, j->in_len) ? decode_heif(j, r) : REFC_UNSUPPORTED; }
+/* libheif cannot tell dav1d how many threads to use, and dav1d takes every core. So there is no number for one. */
+static int decode_avif_heif(const job_t *j, result_t *r) {
+    return is_avif(j->in, j->in_len) && j->threads != 1 ? decode_heif(j, r) : REFC_UNSUPPORTED;
+}
+
 static int encode_avif(const job_t *job, result_t *res, avifCodecChoice codec, int speed) {
     avifImage *image = avifImageCreate((uint32_t)job->in_w, (uint32_t)job->in_h, 8, AVIF_PIXEL_FORMAT_YUV420);
     avifEncoder *enc = avifEncoderCreate();
@@ -133,12 +141,14 @@ static int encode_avif(const job_t *job, result_t *res, avifCodecChoice codec, i
     rgb.depth = 8;
     rgb.pixels = (uint8_t *)job->in;
     rgb.rowBytes = (uint32_t)job->in_w * 4;
+    /* Row by row, so that the compiler can use SIMD. */
     rgb.ignoreAlpha = AVIF_TRUE;
-    for (size_t i = 3; i < job->in_len; i += 4)
-        if (job->in[i] != 255) {
-            rgb.ignoreAlpha = AVIF_FALSE;
-            break;
-        }
+    for (int y = 0; y < job->in_h && rgb.ignoreAlpha; y++) {
+        const uint8_t *row = rgb.pixels + (size_t)y * rgb.rowBytes;
+        uint8_t all = 255;
+        for (uint32_t x = 3; x < rgb.rowBytes; x += 4) all &= row[x];
+        rgb.ignoreAlpha = all == 255;
+    }
     if (avifImageRGBToYUV(image, &rgb) != AVIF_RESULT_OK) goto done;
     enc->codecChoice = codec;
     enc->speed = speed;
@@ -175,6 +185,7 @@ static const entry_t entries[] = {
     {"svt-av1-p8", "encode", "avif", SVT_VER, encode_svt8},
     {"svt-av1-p10", "encode", "avif", SVT_VER, encode_svt10},
     {"libheif", "decode", "heic", HEIF_VER, decode_heic},
+    {"libheif-avif", "decode", "avif", HEIF_AVIF_VER, decode_avif_heif},
 };
 
 const entry_t *avif_heif_entries(size_t *n) {

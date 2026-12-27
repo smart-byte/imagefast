@@ -1,6 +1,6 @@
 // LibRaw 0.22.1 (C++). Output keeps the sensor orientation (user_flip=0), as the
-// protocol asks for no EXIF rotation. Ops: libraw-preview (largest embedded JPEG, decoded by libjpeg-turbo
-// with --want honored), libraw-half (half_size, camera WB, 8 bit sRGB), libraw-full (AHD,
+// protocol asks for no EXIF rotation. Ops: libraw-preview (the smallest embedded JPEG that is large enough for
+// --want, decoded by libjpeg-turbo), libraw-half (half_size, camera WB, 8 bit sRGB), libraw-full (AHD,
 // user_qual=3), libraw-full-linear (user_qual=0), libraw-unpack (raw_image u16 LE dump).
 // The `refc` binary links LibRaw built with OpenMP; threads=1 sets omp_set_num_threads(1).
 #include <cstdlib>
@@ -91,14 +91,17 @@ static int run_full_linear(const job_t *job, result_t *res) { return run_full(jo
 static int run_preview(const job_t *job, result_t *res) {
     LibRaw lr;
     if (open_raw(lr, job)) return REFC_UNSUPPORTED;
+    // The smallest that is large enough, or else the largest.
     int best = -1;
-    unsigned best_px = 0;
+    unsigned best_edge = 0;
+    const unsigned want = job->want > 0 ? (unsigned)job->want : ~0u;
     for (int i = 0; i < lr.imgdata.thumbs_list.thumbcount; i++) {
         const libraw_thumbnail_item_t &t = lr.imgdata.thumbs_list.thumblist[i];
-        unsigned px = (unsigned)t.twidth * t.theight;
-        if (t.tformat == LIBRAW_INTERNAL_THUMBNAIL_JPEG && px > best_px) {
+        unsigned edge = t.twidth > t.theight ? t.twidth : t.theight;
+        if (t.tformat != LIBRAW_INTERNAL_THUMBNAIL_JPEG || edge == 0) continue;
+        if (best_edge >= want ? edge >= want && edge < best_edge : edge > best_edge) {
             best = i;
-            best_px = px;
+            best_edge = edge;
         }
     }
     if (best < 0) return 6;

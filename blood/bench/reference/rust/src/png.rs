@@ -1,4 +1,4 @@
-//! PNG: image-rs `png` decode/encode, zune-png decode, mtpng multi-threaded encode.
+//! PNG: image-rs `png` decode/encode, zune-png decode, mtpng multi-threaded encode at its fast and its default level.
 
 use crate::bench::Out;
 use crate::common::{self, Job, Opts};
@@ -18,12 +18,11 @@ pub fn job(lib: &str, op: &str, pos: &[String], o: &Opts) -> Result<Job, String>
                 run: Box::new(move || if zune { decode_zune(&data) } else { decode_png(&data) }),
             })
         }
-        ("png", "encode") | ("mtpng", "encode") => {
+        ("png" | "mtpng" | "mtpng-z6", "encode") => {
             let fmt = common::arg(pos, 0, "format")?;
             let level = match (lib, fmt) {
-                ("png", "png") => png::Compression::Fastest,
+                (_, "png") => png::Compression::Fastest,
                 ("png", "png-default") => png::Compression::Balanced,
-                ("mtpng", "png") => png::Compression::Fastest,
                 _ => return Err(common::unsupported(lib, fmt)),
             };
             let input = common::arg(pos, 1, "in.rgba")?.to_string();
@@ -39,10 +38,12 @@ pub fn job(lib: &str, op: &str, pos: &[String], o: &Opts) -> Result<Job, String>
             }
             let pool = common::pool(o.threads)?;
             let threads = common::effective_threads(o.threads, &pool);
+            // Its default is level 6 of zlib.
+            let level = if lib == "mtpng" { mtpng::CompressionLevel::Fast } else { mtpng::CompressionLevel::Default };
             Ok(Job {
                 file: input,
                 threads,
-                run: Box::new(move || encode_mtpng(&pool, &rgba, w, h)),
+                run: Box::new(move || encode_mtpng(&pool, &rgba, w, h, level)),
             })
         }
         _ => Err(common::unsupported(lib, op)),
@@ -99,10 +100,16 @@ pub(crate) fn encode_png(rgba: &[u8], w: u32, h: u32, level: png::Compression) -
     Ok(Out { w, h, bytes: out })
 }
 
-fn encode_mtpng(pool: &rayon::ThreadPool, rgba: &[u8], w: u32, h: u32) -> Result<Out, String> {
+fn encode_mtpng(
+    pool: &rayon::ThreadPool,
+    rgba: &[u8],
+    w: u32,
+    h: u32,
+    level: mtpng::CompressionLevel,
+) -> Result<Out, String> {
     let mut opts = mtpng::encoder::Options::new();
     opts.set_thread_pool(pool).map_err(|e| format!("mtpng: {e}"))?;
-    opts.set_compression_level(mtpng::CompressionLevel::Fast)
+    opts.set_compression_level(level)
         .map_err(|e| format!("mtpng: {e}"))?;
     let mut header = mtpng::Header::new();
     header.set_size(w, h).map_err(|e| format!("mtpng: {e}"))?;

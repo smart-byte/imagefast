@@ -47,8 +47,6 @@ codegen-units = 16
 
 [dependencies.rav1d]
 version = "1.1"
-default-features = false
-features = ["bitdepth_8", "bitdepth_16"]
 
 [dependencies.avif-parse]
 version = "2.1"

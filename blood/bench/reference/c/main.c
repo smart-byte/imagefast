@@ -28,7 +28,7 @@ static void sample(uint64_t *cpu_ns, uint64_t *cyc, uint64_t *ins) {
 }
 
 static uint64_t fnv1a64(const uint8_t *p, size_t n) {
-    uint64_t h = 1469598103934665603ULL;
+    uint64_t h = 14695981039346656037ULL;
     for (size_t i = 0; i < n; i++) {
         h ^= p[i];
         h *= 1099511628211ULL;
@@ -51,17 +51,21 @@ static void usage(void) {
     exit(2);
 }
 
-static const entry_t *g_all[64];
+static const entry_t *g_all[128];
 static size_t g_count;
 
 static void collect(void) {
     const entry_t *(*getters[])(size_t *) = {jpeg_entries, png_entries, wuffs_entries, webp_entries,
                                              raw_entries, tiff_gif_entries, resize_entries,
-                                             imageio_entries, best_entries, jxl_entries, avif_heif_entries};
+                                             imageio_entries, coreimage_entries, best_entries, jxl_entries,
+                                             avif_heif_entries, single_entries};
     for (size_t g = 0; g < sizeof getters / sizeof getters[0]; g++) {
         size_t n = 0;
         const entry_t *t = getters[g](&n);
-        for (size_t i = 0; i < n && g_count < 64; i++) g_all[g_count++] = &t[i];
+        for (size_t i = 0; i < n; i++) {
+            if (g_count == sizeof g_all / sizeof g_all[0]) abort();
+            g_all[g_count++] = &t[i];
+        }
     }
 }
 
