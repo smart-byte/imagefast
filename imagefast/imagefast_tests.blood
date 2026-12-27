@@ -148,3 +148,22 @@ test "the HEVC decoder is in no other package than PATENTS.md says" {
     }
     assert found.contains("imagefast") && found.contains("pix.heif")
 }
+
+// Blood complains about this only in projects that fetch the package.
+test "a package that runs on several threads says so in its manifest" {
+    provide { std.sys.SystemFs } {
+        for root in ["imagefast", "pix"] {
+            let files = std.fs_ops.walk_dir(root)?
+            for file in files {
+                if !std.text.ends_with(file.path, "/package.blood") { continue }
+                let caps = std.text.split(std.text.split(std.sys.Fs.read_text(file.path)?, "\n    caps: [")[1], "]")[0]
+                let folder = std.text.split(file.path, "package.blood")[0]
+                for other in files {
+                    if other.depth != file.depth || !std.text.starts_with(other.path, folder) { continue }
+                    if !std.text.ends_with(other.path, ".blood") || std.text.ends_with(other.path, "_tests.blood") { continue }
+                    assert std.text.contains(caps, ".Scheduler") || !std.text.contains(std.sys.Fs.read_text(other.path)?, "std.tasks.Tasks")
+                }
+            }
+        }
+    }
+}
