@@ -1,6 +1,6 @@
 /**
- * Runs the WebAssembly modules built from `imagefast.cabi` (every format, with encoders) and `imagefast.web.*` (one
- * format each, decoding only) in browsers, workers, Node, Deno and Bun.
+ * Runs the WebAssembly modules built from `imagefast.cabi` (every format but HEIC, with encoders), `imagefast.heic.cabi`
+ * (the same with HEIC) and `imagefast.web.*` (one format each, decoding only) in browsers, workers, Node, Deno and Bun.
  *
  * @typedef {{ width: number, height?: number, cover?: boolean, cameraJpeg?: boolean }} Box Box in pixels; never enlarges.
  * Without `height` only the width counts. `cover` fills the box and cuts off what sticks out. RAW files give the JPEG that the
