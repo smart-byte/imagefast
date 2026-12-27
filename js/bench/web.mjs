@@ -1,22 +1,22 @@
 #!/usr/bin/env node
-// The WebAssembly modules against the decoders that the imagefast package has today: libheif-js, UTIF, the PSD reader in
+// The library's WebAssembly modules against the decoders that this package has today: libheif-js, UTIF, the PSD reader in
 // src/ and LibRaw as WebAssembly. Everything runs in this process on one thread, as it would in one worker.
 //
-//   node blood/bench/web.mjs [NAME...] [--rounds 5]
+//   node js/bench/web.mjs [NAME...] [--rounds 5]
 //
-// Needs `npm ci`. Environment: IFX_WEB (folder with heic.wasm, tiff.wasm, psd.wasm and raw.wasm, built from imagefast.web.*)
+// Needs `bun install` in js/. Environment: IFX_WEB (folder with heic.wasm, tiff.wasm, psd.wasm and raw.wasm, built from imagefast.web.*)
 // and IFX_CORPUS (the test files).
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { gzipSync } from 'node:zlib';
 import { createServer } from 'vite';
-import { load } from '../imagefast/web/loader.js';
+import { load } from '../../blood/imagefast/web/loader.js';
 
 const { values, positionals } = parseArgs({ allowPositionals: true, options: { rounds: { type: 'string', default: '5' } } });
 const { IFX_WEB, IFX_CORPUS } = process.env;
 if (!IFX_WEB || !IFX_CORPUS) throw new Error('set IFX_WEB and IFX_CORPUS');
-const root = new URL('../../', import.meta.url).pathname;
+const root = new URL('../', import.meta.url).pathname;
 const vite = await createServer({
   root,
   configFile: false,

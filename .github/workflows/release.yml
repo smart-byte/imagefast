@@ -1,11 +1,12 @@
-name: Release
+name: Release npm package
 
-# Pushing a version tag (v0.2.0) publishes that version to npm and creates the GitHub release from its changelog section.
+# Pushing a tag such as js-v0.2.0 publishes that version of js/ to npm and creates the GitHub release from its changelog
+# section. Tags without `js-` belong to the library and publish nothing here.
 # npm trusts this workflow directly (trusted publishing over OIDC), so no token is stored: the package's settings on
 # npmjs.com must name repository smart-byte/imagefast and workflow file release.yml, with direct `npm publish` allowed.
 on:
   push:
-    tags: ['v*']
+    tags: ['js-v*']
 
 permissions:
   contents: read
@@ -17,11 +18,14 @@ jobs:
     permissions:
       contents: write # create the GitHub release
       id-token: write # prove to npm which workflow this is; npm also signs the provenance statement with it
+    defaults:
+      run:
+        working-directory: js
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
-          node-version-file: .nvmrc
+          node-version-file: js/.nvmrc
           registry-url: https://registry.npmjs.org
           package-manager-cache: false # a release builds from scratch
       - uses: oven-sh/setup-bun@v2
@@ -30,7 +34,7 @@ jobs:
       - name: Check the tag against package.json and the changelog
         run: |
           version=$(node -p "require('./package.json').version")
-          [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "::error::tag $GITHUB_REF_NAME does not match package.json version $version"; exit 1; }
+          [ "js-v$version" = "$GITHUB_REF_NAME" ] || { echo "::error::tag $GITHUB_REF_NAME does not match package.json version $version"; exit 1; }
           grep -q "^## \[$version\] - [0-9]" CHANGELOG.md || { echo "::error::CHANGELOG.md has no dated section for $version"; exit 1; }
       # Trusted publishing needs npm 11.5.1 or newer; Node 22 ships npm 10.
       - run: npm install -g npm@11
@@ -41,5 +45,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          awk -v heading="## [${GITHUB_REF_NAME#v}]" 'index($0, "## [") == 1 { on = index($0, heading) == 1; next } on' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
-          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md" --verify-tag
+          awk -v heading="## [${GITHUB_REF_NAME#js-v}]" 'index($0, "## [") == 1 { on = index($0, heading) == 1; next } on' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          gh release create "$GITHUB_REF_NAME" --title "npm package ${GITHUB_REF_NAME#js-v}" --notes-file "$RUNNER_TEMP/notes.md" --verify-tag

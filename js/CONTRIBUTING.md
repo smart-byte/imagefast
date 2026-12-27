@@ -1,7 +1,8 @@
-# Contributing
+# Contributing to the npm package
 
-Thanks for helping out. imagefast keeps its core tiny (browser-native decoding only) and puts every
-other format behind an opt-in plugin, so most contributions land in one of the decoders.
+Thanks for helping out. All paths and commands here are meant for this folder, `js/`. The package keeps its core tiny
+(browser-native decoding only) and puts every other format behind an opt-in plugin, so most contributions land in one
+of the decoders.
 
 ## Setup
 
@@ -40,10 +41,10 @@ RAW and HEIC decoding need real camera files, which are not in the repo; `bench/
 
 ## Releasing
 
-For maintainers. Pushing a version tag publishes to npm:
+For maintainers. Pushing a tag that starts with `js-v` publishes to npm; plain `v` tags belong to the library:
 
 1. In one commit, set `version` in `package.json` and put the date on that version's section in `CHANGELOG.md`.
-2. Tag that commit and push both: `git tag v0.2.0 && git push origin main v0.2.0`.
+2. Tag that commit and push both: `git tag js-v0.2.0 && git push origin main js-v0.2.0`.
 
 `.github/workflows/release.yml` then checks that the tag, `package.json` and the changelog agree, runs the tests,
 publishes with provenance and creates the GitHub release from the changelog section. npm trusts that workflow directly

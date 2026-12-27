@@ -28,12 +28,12 @@ one side and the fastest library for each file on the other. It takes the same e
 node blood/bench/mixed.mjs FOLDER [--width 1024] [--rounds 3]
 ```
 
-`web.mjs` compares the browser modules with what imagefast ships today, in Node on one thread: libheif-js, UTIF, the PSD
-reader and the LibRaw module against `heic.wasm`, `tiff.wasm`, `psd.wasm` and `raw.wasm`, built as in
+`web.mjs` in `js/bench` compares the browser modules with what the npm package ships today, in Node on one thread: libheif-js,
+UTIF, the PSD reader and the LibRaw module against `heic.wasm`, `tiff.wasm`, `psd.wasm` and `raw.wasm`, built as in
 [../README.md](../README.md).
 
 ```bash
-IFX_WEB=/folder/with/modules IFX_CORPUS=... node blood/bench/web.mjs
+IFX_WEB=/folder/with/modules IFX_CORPUS=... node js/bench/web.mjs
 ```
 
 `threads.c` is a check, not a benchmark. It calls the C library, built as in [../README.md](../README.md), from several

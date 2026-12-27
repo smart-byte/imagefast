@@ -2,7 +2,7 @@
   "$schema": "https://context7.com/schema/context7.json",
   "projectTitle": "imagefast",
   "description": "Image dimensions, thumbnails and RAW previews in the browser on a worker pool, with opt-in decoders for camera RAW, HEIC, TIFF and PSD.",
-  "excludeFolders": ["src", "bench", "site", "wasm", "dist"],
+  "excludeFolders": ["blood", "js/src", "js/bench", "js/site", "js/wasm"],
   "excludeFiles": ["CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md", "THIRD_PARTY_NOTICES.md"],
   "rules": [
     "Create one createImageFast() instance per app and reuse it. Create it in browser-only code, after mount when rendering on the server.",

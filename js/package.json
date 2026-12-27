@@ -30,7 +30,8 @@
   "author": "Smart-Byte GmbH",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/smart-byte/imagefast.git"
+    "url": "git+https://github.com/smart-byte/imagefast.git",
+    "directory": "js"
   },
   "homepage": "https://imagefast.dev",
   "bugs": {

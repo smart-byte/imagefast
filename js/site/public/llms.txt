@@ -25,10 +25,10 @@ const { bitmap } = await fast.bitmap(file, { width: 800, height: 600, fit: 'cove
 ## Docs
 
 - [Full documentation](https://imagefast.dev/llms-full.txt): every option with its default, result fields, error codes, formats, the plugin interface and browser requirements
-- [Benchmarks](https://github.com/smart-byte/imagefast/blob/main/BENCHMARKS.md): method and results
-- [Changelog](https://github.com/smart-byte/imagefast/blob/main/CHANGELOG.md)
+- [Benchmarks](https://github.com/smart-byte/imagefast/blob/main/js/BENCHMARKS.md): method and results
+- [Changelog](https://github.com/smart-byte/imagefast/blob/main/js/CHANGELOG.md)
 
 ## Optional
 
-- [Source on GitHub](https://github.com/smart-byte/imagefast)
+- [Source on GitHub](https://github.com/smart-byte/imagefast/tree/main/js)
 - [Package on npm](https://www.npmjs.com/package/imagefast)
