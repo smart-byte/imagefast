@@ -70,7 +70,7 @@ pub fn Paint.row(paint: view Paint, h: Header, rows: view Rows, data: [u8], y: u
         paint.depth.to_bytes(lines.raw[i], h.w, mut lines.samples[i])
     }
     match h.mode {
-        MODE_INDEXED => paint.mapped(h, lines.samples[0], mut out),
+        MODE_INDEXED => paint.mapped(h, lines.samples[0], if n > 1 { lines.samples[1].view_of() } else { lines.samples[0].view_of()[0..0] }, mut out),
         MODE_LAB => paint.lab_row(h, lines, mut out),
         MODE_CMYK => paint.inks_row(h, mut lines, mut out),
         _ => {
@@ -90,12 +90,15 @@ pub fn Paint.row(paint: view Paint, h: Header, rows: view Rows, data: [u8], y: u
     true
 }
 
-priv fn Paint.mapped(paint: view Paint, h: Header, codes: [u8], mut out: [u8]) {
+/// Colours by index. `alpha` is the transparency channel, if the file has one.
+priv fn Paint.mapped(paint: view Paint, h: Header, codes: [u8], alpha: [u8], mut out: [u8]) {
     let ch = paint.layout.channels()
     for x in 0..h.w {
         let code = codes[x].to_u64()
         for c in 0..3u64 { out[x * ch + c] = h.palette[c * 256 + code] }
-        if ch == 4 { out[x * 4 + 3] = if h.clear_index == .Some(code) { 0 } else { 255 } }
+        if ch == 4 {
+            out[x * 4 + 3] = if h.clear_index == .Some(code) { 0 } else if alpha.is_empty() { 255 } else { alpha[x] }
+        }
     }
 }
 

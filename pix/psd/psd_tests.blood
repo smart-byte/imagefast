@@ -126,6 +126,17 @@ test "colour modes" {
         m.resources = [(1047, [0, 2])]
         assert probe(m.file())?.has_alpha
         assert pixels_of(m.file(), pix.Options {})?.data == [1, 101, 201, 255, 2, 102, 202, 0]
+        let with_alpha = row_of(MODE_INDEXED, 8, 2, [[1, 2], [0, 128]])
+        with_alpha.colours = m.colours.clone()
+        assert pixels_of(with_alpha.file(), pix.Options {})?.data == [1, 101, 201, 0, 2, 102, 202, 128]
+    }
+}
+
+test "a document above the limit is refused, whatever its profile" {
+    provide { std.tasks.PoolTasks } {
+        let m = row_of(MODE_RGB, 8, 2, [[1, 2], [3, 4], [5, 6]])
+        m.resources = [(1039, Vec.filled<u8>(1_000_000, 0))]
+        assert (try decode(m.file(), pix.Options { max_pixels: 1 })).err() == .Some(pix.Error.TooLarge { w: 2, h: 1 })
     }
 }
 

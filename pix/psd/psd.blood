@@ -12,9 +12,11 @@ pub fn probe(bytes: [u8]) -> pix.Info fails { pix.Error } {
 
 /// A document without a merged image gives its thumbnail, however small, because its layers are not put together here.
 pub fn decode(bytes: [u8], options: pix.Options) -> pix.Image needs { std.tasks.Tasks } fails { pix.Error } {
+    // The size is checked before the profile and palette are copied.
+    let start = Header.start(bytes)?
+    options.admit(start.w.to_u32(), start.h.to_u32())?
     let h = Header.read(bytes)?
     let (w, high) = (h.w.to_u32(), h.h.to_u32())
-    options.admit(w, high)?
     let k = options.reduction(w, high).to_u64()
     if (k > 1 || !h.is_merged) && h.thumbnail_pixels(bytes, options) is .Some(pixels) { return pix.Image { pixels, full_w: w, full_h: high } }
     if !h.is_merged { fail .Unsupported }
