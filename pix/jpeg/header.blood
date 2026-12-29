@@ -60,8 +60,10 @@ pub struct Headers {
     /// MCUs between restart markers; 0 without them.
     pub restart: u32 = 0,
     pub orientation: pix.Orientation = pix.Orientation.Up,
-    /// The byte that says so, 0 if none does.
+    /// Where the orientation value starts in the file, 0 if none does, with its size in bytes and its byte order.
     pub orientation_at: u64 = 0,
+    pub orientation_size: u64 = 0,
+    pub orientation_big: bool = false,
     pub jfif: bool = false,
     /// The colour transform that an Adobe segment names.
     pub adobe: Option<u8> = .None,
@@ -69,6 +71,11 @@ pub struct Headers {
     /// Which components have had a scan, and how many scans there were.
     pub scanned: [bool; 4] = [false; 4],
     priv scans: u64 = 0,
+    pub most_scans: u64 = MOST_SCANS,
+    /// What the sides are divided by, or 0 to go by the wanted size.
+    pub reduction: u64 = 0,
+    /// For arithmetic coding, the lowest bit of each coefficient that a scan has given, by component; 255 before the first.
+    priv given: [[u8; 64]; 4] = [[255; 64]; 4],
 }
 
 pub fn Headers.start(bytes: [u8]) -> Headers fails { pix.Error } {
@@ -78,6 +85,11 @@ pub fn Headers.start(bytes: [u8]) -> Headers fails { pix.Error } {
         dc: [Codebook {}, Codebook {}, Codebook {}, Codebook {}],
         ac: [Codebook {}, Codebook {}, Codebook {}, Codebook {}],
     }
+}
+
+/// Reads on past the frame header to the scan, as far as the bytes go. EXIF data may come after the frame header.
+pub fn Headers.read_to_scan(mut h: Headers, bytes: [u8]) fails { pix.Error } {
+    let _ = h.advance(bytes, false) catch { pix.Error.Malformed => false, pix.Error.Unsupported => false, _ => ? }
 }
 
 /// Whether `bytes` begin with a JPEG start marker and another marker.
@@ -111,6 +123,8 @@ pub fn Headers.advance(mut h: Headers, bytes: [u8], stop_at_frame: bool) -> bool
 
 /// One segment, whose content is `b[at..]`.
 priv fn Headers.segment(mut h: Headers, b: [u8], code: u8, at: u64) fails { pix.Error } {
+    // Behind the first scan these no longer count, as in libjpeg, whose headers end there.
+    if code & 0xf0 == 0xe0 && h.scans > 0 { return }
     let body = b[at..b.len()]
     if code == 0xc4 {
         h.huffman_tables(body)?
@@ -127,9 +141,11 @@ priv fn Headers.segment(mut h: Headers, b: [u8], code: u8, at: u64) fails { pix.
     } else if code == 0xe0 {
         h.jfif = h.jfif || body.starts_with(b"JFIF\0")
     } else if code == 0xe1 && body.starts_with(b"Exif\0") && body.len() > 6 {
-        if h.orientation_at == 0 && orientation_in(b[at + 6..]) is .Some((o, place)) {
+        if h.orientation_at == 0 && orientation_in(b[at + 6..]) is .Some((o, place, size, big)) {
             h.orientation = o
             h.orientation_at = at + 6 + place
+            h.orientation_size = size
+            h.orientation_big = big
         }
     } else if code == 0xe2 && body.starts_with(b"ICC_PROFILE\0") && body.len() > 14 {
         h.icc.push(IccPart { number: body[12], start: at + 14, end: b.len() })
@@ -173,7 +189,9 @@ priv fn Headers.quant_tables(mut h: Headers, body: [u8]) fails { pix.Error } {
         let size: u64 = if wide { 128 } else { 64 }
         if at + size > body.len() { fail .Malformed }
         for k in 0..64u64 {
-            h.quant[slot][ZIGZAG[k].to_u64()] = if wide { u16_at(body, at + k * 2)?.to_u16() } else { body[at + k].to_u16() }
+            let v = if wide { u16_at(body, at + k * 2)? } else { body[at + k].to_u32() }
+            // Dequantised coefficients are 16-bit, so a factor above 32767 would flip their sign.
+            h.quant[slot][ZIGZAG[k].to_u64()] = std.num.min(v, 32767).to_u16()
         }
         h.quant_present[slot] = true
         at += size
@@ -215,12 +233,20 @@ priv fn Headers.frame_header(mut h: Headers, body: [u8], code: u8) fails { pix.E
     }
     let progressive = code == 0xc2 || code == 0xca
     let arithmetic = code >= 0xc9
+    // It goes on without data, so thousands of short streams could take any time. Nobody is known to write such files.
+    if arithmetic && h.most_scans < MOST_SCANS { fail .Unsupported }
     h.frame = .Some(Frame { w: columns, h: rows, progressive, arithmetic, deep: body[0] == 12, comps, max_h, max_v })
 }
 
-/// Most scans that a progressive picture of `w` x `h` pixels may have. Each one costs a walk over all blocks even if it has
-/// no data, so without a limit a file of a few kilobytes could take hours. Encoders write about ten.
-priv fn scan_limit(w: u32, h: u32) -> u64 { std.num.clamp((1 << 31) / (w.to_u64() * h.to_u64()), 32, 500) }
+/// Most scans that a small progressive picture may have.
+pub const MOST_SCANS: u64 = 500
+
+/// The same for a stream of which a file can have thousands.
+pub const MOST_SCANS_OF_MANY: u64 = 32
+
+/// The same for `w` x `h` pixels. Each scan costs a walk over all blocks even if it has no data, so without a limit a file of a
+/// few kilobytes could take hours. Encoders write about ten.
+priv fn scan_limit(w: u32, h: u32) -> u64 { std.num.clamp((1 << 31) / (w.to_u64() * h.to_u64()), 32, MOST_SCANS) }
 
 /// Whether all scans have been read as far as the frame header tells: a sequential file has one for each component.
 pub fn Headers.is_complete(h: view Headers) -> bool {
@@ -270,6 +296,17 @@ pub fn Headers.scan(mut h: Headers, bytes: [u8]) -> Scan fails { pix.Error } {
         let dc_only = scan.from == 0 && scan.to == 0
         let ac_only = scan.from > 0 && scan.from <= scan.to && scan.to < 64 && count == 1
         if !(dc_only || ac_only) || scan.low > 13 || (scan.high != 0 && scan.high != scan.low + 1) { fail .Malformed }
+        // Arithmetic coding goes on without data, so a few bytes can cost the full time of a scan. In the order of the
+        // standard, no scan gives a bit that another one has given.
+        if frame.arithmetic {
+            for p in scan.parts {
+                for k in scan.from.to_u64()..=scan.to.to_u64() {
+                    let given = h.given[p.comp.to_u64()][k].to_u32()
+                    if given != (if scan.high == 0 { 255 } else { scan.high }) { fail .Malformed }
+                    h.given[p.comp.to_u64()][k] = scan.low.to_u8()
+                }
+            }
+        }
     } else {
         // Whatever the header says, there is only one kind of sequential scan.
         scan.from = 0
@@ -279,7 +316,7 @@ pub fn Headers.scan(mut h: Headers, bytes: [u8]) -> Scan fails { pix.Error } {
         if !frame.arithmetic { h.add_standard_tables() }
     }
     h.scans += 1
-    if h.scans > scan_limit(frame.w, frame.h) { fail .Unsupported }
+    if h.scans > std.num.min(scan_limit(frame.w, frame.h), h.most_scans) { fail .Unsupported }
     for p in scan.parts { h.scanned[p.comp.to_u64()] = true }
     h.at = end
     scan

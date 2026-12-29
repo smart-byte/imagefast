@@ -57,3 +57,13 @@ test "damaged data loses the byte after each FF too, wherever it is cut" {
         }
     }
 }
+
+test "fill bytes in front of a marker are not part of the data before it" {
+    let bytes: [u8] = [1, 2, 3, 4, 0xff, 0xff, 0xd0, 5, 6, 7, 0xff, 0xff, 0xd9]
+    let (spans, end) = spans(bytes, 0, [5u64, 11], 1000, 2000)
+    assert spans.len() == 2
+    assert spans[0].to == 4
+    assert spans[1].from == 7
+    assert spans[1].to == 10
+    assert end == 11
+}

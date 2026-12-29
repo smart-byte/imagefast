@@ -208,16 +208,26 @@ priv fn resampled(p: pix.Yuv, l: Layout) -> pix.Yuv needs { std.tasks.Tasks } {
     pix.Yuv { w: p.w, h: p.h, y, cb: resample(p.cb, cw, ch), cr: resample(p.cr, cw, ch) }
 }
 
+/// The source samples `[a, b)` that output sample `i` averages. A plane half as large takes pairs from the origin, as
+/// JPEG subsampling does, and an odd last sample stands alone.
+@inline(always)
+priv fn span(i: u64, from: u64, to: u64) -> (u64, u64) {
+    if to == (from + 1) / 2 {
+        let a = 2 * i
+        return (a, std.num.min(a + 2, from))
+    }
+    let a = i * from / to
+    (a, std.num.max(a + 1, (i + 1) * from / to))
+}
+
 /// Averages the samples that fall on each output sample; where the plane grows, the nearest one is taken.
 priv fn resample(p: pix.Plane, w: u64, h: u64) -> pix.Plane needs { std.tasks.Tasks } {
     let (sw, sh) = size_of(p)
     let data = Vec.filled<u8>(w * h, 0)
     std.tasks.par_for_chunks_mut<u8>(mut data.view_of_mut(), w) { y, mut line =>
-        let y0 = y * sh / h
-        let y1 = std.num.max(y0 + 1, (y + 1) * sh / h)
+        let (y0, y1) = span(y, sh, h)
         for x in 0..w {
-            let x0 = x * sw / w
-            let x1 = std.num.max(x0 + 1, (x + 1) * sw / w)
+            let (x0, x1) = span(x, sw, w)
             let sum: u64 = 0
             for r in y0..y1 {
                 for i in x0..x1 { sum += p.data[r * p.stride + i].to_u64() }

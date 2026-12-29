@@ -126,6 +126,19 @@ test "planes of other sizes are resampled and other matrices converted" {
 
 priv fn raster(w: u32, h: u32, len: u64) -> pix.Pixels { .Packed(pix.Raster { w, h, layout: .Gray, data: Vec.filled(len, 1) }) }
 
+test "half-size planes take pairs from the origin, the odd last sample alone" {
+    provide { std.tasks.PoolTasks } {
+        let data: Vec<u8> = []
+        for _ in 0..16 {
+            for x in 0..17 { data.push(if (x / 2) % 2 == 0 { 200 } else { 40 }) }
+        }
+        let r = resample(pix.Plane { w: 17, h: 16, stride: 17, data }, 9, 8)
+        for y in 0..8 {
+            for x in 0..9 { assert r.data[y * 9 + x] == if x % 2 == 0 { 200 } else { 40 } }
+        }
+    }
+}
+
 test "impossible sizes, short data and options without a place in the file are refused" {
     provide { std.tasks.PoolTasks } {
         assert (try encode(raster(0, 5, 0), Options {})).err() == .Some(pix.Error.Malformed)
@@ -165,4 +178,10 @@ test "orientation and ICC profile are written before the picture" {
         assert file[40..44] == [0x12u8, 1, 3, 0] && file[48] == 6
         assert test_decode(file).planes.len() == 3
     }
+}
+
+test "optimal tables of counts that are all zero come out empty" {
+    let book = Huffman.optimal([0u64; 257])
+    assert book.symbols.len() == 0
+    assert book.counts[1] == 0
 }

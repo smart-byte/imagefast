@@ -129,10 +129,18 @@ priv fn stuffed(src: [u8], p: Piece) -> Vec<u8> {
         }
     }
     for _ in done..whole {
+        if n > 1000 {
+            out.push_bytes(stage[..n])
+            n = 0
+        }
         n = put_stuffed(mut stage, n, peek(src, at * 8 + skew, 8))
         at += 1
     }
     if p.ends && bits % 8 > 0 {
+        if n > 1000 {
+            out.push_bytes(stage[..n])
+            n = 0
+        }
         let free = 8 - bits % 8
         n = put_stuffed(mut stage, n, (p.leftover(src) << free) | ((1u64 << free) - 1))
     }

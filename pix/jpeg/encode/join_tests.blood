@@ -65,3 +65,17 @@ test "bands of any length join like one bit string" {
         }
     }
 }
+
+test "long runs of one bits join like one bit string" {
+    provide { std.tasks.PoolTasks } {
+        for round in 0u64..1100 {
+            let len = 8 * (900 + round) + round % 8
+            let bytes = Vec.filled<u8>((len + 7) / 8, 255)
+            let bands = Vec.with_capacity<Bits>(1)
+            bands.push(Bits { bytes, len, cuts: Vec.with_capacity<u64>(0), ends: true })
+            let joined = Vec.with_capacity<u8>(4096)
+            for part in join_bits(bands) { joined.push_bytes(part) }
+            assert joined == reference_join(bands)
+        }
+    }
+}

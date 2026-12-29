@@ -10,11 +10,16 @@ priv const EXIF_BLOCK_VALUE: u64 = 29
 pub fn with_orientation(bytes: [u8], orientation: pix.Orientation) -> Vec<u8> fails { pix.Error } {
     let h = Headers.start(bytes)?
     if !h.advance(bytes, true)? { fail .Malformed }
+    h.read_to_scan(bytes)?
     if h.orientation == orientation { return bytes.to_vec() }
     let out = Vec.with_capacity<u8>(bytes.len() + EXIF_BLOCK.len)
     if h.orientation_at != 0 {
         out.push_bytes(bytes)
-        out[h.orientation_at] = orientation.to_exif()
+        // The value is written whole, so that its other bytes are zero as the new orientation needs.
+        let low = if h.orientation_big { h.orientation_size - 1 } else { 0 }
+        for i in 0..h.orientation_size {
+            out[h.orientation_at + i] = if i == low { orientation.to_exif() } else { 0 }
+        }
     } else {
         out.push_bytes(bytes[0..2])
         out.push_bytes(EXIF_BLOCK)
@@ -24,8 +29,8 @@ pub fn with_orientation(bytes: [u8], orientation: pix.Orientation) -> Vec<u8> fa
     out
 }
 
-/// The orientation in EXIF data, and where the byte with its value is.
-priv fn orientation_in(exif: [u8]) -> Option<(pix.Orientation, u64)> {
+/// The orientation in EXIF data, where its value starts, the size of the value and whether it is big-endian.
+priv fn orientation_in(exif: [u8]) -> Option<(pix.Orientation, u64, u64, bool)> {
     let t = pix.ifd.Tiff.open(exif)?
     let e = t.directory(t.first)?.find(274)?
     let size: u64 = match e.kind {
@@ -34,5 +39,5 @@ priv fn orientation_in(exif: [u8]) -> Option<(pix.Orientation, u64)> {
         4 => 4,
         _ => return .None,
     }
-    .Some((pix.Orientation.from_exif(t.uint(e, 0)?), if t.big_endian { e.at + size - 1 } else { e.at }))
+    .Some((pix.Orientation.from_exif(t.uint(e, 0)?), e.at, size, t.big_endian))
 }

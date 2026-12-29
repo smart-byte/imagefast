@@ -41,7 +41,7 @@ pub fn Page.jpeg_pixels(p: view Page, data: [u8], options: pix.Options) -> pix.P
         let end = std.num.min(at + stack, count)
         if stack > 1 && p.glued(data, at, end, (end - at) * p.block_h) is .Some(g) {
             let h = (end - at) * p.block_h
-            if (try pix.jpeg.decode_with_tables(g, p.jpeg_tables, rgb, block_options(p.block_w, h, k, options))) is .Ok(image) {
+            if (try pix.jpeg.decode_with_tables(g, p.jpeg_tables, rgb, pix.jpeg.MOST_SCANS, k, block_pixels(p.block_w, h, options))) is .Ok(image) {
                 if canvas.place(p, image, at, end) { good = true }
                 at = end
                 continue
@@ -49,7 +49,7 @@ pub fn Page.jpeg_pixels(p: view Page, data: [u8], options: pix.Options) -> pix.P
         }
         let images = std.tasks.run_workers<Option<pix.Image>>(end - at) { i =>
             let rows = if p.tiled { p.block_h } else { p.band_rows((at + i) / p.across) }
-            (try pix.jpeg.decode_with_tables(p.stored(data, at + i), p.jpeg_tables, rgb, block_options(p.block_w, rows, k, options))).ok()
+            (try pix.jpeg.decode_with_tables(p.stored(data, at + i), p.jpeg_tables, rgb, pix.jpeg.MOST_SCANS, k, block_pixels(p.block_w, rows, options))).ok()
         }
         for i in 0..images.len() {
             if images[i] is .Some(image) { if canvas.place(p, image, at + i, at + i + 1) { good = true } }
@@ -62,7 +62,7 @@ pub fn Page.jpeg_pixels(p: view Page, data: [u8], options: pix.Options) -> pix.P
 
 /// The picture of a stream that holds all of the page, or `None` if its size is another.
 pub fn Page.whole_jpeg(p: view Page, stream: [u8], k: u64, options: pix.Options) -> Option<pix.Pixels> needs { std.tasks.Tasks } {
-    let result = try pix.jpeg.decode_with_tables(stream, p.jpeg_tables, p.space == .Rgb, block_options(p.w, p.h, k, options))
+    let result = try pix.jpeg.decode_with_tables(stream, p.jpeg_tables, p.space == .Rgb, pix.jpeg.MOST_SCANS, k, block_pixels(p.w, p.h, options))
     let .Ok(image) = result else { return .None }
     if image.full_w.to_u64() != p.w || image.full_h.to_u64() != p.h { return .None }
     // The planes must match what the directory says.
@@ -70,13 +70,12 @@ pub fn Page.whole_jpeg(p: view Page, stream: [u8], k: u64, options: pix.Options)
     if fits { .Some(image.pixels) } else { .None }
 }
 
-/// Options that make `pix.jpeg` reduce a block of `w` by `h` by `k`. The stream names its own size: it may be padded beyond
-/// the block, but far more than that, or than the caller admits, is refused before anything is allocated for it.
-priv fn block_options(w: u64, h: u64, k: u64, options: pix.Options) -> pix.Options {
+/// Pixels that the stream of a block of `w` by `h` may have. It names its own size: it may be padded beyond the block, but far
+/// more than that, or than the caller admits, is refused before anything is allocated for it.
+pub fn block_pixels(w: u64, h: u64, options: pix.Options) -> u64 {
     let padded = (w + 64).saturating_mul(h + 64)
     // Tiles may be much larger than a small picture.
-    let most = std.num.max(options.max_pixels.saturating_mul(2), 1 << 22)
-    pix.Options { long_edge: if k == 1 { 0 } else { (std.num.max(w, h) / k).to_u32() }, max_pixels: std.num.min(padded, most) }
+    std.num.min(padded, std.num.max(options.max_pixels.saturating_mul(2), 1 << 22))
 }
 
 /// 1, 2, 4 or 8: a reduction after which blocks still start at whole pixels.

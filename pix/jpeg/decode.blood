@@ -1,12 +1,15 @@
 /// JPEG files to pixels.
 namespace pix.jpeg
 
-/// Reads the headers up to the frame's size, and the orientation if EXIF data comes before that.
+/// Reads the headers up to the frame's size, and the orientation that the EXIF data gives. EXIF data may come after the
+/// frame header too, so the headers are read on to the scan as far as the bytes go.
 pub fn probe(bytes: [u8]) -> pix.Info fails { pix.Error } {
     let h = Headers.start(bytes)?
     if !h.advance(bytes, true)? { fail .Malformed }
     let .Some(f) = h.frame else { fail .Malformed }
-    pix.Info { w: f.w, h: f.h, orientation: h.orientation }
+    let (w, height) = (f.w, f.h)
+    h.read_to_scan(bytes)?
+    pix.Info { w, h: height, orientation: h.orientation }
 }
 
 pub fn decode(bytes: [u8], options: pix.Options) -> pix.Image needs { std.tasks.Tasks } fails { pix.Error } {
@@ -14,12 +17,15 @@ pub fn decode(bytes: [u8], options: pix.Options) -> pix.Image needs { std.tasks.
     decode_scans(move h, bytes, false, options)?
 }
 
-/// Decodes a JPEG stream inside a TIFF file. `tables` is the content of the JPEGTables field, or empty; `rgb` says that the
-/// components are red, green and blue whatever the stream itself says.
-pub fn decode_with_tables(bytes: [u8], tables: [u8], rgb: bool, options: pix.Options) -> pix.Image
+/// Decodes a JPEG stream inside a TIFF file and divides its sides by `reduction`: 1, 2, 4 or 8. `tables` is the content of the
+/// JPEGTables field, or empty; `rgb` says that the components are red, green and blue whatever the stream itself says. With
+/// more than `most_scans` scans it is unsupported.
+pub fn decode_with_tables(bytes: [u8], tables: [u8], rgb: bool, most_scans: u64, reduction: u64, max_pixels: u64) -> pix.Image
     needs { std.tasks.Tasks } fails { pix.Error }
 {
     let h = Headers.start(bytes)?
+    h.most_scans = most_scans
+    h.reduction = reduction
     if tables.len() > 0 {
         let t = Headers.start(tables)?
         if t.advance(tables, false)? { fail .Malformed }
@@ -28,7 +34,7 @@ pub fn decode_with_tables(bytes: [u8], tables: [u8], rgb: bool, options: pix.Opt
         h.dc = std.mem.take(mut t.dc)
         h.ac = std.mem.take(mut t.ac)
     }
-    decode_scans(move h, bytes, rgb, options)?
+    decode_scans(move h, bytes, rgb, pix.Options { max_pixels })?
 }
 
 /// Coefficients per side that each block keeps so that the longest edge stays at or above `options.long_edge`.
@@ -66,7 +72,7 @@ pub fn Headers.decode_planes(mut h: Headers, bytes: [u8], options: pix.Options) 
     if !h.advance(bytes, false)? { fail .Malformed }
     let .Some(f) = h.frame else { fail .Malformed }
     let _ = options.admit(f.w, f.h)?
-    let side = side_for(options, f.w, f.h)
+    let side = if h.reduction > 0 { 8 / h.reduction } else { side_for(options, f.w, f.h) }
     let planes = blank_planes(f, side.to_u32())
     let found = markers(bytes, h.at)
     // The tables that make the parallel way fast take as long as 100,000 pixels.

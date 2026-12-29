@@ -85,8 +85,8 @@ pub fn Huffman.optimal(counts: [u64; 257]) -> Huffman {
         bits[j] -= 1
     }
     let top: u64 = 16
-    while bits[top] == 0 { top -= 1 }
-    bits[top] -= 1
+    while top > 0 && bits[top] == 0 { top -= 1 }
+    if top > 0 { bits[top] -= 1 }
     let out = Huffman { counts: [0u8; 17], symbols: [] }
     for length in 1..17 {
         out.counts[length] = bits[length].to_u8()

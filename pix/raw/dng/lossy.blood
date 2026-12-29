@@ -14,7 +14,7 @@ priv fn decode_lossy(src: [u8], l: Layout, c: Chunk, mut out: [u16], stride: u64
     let h = info.h.to_u64()
     // The JPEG has at least the visible part of the block and at most the whole block.
     if w < c.w || h < c.h || w > l.full_w || h > l.full_h || w * h / 1024 > src.len() { fail .Malformed }
-    let image = pix.jpeg.decode_with_tables(src, l.jpeg_tables, false, pix.Options {})?
+    let image = pix.jpeg.decode_with_tables(src, l.jpeg_tables, false, pix.jpeg.MOST_SCANS_OF_MANY, 1, w * h)?
     place_lossy(image, l.spp, c.w, c.h, mut out, stride)?
 }
 

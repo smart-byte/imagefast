@@ -389,3 +389,29 @@ test "the profile comes together from its parts in the order of their numbers" {
     let _ = h.advance(bytes, false)?
     assert h.profile(bytes) == [10u8, 11, 20, 21, 30, 31]
 }
+
+/// A three-component picture with JFIF and Adobe markers, which `finish` puts together from planes of 10, 20 and 30.
+fn jfif_and_adobe() -> pix.Pixels needs { std.tasks.Tasks } fails { pix.Error } {
+    let rest = file_start(0xc0, 8, 8, [0x11, 0x11, 0x11], plain_dc(), annex_k_luma_ac())
+    let file: Vec<u8> = [0xff, 0xd8]
+    segment(mut file, 0xe0, b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0".to_vec())
+    segment(mut file, 0xee, b"Adobe\0\x64\0\0\0\0\0".to_vec())
+    file.push_bytes(rest[2..])
+    let h = Headers.start(file)?
+    let _ = h.advance(file, false)?
+    let .Some(f) = h.frame else { fail .Malformed }
+    let planes = blank_planes(f, 1)
+    std.slice.fill(mut planes[0].data.view_of_mut(), 10)
+    std.slice.fill(mut planes[1].data.view_of_mut(), 20)
+    std.slice.fill(mut planes[2].data.view_of_mut(), 30)
+    finish(h, file, false, 1, move planes)?.pixels
+}
+
+test "a JFIF marker wins over an Adobe marker that says RGB, as in libjpeg" {
+    provide { std.tasks.PoolTasks } {
+        match jfif_and_adobe()? {
+            .Planar(yuv) => assert yuv.matrix == pix.Matrix.Bt601,
+            _ => assert false,
+        }
+    }
+}

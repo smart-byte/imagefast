@@ -8,6 +8,7 @@ pub struct Samples { pub w: u32, pub h: u32, pub data: Vec<u16> }
 /// The samples of a picture with 12 bits and a single component, as cameras store their mosaics.
 pub fn samples(bytes: [u8], max_pixels: u64) -> Samples needs { std.tasks.Tasks } fails { pix.Error } {
     let h = Headers.start(bytes)?
+    h.most_scans = MOST_SCANS_OF_MANY
     if !h.advance(bytes, true)? { fail .Malformed }
     if h.frame is .Some(f) && !(f.deep && f.comps.len() == 1) { fail .Unsupported }
     let (planes, _) = h.decode_planes(bytes, pix.Options { max_pixels })?
