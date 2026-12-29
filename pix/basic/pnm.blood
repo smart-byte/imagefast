@@ -38,7 +38,8 @@ priv fn skip_blank(b: [u8], at: u64) -> u64 {
 priv fn word(b: [u8], at: u64) -> (u64, u64) fails { pix.Error } {
     let s = skip_blank(b, at)
     let e = s
-    while e < b.len() && !pix.basic.blank(b[e]) { e += 1 }
+    // A comment may follow a number without a blank in between.
+    while e < b.len() && !pix.basic.blank(b[e]) && b[e] != 35 { e += 1 }
     if e == s { fail .Malformed }
     (s, e)
 }
@@ -54,6 +55,14 @@ priv fn number(b: [u8], s: u64, e: u64, max: u64) -> u64 fails { pix.Error } {
     v
 }
 
+/// Where the samples start behind the last number of the header, which ends at `e`. One blank ends the header, and the end of
+/// a comment's line does not count as that.
+priv fn samples_at(b: [u8], e: u64, text: bool) -> u64 {
+    let at = e
+    while at < b.len() && b[at] == 35 { at = pix.basic.after_note(b, at) + 1 }
+    if text && at > e { at } else { at + 1 }
+}
+
 priv fn head(b: [u8]) -> Head fails { pix.Error } {
     if !sniff(b) { fail .Malformed }
     let kind = b[1] - 48
@@ -64,13 +73,13 @@ priv fn head(b: [u8]) -> Head fails { pix.Error } {
     let h = number(b, hs, he, 0x7fff_ffff)?.to_u32()
     if w == 0 || h == 0 { fail .Malformed }
     if kind == 1 || kind == 4 {
-        return Head { w, h, kind, depth: 1, maxval: 1, at: he + 1 }
+        return Head { w, h, kind, depth: 1, maxval: 1, at: samples_at(b, he, kind == 1) }
     }
     let (ms, me) = word(b, he)?
     let maxval = number(b, ms, me, 65535)?.to_u32()
     if maxval == 0 { fail .Malformed }
     let depth: u8 = if kind == 2 || kind == 5 { 1 } else { 3 }
-    Head { w, h, kind, depth, maxval, at: me + 1 }
+    Head { w, h, kind, depth, maxval, at: samples_at(b, me, kind < 4) }
 }
 
 /// PAM: `KEY value` lines up to ENDHDR.
@@ -84,6 +93,9 @@ priv fn pam_head(b: [u8]) -> Head fails { pix.Error } {
         let (ks, ke) = word(b, at)?
         let key = b[ks..ke]
         if key == b"ENDHDR" {
+            // The raster starts after the line of ENDHDR, whatever else is on it.
+            while ke < b.len() && b[ke] != 10 { ke += 1 }
+            if ke >= b.len() { fail .Malformed }
             at = ke + 1
             break
         }
@@ -173,14 +185,18 @@ priv fn Rows.samples(d: Rows, from: u64, mut out: [u8]) {
 @derive(Copy)
 pub struct Options { pub ascii: bool = false }
 
-/// Writes P5 for gray, P6 for RGB, and P7 for pictures with alpha.
+/// Writes P5 for gray, P6 for colours, and P7 for pictures with a pixel that is not opaque.
 pub fn encode(pixels: pix.Pixels, options: Options) -> Vec<u8> needs { std.tasks.Tasks } fails { pix.Error } {
     let .Packed(r) = pixels else { fail .Unsupported }
     if !r.is_whole() { fail .Malformed }
     let (w, h, channels) = (r.w, r.h, r.layout.channels())
-    let samples = r.data.view_of()
-    let text = options.ascii && channels % 2 == 1
-    let start = match r.layout {
+    // Many programs do not know P7, and the alpha of a photo says nothing.
+    let solid = channels % 2 == 0 && is_solid(r.data, channels)
+    let bare: Vec<u8> = []
+    if solid { pix.basic.append_parts(Bare { data: r.data, channels }, r.data.len() / channels, 65_536, mut bare) }
+    let samples = if solid { bare.view_of() } else { r.data.view_of() }
+    let text = options.ascii && (solid || channels % 2 == 1)
+    let start = match if solid { if channels == 2 { pix.Layout.Gray } else { pix.Layout.Rgb } } else { r.layout } {
         .Gray => "${if text { "P2" } else { "P5" }}\n$w $h\n255\n",
         .Rgb => "${if text { "P3" } else { "P6" }}\n$w $h\n255\n",
         .GrayAlpha => "P7\nWIDTH $w\nHEIGHT $h\nDEPTH 2\nMAXVAL 255\nTUPLTYPE GRAYSCALE_ALPHA\nENDHDR\n",
@@ -190,4 +206,25 @@ pub fn encode(pixels: pix.Pixels, options: Options) -> Vec<u8> needs { std.tasks
     out.push_bytes(std.bytes.of_str(start))
     if text { pix.basic.append_parts(pix.basic.Decimals { samples }, samples.len(), 65_536, mut out) } else { out.push_bytes(samples) }
     out
+}
+
+priv fn is_solid(data: [u8], channels: u64) -> bool {
+    let at = channels - 1
+    while at < data.len() {
+        if data[at] != 255 { return false }
+        at += channels
+    }
+    true
+}
+
+/// Pixels to write without their alpha.
+@derive(Copy)
+priv struct Bare { data: [u8], channels: u64 }
+
+impl pix.basic.Packer for Bare {
+    fn pack(d: Bare, first: u64, end: u64) -> Vec<u8> {
+        let out = Vec.with_capacity<u8>((end - first) * (d.channels - 1))
+        for i in first..end { out.push_bytes(d.data[i * d.channels..(i + 1) * d.channels - 1]) }
+        out
+    }
 }

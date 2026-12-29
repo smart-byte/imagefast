@@ -20,6 +20,13 @@ priv fn Entry.data(e: Entry, file: [u8]) -> [u8] from { file } {
     file[from..from + std.num.min(e.size, file.len() - from)]
 }
 
+/// Bits per pixel of a PNG from its header: the depth, times the channels of its colour type. Capped to fit the score.
+priv fn png_bits(data: [u8]) -> u32 {
+    if data.len() < 26 { return 32 }
+    let d = data[24].to_u32()
+    std.num.min(match data[25] { 0 => d, 2 => 3 * d, 3 => d, 4 => 2 * d, 6 => 4 * d, _ => 32 }, 63)
+}
+
 /// The best entry, or with `whole` the best one that is not cut off.
 priv fn best(b: [u8], whole: bool) -> Entry fails { pix.Error } {
     if !sniff(b) { fail .Malformed }
@@ -34,7 +41,7 @@ priv fn best(b: [u8], whole: bool) -> Entry fails { pix.Error } {
         let data = e.data(b)
         if e.size < 16 || (whole && data.len() < e.size) { continue }
         // The directory of a cursor has no depth, so ask the entry itself.
-        let depth = if data.len() < 16 { 0 } else if is_png(data) { 32 } else { pix.basic.le16(data, 14) % 64 }
+        let depth = if data.len() < 16 { 0 } else if is_png(data) { png_bits(data) } else { pix.basic.le16(data, 14) % 64 }
         let score = (w * h * 64 + depth).to_u64() + 1
         if score > most {
             most = score
@@ -62,11 +69,18 @@ pub fn probe(bytes: [u8]) -> pix.Info fails { pix.Error } {
     let e = best(bytes, false)?
     let data = e.data(bytes)
     if data.len() >= 24 && is_png(data) {
+        // The PNG file itself says its orientation, and the size as well when it is whole enough to tell.
+        match try pix.png.probe(data) {
+            .Ok(info) => return pix.Info { w: info.w, h: info.h, has_alpha: true, orientation: info.orientation },
+            .Err(_) => {},
+        }
         e.w = std.bytes.load_u32_be(data, 16)
         e.h = std.bytes.load_u32_be(data, 20)
     } else if data.len() >= 12 && !is_png(data) {
+        // A bitmap that is stored from the top down has a negative height, and the mask doubles it.
+        let tall = pix.basic.le32(data, 8)
         e.w = pix.basic.le32(data, 4)
-        e.h = pix.basic.le32(data, 8) / 2
+        e.h = (if tall >> 31 == 1 { 0u32.wrapping_sub(tall) } else { tall }) / 2
     }
     if e.w == 0 || e.h == 0 { fail .Malformed }
     pix.Info { w: e.w, h: e.h, has_alpha: true }

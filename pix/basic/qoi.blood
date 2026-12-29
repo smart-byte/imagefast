@@ -2,11 +2,11 @@
 namespace pix.basic.qoi
 
 @derive(Copy)
-priv struct Header { w: u32, h: u32, channels: u8 }
+priv struct Header { w: u32, h: u32, channels: u8, linear: bool }
 
 priv fn header(b: [u8]) -> Header fails { pix.Error } {
     pix.basic.need(b, 0, 22)?
-    let h = Header { w: std.bytes.load_u32_be(b, 4), h: std.bytes.load_u32_be(b, 8), channels: b[12] }
+    let h = Header { w: std.bytes.load_u32_be(b, 4), h: std.bytes.load_u32_be(b, 8), channels: b[12], linear: b[13] == 1 }
     if !sniff(b) || (h.channels != 3 && h.channels != 4) || b[13] > 1 || h.w == 0 || h.h == 0 { fail .Malformed }
     h
 }
@@ -28,7 +28,7 @@ pub fn decode(bytes: [u8], options: pix.Options) -> pix.Image needs { std.tasks.
     let opaque = h.channels == 3
     let fixed = if opaque { pix.basic.OPAQUE } else { 0 }
     if bytes.len() >= std.num.max(PARALLEL, p.w * p.h / 4) && std.tasks.Tasks.width() > 1 {
-        if side_by_side(bytes, p, fixed) is .Some(image) { return image }
+        if side_by_side(bytes, p, fixed) is .Some(image) { return with_profile(image, h) }
     }
     let s = State.first()
     let row = p.w * 4
@@ -47,7 +47,13 @@ pub fn decode(bytes: [u8], options: pix.Options) -> pix.Image needs { std.tasks.
             first += p.rows
         }
     }
-    pix.Image { pixels: .Packed(pix.Raster { w: w.to_u32(), h: out_h.to_u32(), layout: .Rgba, data: move data }), full_w: h.w, full_h: h.h }
+    with_profile(pix.Image { pixels: .Packed(pix.Raster { w: w.to_u32(), h: out_h.to_u32(), layout: .Rgba, data: move data }), full_w: h.w, full_h: h.h }, h)
+}
+
+/// The samples of a linear file are linear RGB with sRGB primaries, which the profile says.
+priv fn with_profile(move image: pix.Image, h: Header) -> pix.Image {
+    if !h.linear { return image }
+    pix.Image { pixels: image.pixels, full_w: image.full_w, full_h: image.full_h, icc: pix.icc.SRGB.profile(.Gamma(1.0)) }
 }
 
 /// Encoder settings. `linear` only marks the colour space in the header.
