@@ -41,7 +41,9 @@ priv fn plan_of(parts: Parts) -> Plan {
 /// Indices without an entry give opaque black.
 priv fn palette_plan(parts: Parts) -> Plan {
     let colours = parts.palette.len() / 3
-    let (gray, opaque) = (true, true)
+    // A colour profile may turn equal components into different colours, so a gray layout needs a gray profile or none.
+    let gray = parts.code_points.is_empty() && parts.chroma.is_empty() && (parts.profile.is_empty() || space_of(embedded(parts.profile)) == GRAY_SPACE)
+    let opaque = true
     let table: Vec<u32> = []
     for i in 0..256u64 {
         let c = if i < colours { [parts.palette[i * 3], parts.palette[i * 3 + 1], parts.palette[i * 3 + 2]] } else { [0u8; 3] }

@@ -19,6 +19,8 @@ priv fn convert_row(r: pix.Raster, t: Target, y: u64, mut out: [u8]) {
         (4, 1) => pick_first(row, 4, mut out),
         (3, 1) => pick_first(row, 3, mut out),
         (2, 1) => pick_first(row, 2, mut out),
+        // Gray pixels of a picture with an RGB profile.
+        (1, 3) | (2, 3) | (2, 4) => repeat_gray(row, ch, channels_of(t), mut out),
         _ => { let _n = std.slice.copy_bytes(mut out, row) },
     }
 }
@@ -41,6 +43,14 @@ priv fn without_alpha(row: [u8], mut out: [u8]) {
 
 @inline(never) @overflow(wrap)
 priv fn pick_first(row: [u8], ch: u64, mut out: [u8]) { for x in 0..out.len() { out[x] = row[x * ch] } }
+
+@inline(never) @overflow(wrap)
+priv fn repeat_gray(row: [u8], ch: u64, to: u64, mut out: [u8]) {
+    for x in 0..out.len() / to {
+        for c in 0..3u64 { out[x * to + c] = row[x * ch] }
+        if to == 4 { out[x * to + 3] = row[x * ch + 1] }
+    }
+}
 
 @inline(never) @overflow(wrap)
 priv fn pick(row: [u8], ch: u64, a: u64, b: u64, mut out: [u8]) {

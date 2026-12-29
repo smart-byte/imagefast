@@ -2,7 +2,8 @@
 namespace pix.png
 
 /// Decodes the picture, or the default image of an animated file. Samples of 16 bits are rounded to 8. A palette
-/// or gray with a transparent colour gives the smallest layout that holds it.
+/// or gray with a transparent colour gives the smallest layout that holds it, but a palette of grays stays RGB if the file
+/// names its colours (cICP, cHRM or a profile that is not for gray).
 pub fn decode(bytes: [u8], options: pix.Options) -> pix.Image needs { std.tasks.Tasks } fails { pix.Error } {
     let parts = read_parts(bytes, true)?
     let h = parts.header

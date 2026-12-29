@@ -220,6 +220,14 @@ test "probe reads the header, transparency and orientation" {
     assert sniff(out) && !sniff(b"GIF89a")
 }
 
+test "probe reads the orientation that comes after the image data, as decode does" {
+    let out = file_of(3, 2, 8, 2, 0)
+    add_chunk(mut out, "IDAT", [1, 2, 3, 4])
+    add_chunk(mut out, "eXIf", [77, 77, 0, 42, 0, 0, 0, 8, 0, 1, 1, 18, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0])
+    let info = probe(out)?
+    assert info == pix.Info { w: 3, h: 2, has_alpha: false, orientation: .Rotate90 }
+}
+
 /// What a file with these chunks says about its colours.
 priv fn described(color: u8, chunks: [(str, Vec<u8>)]) -> Vec<u8> fails { pix.Error } {
     let file = file_of(1, 1, 8, color, 0)
@@ -340,4 +348,36 @@ priv fn mend(mut file: [u8]) {
 
 test "damaged files end in a picture or an error" {
     provide { std.tasks.PoolTasks } { check_damage() }
+}
+
+test "a palette of grays with chromaticities keeps its colour layout" {
+    provide { std.tasks.PoolTasks } { grays_keep_colour()? }
+}
+
+priv fn grays_keep_colour() needs { std.tasks.Tasks } fails { pix.Error } {
+    let out = file_of(2, 1, 8, 3, 0)
+    add_chunk(mut out, "PLTE", [128, 128, 128, 255, 255, 255])
+    add_chunk(mut out, "cHRM", numbers([31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000]))
+    add_chunk(mut out, "IDAT", pix.flate.zlib([0, 0, 1], 6))
+    add_chunk(mut out, "IEND", [])
+    let .Packed(r) = decode(out, pix.Options {})?.pixels else { fail pix.Error.Unsupported }
+    assert r.layout is .Rgb
+    assert r.data == [128, 128, 128, 255, 255, 255]
+}
+
+test "a palette of grays with a gray profile keeps its gray layout and the profile" {
+    provide { std.tasks.PoolTasks } {
+        let body = b"gray\0\0".to_vec()
+        body.push_bytes(pix.flate.zlib(pix.icc.Tone.Gamma(1.0).gray_profile(), 6))
+        let out = file_of(2, 1, 8, 3, 0)
+        add_chunk(mut out, "iCCP", body)
+        add_chunk(mut out, "PLTE", [128, 128, 128, 255, 255, 255])
+        add_chunk(mut out, "IDAT", pix.flate.zlib([0, 0, 1], 6))
+        add_chunk(mut out, "IEND", [])
+        let image = decode(out, pix.Options {})?
+        assert pix.icc.is_gray(image.icc)
+        let .Packed(r) = image.pixels else { fail pix.Error.Unsupported }
+        assert r.layout is .Gray
+        assert r.data == [128, 255]
+    }
 }

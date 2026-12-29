@@ -55,10 +55,12 @@ priv struct Parts {
     srgb: bool,
     /// The chunks with image data, one behind the other in the file.
     idat: Vec<Chunk>,
+    /// Whether a chunk with image data has been passed, also when probing, which does not keep it.
+    seen_data: bool,
 }
 
-/// Walks through the chunks, up to the first with image data if `pixels` is false. A chunk that runs past the end of the
-/// file ends the walk; whether there is enough image data decides then if that matters.
+/// Walks through the chunks to the end. Without `pixels` the image data is only skipped. A chunk that runs past the end of
+/// the file ends the walk; whether there is enough image data decides then if that matters.
 priv fn read_parts(bytes: [u8], pixels: bool) -> Parts fails { pix.Error } {
     if !sniff(bytes) { fail .Malformed }
     let .Some(first) = chunk_at(bytes, 8) else { fail .Malformed }
@@ -69,12 +71,14 @@ priv fn read_parts(bytes: [u8], pixels: bool) -> Parts fails { pix.Error } {
         palette: [], trns: [], exif: [],
         code_points: [], profile: [], gamma: [], chroma: [], srgb: false,
         idat: [],
+        seen_data: false,
     }
     let at = end_of(first)
     while chunk_at(bytes, at) is .Some(chunk) {
         at = end_of(chunk)
         if chunk.kind == IDAT {
-            if !pixels { break }
+            parts.seen_data = true
+            if !pixels { continue }
             // Image data after another chunk does not count.
             let n = parts.idat.len()
             if n == 0 || end_of(parts.idat[n - 1]) == chunk.at { parts.idat.push(chunk) }
@@ -90,7 +94,7 @@ priv fn read_parts(bytes: [u8], pixels: bool) -> Parts fails { pix.Error } {
 /// Keeps the body of a chunk that matters. Optional chunks that are damaged or in the wrong place are left out.
 priv fn Parts.note(mut parts: Parts, chunk: Chunk, bytes: [u8]) fails { pix.Error } {
     let body = body_of(chunk, bytes)
-    let early = parts.idat.is_empty()
+    let early = !parts.seen_data
     let indexed = parts.header.color == 3
     match chunk.kind {
         PLTE => {

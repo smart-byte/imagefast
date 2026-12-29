@@ -28,18 +28,22 @@ priv fn channels_of(t: Target) -> u64 {
 /// low byte on; no lists if there are too many colours.
 priv struct Census { opaque: bool, gray: bool, lists: Vec<Vec<u32>> }
 
+/// The colour space of an RGB profile, as in its header.
+priv const RGB_SPACE: u32 = 0x5247_4220
+
 priv const STRIP_PIXELS: u64 = 65536
 priv const MOST_COLOURS: u64 = 256
 
 /// Chooses the colour type. Transparency is left out if all pixels are opaque, colour if all are gray; a palette takes
 /// their place if it saves more than it needs itself.
-priv fn target_of(r: pix.Raster, with_palette: bool) -> Target needs { std.tasks.Tasks } {
+priv fn target_of(r: pix.Raster, with_palette: bool, space: u32) -> Target needs { std.tasks.Tasks } {
     let pixels = r.w.to_u64() * r.h.to_u64()
     // The strips end with a row, so that a row needs only one of them.
     let strip = std.num.max(STRIP_PIXELS / r.w.to_u64(), 1) * r.w.to_u64()
     let ids = Vec.zeroed_u8(if with_palette { pixels } else { 0 })
     let found = census_of(r, strip, with_palette, mut ids)
-    let (opaque, gray) = (found.opaque, found.gray)
+    // An RGB profile needs colour pixels, however gray they are.
+    let (opaque, gray) = (found.opaque, found.gray && space != RGB_SPACE)
     let colours: Vec<u32> = []
     let index = new_index()
     let numbers: Vec<Vec<u8>> = []
@@ -65,6 +69,8 @@ priv fn target_of(r: pix.Raster, with_palette: bool) -> Target needs { std.tasks
         }
         if colours.len() > 16 { return plain }
     }
+    // A gray profile forbids a palette, whose entries have three components.
+    if space == GRAY_SPACE { return plain }
     let depth = index_depth(colours.len())
     let saved = pixels * (8 * channels_of(plain) - depth) / 8
     if saved < 4 * colours.len() + 24 { return plain }

@@ -9,9 +9,12 @@ pub struct Options {
     pub palette: bool = true,
     /// Written as an eXIf chunk unless upright.
     pub orientation: pix.Orientation = pix.Orientation.Up,
-    /// An ICC profile to embed; empty for none.
+    /// An ICC profile to embed; empty for none. One for gray pictures fits only pixels without colour.
     pub icc: Vec<u8> = [],
 }
+
+/// The colour space of a gray profile in its header, as in `colours.blood`.
+priv const GRAY_SPACE: u32 = 0x4752_4159
 
 /// The format stores sizes in 31 bits.
 priv const MOST_SIDE: u32 = 0x7fff_ffff
@@ -21,14 +24,17 @@ pub fn encode(pixels: pix.Pixels, options: Options) -> Vec<u8> needs { std.tasks
     let (w, h) = pixels.size()?
     if w > MOST_SIDE || h > MOST_SIDE { fail .TooLarge { w, h } }
     match pixels {
-        .Packed(r) => encode_raster(r, options),
-        .Planar(yuv) => encode_raster(pix.color.yuv_to_rgba(yuv), options),
+        .Packed(r) => encode_raster(r, options)?,
+        .Planar(yuv) => encode_raster(pix.color.yuv_to_rgba(yuv), options)?,
     }
 }
 
-priv fn encode_raster(r: pix.Raster, options: Options) -> Vec<u8> needs { std.tasks.Tasks } {
+priv fn encode_raster(r: pix.Raster, options: Options) -> Vec<u8> needs { std.tasks.Tasks } fails { pix.Error } {
     let level = std.num.min(options.level, 9)
-    let target = target_of(r, options.palette)
+    let space = if options.icc.len() < 20 { 0 } else { std.bytes.load_u32_be(options.icc, 16) }
+    // A gray profile goes with gray pixels only.
+    let target = target_of(r, options.palette, space)
+    if space == GRAY_SPACE && (target.color == 2 || target.color == 6) { fail .Unsupported }
     let parts = compress_best(r, target, shape_of(r, target), level)
     join(head_of(r, target, options), parts, level)
 }

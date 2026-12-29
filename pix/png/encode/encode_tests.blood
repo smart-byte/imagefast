@@ -137,3 +137,47 @@ test "a picture that is wider than the format allows is an error" {
 test "orientation and profile are kept, and a raster of the wrong size is an error" {
     provide { std.tasks.PoolTasks } { check_extras()? }
 }
+
+test "the colour type fits the colour space of the profile" {
+    provide { std.tasks.PoolTasks } {
+        let rgb: Vec<u8> = Vec.filled<u8>(128, 0)
+        rgb[16] = 82; rgb[17] = 71; rgb[18] = 66; rgb[19] = 32
+        let gray: Vec<u8> = Vec.filled<u8>(128, 0)
+        gray[16] = 71; gray[17] = 82; gray[18] = 65; gray[19] = 89
+        let greys: Vec<u8> = []
+        let colours: Vec<u8> = []
+        for i in 0..64u64 {
+            let v = ((i * 37) % 3 * 100).to_u8()
+            greys.push_bytes([v, v, v, 255u8])
+            colours.push_bytes([v, 0, 0, 255u8])
+        }
+        let grey_raster = pix.Raster { w: 8, h: 8, layout: .Rgba, data: greys }
+        let rgb_file = encode(.Packed(grey_raster.clone()), Options { icc: rgb.clone() })?
+        assert rgb_file[25] == 2 || rgb_file[25] == 3
+        let gray_file = encode(.Packed(grey_raster), Options { icc: gray.clone() })?
+        assert gray_file[25] == 0
+        let colour_raster = pix.Raster { w: 8, h: 8, layout: .Rgba, data: colours }
+        assert (try encode(.Packed(colour_raster), Options { icc: gray.clone() })).err() == .Some(pix.Error.Unsupported)
+        // Two grays take one bit, with a gray profile too.
+        let scan = pix.Raster { w: 64, h: 64, layout: .Gray, data: [if i % 7 < 3 { 0u8 } else { 255u8 } for i in 0..4096u64] }
+        let small = encode(.Packed(scan.clone()), Options { icc: gray })?
+        assert small[24] == 1 && small[25] == 0
+        assert decoded(small)?.data == scan.data
+    }
+}
+
+test "gray pixels with an RGB profile come back unchanged" {
+    provide { std.tasks.PoolTasks } {
+        let rgb: Vec<u8> = Vec.filled<u8>(128, 0)
+        rgb[16] = 82; rgb[17] = 71; rgb[18] = 66; rgb[19] = 32
+        for layout in [pix.Layout.Gray, .GrayAlpha] {
+            for palette in [false, true] {
+                let r = picture(70, 41, layout, 0, 5)
+                let want = as_rgba(r)
+                let file = encode(.Packed(move r), Options { icc: rgb.clone(), palette })?
+                assert file[25] == if layout == .Gray { if palette { 3u8 } else { 2u8 } } else { 6u8 }
+                assert as_rgba(decoded(file)?) == want
+            }
+        }
+    }
+}

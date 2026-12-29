@@ -4,6 +4,12 @@ namespace pix.png
 /// Profiles above this size are left out.
 priv const MOST_PROFILE: u64 = 16_777_216
 
+/// The colour space of a gray profile in its header, as the four bytes read as a big-endian number.
+priv const GRAY_SPACE: u32 = 0x4752_4159
+
+/// The colour space of a profile, or 0 if it is too short to say.
+priv fn space_of(icc: [u8]) -> u32 { if icc.len() < 20 { 0 } else { std.bytes.load_u32_be(icc, 16) } }
+
 /// By the first chunk that says something about colours, in the order of the PNG specification. Empty for sRGB.
 priv fn profile_of(parts: Parts) -> Vec<u8> {
     let c = parts.code_points
