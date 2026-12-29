@@ -93,8 +93,9 @@ pub fn Source.load_edge(s: Source, y: u64, mut edge: [u8], mut spare: Vec<u8>) {
 priv fn convert_edge(upper: [u8], lower: [u8], across: u64, mut edge: [u8]) {
     let (luma, chroma) = (across * 16, across * 8)
     luma_row(lower, mut edge[..luma])
-    chroma_row(upper, lower, [-4860, -9540, 14400], mut edge[luma..luma + chroma])
-    chroma_row(upper, lower, [14400, -12058, -2342], mut edge[luma + chroma..luma + 2 * chroma])
+    chroma_row(upper, lower, TO_CB, mut edge[luma..luma + chroma])
+    chroma_row(upper, lower, TO_CR, mut edge[luma + chroma..luma + 2 * chroma])
+    if (every_alpha(upper) & every_alpha(lower)) >> 24 != 255 { weigh_by_alpha(upper, lower, chroma, [luma, luma + chroma], mut edge) }
 }
 
 /// Rows `2 * r` and `2 * r + 1` of a band from RGBA; returns all pixels combined with a bitwise and.
@@ -104,9 +105,11 @@ priv fn convert_pair(upper: [u8], lower: [u8], r: u64, across: u64, mut band: [u
     luma_row(upper, mut band[2 * r * luma..(2 * r + 1) * luma])
     luma_row(lower, mut band[(2 * r + 1) * luma..(2 * r + 2) * luma])
     let at = 16 * luma + r * chroma
-    chroma_row(upper, lower, [-4860, -9540, 14400], mut band[at..at + chroma])
-    chroma_row(upper, lower, [14400, -12058, -2342], mut band[at + 8 * chroma..at + 9 * chroma])
-    every_alpha(upper) & every_alpha(lower)
+    chroma_row(upper, lower, TO_CB, mut band[at..at + chroma])
+    chroma_row(upper, lower, TO_CR, mut band[at + 8 * chroma..at + 9 * chroma])
+    let alpha = every_alpha(upper) & every_alpha(lower)
+    if alpha >> 24 != 255 { weigh_by_alpha(upper, lower, chroma, [at, at + 8 * chroma], mut band) }
+    alpha
 }
 
 @inline(never)
@@ -223,6 +226,10 @@ priv fn luma_row(from: [u8], mut to: [u8]) {
     fill_end(mut to, w)
 }
 
+/// Weights of red, green and blue in the chroma planes, times 2^15.
+priv const TO_CB: [i32; 3] = [-4860, -9540, 14400]
+priv const TO_CR: [i32; 3] = [14400, -12058, -2342]
+
 /// One chroma plane from two rows of RGBA pixels: the mean colour of four pixels, converted once. The weights, times
 /// 2^15, add up to 0, so subtracting 128 from the samples to make them signed changes nothing.
 @inline(never) @overflow(wrap)
@@ -265,4 +272,50 @@ priv fn chroma_row(upper: [u8], lower: [u8], weights: [i32; 3], mut to: [u8]) {
         to[x] = (sum >> 17).to_u8()
     }
     fill_end(mut to, (w + 1) / 2)
+}
+
+/// Corrects the rows of `chroma_row`, which begin at `planes`, where four pixels are not equally visible: each counts by its
+/// alpha, so that hidden colours do not show.
+@inline(never) @overflow(wrap)
+priv fn weigh_by_alpha(upper: [u8], lower: [u8], chroma: u64, planes: [u64; 2], mut to: [u8]) {
+    let w = upper.len() / 4
+    let x: u64 = 0
+    while x < (w + 1) / 2 {
+        if x % 8 == 0 && 2 * x + 16 <= w && alike(upper[8 * x..8 * x + 64], lower[8 * x..8 * x + 64]) {
+            x += 8
+            continue
+        }
+        let (x0, x1) = (8 * x, 4 * std.num.min(2 * x + 1, w - 1))
+        let four = [upper[x0..x0 + 4], upper[x1..x1 + 4], lower[x0..x0 + 4], lower[x1..x1 + 4]]
+        let sums: [i32; 4] = [0; 4]
+        for p in four {
+            let a = p[3].to_i32()
+            for c in 0..3 { sums[c] += a * p[c].to_i32() }
+            sums[3] += a
+        }
+        if sums[3] > 0 {
+            for (from, weights) in [(planes[0], TO_CB), (planes[1], TO_CR)] {
+                let v: i64 = 0
+                for c in 0..3 { v += weights[c].to_i64() * sums[c].to_i64() }
+                // Around 128, rounded.
+                let all = sums[3].to_i64()
+                to[from + x] = ((v + (all << 22) + (all << 14)) / (all << 15)).to_u8()
+            }
+        }
+        x += 1
+    }
+    for from in planes { fill_end(mut to[from..from + chroma], (w + 1) / 2) }
+}
+
+/// Whether all pixels of two short rows are equally visible.
+@inline(always) @overflow(wrap)
+priv fn alike(upper: [u8], lower: [u8]) -> bool {
+    let (every, any) = (std.simd.u8x16.splat(255), std.simd.u8x16.splat(0))
+    for i in 0..4 {
+        let (a, b) = (std.simd.u8x16.load(upper, 16 * i), std.simd.u8x16.load(lower, 16 * i))
+        every = every & a & b
+        any = any | a | b
+    }
+    let (every, any) = (every.to_array(), any.to_array())
+    every[3] & every[7] & every[11] & every[15] == any[3] | any[7] | any[11] | any[15]
 }

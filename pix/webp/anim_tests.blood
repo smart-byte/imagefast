@@ -51,6 +51,19 @@ test "every canvas of an animation equals libwebp's" {
     }
 }
 
+/// A frame of one pixel at the origin whose header has no alpha flag.
+priv fn flagless(id: u32) -> AnimFrame {
+    AnimFrame { x: 0, y: 0, w: 1, h: 1, duration: 0, dispose: false, blend: true, key: false, alpha: false, image: Chunk { id, data: [] }, plane: [] }
+}
+
+test "a part of the canvas is blended even if its lossless header denies the alpha" {
+    for (id, want) in [(CHUNK_VP8L, [255u8, 0, 0, 255]), (CHUNK_VP8, [0u8, 0, 255, 0])] {
+        let canvas: Vec<u8> = [255, 0, 0, 255, 255, 0, 0, 255]
+        anim_draw([flagless(id), flagless(id)], 1, [0u8, 0, 255, 0], 2, mut canvas)
+        assert canvas[0..4] == want && canvas[4..8] == [255u8, 0, 0, 255]
+    }
+}
+
 test "still pictures equal libwebp's, on one thread and on several" {
     provide { std.tasks.PoolTasks, std.sys.SystemFs } {
         for i in 0..5 {

@@ -81,36 +81,38 @@ pub fn probe(bytes: [u8]) -> pix.Info fails { pix.Error } {
     info
 }
 
-/// Decodes one VP8 or VP8L payload of `w` by `h` pixels, VP8 with the reduction the options ask for. `alpha` is the ALPH
-/// payload if `has_alpha`.
+/// Decodes one VP8 or VP8L payload of `w` by `h` pixels, VP8 without alpha with the reduction the options ask
+/// for. `alpha` is the ALPH payload if `has_alpha`.
 priv fn decode_payload(c: Chunk, w: u64, h: u64, alpha: [u8], has_alpha: bool, options: pix.Options) -> pix.Pixels needs { std.tasks.Tasks } fails { pix.Error } {
     options.admit(w.to_u32(), h.to_u32())?
     if c.id == CHUNK_VP8L {
         return pix.Pixels.Packed(vp8l_rgba(c.data, std.tasks.Tasks.width())?)
     }
-    let k = options.reduction(w.to_u32(), h.to_u32()).to_u64()
     let workers = vp8_workers(w, h, std.tasks.Tasks.width())
-    if !has_alpha { return pix.Pixels.Planar(vp8_decode(c.data, k, workers)?) }
+    if !has_alpha { return pix.Pixels.Planar(vp8_decode(c.data, options.reduction(w.to_u32(), h.to_u32()).to_u64(), workers)?) }
+    // Colour averaged before the alpha is known would take in hidden colours, so with alpha the picture stays whole.
     let (yuv, plane) = scope {
-        let task = fork { try alpha_reduced(alpha, w, h, k) }
-        let yuv = try vp8_decode(c.data, k, workers)
+        let task = fork { try alpha_plane(alpha, w, h, std.tasks.Tasks.width()) }
+        let yuv = try vp8_decode(c.data, 1, workers)
         (move yuv, task.join_ok())
     }
     let yuv = move yuv?
-    yuv.alpha = .Some(move plane?)
+    yuv.alpha = .Some(pix.Plane { w: w.to_u32(), h: h.to_u32(), stride: w, data: move plane? })
     pix.Pixels.Planar(yuv)
 }
+
+priv fn profile_of(chunks: Vec<Chunk>, lay: Layout) -> Vec<u8> { if lay.icc < chunks.len() { chunks[lay.icc].data.to_vec() } else { [] } }
 
 /// Decodes the first frame of a WebP file. Still images give planes for VP8 and RGBA for VP8L;
 /// animations give the first frame composed on a transparent canvas of the animation's size.
 pub fn decode(bytes: [u8], options: pix.Options) -> pix.Image needs { std.tasks.Tasks } fails { pix.Error } {
     let chunks = webp_chunks(bytes, false)?
     let lay = layout_of(chunks)?
-    let icc: Vec<u8> = if lay.icc < chunks.len() { chunks[lay.icc].data.to_vec() } else { Vec.new() }
     if lay.has_ext && lay.ext.animated {
         if lay.anmf == chunks.len() { fail .Malformed }
-        let image = anim_first(chunks[lay.anmf], lay.ext, move icc, options)?
+        let image = anim_first(chunks[lay.anmf], lay.ext, options)?
         image.orientation = orientation_of(chunks, lay)
+        image.icc = profile_of(chunks, lay)
         return image
     }
     if lay.image == chunks.len() { fail .Malformed }
@@ -120,5 +122,5 @@ pub fn decode(bytes: [u8], options: pix.Options) -> pix.Image needs { std.tasks.
     if lay.has_ext && (lay.ext.width.to_u64() != w || lay.ext.height.to_u64() != h) { fail .Malformed }
     let pixels = if alpha_chunk { decode_payload(c, w, h, chunks[lay.alpha].data, true, options)? }
         else { decode_payload(c, w, h, [], false, options)? }
-    pix.Image { pixels, full_w: w.to_u32(), full_h: h.to_u32(), orientation: orientation_of(chunks, lay), icc }
+    pix.Image { pixels, full_w: w.to_u32(), full_h: h.to_u32(), orientation: orientation_of(chunks, lay), icc: profile_of(chunks, lay) }
 }

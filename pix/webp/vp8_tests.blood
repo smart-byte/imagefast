@@ -50,6 +50,8 @@ test "reduced planes stay close to means of the exact ones" {
         for name in NAMES {
             let data = load(name)?
             let exact = planes_of(move decode(data, pix.Options {})?)?
+            // Pictures with alpha stay whole, so there is no reduction to compare.
+            if exact.alpha.is_some() { continue }
             for k in [2u32, 3, 5] {
                 let small = planes_of(move decode(data, pix.Options { long_edge: std.num.max(exact.w, exact.h) / k })?)?
                 assert small.w == (exact.w + k - 1) / k && small.h == (exact.h + k - 1) / k

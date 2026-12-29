@@ -209,3 +209,11 @@ priv fn pixels_in_pieces(data: [u8], w: u64, h: u64, rows: u64) -> Option<Vec<u3
         .Err(_) => .None,
     }
 }
+
+test "short streams refill to 56 to 63 bits" {
+    let data: [u8] = [0xA5, 0x3C, 0x7E]
+    let r = lbits(data)
+    lbits_fill(mut r)
+    assert r.nbits == 56
+    assert lbits_read(mut r, 8) == 0xA5
+}

@@ -26,7 +26,7 @@ priv fn lbits_fill(mut r: LBits) {
         r.nbits |= 56
         return
     }
-    while r.nbits <= 56 {
+    while r.nbits < 56 {
         let byte: u64 = if r.pos < r.data.len() { r.data[r.pos].to_u64() } else { 0 }
         r.buf |= byte << r.nbits
         r.pos += 1

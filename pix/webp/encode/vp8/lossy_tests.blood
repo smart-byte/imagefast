@@ -95,6 +95,28 @@ test "alpha comes back exactly and is left out when opaque" {
     }
 }
 
+test "reduced decodes keep the colour of visible pixels" {
+    provide { std.tasks.PoolTasks } {
+        let data: Vec<u8> = []
+        for _ in 0..32 {
+            for x in 0..32 {
+                let visible = (x / 4) % 2 == 0
+                data.push(if visible { 255 } else { 0 })
+                data.push(if visible { 255 } else { 0 })
+                data.push(if visible { 255 } else { 0 })
+                data.push(if visible { 255 } else { 0 })
+            }
+        }
+        let bytes = encode(.Packed(pix.Raster { w: 32, h: 32, layout: .Rgba, data: data.clone() }), Options {})?
+        let image = pix.webp.decode(bytes, pix.Options { long_edge: 8 })?
+        let back = pix.color.into_rgba(image.pixels.clone())
+        assert back.w == 32
+        for i in 0..32 * 32 {
+            if data[4 * i + 3] == 255 { assert back.data[4 * i] >= 240 && back.data[4 * i + 1] >= 240 && back.data[4 * i + 2] >= 240 }
+        }
+    }
+}
+
 test "the alpha plane of planar input is kept" {
     provide { std.tasks.PoolTasks } {
         let raster = sample_picture(61, 47) { i => (i % 251).to_u8() }
@@ -155,6 +177,49 @@ test "planes in either range give the same picture" {
         for i in 0..a.len() {
             let (p, q, r) = (a[i].to_i32(), b[i].to_i32(), c[i].to_i32())
             assert (p - q).abs() <= 1 && (r - q).abs() <= 1
+        }
+    }
+}
+
+/// Opaque red at every even pixel of both axes; the other pixels are transparent and carry `hidden`.
+priv fn spotted(w: u32, h: u32, hidden: [u8; 3]) -> pix.Raster {
+    let data: Vec<u8> = []
+    for y in 0..h {
+        for x in 0..w {
+            if x % 2 == 0 && y % 2 == 0 {
+                data.push(255)
+                data.push(0)
+                data.push(0)
+                data.push(255)
+            } else {
+                data.push(hidden[0])
+                data.push(hidden[1])
+                data.push(hidden[2])
+                data.push(0)
+            }
+        }
+    }
+    pix.Raster { w, h, layout: .Rgba, data }
+}
+
+test "hidden colours do not change the chroma of visible pixels" {
+    provide { std.tasks.PoolTasks } {
+        let hidden_red = bands_of(.Packed(spotted(32, 32, [255, 0, 0])))
+        let hidden_teal = bands_of(.Packed(spotted(32, 32, [0, 255, 255])))
+        let all_red: Vec<u8> = []
+        for _ in 0..32 * 32 {
+            all_red.push(255)
+            all_red.push(0)
+            all_red.push(0)
+            all_red.push(255)
+        }
+        let red = bands_of(.Packed(pix.Raster { w: 32, h: 32, layout: .Rgba, data: all_red }))
+        for band in 0..hidden_red.len() / 768 {
+            for k in 512..768 {
+                let i = band * 768 + k
+                assert hidden_red[i] == hidden_teal[i]
+                assert (hidden_red[i].to_i32() - red[i].to_i32()).abs() <= 1
+            }
         }
     }
 }
