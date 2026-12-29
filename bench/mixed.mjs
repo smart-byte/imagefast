@@ -65,14 +65,15 @@ for (let round = 1; round <= Number(values.rounds); round++) {
 
 /** Some libraries have several entries, one for each setting. */
 const library = (entry) => entry.replace(/-(opt|prog|preview|half|full|full-linear|scalar|draft|ll|m0|[esz]\d)$|(?<=libheif|rav1d)-avif$/, '');
-/** The other side may use one core or all, whatever is faster. */
 const total = (some, of) => some.reduce((sum, row) => sum + of(row), 0);
 const cost = (steps, of) => Object.values(steps).reduce((sum, x) => sum + x[of], 0);
-const theirs = (row) => Math.min(cost(row.rival[0], 'best_ns'), cost(row.rival[1], 'best_ns'));
+/** The other side's steps at the thread count that is faster for this file: its time and its libraries come from the same run. */
+const winner = (row) => (cost(row.rival[0], 'best_ns') <= cost(row.rival[1], 'best_ns') ? row.rival[0] : row.rival[1]);
+const theirs = (row) => cost(winner(row), 'best_ns');
 const mine = (row) => Math.min(row.ours[0].best_ns, row.ours[1].best_ns);
 const ms = (ns) => `${(ns / 1e6).toFixed(ns < 1e7 ? 2 : ns < 1e8 ? 1 : 0)} ms`;
 function line(name, some) {
-  const libraries = [...new Set(some.map((row) => library(row.rival[0].read.lib)))];
+  const libraries = [...new Set(some.map((row) => library(winner(row).read.lib)))];
   const [a, b] = [total(some, theirs), total(some, mine)];
   const core = total(some, (row) => cost(row.rival[1], 'cycles')) / total(some, (row) => row.ours[1].cycles);
   return `| ${name} | ${some.length} | ${libraries.length > 3 ? `${libraries.length} libraries` : libraries.join(', ')} | ${ms(a)} | ${ms(b)} | ${(a / b).toFixed(1)}x | ${core.toFixed(1)}x |`;
@@ -84,5 +85,5 @@ for (const format of [...FORMATS, 'raw']) {
   if (some.length) console.log(line(format, some));
 }
 console.log(line('all', rows));
-const others = new Set(rows.flatMap((row) => Object.values(row.rival[0]).map((x) => library(x.lib))));
+const others = new Set(rows.flatMap((row) => Object.values(winner(row)).map((x) => library(x.lib))));
 console.log(`\nThe other side takes ${others.size} libraries: ${[...others].sort().join(', ')}.`);

@@ -21,6 +21,13 @@ cd bench/reference/rust && CFLAGS="-I/path/to/rav1d" RUSTFLAGS="-C target-cpu=na
 assembler code needs: `/path/to/rav1d` is a folder with that file from the project's tag v1.1.0. All three programs take the
 same commands and print the same JSON; `pix/harness/harness.blood` lists them.
 
+The test files are not in the repository. The photos are made from
+[these](https://commons.wikimedia.org/wiki/File:Landscape_around_Ebisu_3.jpg)
+[three](https://commons.wikimedia.org/wiki/File:Landscape_Eretria_Euboea_Greece.jpg)
+[pictures](https://commons.wikimedia.org/wiki/File:Lavender_field_at_La_Seigneurie_de_l%27%C3%8Ele_d%27Orl%C3%A9ans_2.jpg) from
+Wikimedia Commons, and the RAW files come from [raw.pixls.us](https://raw.pixls.us), all CC0. The screenshot is drawn.
+`C001.heic` is one of [Nokia's conformance files](https://github.com/nokiatech/heif_conformance).
+
 `mixed.mjs` turns a folder of files in all kinds of formats into small JPEGs, with one call of this library for each file on
 one side and the fastest library for each file on the other. It takes the same environment.
 
@@ -28,9 +35,9 @@ one side and the fastest library for each file on the other. It takes the same e
 node bench/mixed.mjs FOLDER [--width 1024] [--rounds 3]
 ```
 
-`web.mjs` in `js/bench` compares the browser modules with what the npm package ships today, in Node on one thread: libheif-js,
-UTIF, the PSD reader and the LibRaw module against `heic.wasm`, `tiff.wasm`, `psd.wasm` and `raw.wasm`, built as in
-[../README.md](../README.md).
+`web.mjs` in `js/bench` compares `heic.wasm`, `tiff.wasm`, `psd.wasm` and `raw.wasm`, built as in
+[../README.md](../README.md), with libheif-js, UTIF, and the PSD reader and LibRaw module of the npm package, in Node on one
+thread.
 
 ```bash
 IFX_WEB=/folder/with/modules IFX_CORPUS=... node js/bench/web.mjs
@@ -59,8 +66,8 @@ OUT=/folder/for/results /folder/to/build/in/try FILE...
 
 | Compiled for | The seventeen, with gzip | This library, with gzip | The same without HEIC |
 |---|--:|--:|--:|
-| speed: `-O3`, `--opt 3` | 7.5 MB, 3.6 MB | 5.9 MB, 3.1 MB | 5.6 MB, 2.9 MB |
-| size: `-Os`, `--opt s` | 5.7 MB, 2.8 MB | 4.3 MB, 2.3 MB | 4.1 MB, 2.2 MB |
+| speed: `-O3`, `--opt 3` | 7.5 MB, 3.6 MB | 5.6 MB, 2.9 MB | 5.4 MB, 2.8 MB |
+| size: `-Os`, `--opt s` | 5.7 MB, 2.8 MB | 4.0 MB, 2.1 MB | 3.9 MB, 2.1 MB |
 
 The seventeen read HEIC with libheif and libde265, so they stand against `imagefast.heic.cabi`.
 
@@ -77,7 +84,7 @@ a little less: no PAM, no BMP with run lengths or 2 bits, no PSD beyond RGB with
 - The two sides take turns, so that both see the same load. A number is the best run of all rounds. Use a quiet machine all the
   same: at a load of 50 on 16 cores, other RAW libraries with many threads took up to twice as long.
 - Every decode ends in RGBA in memory, every encode starts from it. Reading the file is not timed, except for rawler, which
-  only takes a path: it finds the file in the system's cache.
+  gets a path here: it finds the file in the system's cache.
 - "1 core" compares processor cycles, which barely move with the load on the machine. "All cores" is wall time.
 - Reduced sizes: a library may use any shortcut that it offers for a picture at least as large as asked for.
 - RAW files are developed from the sensor on both sides. Only where a job says "the camera's JPEG" both sides take that.

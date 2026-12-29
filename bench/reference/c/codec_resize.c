@@ -2,7 +2,7 @@
  *  refc-scalar: own separable resampler (box, bilinear, bicubic=Keys a=-0.5, lanczos3),
  *               float accumulation, single thread. Reference for filter results.
  *  vimage:      Apple Accelerate vImageScale_ARGB8888 with kvImageHighQualityResampling.
- *               vImage picks its own kernel, so the --filter flag is ignored (filter tag "fixed").
+ *               vImage picks its own kernel, so the --filter flag is ignored.
  */
 #include <Accelerate/Accelerate.h>
 #include <math.h>

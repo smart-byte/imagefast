@@ -1,6 +1,8 @@
 #!/bin/sh
 # Builds liball.dylib, one library with what imagefast covers, from other people's libraries, and weighs it.
-# IFX_REF holds the libraries and sources of the speed benchmark (reference/c/build.sh). SRC has the headers of stb and qoi.
+# IFX_REF holds the libraries of the speed benchmark (reference/c/build.sh), and beside them the sources of SVT-AV1, libheif,
+# libjxl, libwebp and libjpeg-turbo in dl/svt-av1/src, dl/libheif/x, dl/libjxl/x, dl/webp/x and dl/jpeg-turbo/x, and a LibRaw
+# without OpenMP in prefix-libraw-plain/. SRC has the headers of stb and qoi.
 # Five libraries are built anew, with options that leave out what this job does not need, but with the compiler flags of the
 # speed benchmark. OPT sets other flags for these five and for the two files here.
 set -eu

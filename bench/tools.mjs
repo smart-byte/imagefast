@@ -61,13 +61,15 @@ const pixelsOf = (lib) => join(pixels, lib);
  * it tries every library, later ones the best two.
  */
 export function steps(field, { file, format, w, h, to, quality, skip = [] }, threads, budget) {
-  const contest = (step, libraries, args) => {
-    const entrants = (field[step + threads] ??= libraries().map(([tool, lib]) => ({ tool, lib })));
+  // Runs are kept per input size: a library that reads a smaller picture must not be credited with a time for a bigger one.
+  const contest = (step, libraries, args, size = '') => {
+    const key = step + threads + size;
+    const entrants = (field[key] ??= libraries().map(([tool, lib]) => ({ tool, lib })));
     for (const x of entrants) x.r = best(x.r, run(x.tool, x.lib, { args: [...args, '--dump', pixelsOf(x.lib)] }, threads, budget));
     const by = threads === 1 ? 'cycles' : 'best_ns';
     const left = entrants.filter((x) => x.r).sort((a, b) => a.r[by] - b.r[by]);
     if (!left.length) throw new Error(`no other library for ${file}`);
-    field[step + threads] = left.slice(0, 2);
+    field[key] = left.slice(0, 2);
     return left[0];
   };
   const readers = () => rivals('decode', format).filter(([, lib]) => !SAMPLES.includes(lib) && (threads === 0 || onCores(lib, format)));
@@ -77,8 +79,14 @@ export function steps(field, { file, format, w, h, to, quality, skip = [] }, thr
   const same = read.r.w === Number(target[0]) && read.r.h === Number(target[1]);
   const resize = same
     ? undefined
-    : contest('resize', () => rivals('resize', 'rgba'), ['resize', pixelsOf(read.lib), String(read.r.w), String(read.r.h), ...target]);
+    : contest(
+        'resize',
+        () => rivals('resize', 'rgba'),
+        ['resize', pixelsOf(read.lib), String(read.r.w), String(read.r.h), ...target],
+        `${read.r.w}x${read.r.h}`,
+      );
   const writers = () => rivals('encode', to).filter(([, lib]) => !skip.includes(lib));
-  const write = contest('write', writers, ['encode', to, pixelsOf((resize ?? read).lib), ...target, '--quality', quality]);
+  const source = resize ? target.join('x') : `${read.r.w}x${read.r.h}`;
+  const write = contest('write', writers, ['encode', to, pixelsOf((resize ?? read).lib), ...target, '--quality', quality], source);
   return Object.fromEntries(Object.entries({ read, resize, write }).filter(([, x]) => x));
 }

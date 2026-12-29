@@ -137,7 +137,7 @@ fn main() {
     }
 }
 
-/// Maps a protocol lib name to the crate whose version it reports.
+/// Maps the name of a library in `LIST` to the crate whose version it reports.
 fn lib_crate(lib: &str) -> &str {
     match lib {
         "image-rs" => "image",

@@ -1,5 +1,4 @@
-// libjxl 0.13.0 (static build, Highway SIMD, no CMS: skcms and lcms were not fetched,
-// so output is the raw encoded pixels; no ICC transform is applied on either side).
+// libjxl 0.13.0 (static build, Highway SIMD). No CMS is set, so no ICC transform is applied.
 // Decode: full-resolution RGBA8. libjxl 0.13 exposes no reduced-size (DC) output through
 // its public decoder API, so --want is ignored: the upsampled progressive DC would not be a
 // cheaper decode.

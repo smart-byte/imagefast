@@ -99,16 +99,16 @@ side.
 
 ## In the browser
 
-What the imagefast package ships today against the modules built from `imagefast.web.*`, by `web.mjs` in Node 22 on one thread.
-"Today" is libheif-js, UTIF, the PSD reader in `src/` and LibRaw. RAW files develop at half size on both sides.
+Version 0.1.0 of the npm package against the modules built from `imagefast.web.*`, by `web.mjs` in Node 22 on one thread. The
+package has libheif-js, UTIF, a PSD reader of its own, and LibRaw. RAW files develop at half size on both sides.
 
-| File | Today | These modules | Faster | Resized to 1024 px | To load, gzip: today / new |
+| File | npm package | These modules | Faster | Resized to 1024 px | To load, gzip: package / module |
 |---|--:|--:|--:|--:|--:|
-| HEIC, 12 MP in 48 tiles | 594 ms | 257 ms | 2.3x | 217 ms | 697 KB / 231 KB |
-| HEIC, 1280x720 | 33 ms | 13 ms | 2.6x | 15 ms | 697 KB / 231 KB |
-| TIFF, 12 MP LZW | 446 ms | 99 ms | 4.5x | 114 ms | 19 KB / 344 KB |
-| TIFF, 1080p Deflate | 97 ms | 16 ms | 6.1x | 24 ms | 19 KB / 344 KB |
-| PSD, 1080p | 28 ms | 6 ms | 4.9x | 13 ms | 3 KB / 192 KB |
-| RAW, CR2, half size | 598 ms | 97 ms | 6.2x | 86 ms | 398 KB / 958 KB |
-| RAW, NEF, half size | 222 ms | 35 ms | 6.3x | 33 ms | 398 KB / 958 KB |
-| RAW, ARW, half size | 112 ms | 33 ms | 3.3x | 30 ms | 398 KB / 958 KB |
+| HEIC, 12 MP in 48 tiles | 594 ms | 257 ms | 2.3x | 217 ms | 715 KB / 246 KB |
+| HEIC, 1280x720 | 33 ms | 13 ms | 2.6x | 15 ms | 715 KB / 246 KB |
+| TIFF, 12 MP LZW | 446 ms | 99 ms | 4.5x | 114 ms | 30 KB / 357 KB |
+| TIFF, 1080p Deflate | 97 ms | 16 ms | 6.1x | 24 ms | 30 KB / 357 KB |
+| PSD, 1080p | 28 ms | 6 ms | 4.9x | 13 ms | 1 KB / 198 KB |
+| RAW, CR2, half size | 598 ms | 97 ms | 6.2x | 86 ms | 410 KB / 976 KB |
+| RAW, NEF, half size | 222 ms | 35 ms | 6.3x | 33 ms | 410 KB / 976 KB |
+| RAW, ARW, half size | 112 ms | 33 ms | 3.3x | 30 ms | 410 KB / 976 KB |

@@ -63,7 +63,7 @@ const entry_t *avif_heif_entries(size_t *n);
 const entry_t *single_entries(size_t *n);
 
 /* Shared helpers (io.c). */
-/* Decode any JPEG to RGBA8 (libjpeg-turbo); used by LibRaw preview. */
+/* Decode any JPEG to RGBA8 (libjpeg-turbo). */
 int refc_jpeg_decode_bytes(const uint8_t *in, size_t in_len, int want, result_t *res);
 int refc_read_file(const char *path, uint8_t **buf, size_t *len);
 int refc_write_file(const char *path, const void *buf, size_t len);

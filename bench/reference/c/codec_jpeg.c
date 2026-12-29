@@ -1,7 +1,5 @@
-/* libjpeg-turbo 3.2.1. Decode and scaled decode use the libjpeg API
- * (TurboJPEG 3 exposes no scaling setter). Base encode uses TurboJPEG 3 tjCompress2
- * with standard Huffman tables; -opt and -prog use libjpeg with optimized and
- * progressive coding, which TurboJPEG does not expose. */
+/* libjpeg-turbo 3.2.1. Decode, whole and scaled, uses the libjpeg API, and so do the encoders -opt and -prog, with
+ * optimized and progressive coding. Base encode uses tjCompress2 of TurboJPEG with standard Huffman tables. */
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,7 +26,7 @@ static void silence(j_common_ptr c, int lvl) { (void)c; (void)lvl; }
 
 static int is_jpeg(const uint8_t *p, size_t n) { return n > 3 && p[0] == 0xFF && p[1] == 0xD8 && p[2] == 0xFF; }
 
-/* Smallest DCT denominator (1,2,4,8) whose longest edge stays >= want. */
+/* Largest DCT denominator (1,2,4,8) whose longest edge stays >= want. */
 static unsigned pick_denom(unsigned w, unsigned h, int want) {
     if (want <= 0) return 1;
     for (unsigned d = 8; d >= 2; d /= 2) {

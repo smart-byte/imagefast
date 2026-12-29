@@ -1,5 +1,5 @@
 //! Timing harness: warm-up, budgeted repeats, macOS rusage counters, FNV-1a hash
-//! and the single JSON line the shared protocol requires.
+//! and the single JSON line that all benchmark programs print.
 
 use std::time::Instant;
 

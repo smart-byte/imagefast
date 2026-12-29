@@ -32,8 +32,7 @@ pub fn job(lib: &str, op: &str, pos: &[String], _o: &Opts) -> Result<Job, String
     Ok(Job { file, threads: 1, run })
 }
 
-// rawler's RawSource is crate-private and only path-based entry points are
-// public, so the rawler paths re-open the file each iteration (page-cached).
+// decode_file opens the file anew each time, so the time includes mapping it from the system's cache.
 fn rawler_unpack(path: &str) -> Result<Out, String> {
     let img = rawler::decode_file(path).map_err(|e| format!("rawler: {e}"))?;
     sensor_bytes(&img)

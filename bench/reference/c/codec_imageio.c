@@ -86,9 +86,8 @@ static int decode_with(const job_t *job, result_t *res, CFStringRef thumbnail) {
     int rc = image_to_rgba(img, res);
     CGImageRelease(img);
     if (rc == 0) {
-        /* Inside the sandbox the media engine and the GPU are unavailable, and ImageIO
-         * returns a constant bitmap (white or transparent black) instead of failing.
-         * Refuse any output where the sampled pixels are all identical. */
+        /* A sandbox can hide the media engine and the GPU. ImageIO then returns a constant bitmap (white or transparent
+         * black) instead of failing. Refuse any output where the sampled pixels are all identical. */
         size_t n = res->out_len / 4, step = n / 4096 + 1, seen = 0, same = 0;
         uint32_t first;
         memcpy(&first, res->out, 4);
@@ -98,7 +97,7 @@ static int decode_with(const job_t *job, result_t *res, CFStringRef thumbnail) {
             if (v == first) same++;
         }
         if (seen && same == seen) {
-            fprintf(stderr, "imageio: constant output (hardware decoder unavailable; run outside the sandbox)\n");
+            fprintf(stderr, "imageio: constant output (hardware decoder unavailable; run outside a sandbox)\n");
             free(res->out);
             res->out = NULL;
             return 9;

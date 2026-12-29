@@ -1,29 +1,22 @@
-// LibRaw 0.22.1 (C++). Output keeps the sensor orientation (user_flip=0), as the
-// protocol asks for no EXIF rotation. Ops: libraw-preview (the smallest embedded JPEG that is large enough for
+// LibRaw 0.22.1 (C++). Output keeps the sensor orientation (user_flip=0).
+// Ops: libraw-preview (the smallest embedded JPEG that is large enough for
 // --want, decoded by libjpeg-turbo), libraw-half (half_size, camera WB, 8 bit sRGB), libraw-full (AHD,
 // user_qual=3), libraw-full-linear (user_qual=0), libraw-unpack (raw_image u16 LE dump).
 // The `refc` binary links LibRaw built with OpenMP; threads=1 sets omp_set_num_threads(1).
 #include <cstdlib>
 #include <cstring>
 
-#ifndef REFC_LIBRAW_PLAIN
-#include <omp.h>
-#endif
 #include <libraw/libraw.h>
+#include <omp.h>
 
 #include "refc.h"
 
 #define LR_VER "0.22.1"
 
 static int set_threads(const job_t *job) {
-#ifdef REFC_LIBRAW_PLAIN
-    (void)job;
-    return 1;
-#else
     if (job->threads == 0) omp_set_num_threads(omp_get_num_procs());
     else omp_set_num_threads(job->threads);
     return omp_get_max_threads();
-#endif
 }
 
 static int open_raw(LibRaw &lr, const job_t *job) {
