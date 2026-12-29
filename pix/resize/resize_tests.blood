@@ -45,3 +45,30 @@ test "resize from one pixel to many and many to one" {
         assert down.data == [0u8, 0, 0, 255]
     }
 }
+
+test "a box enlargement takes the sample that each output lies on, even at the edge of a box" {
+    provide { std.tasks.PoolTasks } {
+        let data: Vec<u8> = [(i * 8).to_u8() for i in 0..32]
+        let up = resize_to_rgba(.Packed(pix.Raster { w: 32, h: 1, layout: .Gray, data }), 49, 1, .Box)
+        assert up.w == 49 && up.h == 1
+        for o in 0..49 {
+            let v = up.data[o * 4].to_u64()
+            assert (v + 1) % 8 <= 2
+        }
+    }
+}
+
+test "planes of a picture that keeps its size keep their chroma too" {
+    provide { std.tasks.PoolTasks } {
+        // Chroma at 2:3 of luma, as JPEG writes with sampling factors 3, 2, 2.
+        let yuv = pix.Yuv {
+            w: 48, h: 8,
+            y: pix.Plane { w: 48, h: 8, stride: 48, data: Vec.zeroed_u8(384) },
+            cb: pix.Plane { w: 32, h: 8, stride: 32, data: Vec.zeroed_u8(256) },
+            cr: pix.Plane { w: 32, h: 8, stride: 32, data: Vec.zeroed_u8(256) },
+            alpha: .None, matrix: pix.Matrix.Bt601, full_range: false,
+        }
+        let .Planar(p) = resize(.Planar(yuv), 48, 8, .Bilinear) else { assert false; return }
+        assert p.cb.w == 32 && p.cr.w == 32 && p.cb.h == 8
+    }
+}

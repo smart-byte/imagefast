@@ -23,6 +23,8 @@ priv fn largest_gap(a: [u8], b: [u8]) -> i32 {
     most
 }
 
+priv fn resample(src: [u8], stride: u64, x: Side, y: Side, ch: u64, filter: Filter) -> Vec<u8> needs { std.tasks.Tasks } { Job.of(x, y, ch, filter, false).run(src, stride) }
+
 test "every filter, channel count and direction agrees with the scalar resampler" {
     provide { std.tasks.PoolTasks } {
         let sizes: [(u64, u64, u64, u64)] = [
@@ -32,11 +34,11 @@ test "every filter, channel count and direction agrees with the scalar resampler
         let wrong = ""
         for (sw, sh, dw, dh) in sizes {
             for ch in 1..5 {
-                let stride = sw * ch + ch % 3
+                let (stride, x, y) = (sw * ch + ch % 3, Side.of(sw, dw), Side.of(sh, dh))
                 let src = noise(stride * sh, sw + ch)
                 for filter in FILTERS {
-                    let ours = resample(src, stride, sw, sh, ch, dw, dh, filter)
-                    let theirs = reference(src, stride, sw, sh, ch, dw, dh, filter)
+                    let ours = resample(src, stride, x, y, ch, filter)
+                    let theirs = reference(src, stride, x, y, ch, filter, false)
                     let gap = largest_gap(ours, theirs)
                     if gap > 2 { wrong = "$wrong$sw x $sh to $dw x $dh, $ch channels, $filter: $gap\n" }
                 }
@@ -64,11 +66,11 @@ test "halving first leaves smooth pictures as they were" {
         let tried: u64 = 0
         for (sw, sh, dw, dh) in [(203u64, 151u64, 51u64, 38u64), (321, 250, 39, 30), (504, 259, 32, 17), (256, 192, 8, 6), (75, 450, 16, 31)] {
             for ch in 1..5 {
-                let src = waves(sw, sh, ch)
+                let (src, x, y) = (waves(sw, sh, ch), Side.of(sw, dw), Side.of(sh, dh))
                 for filter in [Filter.Bilinear, .Bicubic, .Lanczos3] {
                     if halvings(filter, std.f64.min(sw.to_f64() / dw.to_f64(), sh.to_f64() / dh.to_f64())) == 0 { continue }
                     tried += 1
-                    let gap = largest_gap(resample(src, sw * ch, sw, sh, ch, dw, dh, filter), reference(src, sw * ch, sw, sh, ch, dw, dh, filter))
+                    let gap = largest_gap(resample(src, sw * ch, x, y, ch, filter), reference(src, sw * ch, x, y, ch, filter, false))
                     if gap > 2 { wrong = "$wrong$sw x $sh to $dw x $dh, $ch channels, $filter: $gap\n" }
                 }
             }
@@ -83,7 +85,7 @@ test "a picture of one colour keeps it" {
             for filter in FILTERS {
                 for (w, h) in [(3u64, 5u64), (17, 9), (33, 47), (90, 100)] {
                     for ch in 1..5 {
-                        for x in resample(Vec.filled<u8>(41 * 37 * ch, v), 41 * ch, 41, 37, ch, w, h, filter) { assert x == v }
+                        for x in resample(Vec.filled<u8>(41 * 37 * ch, v), 41 * ch, Side.of(41, w), Side.of(37, h), ch, filter) { assert x == v }
                     }
                 }
             }
@@ -92,8 +94,8 @@ test "a picture of one colour keeps it" {
 }
 
 /// `resize_samples` in plain steps: weighs, resamples and divides one after the other.
-priv fn by_steps(src: [u8], sw: u64, sh: u64, ch: u64, dw: u64, dh: u64, filter: Filter) -> Vec<u8> {
-    let v = reference(premultiplied(src, ch), sw * ch, sw, sh, ch, dw, dh, filter)
+priv fn by_steps(src: [u8], x: Side, y: Side, ch: u64, filter: Filter) -> Vec<u8> {
+    let v = reference(premultiplied(src, ch), x.src * ch, x, y, ch, filter, true)
     unpremultiply(mut v.view_of_mut(), ch)
     v
 }
@@ -127,7 +129,7 @@ test "colour counts as much as its alpha" {
                 }
                 for filter in FILTERS {
                     let ours = resize_samples(layout, src, sw.to_u32(), sh.to_u32(), dw.to_u32(), dh.to_u32(), filter)
-                    let theirs = by_steps(src, sw, sh, ch, dw, dh, filter)
+                    let theirs = by_steps(src, Side.of(sw, dw), Side.of(sh, dh), ch, filter)
                     let gap: i32 = 0
                     for i in 0..dw * dh {
                         let a = theirs[i * ch + ch - 1].to_i32()
@@ -153,5 +155,36 @@ test "the number of threads changes nothing" {
             let many = provide { std.tasks.PoolTasks } { resize_samples(.Rgba, src, 300, 500, w, h, filter) }
             assert largest_gap(one.data, many.data) == 0
         }
+    }
+}
+
+/// A picture of one colour that is opaque in the middle and clear around it.
+priv fn cut_out(colour: [u8], w: u64, h: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(w * h * (colour.len() + 1))
+    for y in 0..h {
+        for x in 0..w {
+            for c in colour { v.push(c) }
+            v.push(if x >= w / 4 && x < w - w / 5 && y >= h / 3 && y < h - h / 4 { 255 } else { 0 })
+        }
+    }
+    v
+}
+
+test "a cut-out of one colour has it up to the edge" {
+    provide { std.tasks.PoolTasks } {
+        let wrong = ""
+        for (w, h) in [(42u32, 33u32), (64, 31), (31, 48), (150, 170), (9, 7)] {
+            for filter in FILTERS {
+                for v in [0u8, 40, 128, 201, 255] {
+                    let gray = resize_samples(.GrayAlpha, cut_out([v], 64, 48), 64, 48, w, h, filter)
+                    let colour = resize_samples(.Rgba, cut_out([v, 128, 255 - v], 64, 48), 64, 48, w, h, filter)
+                    for i in 0..w.to_u64() * h.to_u64() {
+                        if gray.data[i * 2 + 1] == 255 && largest_gap(gray.data[i * 2..i * 2 + 1], [v]) > 1 { wrong = "$wrong$w x $h, $filter: ${gray.data[i * 2]} for $v\n" }
+                        if colour.data[i * 4 + 3] == 255 && largest_gap(colour.data[i * 4..i * 4 + 3], [v, 128, 255 - v]) > 1 { wrong = "$wrong$w x $h, $filter: a colour with $v\n" }
+                    }
+                }
+            }
+        }
+        assert wrong == ""
     }
 }

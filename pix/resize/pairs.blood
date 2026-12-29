@@ -20,12 +20,12 @@ priv const LARGEST_SUM: f64 = 4096.0
 
 /// After the last output come copies of it, up to a multiple of `unit`.
 pub fn Pairs.of(axis: Axis, unit: u64) -> Pairs {
-    let count = (axis.dst + unit - 1) / unit * (unit / 2)
-    let last = axis.dst - 1
+    let count = (axis.side.dst + unit - 1) / unit * (unit / 2)
+    let last = axis.side.dst - 1
     let (again, on) = axis.repeats()
     let groups: u64 = 1
     let inside: u64 = 0
-    for p in 0..(axis.dst + 1) / 2 {
+    for p in 0..(axis.side.dst + 1) / 2 {
         let (a, b) = (axis.window(p * 2), axis.window(std.num.min(p * 2 + 1, last)))
         groups = std.num.max(groups, (b.1 + 3) / 4 - a.0 / 4)
         // The edges only cut windows off, so the pairs that repeat need no look.
@@ -65,7 +65,7 @@ pub fn Pairs.of(axis: Axis, unit: u64) -> Pairs {
 
 /// After how many pairs of outputs the weights are the same again, and how many groups of samples lie between.
 priv fn Axis.repeats(a: Axis) -> (u64, u64) {
-    let (outputs, samples) = ((a.dst << a.times) * 2, a.src)
+    let (outputs, samples) = ((a.side.rate.1 << a.times) * 2, a.side.rate.0)
     let (x, y) = (outputs, samples)
     while y > 0 {
         let rest = x % y
@@ -88,8 +88,10 @@ priv fn Axis.weigh(axis: Axis, o: u64, window: (u64, u64), from: u64, mut curve:
     }
     let (a, b) = sharpening(axis.times)
     let (c0, c1, c2) = (std.simd.f32x8.splat(1.0 + 2.0 * a + 6.0 * b), std.simd.f32x8.splat(-a - 4.0 * b), std.simd.f32x8.splat(b))
-    // The nearest sample has the largest weight. Half a unit less than 127, because rounding passes on what is left.
-    let top = std.num.min(std.f64.max(0.0, centre.round()).to_u64(), axis.samples - 1) - from
+    // The nearest sample has the largest weight. Half a unit less than 127, because rounding passes on what is left. The
+    // window holds it even where the centre rounds just outside, as it does at the edge of a box.
+    let nearest = std.num.min(std.f64.max(0.0, centre.round()).to_u64(), axis.samples - 1)
+    let top = std.num.min(std.num.max(nearest, window.0), window.1 - 1) - from
     let largest = 1.0 + 2.0 * a + 6.0 * b
     let peak = largest * curve[top + 2] + (-a - 4.0 * b) * (curve[top + 1] + curve[top + 3]) + b * (curve[top] + curve[top + 4])
     let scale = std.simd.f32x8.splat(65536.0 * std.f64.min(126.5, LARGEST_SUM / axis.stretch).to_f32() / peak)

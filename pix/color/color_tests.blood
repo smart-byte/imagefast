@@ -249,3 +249,10 @@ test "any number of packed pixels expands to RGBA" {
         }
     }
 }
+
+test "chroma counts as halved only at exactly half the width, rounded up" {
+    let p = pix.Plane { w: 32, h: 8, stride: 32, data: Vec.zeroed_u8(256) }
+    assert Ratio.of(p, 63, 8) == .HalfWidth && Ratio.of(p, 64, 8) == .HalfWidth
+    assert Ratio.of(p, 48, 8) == .Other && Ratio.of(p, 32, 8) == .Same
+    assert Ratio.of(p, 64, 16) == .HalfBoth
+}

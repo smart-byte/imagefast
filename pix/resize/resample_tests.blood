@@ -58,6 +58,6 @@ test "resize to RGBA takes chroma straight to the final size" {
 }
 
 test "a sample on the edge between two boxes counts for the first of them" {
-    let axis = Axis.of(6, 4, .Box, 0)
+    let axis = Axis.of(Side.of(6, 4), .Box, 0)
     assert axis.window(0) == (0, 2) && axis.window(1) == (2, 3) && axis.window(2) == (3, 5) && axis.window(3) == (5, 6)
 }

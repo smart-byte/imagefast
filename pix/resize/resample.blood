@@ -17,26 +17,23 @@ pub struct Job {
     weigh: bool,
     /// How often the source is halved first.
     times: u64,
-    /// Empty where a side keeps its length.
+    /// Empty where a side stays as it is.
     across: Pairs,
     down: Pairs,
 }
 
-pub fn Job.of(sw: u64, sh: u64, ch: u64, dw: u64, dh: u64, filter: Filter, weigh: bool) -> Job requires sw > 0 && sh > 0 && dw > 0 && dh > 0 {
-    let times = halvings(filter, std.f64.min(sw.to_f64() / dw.to_f64(), sh.to_f64() / dh.to_f64()))
+/// For the width `x` and the height `y`.
+pub fn Job.of(x: Side, y: Side, ch: u64, filter: Filter, weigh: bool) -> Job requires x.src > 0 && y.src > 0 && x.dst > 0 && y.dst > 0 {
+    let times = halvings(filter, std.f64.min(x.rate.0.to_f64() / x.rate.1.to_f64(), y.rate.0.to_f64() / y.rate.1.to_f64()))
     Job {
-        sw, sh, ch, dw, dh, weigh, times,
+        sw: x.src, sh: y.src, ch, dw: x.dst, dh: y.dst, weigh, times,
         lanes: if ch == 1 { 1 } else { 4 },
-        across: if sw == dw { Pairs.none() } else { Pairs.of(Axis.of(sw, dw, filter, times), 4) },
-        down: if sh == dh { Pairs.none() } else { Pairs.of(Axis.of(sh, dh, filter, times), 2) },
+        across: if x.idle() { Pairs.none() } else { Pairs.of(Axis.of(x, filter, times), 4) },
+        down: if y.idle() { Pairs.none() } else { Pairs.of(Axis.of(y, filter, times), 2) },
     }
 }
 
-/// Resamples `src` (rows `stride` bytes apart, `ch` interleaved channels) to `dw` by `dh` samples.
-priv fn resample(src: [u8], stride: u64, sw: u64, sh: u64, ch: u64, dw: u64, dh: u64, filter: Filter) -> Vec<u8> needs { std.tasks.Tasks } {
-    Job.of(sw, sh, ch, dw, dh, filter, false).run(src, stride)
-}
-
+/// Resamples `src`, whose rows are `stride` bytes apart.
 pub fn Job.run(job: Job, src: [u8], stride: u64) -> Vec<u8> needs { std.tasks.Tasks } {
     let row = job.dw * job.ch
     let out = Vec.filled<u8>(row * job.dh, 0)
@@ -46,13 +43,13 @@ pub fn Job.run(job: Job, src: [u8], stride: u64) -> Vec<u8> needs { std.tasks.Ta
     }
     let rows = job.band_rows(std.tasks.Tasks.width())
     std.tasks.par_for_chunks_mut<u8>(mut out.view_of_mut(), row * rows) { i, mut chunk =>
-        if job.sh == job.dh { job.band_across(src, stride, i * rows, mut chunk) } else { job.band(src, stride, i * rows, mut chunk) }
+        if job.down.groups == 0 { job.band_across(src, stride, i * rows, mut chunk) } else { job.band(src, stride, i * rows, mut chunk) }
     }
     out
 }
 
-/// Whether everything has its size already.
-pub fn Job.idle(job: Job) -> bool { job.sw == job.dw && job.sh == job.dh }
+/// Whether everything stays as it is.
+pub fn Job.idle(job: Job) -> bool { job.across.groups == 0 && job.down.groups == 0 }
 
 /// Output rows for a worker at a time, whole groups of four. The source rows around a band are filtered twice, so it
 /// should have several times as many of its own.
@@ -95,7 +92,7 @@ pub fn Job.band(job: Job, src: [u8], stride: u64, top: u64, mut out: [u8]) {
             next += batch
         }
         for g in 0..groups { places[g] = (first + g) % slots * span }
-        down(ring, places, job.down.weight[p * weights..(p + 1) * weights], job.down.scale[p * 4..p * 4 + 4], mut upper, mut lower)
+        down(ring, places, job.down.weight[p * weights..(p + 1) * weights], job.down.scale[p * 4..p * 4 + 4], inverse.len() > 0, mut upper, mut lower)
         let at = i * 2 * row
         gather_row(upper, job.ch, inverse, mut out[at..at + row])
         if at + 2 * row <= out.len() { gather_row(lower, job.ch, inverse, mut out[at + row..at + 2 * row]) }
@@ -198,23 +195,24 @@ pub fn Job.pass(job: Job, rows: Rows, group: u64, check: bool, mut small: Halvin
         from = a
     }
     let last = Rows { data: small.now, stride: halved(job.sw, job.times) * job.lanes, first: from, h: halved(job.sh, job.times) }
-    job.filter(last, group, false, mut cells, mut out)
+    job.filter(last, group, check, mut cells, mut out)
 }
 
 /// Packs rows and filters them, or only puts them side by side if the width stays.
 pub fn Job.filter(job: Job, rows: Rows, group: u64, check: bool, mut cells: [u8], mut out: [u8]) -> bool {
     let n = halved(job.sw, job.times) * job.lanes
     let span = job.span()
-    if job.lanes == 1 && job.sw != job.dw {
+    let wide = job.across.groups == 0
+    if job.lanes == 1 && !wide {
         let _ = pack(rows, group * 4, n, 1, mut cells)
         across_plane(cells, job.across, span, mut out)
         return true
     }
     for k in 0..job.batch() {
         let first = (group + k) * 4
-        let opaque = if job.sw == job.dw { weave(rows, first, n, mut out[k * span..(k + 1) * span]) } else { pack(rows, first, n, 4, mut cells) }
+        let opaque = if wide { weave(rows, first, n, mut out[k * span..(k + 1) * span]) } else { pack(rows, first, n, 4, mut cells) }
         if !opaque && check { return false }
-        if job.sw != job.dw { across_pixels(cells, job.across, mut out[k * span..(k + 1) * span]) }
+        if !wide { across_pixels(cells, job.across, job.weigh && !check, mut out[k * span..(k + 1) * span]) }
     }
     true
 }

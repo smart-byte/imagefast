@@ -45,10 +45,11 @@ priv struct Taps {
     weight: Vec<i16>,
 }
 
-/// Builds the taps that resample `src` samples to `dst` samples. Downscaling widens the filter
-/// by the step, so every source sample contributes; upscaling keeps the filter's own width.
-priv fn Taps.build(src: u64, dst: u64, filter: Filter) -> Taps {
-    let scale = src.to_f64() / dst.to_f64()
+/// Builds the taps for a side. Downscaling widens the filter by the step, so every source sample contributes; upscaling
+/// keeps the filter's own width.
+priv fn Taps.build(side: Side, filter: Filter) -> Taps {
+    let Side { src, dst, rate } = side
+    let scale = rate.0.to_f64() / rate.1.to_f64()
     let stretch = std.f64.max(1.0, scale)
     let inv_stretch = 1.0 / stretch
     let support = support_of(filter) * stretch
@@ -88,32 +89,37 @@ priv fn Taps.build(src: u64, dst: u64, filter: Filter) -> Taps {
     Taps { first, count, slots, weight }
 }
 
-/// Rounds a fixed-point sum back to a sample.
+/// Rounds the fixed-point sums of a pixel back to samples. With `weighed`, one whose last channel, alpha, gets too large is
+/// made smaller as a whole.
 @inline
-priv fn settled(acc: i32) -> u8 { std.num.clamp((acc + 8192) >> 14, 0, 255).to_u8() }
+priv fn settle_pixel(sums: [i32], weighed: bool, mut out: [u8]) {
+    let last = sums.len() - 1
+    let most = if weighed { std.num.max(sums[last], 255 << 14) } else { 255 << 14 }
+    for c in 0..sums.len() { out[c] = std.num.clamp((sums[c].to_f64() * 255.0 / most.to_f64()).round(), 0.0, 255.0).to_u8() }
+}
 
-/// Resamples `src` (rows `stride` bytes apart, `ch` interleaved channels) to `dw` by `dh` samples.
+/// Resamples `src` (rows `stride` bytes apart, `ch` interleaved channels), whose width is `x` and whose height is `y`.
 /// Each output row first blends the source rows it needs into one row, then blends that row across.
-priv fn reference(src: [u8], stride: u64, sw: u64, sh: u64, ch: u64, dw: u64, dh: u64, filter: Filter) -> Vec<u8> {
-    let rows = Taps.build(sh, dh, filter)
-    let cols = Taps.build(sw, dw, filter)
+priv fn reference(src: [u8], stride: u64, x: Side, y: Side, ch: u64, filter: Filter, weighed: bool) -> Vec<u8> {
+    let (rows, cols, sw) = (Taps.build(y, filter), Taps.build(x, filter), x.src)
     let row_len = sw * ch
-    let out_row = dw * ch
-    let out = Vec.filled<u8>(out_row * dh, 0)
+    let out_row = x.dst * ch
+    let out = Vec.filled<u8>(out_row * y.dst, 0)
     let mixed = Vec.filled<u8>(row_len, 0)
     let acc = Vec.filled<i32>(row_len, 0)
-    for y in 0..dh {
-        blend_rows(src, stride, rows, y, mut acc.view_of_mut(), mut mixed.view_of_mut())
-        blend_across(mixed.view_of(), ch, cols, mut out[y * out_row..(y + 1) * out_row])
+    for row in 0..y.dst {
+        blend_rows(src, stride, rows, row, mut acc.view_of_mut())
+        for i in 0..sw { settle_pixel(acc[i * ch..(i + 1) * ch], weighed, mut mixed[i * ch..(i + 1) * ch]) }
+        blend_across(mixed.view_of(), ch, cols, weighed, mut out[row * out_row..(row + 1) * out_row])
     }
     out
 }
 
-/// Blends the source rows of output row `oy` into `out`, one sample per source column.
+/// Blends the source rows of output row `oy`, one sum per source column.
 @overflow(wrap)
-priv fn blend_rows(src: [u8], stride: u64, rows: Taps, oy: u64, mut acc: [i32], mut out: [u8]) requires acc.len() == out.len() {
+priv fn blend_rows(src: [u8], stride: u64, rows: Taps, oy: u64, mut acc: [i32]) {
     let first = rows.first[oy]
-    let len = out.len()
+    let len = acc.len()
     for i in 0..len { acc[i] = 0 }
     for t in 0..rows.count[oy] {
         let wt = rows.weight[oy * rows.slots + t].to_i32()
@@ -121,20 +127,19 @@ priv fn blend_rows(src: [u8], stride: u64, rows: Taps, oy: u64, mut acc: [i32], 
         let line = src[base..base + len]
         for i in 0..len { acc[i] += line[i].to_i32() * wt }
     }
-    for i in 0..len { out[i] = settled(acc[i]) }
 }
 
 /// Blends the `mixed` row across to `out`, one output sample at a time.
 @overflow(wrap)
-priv fn blend_across(mixed: [u8], ch: u64, cols: Taps, mut out: [u8]) {
+priv fn blend_across(mixed: [u8], ch: u64, cols: Taps, weighed: bool, mut out: [u8]) {
     for ox in 0..cols.first.len() {
+        let sums: [i32; 4] = [0; 4]
         for c in 0..ch {
-            let sum: i32 = 0
             for t in 0..cols.count[ox] {
-                sum += mixed[(cols.first[ox] + t) * ch + c].to_i32() * cols.weight[ox * cols.slots + t].to_i32()
+                sums[c] += mixed[(cols.first[ox] + t) * ch + c].to_i32() * cols.weight[ox * cols.slots + t].to_i32()
             }
-            out[ox * ch + c] = settled(sum)
         }
+        settle_pixel(sums[0..ch], weighed, mut out[ox * ch..(ox + 1) * ch])
     }
 }
 

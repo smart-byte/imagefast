@@ -5,12 +5,26 @@ namespace pix.resize
 @derive(Eq, Show, Copy)
 pub enum Filter { Box, Bilinear, Bicubic, Lanczos3 }
 
+/// A side of a picture or plane: how many samples it has, and how many it is to get.
+@derive(Eq, Show, Copy)
+pub struct Side {
+    src: u64,
+    dst: u64,
+    /// So many samples for so many outputs. The last sample or output of a plane can reach beyond the picture, and then these
+    /// are other numbers than `src` and `dst`.
+    rate: (u64, u64),
+}
+
+pub fn Side.of(src: u64, dst: u64) -> Side { Side { src, dst, rate: (src, dst) } }
+
+/// Whether the samples stay as they are.
+pub fn Side.idle(s: Side) -> bool { s.rate.0 == s.rate.1 }
+
 /// The samples of a row or of a column, and what they are to become.
 @derive(Copy)
 pub struct Axis {
     filter: Filter,
-    src: u64,
-    dst: u64,
+    side: Side,
     /// How often `halve` shrinks the source first, and the size that it has then.
     times: u64,
     samples: u64,
@@ -20,9 +34,9 @@ pub struct Axis {
     stretch: f64,
 }
 
-pub fn Axis.of(src: u64, dst: u64, filter: Filter, times: u64) -> Axis {
-    let step = src.to_f64() / (dst << times).to_f64()
-    Axis { filter, src, dst, times, samples: halved(src, times), step, stretch: std.f64.max(1.0, step) }
+pub fn Axis.of(side: Side, filter: Filter, times: u64) -> Axis {
+    let step = side.rate.0.to_f64() / (side.rate.1 << times).to_f64()
+    Axis { filter, side, times, samples: halved(side.src, times), step, stretch: std.f64.max(1.0, step) }
 }
 
 /// Where output `o` lies among the samples.
@@ -46,11 +60,12 @@ pub fn Axis.window(a: Axis, o: u64) -> (u64, u64) {
 /// The window of `Box`, in whole numbers, because samples do lie on the edge between two outputs. The first of the two
 /// gets them.
 priv fn Axis.span(a: Axis, o: u64) -> (u64, u64) {
-    if a.src < a.dst {
-        let nearest = (o * 2 + 1) * a.src / (a.dst * 2)
+    let ((src, dst), last) = (a.side.rate, a.samples - 1)
+    if src < dst {
+        let nearest = std.num.min((o * 2 + 1) * src / (dst * 2), last)
         return (nearest, nearest + 1)
     }
-    ((o * 2 * a.src + a.dst) / (a.dst * 2), ((o + 1) * 2 * a.src + a.dst) / (a.dst * 2))
+    (std.num.min((o * 2 * src + dst) / (dst * 2), last), std.num.min(((o + 1) * 2 * src + dst) / (dst * 2), last + 1))
 }
 
 /// How often `halve` may shrink a source with `step` samples per output. What is left for the filter to do has to be

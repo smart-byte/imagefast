@@ -159,26 +159,3 @@ pub fn unpremultiply_interleaved(mut data: [u8], ch: u64) requires ch == 2 || ch
         if !spread_row(data[from * ch..to * ch], ch, false, mut lanes[0..used]) { gather_row(lanes[0..used], ch, inverse, mut data[from * ch..to * ch]) }
     }
 }
-
-/// Multiplies a plane's samples by a matching alpha plane (`alpha` is tight, `w` samples per row).
-priv fn premultiply_plane(data: [u8], stride: u64, w: u64, h: u64, alpha: [u8]) -> Vec<u8> {
-    let out = Vec.filled<u8>(w * h, 0)
-    for y in 0..h {
-        let (row, by) = (data[y * stride..y * stride + w], alpha[y * w..(y + 1) * w])
-        for i in 0..(w + 15) / 16 {
-            let v = product(std.simd.u8x16.load_tail(row, i * 16, 0), std.simd.u8x16.load_tail(by, i * 16, 0)).to_array()
-            let _ = std.slice.copy_bytes(mut out[y * w + i * 16..(y + 1) * w], v)
-        }
-    }
-    out
-}
-
-/// Divides premultiplied samples by the resampled alpha that went with them. Where that is 0, they become `blank`.
-priv fn unpremultiply_plane(num: [u8], den: [u8], blank: u8) -> Vec<u8> {
-    let out = Vec.filled<u8>(num.len(), 0)
-    for i in 0..num.len() {
-        let a = den[i].to_u32()
-        out[i] = if a == 0 { blank } else { std.num.min((num[i].to_u32() * 255 + a / 2) / a, 255).to_u8() }
-    }
-    out
-}

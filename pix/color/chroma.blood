@@ -10,8 +10,8 @@ pub enum Ratio { Same, HalfWidth, HalfHeight, HalfBoth, Other }
 
 pub fn Ratio.of(p: pix.Plane, w: u64, h: u64) -> Ratio {
     let (pw, ph) = (p.w.to_u64(), p.h.to_u64())
-    let half_w = pw < w && pw * 2 >= w
-    let half_h = ph < h && ph * 2 >= h
+    let half_w = pw < w && pw == (w + 1) / 2
+    let half_h = ph < h && ph == (h + 1) / 2
     if pw == w && ph == h { .Same }
     else if half_w && half_h { .HalfBoth }
     else if half_w && ph == h { .HalfWidth }
