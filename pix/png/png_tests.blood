@@ -183,11 +183,19 @@ test "every kind of file gives the pixels that the format describes" {
 }
 
 priv fn check_large() needs { std.tasks.Tasks } fails { pix.Error } {
-    // Large enough for strips on several cores and, with little noise, for a stream that is cut into pieces.
+    // Large enough for strips on several cores.
     for color in [2u8, 6] {
         let file = noisy_file(700, 500, (color, 8), 0, false, 77)
         assert as_rgba(packed_of(decode(file, pix.Options {})?)?) == plain_picture(file)?
     }
+    // Noise in six of eight bits does compress, so that its stream has blocks where it can be cut.
+    let raw: Vec<u8> = [b & 63 for b in noise(500 * 2101, 78)]
+    for y in 0..500u64 { raw[y * 2101] = (y % 5).to_u8() }
+    let packed = pix.flate.zlib(raw, 6)
+    let cut = file_of(700, 500, 8, 2, 0)
+    for part in [packed[0..1000], packed[1000..packed.len()]] { add_chunk(mut cut, "IDAT", part) }
+    add_chunk(mut cut, "IEND", [])
+    assert as_rgba(packed_of(decode(cut, pix.Options {})?)?) == plain_picture(cut)?
 }
 
 test "a large file decoded on many cores gives the same pixels" {
