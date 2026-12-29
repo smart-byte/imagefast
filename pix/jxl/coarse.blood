@@ -122,7 +122,7 @@ priv fn read_low(mut r: Bits, f: Frame, s: Scales, spread: Spread, a: Area, g: u
         let (sx, sy) = f.subsampling[c]
         m.planes.push(Plane { w: a.w >> sx, h: a.h >> sy })
     }
-    decode_channels(mut m, mut r, spread.tree, 1 + g, spread.group_dim, ANY_SIZE, ANY_SIZE)?
+    spread.read_image(mut m, mut r, 1 + g, ANY_SIZE)?
     m.restore()?
     if m.planes.len() != 3 { fail .Malformed }
     let full = f.full_planes()
@@ -172,7 +172,7 @@ priv fn read_layout(mut r: Bits, f: Frame, s: Scales, spread: Spread, a: Area, g
     for _i in 0..2 { m.planes.push(Plane { w: tw, h: th, shift_x: 3, shift_y: 3 }) }
     m.planes.push(Plane { w: count, h: 2 })
     m.planes.push(Plane { w: a.w, h: a.h })
-    decode_channels(mut m, mut r, spread.tree, 1 + 2 * dw * dh + g, spread.group_dim, ANY_SIZE, ANY_SIZE)?
+    spread.read_image(mut m, mut r, 1 + 2 * dw * dh + g, ANY_SIZE)?
     m.restore()?
     if m.planes.len() != 4 { fail .Malformed }
     for i in 0..2 {

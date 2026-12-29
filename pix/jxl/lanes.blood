@@ -28,7 +28,7 @@ priv struct Plan {
 }
 
 /// Makes a plan, if the tree has a `Chooser`.
-priv fn plan_lanes(codes: Codes, reach: Reach) -> Option<Plan> {
+priv fn plan_lanes(codes: Codes, reach: Reach, samples: u64) -> Option<Plan> {
     let leaves: Vec<u64> = []
     let plain = !codes.prefix && reach.weighted
     let only_weighted = true
@@ -38,19 +38,22 @@ priv fn plan_lanes(codes: Codes, reach: Reach) -> Option<Plan> {
         only_weighted = only_weighted && l.predictor == PREDICT_WEIGHTED
     }
     if plain {
-        let made = Chooser.new(reach, false)
+        let made = Chooser.new(reach, false, samples)
         if made is .Some(c) {
             let by_error = only_weighted && reach.only == .Some(PROPERTY_WEIGHTED) && c.depth == 1
             let lookup = Lookup.new(c, leaves, by_error)
             if lookup.is_some() { return .Some(Plan { kind: if by_error { .ByError } else { .Usual }, chooser: move c, leaves, lookup: move lookup, weighted: true }) }
         }
     }
-    let made = Chooser.new(reach, true)
+    let made = Chooser.new(reach, true, samples)
     match move made {
         .None => .None,
         .Some(c) => .Some(Plan { kind: if plain { .Wide } else { .Any }, chooser: move c, leaves, lookup: .None, weighted: reach.weighted }),
     }
 }
+
+/// What finding the leaves of so many samples costs, in decisions taken one by one.
+priv fn walk_cost(p: Plan, samples: u64) -> u64 { 3 * p.chooser.depth * samples }
 
 /// Whether two channels can be decoded side by side.
 priv fn plans_fit(a: Plan, b: Plan) -> bool { a.kind != .Any && b.kind != .Any && a.chooser.wide == b.chooser.wide }
@@ -108,6 +111,7 @@ priv fn Strip.finish_slowly(mut s: Strip, j: Channel, mut source: Source, from: 
     for y in from..out.len() / w {
         tree_row(j.codes, j.reach, (0, 0), j.mixer, [], 0, mut source, s.past, mut s.row, y, true)
         s.past.take(mut s.row, mut out[y * w..(y + 1) * w], true)
+        if source.steps > source.most { return }
     }
 }
 
@@ -483,6 +487,7 @@ priv fn Strip.go_on(mut strip: Strip, j: Channel, mut s: Source, from: u64, mut 
             }
         }
         strip.accept(j, mut s, before, y, mut out)
+        if !strip.tame { return strip.finish_slowly(j, mut s, y, mut out) }
     }
 }
 

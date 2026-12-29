@@ -72,7 +72,8 @@ priv fn find_shown(mut r: Bits, head: Header, options: pix.Options, spend: u64) 
         let seen = f.shown() && (f.last || f.duration > 0)
         count = if seen { Count { shown: count.shown + 1 } } else { Count { hidden: count.hidden + 1, ..count } }
         if !seen && !f.referable() && f.kind != .Dc { continue }
-        budget.pay(admit_samples(options, f.full_w, f.full_h, channels)?)?
+        let own = admit_samples(options, f.full_w, f.full_h, channels)?
+        budget.pay(own)?
         if !seen && !f.modular { budget.pay(PASS_PRICE * f.passes.count)? }
         let low: Option<Layer> = .None
         if f.has(FLAG_DC_FRAME) && !f.modular {
@@ -81,27 +82,30 @@ priv fn find_shown(mut r: Bits, head: Header, options: pix.Options, spend: u64) 
         }
         let sizes: [(u64, u64); 4] = [(0, 0); 4]
         for i in 0..4 { if saved[i].early { sizes[i] = (saved[i].layer.w, saved[i].layer.h) } }
-        let opened = open_frame(r.data, s, f, head, sizes)?
+        let opened = open_frame(r.data, s, f, head, sizes, budget)?
         let area: u64 = 0
         for one in opened.features.patches { area += one.w * one.h }
         budget.pay((area + PATCH_PRICE * opened.features.patches.len()) * channels)?
         opened.dabs = dabs_of(opened.features.strokes, opened.tint, f.w, f.h, mut budget)?
         if seen { return Shown { f, s, opened, saved, low, count, budget } }
         let layer = decode_layer(r.data, s, f, head, move opened, saved, low, count)?
+        budget.pay(std.num.max(layer.taken / DECISIONS, own) - own)?
         if f.kind == .Dc {
             lows[f.dc_level - 1] = move layer
             continue
         }
-        if f.save_before { saved[f.save_as] = Saved { layer: copy_layer(layer), early: true } }
-        layer = compose(move layer, f, head, mut saved, mut budget)?
-        if !f.save_before { saved[f.save_as] = Saved { layer: move layer, early: false } }
+        if !f.save_before { layer = compose(move layer, f, head, mut saved, mut budget)? }
+        saved[f.save_as] = Saved { layer: move layer, early: f.save_before }
     }
     fail .Malformed
 }
 
 /// Turns a frame into the picture's colours and puts it onto its canvas.
 priv fn compose(move layer: Layer, f: Frame, head: Header, mut saved: Vec<Saved>, mut budget: Budget) -> Layer needs { std.tasks.Tasks } fails { pix.Error } {
-    paint_layer(mut layer, paint_of(head, f)?)
+    // Spot colours are given as light. libjxl mixes them with light, unless the frame is put onto others or kept.
+    let none: [Extra] = []
+    let alone = !layer.inked && !needs_canvas(f) && (f.save_before || !f.referable())
+    paint_layer(mut layer, paint_of(head, f)?, if alone { head.extras.view_of() } else { none })
     if f.shown() && needs_canvas(f) { blend(f, layer, mut saved, head, mut budget)? } else { layer }
 }
 
@@ -112,7 +116,8 @@ priv fn decode_picture(mut r: Bits, head: Header, options: pix.Options) -> pix.R
     let level = std.num.min(bit_width(factor) - 1, 3)
     let Shown { f, s, opened, saved, low, count, budget } = find_shown(mut r, head, options, MAX_SPENT)?
     let cut = level_of_frame(f, head, level)
-    if f.modular && cut > 0 { cut = opened.spread.settle(f, cut) }
+    // XYB is stored in whole numbers, whatever depth the picture had.
+    if f.modular && cut > 0 { cut = opened.spread.settle(f, if head.xyb { Depth {} } else { head.depth }, cut) }
     if cut > 0 { return small_picture(r.data, s, f, cut, head, move opened, low, p, options)? }
     let raster = if is_plain(f, head) && takes_no_extras(f, head) {
         raster_of(p, plain_picture<u8>(r.data, s, f, move opened, p)?)
@@ -126,6 +131,8 @@ priv fn decode_picture(mut r: Bits, head: Header, options: pix.Options) -> pix.R
 }
 
 priv const MAX_SPENT: u64 = 1 << 29
+/// So many decisions in trees cost as much as a sample does otherwise.
+priv const DECISIONS: u64 = 16
 /// What the codes and scans of a pass can cost, however small the frame is. The frame that is seen may have any number.
 priv const PASS_PRICE: u64 = 1 << 20
 /// What a patch costs besides its samples.
@@ -266,13 +273,13 @@ priv fn section_bits(data: [u8], s: Sections, i: u64) -> Bits {
 /// take on, `rest` is where the bits after it are, and `dabs` are the strokes as they are drawn.
 priv struct Opened { features: Features, scales: Option<Scales>, tint: [f32; 2], spread: Spread, rest: u64, dabs: Vec<Dab> = [] }
 
-priv fn open_frame(data: [u8], s: Sections, f: Frame, head: Header, sizes: [(u64, u64); 4]) -> Opened fails { pix.Error } {
+priv fn open_frame(data: [u8], s: Sections, f: Frame, head: Header, sizes: [(u64, u64); 4], budget: Budget) -> Opened fails { pix.Error } {
     let r = section_bits(data, s, 0)
     let features = read_features(mut r, f, head, sizes)?
     let scales: Option<Scales> = if f.modular { .None } else { .Some(read_scales(mut r, features.low_steps)?) }
     let tint: [f32; 2] = [0.0, 1.0]
     if scales is .Some(own) { tint = own.tint }
-    let spread = read_spread(mut r, f, head)?
+    let spread = read_spread(mut r, f, head, budget)?
     if s.spans.len() == 1 && spread.done < spread.image.planes.len() { fail .Malformed }
     Opened { features: move features, scales: move scales, tint, spread: move spread, rest: r.at() }
 }
@@ -394,7 +401,7 @@ priv fn decode_layer(
     let sources: Vec<u64> = []
     if f.modular { for c in 0..3 { sources.push(if colors == 1 { 0 } else { c }) } }
     for i in 0..head.extras.len() { sources.push(colors + i) }
-    let l = Layer { w: f.w, h: f.h }
+    let l = Layer { w: f.w, h: f.h, taken: opened.spread.taken[0].load(.Relaxed) }
     l.planes = std.tasks.par_map_dynamic<u64, Vec<f32>>(sources.view_of(), 1) { c =>
         let depth = if c < colors { head.depth } else { head.extras[c - colors].depth }
         let out: Vec<f32> = Vec.filled(m.planes[c].data.len(), 0.0)

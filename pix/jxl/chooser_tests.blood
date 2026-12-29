@@ -18,6 +18,13 @@ priv fn Chooser.leaf(c: Chooser, values: [i32]) -> u64 {
     (block >> 32) - c.first_leaf
 }
 
+/// The leaf that walking the tree finds.
+priv fn leaf_by_walking(r: Reach, values: [i32]) -> u64 {
+    let n = r.nodes[0]
+    while n.property != LEAF { n = r.nodes[(n.at + (if values[n.property.to_u64()] > n.value { 0 } else { 1 })).to_u64()] }
+    n.at.to_u64()
+}
+
 priv fn next(mut seed: u64, limit: u64) -> u64 {
     seed = (seed * 48271) % 2147483647
     seed % limit
@@ -48,15 +55,13 @@ test "a chooser finds the leaves that walking the tree finds" {
     let seed: u64 = 7
     for size in [1u64, 5, 63, 64, 200, 900] {
         let r = random_tree(mut seed, size, 300)
-        let made = Chooser.new(r, false)
+        let made = Chooser.new(r, false, 1 << 20)
         assert made.is_some()
         if made is .Some(c) {
             for _i in 0..500 {
                 let values: [i32; 16] = [0; 16]
                 for k in 0..16 { values[k] = next(mut seed, 1400).to_i32() - 700 }
-                let n = r.nodes[0]
-                while n.property != LEAF { n = r.nodes[(n.at + (if values[n.property.to_u64()] > n.value { 0 } else { 1 })).to_u64()] }
-                assert c.leaf(values[0..]) == n.at.to_u64()
+                assert c.leaf(values[0..]) == leaf_by_walking(r, values[0..])
             }
         }
     }
@@ -64,5 +69,41 @@ test "a chooser finds the leaves that walking the tree finds" {
 
 test "a tree whose tables would take a hundred megabytes has none" {
     let seed: u64 = 7
-    assert Chooser.new(random_tree(mut seed, 12000, 8000), false).is_none()
+    assert Chooser.new(random_tree(mut seed, 12000, 8000), false, 1 << 20).is_none()
+}
+
+test "a tree has no tables if a channel is too small for them" {
+    let seed: u64 = 7
+    let r = random_tree(mut seed, 900, 300)
+    assert Chooser.new(r, false, 1 << 14).is_some() && Chooser.new(r, false, 1 << 8).is_none()
+}
+
+test "settling what a tree asks about the row does not change where it leads" {
+    let seed: u64 = 7
+    let r = random_tree(mut seed, 900, 300)
+    let settled = Reach { nodes: r.nodes.clone() }
+    assert (r.nodes.find_index { n => n.property == PROPERTY_ROW }).is_some()
+    for y in 0..300i32 {
+        settle_row(mut settled, r, y)
+        assert (settled.nodes.find_index { n => n.property == PROPERTY_ROW }).is_none()
+        for _i in 0..20 {
+            let values: [i32; 16] = [0; 16]
+            for k in 0..16 { values[k] = next(mut seed, 1400).to_i32() - 700 }
+            values[2] = y
+            assert leaf_by_walking(settled, values[0..]) == leaf_by_walking(r, values[0..])
+        }
+    }
+}
+
+test "a channel is decoded without the tables of its tree if they would take longer to make" {
+    let r = Bits { data: TWINS }
+    let head = Header.read(mut r)?
+    let f = read_frame(mut r, head, .None)?
+    let bits = section_bits(TWINS, read_sections(mut r, f)?, 0)
+    assert bits.flag()? && bits.flag()?
+    let tree = read_tree(mut bits, 1000)?
+    let seed: u64 = 7
+    tree.all = random_tree(mut seed, 1500, 600)
+    let reach = tree.reach(0, 0)
+    assert way_of(tree, reach, 1 << 17, false) is .Lanes(_) && way_of(tree, reach, 1 << 12, false) is .Slow
 }

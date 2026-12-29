@@ -7,7 +7,7 @@ priv fn channels_by_steps(file: [u8]) -> u64 fails { pix.Error } {
     let head = Header.read(mut r)?
     let f = read_frame(mut r, head, .None)?
     let s = read_sections(mut r, f)?
-    let opened = open_frame(file, s, f, head, [(0, 0); 4])?
+    let opened = open_frame(file, s, f, head, [(0, 0); 4], Budget { left: 0 })?
     let Some(scales) = opened.scales.take() else { fail .Malformed }
     let spread = opened.spread
     let bits = section_bits(file, s, 1)

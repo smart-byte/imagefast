@@ -3,12 +3,19 @@
 /// dec_modular.cc (BSD-3).
 namespace pix.jxl
 
-/// More transforms or palette entries than this are taken for an attack.
+/// More transforms than this, palettes aside, are taken for an attack.
 priv const MAX_STEPS: u64 = 32
 
 /// What the header of an image tells about its samples: channels before `end` are coded, the widest of them has
 /// rows of `row` samples. If all are empty, nothing is coded for them. `cut` is set if the channels after `end` are not wanted.
-priv struct Outline { end: u64, empty: bool, row: u64, mixer: Mixer, cut: bool = false }
+/// The samples may take `steps` decisions.
+priv struct Outline { end: u64, empty: bool, row: u64, mixer: Mixer, cut: bool = false, steps: u64 = 0 }
+
+priv fn Outline.source(o: Outline, t: Tree, r: Bits) -> Source from { r } fails { pix.Error } {
+    let s = Source.open(t.codes, r, o.row)?
+    s.most = o.steps
+    s
+}
 
 /// Reads what comes before the samples of `m` and leaves its transforms in place. The channels up to the first
 /// one that is larger than `limit` are coded here, of which only the first `most` are wanted. Also returns the image's own tree, if it has one.
@@ -17,7 +24,10 @@ priv fn open_image(mut m: Modular, mut r: Bits, shared: Option<Tree>, group_dim:
     let use_shared = r.flag()?
     m.weights = read_weights(mut r)?
     let steps = read_steps(mut r)?
-    if steps.len() > MAX_STEPS { fail .Unsupported }
+    // libjxl writes a palette for each channel with few values. `reshape` limits their entries and the work they make.
+    let mixing: u64 = 0
+    for step in steps { if !(step is .Palette { .. }) { mixing += 1 } }
+    if mixing > MAX_STEPS { fail .Unsupported }
     m.reshape(move steps)?
     check_tiles(m, group_dim)?
     let end = m.small(limit)
@@ -31,7 +41,7 @@ priv fn open_image(mut m: Modular, mut r: Bits, shared: Option<Tree>, group_dim:
         if !use_shared { own = .Some(read_tree(mut r, std.num.min(1 << 20, 1024 + samples))?) } else if shared.is_none() { fail .Malformed }
     }
     let cut = m.steps.is_empty() && most < end
-    (Outline { end: if cut { most } else { end }, empty: samples == 0, row, mixer: Mixer.new(m.weights), cut }, own)
+    (Outline { end: if cut { most } else { end }, empty: samples == 0, row, mixer: Mixer.new(m.weights), cut, steps: samples * m.depth }, own)
 }
 
 priv fn tree_for(own: Option<Tree>, shared: Option<Tree>) -> Option<view Tree> from { own, shared } {
@@ -50,7 +60,7 @@ priv fn fill_planes(mut m: Modular, from: u64, to: u64, tree: Tree, stream: u64,
     for i in from..to {
         if m.planes[i].w == 0 || m.planes[i].h == 0 { continue }
         decode_plane(mut m.planes, i, tree, stream, k, mut s)
-        if s.bits.overrun() { fail .Malformed }
+        s.check()?
     }
 }
 
@@ -58,8 +68,9 @@ priv fn fill_planes(mut m: Modular, from: u64, to: u64, tree: Tree, stream: u64,
 priv fn fill_alone(mut m: Modular, mut r: Bits, o: Outline, own: Option<Tree>, shared: Option<Tree>, stream: u64) fails { pix.Error } {
     if o.empty { return }
     if tree_for(own, shared) is .Some(tree) {
-        let s = Source.open(tree.codes, r, o.row)?
+        let s = o.source(tree, r)?
         fill_image(mut m, o, tree, stream, 0, mut s)?
+        m.taken = s.steps
         r.skip(s.bits.at() - r.at())?
     }
 }
@@ -84,8 +95,8 @@ priv fn decode_two_images(
     }
     if tree_for(own_a, shared) is .Some(ta) {
         if tree_for(own_b, shared) is .Some(tb) {
-            let sa = Source.open(ta.codes, ra, oa.row)?
-            let sb = Source.open(tb.codes, rb, ob.row)?
+            let sa = oa.source(ta, ra)?
+            let sb = ob.source(tb, rb)?
             let (i, k) = (std.num.min(a.metas, oa.end), std.num.min(b.metas, ob.end))
             fill_planes(mut a, 0, i, ta, stream_a, oa.mixer, mut sa)?
             fill_planes(mut b, 0, k, tb, stream_b, ob.mixer, mut sb)?
@@ -95,13 +106,16 @@ priv fn decode_two_images(
                     fill_planes(mut b, k, k + 1, tb, stream_b, ob.mixer, mut sb)?
                 } else if a.planes[i].w > 0 && a.planes[i].h > 0 {
                     decode_two_planes(mut a.planes, i, ta, stream_a, oa.mixer, mut sa, mut b.planes, k, tb, stream_b, ob.mixer, mut sb)
-                    if sa.bits.overrun() || sb.bits.overrun() { fail .Malformed }
+                    sa.check()?
+                    sb.check()?
                 }
                 i += 1
                 k += 1
             }
             fill_image(mut a, oa, ta, stream_a, i, mut sa)?
             fill_image(mut b, ob, tb, stream_b, k, mut sb)?
+            a.taken = sa.steps
+            b.taken = sb.steps
             ra.skip(sa.bits.at() - ra.at())?
             rb.skip(sb.bits.at() - rb.at())?
         }
@@ -134,6 +148,10 @@ pub struct Spread {
     done: u64,
     /// The channels that have to be decoded, if not all.
     needed: Vec<bool> = [],
+    /// One number: how many decisions the samples took so far.
+    taken: Vec<std.sync.Atomic<u64>> = [],
+    /// How many they may take in all, however many palettes the tiles have of their own.
+    most: u64 = 0,
 }
 
 /// A tile of channel `channel`, to be put at `(x, y)`.
@@ -144,15 +162,15 @@ priv struct Piece { channel: u64, x: u64, y: u64, plane: Plane }
 priv struct Tile { x: u64, y: u64, size: u64, low: i64, high: i64, stream: u64 }
 
 /// Reads the tree of a frame and the global part of its image.
-priv fn read_spread(mut r: Bits, f: Frame, head: Header) -> Spread fails { pix.Error } {
+priv fn read_spread(mut r: Bits, f: Frame, head: Header, budget: Budget) -> Spread fails { pix.Error } {
     let colors: u64 = if head.gray() && !f.ycbcr && !head.xyb { 1 } else { 3 }
     let stored = if f.modular { colors } else { 0 }
     let tree: Option<Tree> = .None
+    let samples = f.w * f.h * (colors + head.extras.len())
     if r.flag()? {
-        let limit = 1024 + f.w * f.h * (colors + head.extras.len()) / 16
-        tree = .Some(read_tree(mut r, std.num.min(1 << 22, limit))?)
+        tree = .Some(read_tree(mut r, std.num.min(1 << 22, 1024 + samples / 16))?)
     }
-    let m = Modular { bits: head.depth.bits }
+    let m = Modular { bits: head.depth.bits, depth: depth_for(samples, budget) }
     for c in 0..stored {
         let (sx, sy) = f.subsampling[c]
         m.planes.push(Plane { w: div_up(f.w, 1 << sx), h: div_up(f.h, 1 << sy), shift_x: sx.to_i64(), shift_y: sy.to_i64() })
@@ -162,7 +180,22 @@ priv fn read_spread(mut r: Bits, f: Frame, head: Header) -> Spread fails { pix.E
         m.planes.push(Plane { w: div_up(f.full_w, factor), h: div_up(f.full_h, factor), shift_x: shift, shift_y: shift })
     }
     let done = decode_channels(mut m, mut r, tree, 0, f.group_dim(), f.group_dim(), ANY_SIZE)?
-    Spread { image: m, tree, group_dim: f.group_dim(), done }
+    let taken = Vec.zeroed_atomic_u64(1)
+    taken[0].store(m.taken, .Relaxed)
+    Spread { most: samples * m.depth, image: m, tree, group_dim: f.group_dim(), done, taken }
+}
+
+/// Reads an image that has a section or a part of one, of which only the first `most` channels are wanted.
+pub fn Spread.read_image(s: Spread, mut m: Modular, mut r: Bits, stream: u64, most: u64) fails { pix.Error } {
+    s.pay(0)?
+    m.depth = s.image.depth
+    decode_channels(mut m, mut r, s.tree, stream, s.group_dim, ANY_SIZE, most)?
+    s.pay(m.taken)?
+}
+
+/// Takes note of decisions, and fails if they were too many with those before.
+priv fn Spread.pay(s: Spread, steps: u64) fails { pix.Error } {
+    if s.taken[0].fetch_add(steps, .Relaxed) + steps > s.most { fail .Unsupported }
 }
 
 /// Channel `channel` of the image from `(x, y)` on.
@@ -171,7 +204,7 @@ priv struct Corner { channel: u64, x: u64, y: u64 }
 
 /// The parts of the image's channels that a tile holds, still without samples.
 priv fn outline_of(s: Spread, t: Tile) -> (Modular, Vec<Corner>) {
-    let own = Modular { bits: s.image.bits }
+    let own = Modular { bits: s.image.bits, depth: s.image.depth }
     let places: Vec<Corner> = []
     for c in s.done..s.image.planes.len() {
         let p = s.image.planes[c]
@@ -213,7 +246,7 @@ pub fn Spread.read_tile(s: Spread, mut r: Bits, t: Tile) -> Vec<Piece> fails { p
     let (own, places) = outline_of(s, t)
     let most = s.wanted(places)
     if most == 0 { return [] }
-    decode_channels(mut own, mut r, s.tree, t.stream, s.group_dim, ANY_SIZE, most)?
+    s.read_image(mut own, mut r, t.stream, most)?
     into_pieces(move own, places)?
 }
 
@@ -223,15 +256,24 @@ pub fn Spread.read_two_tiles(s: Spread, mut ra: Bits, a: Tile, mut rb: Bits, b: 
     let (own_b, places_b) = outline_of(s, b)
     let most = (s.wanted(places_a), s.wanted(places_b))
     if most.0 == 0 || most.1 == 0 { return (s.read_tile(mut ra, a)?, s.read_tile(mut rb, b)?) }
+    s.pay(0)?
     decode_two_images(mut own_a, mut ra, a.stream, mut own_b, mut rb, b.stream, s.tree, s.group_dim, most)?
+    s.pay(own_a.taken + own_b.taken)?
     (into_pieces(move own_a, places_a)?, into_pieces(move own_b, places_b)?)
 }
 
 priv const ANY_SIZE: u64 = 0xFFFFFFFF
 
+/// Palettes with more entries are not copied for each tile.
+priv const MOST_COPIED: u64 = 1 << 18
+
 /// Whether the transforms left to undo can be undone tile by tile.
 pub fn Spread.local(s: Spread) -> bool {
     if s.done != s.image.metas { return false }
+    // Every tile takes a copy of the palettes.
+    let entries: u64 = 0
+    for p in s.image.planes[0..s.image.metas] { entries += p.w * p.h }
+    if entries > MOST_COPIED { return false }
     for step in s.image.steps {
         match step {
             .Colors { from: _, kind: _ } => {}

@@ -120,7 +120,7 @@ pub struct Image {
     pub full_w: u32,
     pub full_h: u32,
     pub orientation: Orientation = Orientation.Up,
-    /// Embedded ICC profile; empty means sRGB.
+    /// Embedded ICC profile; empty means sRGB, except for lossless JPEG XL files in XYB, which come as they are stored.
     pub icc: Vec<u8> = [],
 }
 

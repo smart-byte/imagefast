@@ -2,8 +2,9 @@
 /// stage_blending.cc, stage_spot.cc and alpha.cc (BSD-3).
 namespace pix.jxl
 
-/// Samples from 0 to 1: always three colours, equal for gray images, then the extra channels.
-priv struct Layer { pub w: u64 = 0, pub h: u64 = 0, pub planes: Vec<Vec<f32>> = [] }
+/// Samples from 0 to 1: always three colours, equal for gray images, then the extra channels. `inked` tells whether spot
+/// colours are mixed in already.
+priv struct Layer { pub w: u64 = 0, pub h: u64 = 0, pub planes: Vec<Vec<f32>> = [], pub inked: bool = false, pub taken: u64 = 0 }
 
 /// A frame kept for later ones, and whether it was kept before its colours were converted.
 priv struct Saved { pub layer: Layer = Layer {}, pub early: bool = false }
@@ -69,13 +70,19 @@ priv fn put_bands(mut l: Layer, part: Window, n: u64, bands: Vec<Vec<f32>>) need
     }
 }
 
-priv fn paint_layer(mut l: Layer, paint: Paint) needs { std.tasks.Tasks } {
+/// Turns a layer into the picture's colours. The spot colours among `extras` are mixed in while XYB is light.
+priv fn paint_layer(mut l: Layer, paint: Paint, extras: [Extra]) needs { std.tasks.Tasks } {
     if paint is .Plain { return }
     let part = whole(l)
-    let line = part.stride() * 3
+    let (stride, line) = (part.stride(), part.stride() * 3)
+    l.inked = paint is .Xyb(_) && extras.find_index { e => e.kind == .Spot }.is_some()
     let done = std.tasks.par_map_dynamic<u64, Vec<f32>>(bands_of(part).view_of(), 1) { y0 =>
         let rows = take_band(l, part, 3, y0)
-        for y in 0..rows.len() / line { paint.apply(mut rows[y * line..(y + 1) * line], part.stride(), part.w) }
+        for y in 0..rows.len() / line {
+            paint.begin(mut rows[y * line..(y + 1) * line], stride, part.w)
+            if l.inked { add_spots(l, extras, y0 + y, stride, mut rows[y * line..(y + 1) * line]) }
+            paint.end(mut rows[y * line..(y + 1) * line], stride, part.w)
+        }
         rows
     }
     put_bands(mut l, part, 3, done)
@@ -90,10 +97,14 @@ priv fn blend(f: Frame, over: Layer, mut saved: Vec<Saved>, head: Header, mut bu
         mixes.push(mix_of(b))
         from.push(b.source)
     }
-    if saved[from[0]].early && saved[from[0]].layer.w > 0 { fail .Malformed }
+    // A frame that covers the canvas and replaces it does not read what was saved before.
+    let covers = f.x0 <= 0 && f.y0 <= 0 && f.x0 + over.w.to_i64() >= w.to_i64() && f.y0 + over.h.to_i64() >= h.to_i64()
     let canvas = Layer { w, h }
     let n = from.len()
     for c in 0..n {
+        let reads_under = !covers || rule_for(c, mixes.view_of(), head.extras).mode != .Replace
+        // Only colours are converted, so the other channels are complete before that.
+        if c < 3 && saved[from[c]].early && saved[from[c]].layer.w > 0 && reads_under { fail .Malformed }
         let to_go = f.last || (f.referable() && !f.save_before && f.save_as == from[c])
         let l = saved[from[c]].layer
         if l.w > 0 && (l.w < w || l.h < h) { fail .Malformed }
@@ -184,9 +195,7 @@ priv fn finish(l: Layer, head: Header, p: Packing) -> pix.Raster needs { std.tas
             let row = band * rows + y
             let at = row * l.w
             for c in 0..n { std.slice.copy_from(mut colors[c * p.w..(c + 1) * p.w], l.planes[c][at..at + p.w]) }
-            for i in 0..head.extras.len() {
-                if head.extras[i].kind == .Spot { add_spot(head.extras[i].spot, l.planes[3 + i][at..at + p.w], mut colors) }
-            }
+            if !l.inked { add_spots(l, head.extras.view_of(), row, p.w, mut colors[0..]) }
             if p.alpha is .Some(a) { if head.extras[a].premultiplied { divide_by(l.planes[3 + a][at..at + p.w], mut colors) } }
             for c in 0..n { put_floats(colors[c * p.w..(c + 1) * p.w], place_of(p, 0, row, c), p.n, mut bytes[y * line + c..(y + 1) * line]) }
             let last = if p.inks { ink } else { p.alpha }
@@ -203,12 +212,18 @@ priv fn finish(l: Layer, head: Header, p: Packing) -> pix.Raster needs { std.tas
     raster
 }
 
+/// Mixes the spot colours of row `y` into the colours in `rows`, which lie `stride` apart.
 @overflow(wrap)
-priv fn add_spot(spot: [f32; 4], cover: [f32], mut colors: Vec<f32>) {
-    let w = cover.len()
-    for i in 0..colors.len() {
-        let mix = spot[3] * cover[i % w]
-        colors[i] = pix.simd.mla1(mix, spot[i / w], (1.0 - mix) * colors[i])
+priv fn add_spots(l: Layer, extras: [Extra], y: u64, stride: u64, mut rows: [f32]) {
+    for i in 0..extras.len() {
+        if extras[i].kind != .Spot { continue }
+        let (spot, cover) = (extras[i].spot, l.planes[3 + i][y * l.w..(y + 1) * l.w])
+        for c in 0..rows.len() / stride {
+            for x in 0..std.num.min(l.w, stride) {
+                let mix = spot[3] * cover[x]
+                rows[c * stride + x] = pix.simd.mla1(mix, spot[c], (1.0 - mix) * rows[c * stride + x])
+            }
+        }
     }
 }
 

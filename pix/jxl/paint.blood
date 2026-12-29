@@ -8,8 +8,6 @@ pub enum Paint {
     Plain,
     Ycbcr,
     Xyb(Opsin),
-    /// XYB is what the picture shall have, moved to the range from 0 to 1.
-    ScaledXyb,
 }
 
 priv struct Opsin {
@@ -25,12 +23,12 @@ priv struct Opsin {
     scene: f32,
 }
 
-/// Which colours the pixels have that `decode` returns. XYB can be turned into those that a file names, but not into
-/// what an ICC profile describes; it then becomes sRGB.
+/// Which colours the pixels have that `decode` returns. Lossy files whose colours are XYB, or which only an ICC profile
+/// describes, come back as sRGB. Lossless ones keep the numbers that they store, those in XYB too.
 pub fn Header.output(h: Header) -> Color {
     if !h.xyb { return Color { ..h.color } }
     let gray = h.color.space == .Gray
-    if h.color.profile || h.color.transfer == .Unknown || h.color.space == .Unknown || (gray && h.color.primaries.white != pix.icc.SRGB.white) {
+    if h.color.profile || h.color.transfer == .Unknown || h.color.space == .Unknown || h.color.space == .Xyb || (gray && h.color.primaries.white != pix.icc.SRGB.white) {
         return Color { space: if gray { .Gray } else { .Rgb } }
     }
     Color { ..h.color }
@@ -40,7 +38,6 @@ priv fn paint_of(h: Header, f: Frame) -> Paint fails { pix.Error } {
     if f.ycbcr { return .Ycbcr }
     if !h.xyb { return .Plain }
     let to = h.output()
-    if to.space == .Xyb { return .ScaledXyb }
     let m = pix.icc.Mat3 { m: [0.0; 9] }
     for i in 0..9u64 { m.m[i] = h.transform.opsin[i].to_f64() }
     let luminance: [f64; 3] = [0.2126, 0.7152, 0.0722]
@@ -71,24 +68,29 @@ priv fn paint_of(h: Header, f: Frame) -> Paint fails { pix.Error } {
 /// Turns `n` samples of the three planes into the picture's colours. The planes lie `stride` apart in `rows`, and
 /// there is room for a multiple of eight.
 pub fn Paint.apply(p: Paint, mut rows: [f32], stride: u64, n: u64) {
+    p.begin(mut rows, stride, n)
+    p.end(mut rows, stride, n)
+}
+
+/// The first half of it, after which XYB is linear light and the others are done.
+pub fn Paint.begin(p: Paint, mut rows: [f32], stride: u64, n: u64) {
     let room = div_up(n, 8) * 8
     if room > stride || rows.len() < 2 * stride + room { return }
     match p {
         .Plain => {}
         .Ycbcr => from_ycbcr(mut rows, stride, room),
-        .ScaledXyb => {
-            for i in 0..n {
-                rows[2 * stride + i] = (rows[2 * stride + i] - rows[stride + i] + 0.27770459) * 1.502141333
-                rows[i] = (rows[i] + 0.015386134) * 22.995788804
-                rows[stride + i] = rows[stride + i] * 1.183000077
-            }
-        }
-        .Xyb(o) => {
-            to_light(o, mut rows, stride, room)
-            if o.curve == .Srgb { for c in 0..3 { to_srgb(mut rows[c * stride..c * stride + room]) } }
-            if o.curve == .Hlg { to_scene(o, mut rows, stride, n) }
-            for c in 0..3 { bend(o, mut rows[c * stride..c * stride + n]) }
-        }
+        .Xyb(o) => to_light(o, mut rows, stride, room),
+    }
+}
+
+/// The second half: from light to the numbers that the picture's curve gives it.
+pub fn Paint.end(p: Paint, mut rows: [f32], stride: u64, n: u64) {
+    let room = div_up(n, 8) * 8
+    if room > stride || rows.len() < 2 * stride + room { return }
+    if p is .Xyb(o) {
+        if o.curve == .Srgb { for c in 0..3 { to_srgb(mut rows[c * stride..c * stride + room]) } }
+        if o.curve == .Hlg { to_scene(o, mut rows, stride, n) }
+        for c in 0..3 { bend(o, mut rows[c * stride..c * stride + n]) }
     }
 }
 
@@ -217,7 +219,8 @@ priv fn to_scene(o: Opsin, mut rows: [f32], stride: u64, n: u64) {
     if o.scene.abs() <= 0.01 { return }
     for i in 0..n {
         let light = pix.simd.mla1(o.luminance[0], rows[i], pix.simd.mla1(o.luminance[1], rows[stride + i], o.luminance[2] * rows[2 * stride + i]))
-        let ratio = std.num.min(power(light, o.scene), 1000000000.0)
+        // Light that is not positive has no power. Near-black pixels can have it, and are black.
+        let ratio = if light > 0.0 { std.num.min(power(light, o.scene), 1000000000.0) } else { 0.0 }
         for c in 0..3 { rows[c * stride + i] = rows[c * stride + i] * ratio }
     }
 }

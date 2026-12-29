@@ -15,21 +15,28 @@ priv fn kind_of_both(file: [u8]) -> Kind fails { pix.Error } {
     let head = Header.read(mut r)?
     let f = read_frame(mut r, head, .None)?
     let s = read_sections(mut r, f)?
-    let spread = open_frame(file, s, f, head, [(0, 0); 4])?.spread
+    let spread = open_frame(file, s, f, head, [(0, 0); 4], Budget { left: 0 })?.spread
     let tiles = tiles_of(f)
     let (a, b) = (tiles[tiles.len() - 2], tiles[tiles.len() - 1])
     let (bits_a, bits_b) = (section_bits(file, s, a.0), section_bits(file, s, b.0))
+    let before = spread.taken[0].load(.Relaxed)
     let (left, right) = spread.read_two_tiles(mut bits_a, a.1, mut bits_b, b.1)?
+    let taken = spread.taken[0].load(.Relaxed) - before
     let (again_a, again_b) = (section_bits(file, s, a.0), section_bits(file, s, b.0))
     assert left[0].plane.data == spread.read_tile(mut again_a, a.1)?[0].plane.data
     assert right[0].plane.data == spread.read_tile(mut again_b, b.1)?[0].plane.data
+    assert taken > 2 * left[0].plane.data.len() && spread.taken[0].load(.Relaxed) - before == 2 * taken
     for i in 0..left[0].plane.data.len() { assert left[0].plane.data[i] == hill_at(i % 128, i / 128).to_i32() }
 
     let again = section_bits(file, s, a.0)
     let image = outline_of(spread, a.1).0
     let own = open_image(mut image, mut again, spread.tree, spread.group_dim, ANY_SIZE, ANY_SIZE)?.1
     if tree_for(own, spread.tree) is .Some(tree) {
-        if plan_lanes(tree.codes, tree.reach(0, a.1.stream.to_u32())) is .Some(plan) { return plan.kind }
+        if plan_lanes(tree.codes, tree.reach(0, a.1.stream.to_u32()), 1 << 20) is .Some(plan) {
+            // At least three for each block of the tree that a sample passes.
+            assert taken >= 6 * plan.chooser.depth * left[0].plane.data.len()
+            return plan.kind
+        }
     }
     .Any
 }
@@ -419,4 +426,47 @@ const WIDE_TREE: [u8; 2092] = [
     139, 30, 14, 116, 88, 199, 35, 236, 23, 76, 147, 60, 224, 152, 208, 245, 68, 28, 29, 185, 126, 179, 174, 20,
     243, 90, 31, 35, 131, 146, 15, 71, 127, 45, 67, 39, 116, 109, 155, 20, 106, 135, 101, 170, 250, 63, 99, 0,
     90, 106, 236, 229,
+]
+
+test "a row with numbers too large for the fast loops is decoded alike in one tile and in a pair" {
+    let (alone, paired): (Vec<u8>, Vec<u8>) = ([], [])
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { alone = bytes_of(LARGE_NUMBERS)? }
+    provide { std.tasks.PoolTasks } { paired = bytes_of(LARGE_NUMBERS)? }
+    assert alone.len() > 0 && alone == paired
+}
+
+test "rows that the fast loops leave to the slow one are given up when they take too many decisions" {
+    let file = codestream(LARGE_NUMBERS)?
+    let r = Bits { data: file.view_of() }
+    let head = Header.read(mut r)?
+    let f = read_frame(mut r, head, .None)?
+    let s = read_sections(mut r, f)?
+    let spread = open_frame(file.view_of(), s, f, head, [(0, 0); 4], Budget { left: 0 })?.spread
+    let last = tiles_of(f).len() - 1
+    let t = tiles_of(f)[last]
+    let bits = section_bits(file.view_of(), s, t.0)
+    let image = outline_of(spread, t.1).0
+    let (o, own) = open_image(mut image, mut bits, spread.tree, spread.group_dim, ANY_SIZE, ANY_SIZE)?
+    let taken: Vec<u64> = []
+    if tree_for(own, spread.tree) is .Some(tree) {
+        let reach = tree.reach(0, t.1.stream.to_u32())
+        if plan_lanes(tree.codes, reach, 1 << 20) is .Some(plan) {
+            for most in [100000000u64, 0] {
+                let source = Source.open(tree.codes, bits, o.row)?
+                source.most = most
+                let out: Vec<i32> = Vec.filled(image.planes[0].w * image.planes[0].h, 0)
+                decode_lane(Channel { codes: tree.codes, reach, plan, mixer: o.mixer }, mut source, image.planes[0].w, mut out[0..])
+                taken.push(source.steps)
+            }
+        }
+    }
+    assert taken[0] > 10 * taken[1] && taken[1] > 0
+}
+
+/// Two tiles of 128 by 32 samples of 20 bits, with a sample of 524288 in every row but the first.
+const LARGE_NUMBERS: [u8; 103] = [
+    0, 0, 0, 12, 74, 88, 76, 32, 13, 10, 135, 10, 0, 0, 0, 20, 102, 116, 121, 112, 106, 120, 108, 32, 0, 0, 0, 0, 106, 120, 108, 32,
+    0, 0, 0, 9, 106, 120, 108, 108, 10, 0, 0, 0, 0, 106, 120, 108, 99, 255, 10, 248, 0, 254, 225, 9, 40, 110, 4, 8, 0, 1, 0, 72,
+    0, 0, 0, 192, 1, 28, 0, 43, 249, 255, 255, 31, 10, 69, 133, 137, 177, 234, 84, 6, 134, 0, 82, 214, 0, 3, 0, 48, 1, 0, 0, 0,
+    3, 0, 48, 1, 0, 0, 0,
 ]

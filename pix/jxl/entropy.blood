@@ -182,6 +182,9 @@ pub struct Source {
     decoded: u64 = 0,
     copy_from: u64 = 0,
     row: i64 = 0,
+    /// Decisions in trees so far, or what took as long, and how many there may be. A few bytes could ask for any number.
+    pub steps: u64 = 0,
+    pub most: u64 = 0xFFFFFFFFFFFFFFFF,
 }
 
 /// Starts reading at `bits`. Distances of copies near 1 are positions around the current one in rows
@@ -198,6 +201,12 @@ pub fn Source.open(codes: Codes, bits: Bits, row: u64) -> Source from { bits } f
 /// Fails unless the section was read exactly as it was written.
 pub fn Source.close(s: Source) fails { pix.Error } {
     if s.bits.overrun() || s.state != ANS_FINAL_STATE { fail .Malformed }
+}
+
+/// Fails if the values went past the end of the data or took too many steps.
+pub fn Source.check(s: Source) fails { pix.Error } {
+    if s.bits.overrun() { fail .Malformed }
+    if s.steps > s.most { fail .Unsupported }
 }
 
 /// Fails if `count` values came from the bits since `from`, and nearly all of them took none. A few bytes could otherwise

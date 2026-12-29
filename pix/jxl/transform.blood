@@ -7,6 +7,9 @@ pub struct Modular {
     pub planes: Vec<Plane> = [],
     pub metas: u64 = 0,
     pub bits: u64 = 8,
+    /// How many decisions a sample may take on average, and how many all took.
+    pub depth: u64 = USUAL_DEPTH,
+    pub taken: u64 = 0,
     pub steps: Vec<Step> = [],
     pub weights: Weights = Weights {},
     /// Halvings up to this one are not undone.
@@ -30,6 +33,15 @@ priv struct Halving { pub horizontal: bool, pub follow: bool, pub from: u64, pub
 /// More channels than this are taken for an attack.
 priv const MAX_PLANES: u64 = 32768
 priv const MAX_PALETTE: u64 = 1 << 24
+/// Entries that palettes may have together, besides one for each sample of the image: some, and as many as libjxl may write as
+/// differences for each of up to 259 channels, however small they are.
+priv const SOME_ENTRIES: u64 = 1 << 12
+priv const DELTA_ENTRIES: u64 = 128
+priv const MOST_CHANNELS_OF_LIBJXL: u64 = 259
+/// What undoing the transforms may cost for each sample of the image and those entries: one for a look into a palette or a
+/// split, PREDICTION for a palette with differences to what is predicted, and one for each channel that moves.
+priv const MOST_WORK: u64 = 8
+priv const PREDICTION: u64 = 4
 priv const SMALLEST_PREVIEW: u64 = 8
 
 priv fn read_steps(mut r: Bits) -> Vec<Step> fails { pix.Error } {
@@ -87,7 +99,14 @@ priv fn check_alike(m: Modular, from: u64, count: u64) fails { pix.Error } {
 /// Changes the channels, which hold no samples yet, to what the coded image has after all transforms.
 pub fn Modular.reshape(mut m: Modular, move steps: Vec<Step>) fails { pix.Error } {
     steps.reverse()
+    // The entries of all palettes together, which are all held at once.
+    let entries: u64 = 0
+    // Each tile may have palettes of its own, and many are read at once: no more entries than samples could use, or some.
+    let most = SOME_ENTRIES + DELTA_ENTRIES * std.num.min(m.planes.len(), MOST_CHANNELS_OF_LIBJXL)
+    for p in m.planes { most += p.w * p.h }
+    let work: u64 = 0
     while (try steps.pop()).ok() is .Some(step) {
+        work += m.planes.len()
         match move step {
             .Colors { from, kind } => {
                 check_alike(m, from, 3)?
@@ -95,18 +114,21 @@ pub fn Modular.reshape(mut m: Modular, move steps: Vec<Step>) fails { pix.Error 
             }
             .Palette { from, count, colors, deltas, predictor } => {
                 check_alike(m, from, count)?
-                if (colors + deltas) * count > MAX_PALETTE { fail .Unsupported }
+                entries += (colors + deltas) * count
+                let price = if deltas == 0 && predictor == PREDICT_ZERO { 1 } else { PREDICTION }
+                work += m.planes[from].w * m.planes[from].h * count * price
                 m.metas = if from >= m.metas { m.metas + 1 } else { m.metas + 2 - count }
-                for _i in 1..count { remove_plane(mut m, from + 1) }
+                if count > 1 { splice(mut m, from + 1, count - 1, []) }
                 insert_plane(mut m, 0, Plane { w: colors + deltas, h: count, shift_x: -1, shift_y: -1 })
                 m.steps.push(.Palette { from, count, colors, deltas, predictor })
             }
             .Squeeze(list) => {
                 let all = if list.len() == 0 { usual_halvings(m) } else { list.clone() }
-                for h in all { halve(mut m, h)? }
+                for h in all { work += halve(mut m, h)? }
                 m.steps.push(.Squeeze(move all))
             }
         }
+        if entries > std.num.min(MAX_PALETTE, most) || work > MOST_WORK * most { fail .Unsupported }
     }
 }
 
@@ -116,6 +138,17 @@ priv fn remove_plane(mut m: Modular, at: u64) {
 
 priv fn insert_plane(mut m: Modular, at: u64, move p: Plane) {
     let _ = (try m.planes.insert(at, move p)).ok()
+}
+
+/// Replaces `count` channels from `at` on by others in one pass, because there may be thousands.
+priv fn splice(mut m: Modular, at: u64, count: u64, move more: Vec<Plane>) {
+    let (old, i) = (std.mem.replace(mut m.planes, Vec.with_capacity(m.planes.len() + more.len())), 0u64)
+    Vec.drain_with<Plane>(move old) { move p =>
+        if i == at { m.planes.append_move(std.mem.replace(mut more, [])) }
+        if i < at || i >= at + count { m.planes.push(move p) }
+        i += 1
+    }
+    m.planes.append_move(move more)
 }
 
 /// Halves chroma first, then everything until the first channel is tiny.
@@ -146,18 +179,21 @@ priv fn usual_halvings(m: Modular) -> Vec<Halving> {
     out
 }
 
-priv fn halve(mut m: Modular, s: Halving) fails { pix.Error } {
+/// Splits channels and returns how much undoing it costs.
+priv fn halve(mut m: Modular, s: Halving) -> u64 fails { pix.Error } {
     let end = s.from + s.count
     if end > m.planes.len() || m.planes.len() + s.count > MAX_PLANES { fail .Malformed }
     if s.from < m.metas {
         if end > m.metas || !s.follow { fail .Malformed }
         m.metas += s.count
     }
-    let to = if s.follow { end } else { m.planes.len() }
+    let work = m.planes.len()
+    let differences: Vec<Plane> = Vec.with_capacity(s.count)
     for i in 0..s.count {
         let p = Plane { w: m.planes[s.from + i].w, h: m.planes[s.from + i].h, shift_x: m.planes[s.from + i].shift_x, shift_y: m.planes[s.from + i].shift_y }
         if p.shift_x > 30 || p.shift_y > 30 || p.w == 0 || p.h == 0 { fail .Malformed }
         let (w, h) = (p.w, p.h)
+        work += w * h
         if s.horizontal {
             w = (p.w + 1) / 2
             if p.shift_x >= 0 { p.shift_x += 1 }
@@ -168,6 +204,8 @@ priv fn halve(mut m: Modular, s: Halving) fails { pix.Error } {
             p.h = p.h / 2
         }
         m.planes[s.from + i] = Plane { w, h, shift_x: p.shift_x, shift_y: p.shift_y }
-        insert_plane(mut m, to + i, move p)
+        differences.push(move p)
     }
+    splice(mut m, if s.follow { end } else { m.planes.len() }, 0, move differences)
+    work
 }

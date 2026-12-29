@@ -17,6 +17,14 @@ priv const LEAF: u32 = 0xFFFF
 priv const TREE_CONTEXTS: u64 = 6
 priv const PREDICTORS: u32 = 14
 priv const MAX_TREE_HEIGHT: u32 = 2048
+/// How many decisions a sample may take on average: as many as files of level 5 may have in a row. libjxl writes trees of over
+/// 100 levels, but few samples go all the way down. Those that do ask for the row, which `decode_slowly` answers once for each.
+priv const USUAL_DEPTH: u64 = 64
+
+/// The same for a frame with so many samples. It may be more if they are few and there is something left to spend.
+priv fn depth_for(samples: u64, budget: Budget) -> u64 {
+    USUAL_DEPTH + 4 * std.num.min(budget.left, MAX_SPENT) / std.num.max(samples, 1)
+}
 
 priv const PROPERTY_CHANNEL: u32 = 0
 priv const PROPERTY_STREAM: u32 = 1

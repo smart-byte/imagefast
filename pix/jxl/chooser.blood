@@ -31,13 +31,15 @@ pub struct Chooser {
 
 priv const MAX_WAYS: u64 = 64
 priv const MAX_BLOCKS: u64 = 2000
-/// Trees that need more masks than this take longer to prepare than a tile to decode.
 priv const MAX_MASKS: u64 = 1 << 21
+/// Trees that need more masks than this for each sample take longer to prepare than the channel to decode.
+priv const MASKS_PER_SAMPLE: u64 = 16
 priv const LARGEST_RANGE: i64 = 16384
 
 /// Prepares a tree, unless it asks for values beyond the range or is very large. With `wide` it looks at
 /// `OTHERS` in any case.
-pub fn Chooser.new(r: Reach, wide: bool) -> Option<Chooser> {
+pub fn Chooser.new(r: Reach, wide: bool, samples: u64) -> Option<Chooser> {
+    let most = std.num.min(MAX_MASKS, MASKS_PER_SAMPLE * samples)
     let largest: i64 = 255
     let thresholds: Vec<Vec<i32>> = []
     let all = wide
@@ -74,16 +76,16 @@ pub fn Chooser.new(r: Reach, wide: bool) -> Option<Chooser> {
     if stride > 60000 { return .None }
     // The masks of leaves leave everything open.
     for _i in 0..stride { c.masks.push(0xFFFFFFFFFFFFFFFF) }
-    c.build(r, sections, thresholds, starts, stride)
+    c.build(r, sections, thresholds, starts, stride, most)
 }
 
-priv fn Chooser.build(move c: Chooser, r: Reach, sections: Vec<u32>, thresholds: Vec<Vec<i32>>, starts: Vec<u64>, stride: u64) -> Option<Chooser> {
+priv fn Chooser.build(move c: Chooser, r: Reach, sections: Vec<u32>, thresholds: Vec<Vec<i32>>, starts: Vec<u64>, stride: u64, most: u64) -> Option<Chooser> {
     // Blocks in the order they are found: the node at the top, and how many blocks lead there.
     let tops: Vec<(u32, u64)> = [(0, 1)]
     let ways: Vec<Vec<u32>> = []
     let at: u64 = 0
     while at < tops.len() {
-        if tops.len() > MAX_BLOCKS || c.masks.len() > MAX_MASKS { return .None }
+        if tops.len() > MAX_BLOCKS || c.masks.len() > most { return .None }
         let (top, depth) = tops[at]
         c.depth = std.num.max(c.depth, depth)
         let out = c.add_block(r, top, sections, thresholds, starts, stride)
@@ -160,7 +162,7 @@ priv fn Chooser.number_ways(
     c.number_ways(r, n.at, inside, sections, thresholds, starts, first, mut out)
     let closed = ((1u64 << (out.len() - from)) - 1) << from
     let s = (sections.find_index { p => p == n.property }) ?? 0
-    let t = (thresholds[s].find_index { v => v == n.value }) ?? 0
+    let t = thresholds[s].view_of().partition_point { v => v < n.value }
     let at = first + starts[s] + t
     c.masks[at] = c.masks[at] & (0xFFFFFFFFFFFFFFFF ^ closed)
     c.number_ways(r, n.at + 1, inside, sections, thresholds, starts, first, mut out)

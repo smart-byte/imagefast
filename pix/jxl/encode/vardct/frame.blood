@@ -134,7 +134,7 @@ priv fn encode_lossy(pixels: pix.Pixels, options: Options) -> Vec<u8> needs { st
     if light is .Some(l) { return encode_waves(.Packed(move r), l.view(), options) }
     // The profile is more than a formula. If it makes no sense at all, the pixels are taken for sRGB.
     let _changed = (try pix.icc.to_srgb(mut r, options.icc)).is_ok()
-    encode_waves(.Packed(move r), Light.srgb().view(), options)
+    encode_waves(.Packed(move r), Light.srgb().view(), Options { icc: [], ..options })
 }
 
 /// Whether the chroma planes have all or half of the rows and columns, so that they can be converted group by group.

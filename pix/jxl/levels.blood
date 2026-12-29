@@ -9,8 +9,9 @@ priv const MOST_SHARES: u64 = 1024
 
 /// Prepares the image for `1 / (1 << level)` of the size of `f`, or for the smallest size above that which it has.
 /// Returns the level reached; at 0 nothing changes.
-pub fn Spread.settle(mut s: Spread, f: Frame, level: u64) -> u64 {
-    if !f.full_planes() { return 0 }
+pub fn Spread.settle(mut s: Spread, f: Frame, depth: Depth, level: u64) -> u64 {
+    // Averages of floating point words, or of samples with few bits, are not the picture's own averages.
+    if !f.full_planes() || depth.exponent > 0 || depth.bits < 8 { return 0 }
     for i in 0..level {
         if parts_at(s.image, f, level - i) is .Some(needed) {
             s.needed = needed.clone()
@@ -101,6 +102,6 @@ priv fn squeezed_picture(
     if head.xyb { from_whole_xyb(m, opened.features.low_steps, mut l.planes) }
     if v.filters.gaborish { smooth(mut l.planes, v.w, v.h, v.filters, [], 0) }
     for _e in head.extras { l.planes.push([]) }
-    paint_layer(mut l, paint_of(head, f)?)
+    paint_layer(mut l, paint_of(head, f)?, [])
     finish(l, head, p)?
 }

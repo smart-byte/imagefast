@@ -250,3 +250,48 @@ const DEEP_GRAY_ALPHA_BYTES: [u8; 64] = [
     136, 174, 169, 155, 201, 135, 234, 116, 12, 249, 45, 229, 78, 210, 109, 190, 142, 171, 175, 151, 208, 133, 240, 113,
     18, 245, 51, 226, 83, 206, 116, 187, 149, 168, 181, 148, 213, 129, 246, 110,
 ]
+
+test "a constant channel does not drop the copies that the channels after it make" {
+    provide { std.tasks.PoolTasks } {
+        let p = pixels_of(CONSTANT_THEN_COPIES, pix.Options {})?
+        assert p.data.len() == 9
+        for v in p.data { assert v == 100 }
+    }
+}
+
+/// Three pixels of gray: red is three constant residuals, green and blue copy red through the history of the stream.
+const CONSTANT_THEN_COPIES: [u8; 30] = [255, 10, 0, 0, 4, 128, 72, 8, 2, 1, 0, 68, 0, 137, 9, 255, 133, 50, 1, 75, 254, 255, 7, 126, 200, 16, 224, 129, 28, 1]
+
+test "a frame that covers the canvas and replaces it does not need the saved frame before colour conversion" {
+    provide { std.tasks.PoolTasks } {
+        let saved = pixels_of(EARLY_IN_SLOT_0, pix.Options {})?
+        let other = pixels_of(EARLY_IN_SLOT_1, pix.Options {})?
+        assert saved.data.len() > 0 && saved.data == other.data
+    }
+}
+
+/// A reference frame saved before colour conversion in slot 0, and a frame that covers the canvas and replaces it.
+const EARLY_IN_SLOT_0: [u8; 87] = [0, 0, 0, 12, 74, 88, 76, 32, 13, 10, 135, 10, 0, 0, 0, 20, 102, 116, 121, 112, 106, 120, 108, 32, 0, 0, 0, 0, 106, 120, 108, 32, 0, 0, 0, 9, 106, 120, 108, 108, 10, 0, 0, 0, 0, 106, 120, 108, 99, 255, 10, 0, 0, 0, 128, 160, 184, 17, 12, 66, 0, 0, 24, 0, 137, 124, 126, 195, 2, 11, 8, 34, 0, 0, 32, 64, 0, 1, 0, 24, 0, 137, 124, 254, 67, 6, 50]
+/// The same file with the reference in slot 1.
+const EARLY_IN_SLOT_1: [u8; 87] = [0, 0, 0, 12, 74, 88, 76, 32, 13, 10, 135, 10, 0, 0, 0, 20, 102, 116, 121, 112, 106, 120, 108, 32, 0, 0, 0, 0, 106, 120, 108, 32, 0, 0, 0, 9, 106, 120, 108, 108, 10, 0, 0, 0, 0, 106, 120, 108, 99, 255, 10, 0, 0, 0, 128, 160, 184, 17, 12, 82, 0, 0, 24, 0, 137, 124, 126, 195, 2, 11, 8, 34, 0, 0, 32, 64, 0, 1, 0, 24, 0, 137, 124, 254, 67, 6, 50]
+
+test "a dark pixel of HLG colours that has no positive light is black" {
+    provide { std.tasks.PoolTasks } {
+        let p = pixels_of(HLG_DARK_PIXEL, pix.Options {})?
+        for i in 0..3 { assert p.data[i] == 0 }
+    }
+}
+
+/// An 8 by 8 picture in XYB with HLG at 255 nits, whose pixels are near black.
+const HLG_DARK_PIXEL: [u8; 82] = [255, 10, 56, 0, 14, 8, 32, 161, 12, 4, 127, 11, 0, 0, 0, 0, 1, 8, 129, 0, 0, 236, 0, 203, 167, 2, 196, 251, 70, 17, 192, 254, 125, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 160, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 10]
+
+test "XYB colours come back as sRGB, so that they are not shown as scaled values" {
+    provide { std.tasks.PoolTasks } {
+        let image = decode(XYB_NAMED, pix.Options {})?
+        assert image.icc.is_empty()
+        if image.pixels is .Packed(q) { assert q.data[0] == 0 && q.data[1] == 0 && q.data[2] == 0 } else { assert false }
+    }
+}
+
+/// An 8 by 8 picture in XYB, which names the colours of XYB instead of sRGB.
+const XYB_NAMED: [u8; 66] = [0, 0, 0, 12, 74, 88, 76, 32, 13, 10, 135, 10, 0, 0, 0, 20, 102, 116, 121, 112, 106, 120, 108, 32, 0, 0, 0, 0, 106, 120, 108, 32, 0, 0, 0, 9, 106, 120, 108, 108, 10, 0, 0, 0, 0, 106, 120, 108, 99, 255, 10, 0, 0, 0, 128, 68, 136, 8, 129, 0, 0, 12, 0, 137, 124, 62]

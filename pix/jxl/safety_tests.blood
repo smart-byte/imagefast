@@ -128,7 +128,11 @@ test "strokes are paid from the budget" {
 }
 
 test "small pictures may have hidden lossy frames" {
-    provide { std.tasks.PoolTasks } { assert samples(HIDDEN_LOSSY, 1.0, pix.Options {})?.w == 64 }
+    provide { std.tasks.PoolTasks } {
+        assert samples(HIDDEN_LOSSY, 1.0, pix.Options {})?.w == 64
+        // Many of them share what one may take.
+        assert (try samples(HIDDEN_LOSSY, 1.0, pix.Options {}, 100)) is .Err(pix.Error.Unsupported)
+    }
 }
 
 test "a count of coefficients beyond all blocks is malformed" {
@@ -182,4 +186,460 @@ const SHORT_SECTION: [u8; 58] = [
 const HIDDEN_LOSSY: [u8; 47] = [
     255, 10, 248, 1, 126, 128, 72, 0, 128, 0, 0, 56, 0, 249, 63, 151, 207, 135, 24, 242, 223, 66, 129, 250, 254, 169,
     124, 0, 64, 0, 0, 56, 0, 249, 63, 151, 207, 135, 24, 242, 223, 66, 129, 250, 254, 169, 124,
+]
+
+test "a reduced squeezed picture of 16-bit floats is the mean of the whole one" {
+    provide { std.tasks.PoolTasks } { assert loss(SQUEEZED_FLOATS, 2)? < 4.0 }
+}
+
+/// A 2 by 2 picture of 16-bit floats with alternate black and white columns, squeezed both ways.
+const SQUEEZED_FLOATS: [u8; 81] = [
+    0x00, 0x00, 0x00, 0x0c, 0x4a, 0x58, 0x4c, 0x20, 0x0d, 0x0a, 0x87, 0x0a,
+    0x00, 0x00, 0x00, 0x14, 0x66, 0x74, 0x79, 0x70, 0x6a, 0x78, 0x6c, 0x20,
+    0x00, 0x00, 0x00, 0x00, 0x6a, 0x78, 0x6c, 0x20, 0x00, 0x00, 0x00, 0x09,
+    0x6a, 0x78, 0x6c, 0x6c, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x6a, 0x78, 0x6c,
+    0x63, 0xff, 0x0a, 0x08, 0x00, 0x02, 0x30, 0x02, 0x8a, 0x1b, 0x01, 0x08,
+    0x02, 0x01, 0x00, 0x40, 0x00, 0x99, 0xc5, 0x00, 0x01, 0xf2, 0xf9, 0xfd,
+    0xff, 0x4e, 0x00, 0x00, 0x00, 0xef, 0xff, 0x9e, 0x07,
+]
+
+test "palettes of one picture share one limit on their entries" {
+    let m = Modular { planes: [Plane { w: 1, h: 1 }, Plane { w: 1, h: 1 }] }
+    let half = MAX_PALETTE / 2 + 1
+    let steps: Vec<Step> = [
+        Step.Palette { from: 0, count: 1, colors: half, deltas: 0, predictor: 0 },
+        Step.Palette { from: 1, count: 1, colors: half, deltas: 0, predictor: 0 },
+    ]
+    assert (try m.reshape(move steps)) is .Err(pix.Error.Unsupported)
+}
+
+test "the histogram sets of a frame are limited by the rows they take in all" {
+    assert context_rows_fit(4096, 16, 1)
+    assert !context_rows_fit(8192, 16, 11)
+    // One bit for the usual tables, then as many sets as the frame has tiles.
+    let bits: [u8] = [0xFF, 0xFF]
+    let (r, spread) = (Bits { data: bits }, Spread { image: Modular {}, tree: .None, group_dim: 256, done: 0 })
+    let kinds = BlockKinds { low_limits: [[], [], []], step_limits: [], map: [], count: 16, low_classes: 1 }
+    assert (try read_fine(mut r, Frame { w: 1 << 21, h: 1 }, kinds, spread, [false; 17])) is .Err(pix.Error.Unsupported)
+}
+
+test "a tile cannot bring palettes far larger than itself" {
+    for (colors, fits) in [((1u64 << 12) + 128 + 64, true), ((1 << 12) + 128 + 65, false)] {
+        let m = Modular { planes: [Plane { w: 8, h: 8 }] }
+        let done = try m.reshape([Step.Palette { from: 0, count: 1, colors, deltas: 0, predictor: 0 }])
+        assert if fits { done is .Ok(_) } else { done is .Err(pix.Error.Unsupported) }
+    }
+}
+
+test "transforms may cost a few times what the samples do, however few bits they take" {
+    for (n, fits) in [(8u64, true), (9, false)] {
+        let (m, steps): (Modular, Vec<Step>) = (Modular { planes: [Plane { w: 256, h: 256 }] }, [])
+        for from in 0..n { steps.push(Step.Palette { from, count: 1, colors: 1, deltas: 0, predictor: 0 }) }
+        assert ((try m.reshape(move steps)) is .Ok(_)) == fits
+    }
+    // A palette is one row. Splitting it by height leaves it as it is and gives an empty channel each time.
+    let split = Halving { horizontal: false, follow: true, from: 0, count: 1 }
+    for (n, fits) in [(15u64, true), (16, false)] {
+        let m = Modular { planes: [Plane { w: 64, h: 64 }] }
+        let done = try m.reshape([Step.Palette { from: 0, count: 1, colors: 4096, deltas: 0, predictor: 0 }, Step.Squeeze(Vec.filled(n, split))])
+        assert (done is .Ok(_)) == fits
+    }
+    // The usual splits are fine, however many channels there are.
+    let many = Modular {}
+    for _ in 0..4099 { many.planes.push(Plane { w: 16, h: 1 }) }
+    many.reshape([Step.Squeeze([])])?
+}
+
+test "each of many channels may have a palette of a few colours, however small they are" {
+    let (m, steps): (Modular, Vec<Step>) = (Modular {}, [])
+    for i in 0..259u64 {
+        m.planes.push(Plane { w: 6, h: 6 })
+        if i > 2 { steps.push(Step.Palette { from: i, count: 1, colors: 2, deltas: 0, predictor: 0 }) }
+    }
+    m.reshape(move steps)?
+}
+
+test "palettes that predict each sample cost more" {
+    for (deltas, predictor) in [(1u64, 6u32), (1, 0), (0, 6)] {
+        for (n, fits) in [(2u64, true), (3, false)] {
+            let (m, steps): (Modular, Vec<Step>) = (Modular { planes: [Plane { w: 256, h: 256 }] }, [])
+            for from in 0..n { steps.push(Step.Palette { from, count: 1, colors: 1, deltas, predictor }) }
+            assert ((try m.reshape(move steps)) is .Ok(_)) == fits
+        }
+    }
+}
+
+test "moving many channels costs as well" {
+    for (n, fits) in [(150u64, true), (160, false)] {
+        for squeeze in [false, true] {
+            let (m, steps): (Modular, Vec<Step>) = (Modular {}, [])
+            for _ in 0..2000 { m.planes.push(Plane { w: 1, h: 1 }) }
+            let splits: Vec<Halving> = []
+            for from in 0..n {
+                splits.push(Halving { horizontal: true, follow: true, from: 2 * from, count: 1 })
+                if !squeeze { steps.push(Step.Palette { from, count: 1, colors: 1, deltas: 0, predictor: 0 }) }
+            }
+            if squeeze { steps.push(Step.Squeeze(move splits)) }
+            assert ((try m.reshape(move steps)) is .Ok(_)) == fits
+        }
+    }
+}
+
+test "how far samples may go down a tree depends on what is left to spend, and hidden frames pay for it" {
+    provide { std.tasks.PoolTasks } {
+        assert pixels_of(TALL_TREE, pix.Options {})?.w == 8
+        let r = Bits { data: TALL_TREE }
+        let head = Header.read(mut r)?
+        let frames = r
+        let f = read_frame(mut r, head, .None)?
+        let s = read_sections(mut r, f)?
+        for (left, fits) in [(2304u64, true), (0, false)] {
+            assert ((try open_frame(TALL_TREE, s, f, head, [(0, 0); 4], Budget { left })) is .Ok(_)) == fits
+        }
+        for (spend, fits) in [(4096u64, true), (0, false)] {
+            let from = frames
+            assert ((try find_shown(mut from, head, pix.Options {}, spend)) is .Ok(_)) == fits
+        }
+    }
+}
+
+test "tiles may go as far down a tree as their picture, alone and in a pair" {
+    let r = Bits { data: TALL_TILES }
+    let head = Header.read(mut r)?
+    let f = read_frame(mut r, head, .None)?
+    let s = read_sections(mut r, f)?
+    let tiles = tiles_of(f)
+    // The first one is for the coarse channels.
+    let (a, b) = (tiles[1], tiles[2])
+    for (left, fits) in [(6240u64, true), (0, false)] {
+        let spread = open_frame(TALL_TILES, s, f, head, [(0, 0); 4], Budget { left })?.spread
+        let (bits_a, bits_b, again) = (section_bits(TALL_TILES, s, a.0), section_bits(TALL_TILES, s, b.0), section_bits(TALL_TILES, s, a.0))
+        assert ((try spread.read_two_tiles(mut bits_a, a.1, mut bits_b, b.1)) is .Ok(_)) == fits
+        let part = Modular { planes: [Plane { w: 128, h: 8 }] }
+        // Together they may take no more than the picture.
+        assert (try spread.read_tile(mut again, a.1)) is .Err(pix.Error.Unsupported)
+        let fresh = open_frame(TALL_TILES, s, f, head, [(0, 0); 4], Budget { left })?.spread
+        again = section_bits(TALL_TILES, s, a.0)
+        assert ((try fresh.read_image(mut part, mut again, a.1.stream, ANY_SIZE)) is .Ok(_)) == fits
+    }
+}
+
+test "two tiles of one size that take too many decisions are an error, not half a picture" {
+    let r = Bits { data: TWINS }
+    let head = Header.read(mut r)?
+    let f = read_frame(mut r, head, .None)?
+    let s = read_sections(mut r, f)?
+    let tiles = tiles_of(f)
+    let (a, b) = (tiles[1], tiles[2])
+    for (left, fits) in [(9216u64, true), (0, false)] {
+        let spread = open_frame(TWINS, s, f, head, [(0, 0); 4], Budget { left })?.spread
+        let (bits_a, bits_b) = (section_bits(TWINS, s, a.0), section_bits(TWINS, s, b.0))
+        assert ((try spread.read_two_tiles(mut bits_a, a.1, mut bits_b, b.1)) is .Ok(_)) == fits
+    }
+    // Each has a limit of its own as well, whatever the picture has left.
+    for (depth_a, depth_b) in [(0u64, 64u64), (64, 0)] {
+        let spread = open_frame(TWINS, s, f, head, [(0, 0); 4], Budget { left: 9216 })?.spread
+        let (bits_a, bits_b) = (section_bits(TWINS, s, a.0), section_bits(TWINS, s, b.0))
+        let (own_a, own_b) = (outline_of(spread, a.1).0, outline_of(spread, b.1).0)
+        own_a.depth = depth_a
+        own_b.depth = depth_b
+        let made = try decode_two_images(
+            mut own_a, mut bits_a, a.1.stream, mut own_b, mut bits_b, b.1.stream, spread.tree, spread.group_dim, (ANY_SIZE, ANY_SIZE),
+        )
+        assert made is .Err(pix.Error.Unsupported)
+    }
+}
+
+priv fn taken_by(file: [u8], s: Sections, f: Frame, head: Header, left: u64) -> u64 needs { std.tasks.Tasks } fails { pix.Error } {
+    let opened = open_frame(file, s, f, head, [(0, 0); 4], Budget { left })?
+    let saved: Vec<Saved> = []
+    decode_layer(file, s, f, head, move opened, saved, .None, Count {})?.taken
+}
+
+test "the images of a lossy frame may go as far down a tree as its samples, and count" {
+    provide { std.tasks.PoolTasks } {
+        // The low resolution image, the kinds of blocks and the quantisation tables.
+        for (file, left) in [(LOW_TREE[0..], 11100u64), (KINDS_TREE[0..], 11100), (TABLES_TREE[0..], 1 << 24)] {
+            let r = Bits { data: file }
+            let head = Header.read(mut r)?
+            let f = read_frame(mut r, head, .None)?
+            let s = read_sections(mut r, f)?
+            assert taken_by(file, s, f, head, left)? > 0
+            assert (try taken_by(file, s, f, head, 0)) is .Err(pix.Error.Unsupported)
+        }
+    }
+}
+
+test "a channel that takes too many decisions is given up after a row" {
+    let r = Bits { data: TALL_TREE }
+    let head = Header.read(mut r)?
+    let f = read_frame(mut r, head, .None)?
+    let bits = section_bits(TALL_TREE, read_sections(mut r, f)?, 0)
+    assert bits.flag()? && bits.flag()?
+    let tree = read_tree(mut bits, 1000)?
+    let planes = [Plane { w: 16, h: 16, data: Vec.filled(256, 0) }, Plane { w: 16, h: 16 }]
+    // A look at a channel before this one counts as well.
+    for (properties, each) in [(16u32, 70u64), (20, 71)] {
+        let source = Source.open(tree.codes, bits, 16)?
+        source.most = 1000
+        let reach = tree.reach(1, 0)
+        reach.properties = properties
+        let out: Vec<i32> = Vec.filled(256, 0)
+        decode_slowly(planes[0..], 1, 0, tree.codes, reach, Mixer.new(Weights {}), mut source, mut out[0..])
+        assert source.steps == each * 16
+    }
+}
+
+test "what a tree asks about the row costs a row as many decisions as the tree has, not each sample" {
+    let r = Bits { data: TALL_TREE }
+    let head = Header.read(mut r)?
+    let f = read_frame(mut r, head, .None)?
+    let bits = section_bits(TALL_TREE, read_sections(mut r, f)?, 0)
+    assert bits.flag()? && bits.flag()?
+    let tree = read_tree(mut bits, 1000)?
+    let reach = tree.reach(1, 0)
+    for n in mut reach.nodes { if n.property != LEAF { n.property = PROPERTY_ROW } }
+    let planes = [Plane { w: 32, h: 4 }]
+    let source = Source.open(tree.codes, bits, 32)?
+    source.most = 1000
+    let out: Vec<i32> = Vec.filled(128, 1)
+    decode_slowly(planes[0..], 0, 0, tree.codes, reach, Mixer.new(Weights {}), mut source, mut out[0..])
+    assert source.steps == 4 * reach.nodes.len() && out == Vec.filled<i32>(128, 0)
+}
+
+/// Black, 130 by 8 in two tiles, whose samples all take 70 decisions.
+const TALL_TILES: [u8; 191] = [255, 10, 56, 0, 2, 129, 72, 8, 0, 1, 0, 168, 2, 0, 0, 64, 0, 4, 0, 43, 169, 14, 8, 248, 243, 115, 0, 2, 0, 0, 0, 128, 0, 0, 0, 80, 177, 168, 72, 64, 197, 1, 42, 10, 80, 49, 128, 138, 0, 148, 255, 80, 222, 67, 249, 14, 229, 57, 148, 223, 80, 94, 67, 249, 12, 229, 49, 148, 191, 80, 222, 66, 249, 10, 229, 41, 148, 159, 80, 94, 66, 249, 8, 229, 33, 148, 127, 80, 222, 65, 249, 6, 229, 25, 148, 95, 80, 94, 65, 249, 4, 229, 17, 148, 63, 80, 222, 64, 249, 2, 229, 9, 148, 31, 80, 94, 64, 249, 0, 229, 1, 148, 125, 40, 235, 80, 182, 161, 44, 67, 217, 133, 178, 10, 101, 19, 202, 34, 148, 61, 40, 107, 80, 182, 160, 44, 65, 217, 129, 178, 2, 101, 3, 202, 2, 148, 62, 148, 54, 148, 46, 148, 38, 148, 30, 148, 22, 148, 14, 148, 6, 148, 28, 74, 10, 37, 131, 146, 64, 241, 80, 28, 20, 133, 66, 0, 144, 111, 0, 3, 3]
+
+/// Black, 8 by 8, after a hidden frame of 16 by 16 whose samples all take 70 decisions.
+const TALL_TREE: [u8; 210] = [255, 10, 56, 0, 14, 128, 72, 12, 10, 4, 16, 1, 0, 168, 2, 43, 169, 14, 8, 248, 243, 115, 0, 2, 0, 0, 0, 128, 0, 0, 0, 80, 177, 168, 72, 64, 197, 1, 42, 10, 80, 49, 128, 138, 0, 148, 255, 80, 222, 67, 249, 14, 229, 57, 148, 223, 80, 94, 67, 249, 12, 229, 49, 148, 191, 80, 222, 66, 249, 10, 229, 41, 148, 159, 80, 94, 66, 249, 8, 229, 33, 148, 127, 80, 222, 65, 249, 6, 229, 25, 148, 95, 80, 94, 65, 249, 4, 229, 17, 148, 63, 80, 222, 64, 249, 2, 229, 9, 148, 31, 80, 94, 64, 249, 0, 229, 1, 148, 125, 40, 235, 80, 182, 161, 44, 67, 217, 133, 178, 10, 101, 19, 202, 34, 148, 61, 40, 107, 80, 182, 160, 44, 65, 217, 129, 178, 2, 101, 3, 202, 2, 148, 62, 148, 54, 148, 46, 148, 38, 148, 30, 148, 22, 148, 14, 148, 6, 148, 28, 74, 10, 37, 131, 146, 64, 241, 80, 28, 20, 133, 66, 0, 144, 111, 0, 8, 2, 1, 0, 76, 0, 43, 169, 14, 8, 248, 243, 115, 0, 2, 0, 0, 0, 128, 0, 0, 0, 0, 190, 1]
+
+test "a tree gets the nearest channels of the same size, as far as it asks and as there are any" {
+    let planes = [Plane { w: 8, h: 8 }, Plane { w: 8, h: 4 }, Plane { w: 8, h: 8, shift_x: 1 }, Plane { w: 8, h: 8 }, Plane { w: 8, h: 8 }]
+    assert alike_before(planes[0..], 4, 256) == [3, 0]
+    assert alike_before(planes[0..], 4, 21) == [3, 0]
+    assert alike_before(planes[0..], 4, 20) == [3]
+    assert alike_before(planes[0..], 4, 16) == []
+}
+
+test "large palettes are not copied for each tile" {
+    for (colors, copied) in [(1u64 << 18, true), ((1 << 18) + 1, false)] {
+        let image = Modular { planes: [Plane { w: colors, h: 1 }, Plane { w: 8, h: 8 }], metas: 1 }
+        assert Spread { image: move image, tree: .None, group_dim: 256, done: 1 }.local() == copied
+    }
+}
+
+test "alpha can be put onto that of a frame saved before colour conversion, which changes only colours" {
+    provide { std.tasks.PoolTasks } {
+        for file in [ALPHA_ON_EARLY.to_vec(), ALPHA_ON_PLAIN.to_vec()] {
+            let p = pixels_of(file, pix.Options {})?
+            for i in 0..128u64 { assert p.data[4 * i + 3] == 90 }
+        }
+    }
+}
+
+/// A picture in XYB that adds its alpha to that of a frame saved before colour conversion, and the same with one saved after it.
+const ALPHA_ON_EARLY: [u8; 75] = [0, 0, 0, 12, 74, 88, 76, 32, 13, 10, 135, 10, 0, 0, 0, 20, 102, 116, 121, 112, 106, 120, 108, 32, 0, 0, 0, 0, 106, 120, 108, 32, 0, 0, 0, 43, 106, 120, 108, 99, 255, 10, 56, 0, 30, 128, 157, 12, 164, 0, 0, 32, 0, 203, 127, 140, 2, 96, 36, 190, 1, 8, 4, 42, 0, 0, 28, 0, 203, 95, 168, 0, 148, 248, 6]
+const ALPHA_ON_PLAIN: [u8; 75] = [0, 0, 0, 12, 74, 88, 76, 32, 13, 10, 135, 10, 0, 0, 0, 20, 102, 116, 121, 112, 106, 120, 108, 32, 0, 0, 0, 0, 106, 120, 108, 32, 0, 0, 0, 43, 106, 120, 108, 99, 255, 10, 56, 0, 30, 128, 157, 12, 36, 0, 0, 32, 0, 203, 127, 140, 2, 96, 36, 190, 1, 8, 4, 42, 0, 0, 28, 0, 203, 95, 168, 0, 148, 248, 6]
+
+test "a frame saved before colour conversion is kept as it is, without what lies under it" {
+    provide { std.tasks.PoolTasks } {
+        let p = pixels_of(EARLY_INTO_ITS_SOURCE, pix.Options {})?
+        for i in 0..128u64 { assert p.data[4 * i + 3] == 20 }
+    }
+}
+
+/// The second frame adds its alpha to that of slot 1, and is saved into it before colour conversion.
+const EARLY_INTO_ITS_SOURCE: [u8; 89] = [0, 0, 0, 12, 74, 88, 76, 32, 13, 10, 135, 10, 0, 0, 0, 20, 102, 116, 121, 112, 106, 120, 108, 32, 0, 0, 0, 0, 106, 120, 108, 32, 0, 0, 0, 57, 106, 120, 108, 99, 255, 10, 56, 0, 30, 128, 157, 8, 4, 16, 0, 0, 32, 0, 203, 127, 140, 2, 96, 36, 190, 1, 8, 4, 74, 1, 0, 28, 0, 203, 111, 120, 1, 240, 196, 55, 8, 4, 8, 0, 28, 0, 203, 95, 168, 0, 148, 248, 6]
+
+test "a size over the limit is refused before the rest of the header is read" {
+    provide { std.tasks.PoolTasks } {
+        // The header of a picture of 40 by 30 with a profile, cut in front of that.
+        let head: [u8; 8] = [255, 10, 232, 0, 78, 128, 16, 2]
+        assert probe(head[0..])?.w == 40
+        let few = pix.Options { max_pixels: 1 }
+        assert (try decode(head[0..], few)) is .Err(pix.Error.TooLarge { w: 40, h: 30 })
+        assert (try samples(head[0..], 1.0, few)) is .Err(pix.Error.TooLarge { w: 40, h: 30 })
+    }
+}
+
+test "a picture may have a palette for each of many channels, but not as many other transforms" {
+    provide { std.tasks.PoolTasks } {
+        let r = pixels_of(MANY_PALETTES, pix.Options {})?
+        assert (r.w, r.h) == (64, 4)
+        // The ramp that the file was made from.
+        for x in 0..64u64 { assert r.data[x * r.data.len() / 256].to_u64() == (255 * x + 33) / 66 }
+    }
+    // 33 transforms that mix colours are too many: no shared tree, usual weights, 18 + 15 transforms of zeros.
+    let head: Vec<u8> = Vec.filled(48, 0)
+    head[0] = 0xFE
+    let (image, r) = (Modular { planes: [Plane { w: 8, h: 8 }, Plane { w: 8, h: 8 }, Plane { w: 8, h: 8 }] }, Bits { data: head.view_of() })
+    assert (try open_image(mut image, mut r, .None, 256, 1024, 3)) is .Err(pix.Error.Unsupported)
+}
+
+/// A ramp of 64 by 4 pixels with 33 masks of two values, written by libjxl without loss.
+const MANY_PALETTES: [u8; 339] = [0, 0, 0, 12, 74, 88, 76, 32, 13, 10, 135, 10, 0, 0, 0, 20, 102, 116, 121, 112, 106, 120, 108, 32, 0, 0, 0, 0, 106, 120, 108, 32, 0, 0, 0, 9, 106, 120, 108, 108, 10, 0, 0, 1, 42, 106, 120, 108, 99, 255, 10, 24, 0, 126, 128, 131, 0, 3, 192, 0, 48, 0, 12, 0, 3, 192, 0, 48, 0, 12, 0, 3, 192, 0, 48, 0, 12, 0, 3, 192, 0, 48, 0, 12, 0, 3, 192, 0, 48, 0, 12, 0, 3, 192, 0, 48, 0, 12, 0, 3, 192, 0, 48, 0, 12, 0, 3, 192, 0, 48, 0, 12, 0, 3, 32, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 0, 36, 3, 75, 40, 163, 108, 155, 61, 241, 53, 39, 44, 252, 42, 40, 44, 152, 19, 20, 230, 4, 5, 137, 57, 35, 4, 5, 9, 5, 5, 5, 71, 52, 162, 16, 12, 163, 17, 140, 45, 205, 163, 0, 138, 70, 113, 121, 144, 146, 15, 239, 199, 131, 84, 58, 0, 192, 212, 220, 60, 68, 12, 4, 128, 40, 8, 0, 113, 16, 0, 42, 0, 1, 160, 6, 16, 0, 170, 0, 1, 160, 14, 16, 0, 42, 1, 1, 160, 22, 16, 0, 170, 1, 1, 160, 30, 16, 0, 42, 2, 1, 160, 38, 16, 0, 170, 2, 1, 160, 46, 16, 0, 42, 3, 1, 160, 54, 16, 0, 170, 3, 1, 160, 62, 16, 0, 42, 4, 1, 160, 70, 16, 0, 170, 4, 1, 160, 78, 16, 0, 42, 5, 1, 160, 86, 16, 0, 170, 5, 1, 160, 94, 16, 0, 42, 6, 1, 160, 102, 16, 0, 170, 6, 1, 160, 110, 16, 0, 42, 7, 1, 160, 118, 16, 0, 40, 67, 19, 105, 171, 225, 255, 255, 255, 255, 255, 255, 255, 255, 47, 117, 32, 102, 252, 42, 21, 7, 105, 215, 7, 96, 176, 121]
+
+test "a lossy picture is read at a small size whatever depth it had, a lossless one only if averages of its samples are its colours" {
+    provide { std.tasks.PoolTasks } {
+        // One that is decoded whole is reduced to a sixth.
+        assert pixels_of(FLOAT_COLUMNS, pix.Options { long_edge: 8 })?.w == 12
+        let p = pixels_of(TWO_VALUES, pix.Options { long_edge: 4 })?
+        assert p.w == 4 && p.data[0] >= 127 && p.data[0] <= 129
+    }
+}
+
+/// Black and white columns of a pixel each, written by libjxl: 48 by 48 floating point numbers in XYB, and 16 by 16 samples of
+/// one bit, both as averages and differences.
+const FLOAT_COLUMNS: [u8; 58] = [255, 10, 75, 24, 101, 2, 8, 128, 0, 0, 184, 0, 0, 48, 0, 80, 0, 80, 74, 18, 43, 161, 122, 129, 194, 0, 0, 0, 224, 62, 123, 240, 221, 87, 16, 4, 65, 72, 129, 133, 136, 193, 69, 27, 99, 220, 19, 224, 18, 1, 0, 215, 91, 193, 194, 95, 105, 3]
+const TWO_VALUES: [u8; 28] = [255, 10, 67, 48, 16, 20, 55, 2, 8, 0, 1, 0, 56, 0, 153, 72, 18, 165, 66, 5, 82, 44, 224, 31, 246, 230, 114, 6]
+
+/// 256x8 in two tiles of 128x8, whose samples take 70 decisions.
+const TWINS: [u8; 329] = [
+    255, 10, 56, 0, 254, 129, 72, 8, 0, 1, 0, 208, 4, 0, 0, 64, 0, 4, 0, 43, 169, 150, 16, 240, 235, 159, 3, 0, 16, 0,
+    0, 0, 4, 0, 0, 128, 42, 251, 8, 93, 229, 30, 161, 161, 202, 60, 66, 67, 149, 119, 132, 134, 42, 235, 8, 13, 85,
+    206, 17, 26, 170, 140, 35, 52, 84, 249, 70, 104, 168, 178, 141, 208, 80, 229, 26, 161, 161, 202, 52, 66, 67, 149,
+    103, 132, 134, 42, 203, 8, 13, 85, 142, 17, 26, 170, 12, 35, 52, 84, 249, 69, 104, 168, 178, 139, 208, 80, 229,
+    22, 161, 161, 202, 44, 66, 67, 149, 87, 132, 134, 42, 171, 8, 13, 85, 78, 17, 26, 170, 140, 34, 52, 84, 249, 68,
+    104, 168, 178, 137, 208, 80, 229, 18, 161, 161, 202, 36, 66, 67, 149, 71, 132, 134, 42, 139, 8, 13, 85, 14, 17,
+    26, 170, 12, 34, 52, 84, 249, 67, 104, 168, 178, 135, 208, 80, 229, 14, 161, 161, 202, 28, 66, 67, 149, 55, 132,
+    134, 42, 107, 8, 13, 85, 206, 16, 26, 170, 140, 33, 52, 84, 249, 66, 104, 168, 178, 133, 208, 80, 229, 10, 161,
+    161, 202, 20, 66, 67, 149, 39, 132, 134, 42, 75, 8, 13, 85, 142, 16, 26, 170, 12, 33, 52, 84, 249, 65, 104, 168,
+    178, 131, 208, 80, 229, 6, 161, 161, 202, 12, 66, 67, 149, 23, 132, 134, 42, 43, 8, 13, 85, 78, 16, 26, 170, 140,
+    32, 52, 84, 249, 64, 104, 168, 178, 129, 208, 80, 229, 2, 161, 161, 202, 4, 66, 67, 149, 7, 132, 134, 42, 11, 8,
+    13, 85, 14, 16, 26, 170, 12, 32, 52, 84, 249, 63, 104, 168, 178, 127, 208, 80, 229, 254, 160, 161, 202, 252, 65,
+    67, 149, 247, 131, 134, 42, 235, 7, 13, 85, 206, 15, 26, 0, 228, 27, 3, 3,
+]
+
+/// A lossy picture of 264x8. The samples of its low resolution image take 70 decisions.
+const LOW_TREE: [u8; 1221] = [
+    255, 10, 56, 0, 14, 130, 76, 0, 19, 8, 0, 173, 2, 20, 128, 0, 0, 0, 0, 249, 31, 151, 36, 218, 15, 0, 0, 2, 0, 128,
+    96, 168, 114, 31, 161, 168, 114, 31, 161, 168, 242, 30, 161, 0, 0, 0, 0, 64, 149, 247, 8, 5, 0, 0, 0, 0, 170, 156,
+    71, 40, 0, 0, 0, 0, 80, 229, 60, 66, 1, 0, 0, 0, 128, 42, 223, 17, 10, 0, 0, 0, 0, 84, 249, 142, 80, 0, 0, 0, 0,
+    160, 202, 117, 132, 2, 0, 0, 0, 0, 85, 174, 35, 20, 0, 0, 0, 0, 168, 242, 28, 161, 0, 0, 0, 0, 64, 149, 231, 8, 5,
+    0, 0, 0, 0, 170, 28, 71, 40, 0, 0, 0, 0, 80, 229, 56, 66, 1, 0, 0, 0, 128, 42, 191, 17, 10, 0, 0, 0, 0, 84, 249,
+    141, 80, 0, 0, 0, 0, 160, 202, 109, 132, 2, 0, 0, 0, 0, 85, 110, 35, 20, 0, 0, 0, 0, 168, 242, 26, 161, 0, 0, 0,
+    0, 64, 149, 215, 8, 5, 0, 0, 0, 0, 170, 156, 70, 40, 0, 0, 0, 0, 80, 229, 52, 66, 1, 0, 0, 0, 128, 42, 159, 17,
+    10, 0, 0, 0, 0, 84, 249, 140, 80, 0, 0, 0, 0, 160, 202, 101, 132, 2, 0, 0, 0, 0, 85, 46, 35, 20, 0, 0, 0, 0, 168,
+    242, 24, 161, 0, 0, 0, 0, 64, 149, 199, 8, 5, 0, 0, 0, 0, 170, 28, 70, 40, 0, 0, 0, 0, 80, 229, 48, 66, 1, 0, 0,
+    0, 128, 42, 127, 17, 10, 0, 0, 0, 0, 84, 249, 139, 80, 0, 0, 0, 0, 160, 202, 93, 132, 2, 0, 0, 0, 0, 85, 238, 34,
+    20, 0, 0, 0, 0, 168, 242, 22, 161, 0, 0, 0, 0, 64, 149, 183, 8, 5, 0, 0, 0, 0, 170, 156, 69, 40, 0, 0, 0, 0, 80,
+    229, 44, 66, 1, 0, 0, 0, 128, 42, 95, 17, 10, 0, 0, 0, 0, 84, 249, 138, 80, 0, 0, 0, 0, 160, 202, 85, 132, 2, 0,
+    0, 0, 0, 85, 174, 34, 20, 0, 0, 0, 0, 168, 242, 20, 161, 0, 0, 0, 0, 64, 149, 167, 8, 5, 0, 0, 0, 0, 170, 28, 69,
+    40, 0, 0, 0, 0, 80, 229, 40, 66, 1, 0, 0, 0, 128, 42, 63, 17, 10, 0, 0, 0, 0, 84, 249, 137, 80, 0, 0, 0, 0, 160,
+    202, 77, 132, 2, 0, 0, 0, 0, 85, 110, 34, 20, 0, 0, 0, 0, 168, 242, 18, 161, 0, 0, 0, 0, 64, 149, 151, 8, 5, 0, 0,
+    0, 0, 170, 156, 68, 40, 0, 0, 0, 0, 80, 229, 36, 66, 1, 0, 0, 0, 128, 42, 31, 17, 10, 0, 0, 0, 0, 84, 249, 136,
+    80, 0, 0, 0, 0, 160, 202, 69, 132, 2, 0, 0, 0, 0, 85, 46, 34, 20, 0, 0, 0, 0, 168, 242, 16, 161, 0, 0, 0, 0, 64,
+    149, 135, 8, 5, 0, 0, 0, 0, 170, 28, 68, 40, 0, 0, 0, 0, 80, 229, 32, 66, 1, 0, 0, 0, 128, 42, 255, 16, 10, 0, 0,
+    0, 0, 84, 249, 135, 80, 0, 0, 0, 0, 160, 202, 61, 132, 2, 0, 0, 0, 0, 85, 238, 33, 20, 0, 0, 0, 0, 168, 242, 14,
+    161, 0, 0, 0, 0, 64, 149, 119, 8, 5, 0, 0, 0, 0, 170, 156, 67, 40, 0, 0, 0, 0, 80, 229, 28, 66, 1, 0, 0, 0, 128,
+    42, 223, 16, 10, 0, 0, 0, 0, 84, 249, 134, 80, 0, 0, 0, 0, 160, 202, 53, 132, 2, 0, 0, 0, 0, 85, 174, 33, 20, 0,
+    0, 0, 0, 168, 242, 12, 161, 0, 0, 0, 0, 64, 149, 103, 8, 5, 0, 0, 0, 0, 170, 28, 67, 40, 0, 0, 0, 0, 80, 229, 24,
+    66, 1, 0, 0, 0, 128, 42, 191, 16, 10, 0, 0, 0, 0, 84, 249, 133, 80, 0, 0, 0, 0, 160, 202, 45, 132, 2, 0, 0, 0, 0,
+    85, 110, 33, 20, 0, 0, 0, 0, 168, 242, 10, 161, 0, 0, 0, 0, 64, 149, 87, 8, 5, 0, 0, 0, 0, 170, 156, 66, 40, 0, 0,
+    0, 0, 80, 229, 20, 66, 1, 0, 0, 0, 128, 42, 159, 16, 10, 0, 0, 0, 0, 84, 249, 132, 80, 0, 0, 0, 0, 160, 202, 37,
+    132, 2, 0, 0, 0, 0, 85, 46, 33, 20, 0, 0, 0, 0, 168, 242, 8, 161, 0, 0, 0, 0, 64, 149, 71, 8, 5, 0, 0, 0, 0, 170,
+    28, 66, 40, 0, 0, 0, 0, 80, 229, 16, 66, 1, 0, 0, 0, 128, 42, 127, 16, 10, 0, 0, 0, 0, 84, 249, 131, 80, 0, 0, 0,
+    0, 160, 202, 29, 132, 2, 0, 0, 0, 0, 85, 238, 32, 20, 0, 0, 0, 0, 168, 242, 6, 161, 0, 0, 0, 0, 64, 149, 55, 8, 5,
+    0, 0, 0, 0, 170, 156, 65, 40, 0, 0, 0, 0, 80, 229, 12, 66, 1, 0, 0, 0, 128, 42, 95, 16, 10, 0, 0, 0, 0, 84, 249,
+    130, 80, 0, 0, 0, 0, 160, 202, 21, 132, 2, 0, 0, 0, 0, 85, 174, 32, 20, 0, 0, 0, 0, 168, 242, 4, 161, 0, 0, 0, 0,
+    64, 149, 39, 8, 5, 0, 0, 0, 0, 170, 28, 65, 40, 0, 0, 0, 0, 80, 229, 8, 66, 1, 0, 0, 0, 128, 42, 63, 16, 10, 0, 0,
+    0, 0, 84, 249, 129, 80, 0, 0, 0, 0, 160, 202, 13, 132, 2, 0, 0, 0, 0, 85, 110, 32, 20, 0, 0, 0, 0, 168, 242, 2,
+    161, 0, 0, 0, 0, 64, 149, 23, 8, 5, 0, 0, 0, 0, 170, 156, 64, 40, 0, 0, 0, 0, 80, 229, 4, 66, 1, 0, 0, 0, 128, 42,
+    31, 16, 10, 0, 0, 0, 0, 84, 249, 128, 80, 0, 0, 0, 0, 160, 202, 5, 132, 2, 0, 0, 0, 0, 85, 46, 32, 20, 0, 0, 0, 0,
+    168, 242, 0, 161, 0, 0, 0, 0, 64, 149, 7, 8, 5, 0, 0, 0, 0, 170, 28, 64, 40, 0, 0, 0, 0, 80, 229, 0, 66, 1, 0, 0,
+    0, 128, 42, 255, 15, 10, 0, 0, 0, 0, 84, 249, 127, 80, 0, 0, 0, 0, 160, 202, 253, 131, 2, 0, 0, 0, 0, 85, 238, 31,
+    20, 0, 0, 0, 0, 168, 242, 254, 160, 0, 0, 0, 0, 64, 149, 247, 7, 5, 0, 0, 0, 0, 170, 156, 63, 40, 0, 0, 0, 0, 80,
+    229, 252, 65, 1, 0, 0, 0, 128, 42, 223, 15, 10, 0, 0, 0, 0, 84, 249, 126, 80, 0, 0, 0, 0, 160, 202, 245, 131, 2,
+    0, 0, 0, 0, 85, 174, 31, 20, 0, 0, 0, 0, 168, 242, 252, 160, 0, 0, 0, 0, 64, 149, 231, 7, 5, 0, 0, 0, 0, 0, 0, 2,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 200, 7, 12, 40, 242, 249, 0, 41, 31,
+]
+
+const KINDS_TREE: [u8; 1221] = [
+    255, 10, 56, 0, 14, 130, 76, 0, 19, 8, 0, 173, 2, 20, 128, 0, 0, 0, 0, 249, 31, 151, 36, 218, 15, 0, 0, 2, 0,
+    128, 96, 168, 114, 31, 161, 168, 114, 31, 161, 168, 242, 30, 161, 0, 0, 0, 0, 64, 149, 247, 8, 5, 0, 0, 0, 0,
+    170, 156, 71, 40, 0, 0, 0, 0, 80, 229, 60, 66, 1, 0, 0, 0, 128, 42, 223, 17, 10, 0, 0, 0, 0, 84, 249, 142, 80,
+    0, 0, 0, 0, 160, 202, 117, 132, 2, 0, 0, 0, 0, 85, 174, 35, 20, 0, 0, 0, 0, 168, 242, 28, 161, 0, 0, 0, 0, 64,
+    149, 231, 8, 5, 0, 0, 0, 0, 170, 28, 71, 40, 0, 0, 0, 0, 80, 229, 56, 66, 1, 0, 0, 0, 128, 42, 191, 17, 10, 0,
+    0, 0, 0, 84, 249, 141, 80, 0, 0, 0, 0, 160, 202, 109, 132, 2, 0, 0, 0, 0, 85, 110, 35, 20, 0, 0, 0, 0, 168, 242,
+    26, 161, 0, 0, 0, 0, 64, 149, 215, 8, 5, 0, 0, 0, 0, 170, 156, 70, 40, 0, 0, 0, 0, 80, 229, 52, 66, 1, 0, 0, 0,
+    128, 42, 159, 17, 10, 0, 0, 0, 0, 84, 249, 140, 80, 0, 0, 0, 0, 160, 202, 101, 132, 2, 0, 0, 0, 0, 85, 46, 35,
+    20, 0, 0, 0, 0, 168, 242, 24, 161, 0, 0, 0, 0, 64, 149, 199, 8, 5, 0, 0, 0, 0, 170, 28, 70, 40, 0, 0, 0, 0, 80,
+    229, 48, 66, 1, 0, 0, 0, 128, 42, 127, 17, 10, 0, 0, 0, 0, 84, 249, 139, 80, 0, 0, 0, 0, 160, 202, 93, 132, 2,
+    0, 0, 0, 0, 85, 238, 34, 20, 0, 0, 0, 0, 168, 242, 22, 161, 0, 0, 0, 0, 64, 149, 183, 8, 5, 0, 0, 0, 0, 170,
+    156, 69, 40, 0, 0, 0, 0, 80, 229, 44, 66, 1, 0, 0, 0, 128, 42, 95, 17, 10, 0, 0, 0, 0, 84, 249, 138, 80, 0, 0,
+    0, 0, 160, 202, 85, 132, 2, 0, 0, 0, 0, 85, 174, 34, 20, 0, 0, 0, 0, 168, 242, 20, 161, 0, 0, 0, 0, 64, 149,
+    167, 8, 5, 0, 0, 0, 0, 170, 28, 69, 40, 0, 0, 0, 0, 80, 229, 40, 66, 1, 0, 0, 0, 128, 42, 63, 17, 10, 0, 0, 0,
+    0, 84, 249, 137, 80, 0, 0, 0, 0, 160, 202, 77, 132, 2, 0, 0, 0, 0, 85, 110, 34, 20, 0, 0, 0, 0, 168, 242, 18,
+    161, 0, 0, 0, 0, 64, 149, 151, 8, 5, 0, 0, 0, 0, 170, 156, 68, 40, 0, 0, 0, 0, 80, 229, 36, 66, 1, 0, 0, 0, 128,
+    42, 31, 17, 10, 0, 0, 0, 0, 84, 249, 136, 80, 0, 0, 0, 0, 160, 202, 69, 132, 2, 0, 0, 0, 0, 85, 46, 34, 20, 0,
+    0, 0, 0, 168, 242, 16, 161, 0, 0, 0, 0, 64, 149, 135, 8, 5, 0, 0, 0, 0, 170, 28, 68, 40, 0, 0, 0, 0, 80, 229,
+    32, 66, 1, 0, 0, 0, 128, 42, 255, 16, 10, 0, 0, 0, 0, 84, 249, 135, 80, 0, 0, 0, 0, 160, 202, 61, 132, 2, 0, 0,
+    0, 0, 85, 238, 33, 20, 0, 0, 0, 0, 168, 242, 14, 161, 0, 0, 0, 0, 64, 149, 119, 8, 5, 0, 0, 0, 0, 170, 156, 67,
+    40, 0, 0, 0, 0, 80, 229, 28, 66, 1, 0, 0, 0, 128, 42, 223, 16, 10, 0, 0, 0, 0, 84, 249, 134, 80, 0, 0, 0, 0,
+    160, 202, 53, 132, 2, 0, 0, 0, 0, 85, 174, 33, 20, 0, 0, 0, 0, 168, 242, 12, 161, 0, 0, 0, 0, 64, 149, 103, 8,
+    5, 0, 0, 0, 0, 170, 28, 67, 40, 0, 0, 0, 0, 80, 229, 24, 66, 1, 0, 0, 0, 128, 42, 191, 16, 10, 0, 0, 0, 0, 84,
+    249, 133, 80, 0, 0, 0, 0, 160, 202, 45, 132, 2, 0, 0, 0, 0, 85, 110, 33, 20, 0, 0, 0, 0, 168, 242, 10, 161, 0,
+    0, 0, 0, 64, 149, 87, 8, 5, 0, 0, 0, 0, 170, 156, 66, 40, 0, 0, 0, 0, 80, 229, 20, 66, 1, 0, 0, 0, 128, 42, 159,
+    16, 10, 0, 0, 0, 0, 84, 249, 132, 80, 0, 0, 0, 0, 160, 202, 37, 132, 2, 0, 0, 0, 0, 85, 46, 33, 20, 0, 0, 0, 0,
+    168, 242, 8, 161, 0, 0, 0, 0, 64, 149, 71, 8, 5, 0, 0, 0, 0, 170, 28, 66, 40, 0, 0, 0, 0, 80, 229, 16, 66, 1, 0,
+    0, 0, 128, 42, 127, 16, 10, 0, 0, 0, 0, 84, 249, 131, 80, 0, 0, 0, 0, 160, 202, 29, 132, 2, 0, 0, 0, 0, 85, 238,
+    32, 20, 0, 0, 0, 0, 168, 242, 6, 161, 0, 0, 0, 0, 64, 149, 55, 8, 5, 0, 0, 0, 0, 170, 156, 65, 40, 0, 0, 0, 0,
+    80, 229, 12, 66, 1, 0, 0, 0, 128, 42, 95, 16, 10, 0, 0, 0, 0, 84, 249, 130, 80, 0, 0, 0, 0, 160, 202, 21, 132,
+    2, 0, 0, 0, 0, 85, 174, 32, 20, 0, 0, 0, 0, 168, 242, 4, 161, 0, 0, 0, 0, 64, 149, 39, 8, 5, 0, 0, 0, 0, 170,
+    28, 65, 40, 0, 0, 0, 0, 80, 229, 8, 66, 1, 0, 0, 0, 128, 42, 63, 16, 10, 0, 0, 0, 0, 84, 249, 129, 80, 0, 0, 0,
+    0, 160, 202, 13, 132, 2, 0, 0, 0, 0, 85, 110, 32, 20, 0, 0, 0, 0, 168, 242, 2, 161, 0, 0, 0, 0, 64, 149, 23, 8,
+    5, 0, 0, 0, 0, 170, 156, 64, 40, 0, 0, 0, 0, 80, 229, 4, 66, 1, 0, 0, 0, 128, 42, 31, 16, 10, 0, 0, 0, 0, 84,
+    249, 128, 80, 0, 0, 0, 0, 160, 202, 5, 132, 2, 0, 0, 0, 0, 85, 46, 32, 20, 0, 0, 0, 0, 168, 242, 0, 161, 0, 0,
+    0, 0, 64, 149, 7, 8, 5, 0, 0, 0, 0, 170, 28, 64, 40, 0, 0, 0, 0, 80, 229, 0, 66, 1, 0, 0, 0, 128, 42, 255, 15,
+    10, 0, 0, 0, 0, 84, 249, 127, 80, 0, 0, 0, 0, 160, 202, 253, 131, 2, 0, 0, 0, 0, 85, 238, 31, 20, 0, 0, 0, 0,
+    168, 242, 254, 160, 0, 0, 0, 0, 64, 149, 247, 7, 5, 0, 0, 0, 0, 170, 156, 63, 40, 0, 0, 0, 0, 80, 229, 252, 65,
+    1, 0, 0, 0, 128, 42, 223, 15, 10, 0, 0, 0, 0, 84, 249, 126, 80, 0, 0, 0, 0, 160, 202, 245, 131, 2, 0, 0, 0, 0,
+    85, 174, 31, 20, 0, 0, 0, 0, 168, 242, 252, 160, 0, 0, 0, 0, 64, 149, 231, 7, 5, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 200, 7, 136, 124, 62, 112, 0, 41, 31,
+]
+
+const TABLES_TREE: [u8; 1272] = [
+    255, 10, 56, 0, 14, 130, 76, 0, 19, 8, 0, 173, 2, 28, 192, 12, 0, 0, 0, 249, 31, 151, 36, 218, 15, 0, 0, 2, 0,
+    128, 96, 168, 114, 31, 161, 168, 114, 31, 161, 168, 242, 30, 161, 0, 0, 0, 0, 64, 149, 247, 8, 5, 0, 0, 0, 0,
+    170, 156, 71, 40, 0, 0, 0, 0, 80, 229, 60, 66, 1, 0, 0, 0, 128, 42, 223, 17, 10, 0, 0, 0, 0, 84, 249, 142, 80,
+    0, 0, 0, 0, 160, 202, 117, 132, 2, 0, 0, 0, 0, 85, 174, 35, 20, 0, 0, 0, 0, 168, 242, 28, 161, 0, 0, 0, 0, 64,
+    149, 231, 8, 5, 0, 0, 0, 0, 170, 28, 71, 40, 0, 0, 0, 0, 80, 229, 56, 66, 1, 0, 0, 0, 128, 42, 191, 17, 10, 0,
+    0, 0, 0, 84, 249, 141, 80, 0, 0, 0, 0, 160, 202, 109, 132, 2, 0, 0, 0, 0, 85, 110, 35, 20, 0, 0, 0, 0, 168, 242,
+    26, 161, 0, 0, 0, 0, 64, 149, 215, 8, 5, 0, 0, 0, 0, 170, 156, 70, 40, 0, 0, 0, 0, 80, 229, 52, 66, 1, 0, 0, 0,
+    128, 42, 159, 17, 10, 0, 0, 0, 0, 84, 249, 140, 80, 0, 0, 0, 0, 160, 202, 101, 132, 2, 0, 0, 0, 0, 85, 46, 35,
+    20, 0, 0, 0, 0, 168, 242, 24, 161, 0, 0, 0, 0, 64, 149, 199, 8, 5, 0, 0, 0, 0, 170, 28, 70, 40, 0, 0, 0, 0, 80,
+    229, 48, 66, 1, 0, 0, 0, 128, 42, 127, 17, 10, 0, 0, 0, 0, 84, 249, 139, 80, 0, 0, 0, 0, 160, 202, 93, 132, 2,
+    0, 0, 0, 0, 85, 238, 34, 20, 0, 0, 0, 0, 168, 242, 22, 161, 0, 0, 0, 0, 64, 149, 183, 8, 5, 0, 0, 0, 0, 170,
+    156, 69, 40, 0, 0, 0, 0, 80, 229, 44, 66, 1, 0, 0, 0, 128, 42, 95, 17, 10, 0, 0, 0, 0, 84, 249, 138, 80, 0, 0,
+    0, 0, 160, 202, 85, 132, 2, 0, 0, 0, 0, 85, 174, 34, 20, 0, 0, 0, 0, 168, 242, 20, 161, 0, 0, 0, 0, 64, 149,
+    167, 8, 5, 0, 0, 0, 0, 170, 28, 69, 40, 0, 0, 0, 0, 80, 229, 40, 66, 1, 0, 0, 0, 128, 42, 63, 17, 10, 0, 0, 0,
+    0, 84, 249, 137, 80, 0, 0, 0, 0, 160, 202, 77, 132, 2, 0, 0, 0, 0, 85, 110, 34, 20, 0, 0, 0, 0, 168, 242, 18,
+    161, 0, 0, 0, 0, 64, 149, 151, 8, 5, 0, 0, 0, 0, 170, 156, 68, 40, 0, 0, 0, 0, 80, 229, 36, 66, 1, 0, 0, 0, 128,
+    42, 31, 17, 10, 0, 0, 0, 0, 84, 249, 136, 80, 0, 0, 0, 0, 160, 202, 69, 132, 2, 0, 0, 0, 0, 85, 46, 34, 20, 0,
+    0, 0, 0, 168, 242, 16, 161, 0, 0, 0, 0, 64, 149, 135, 8, 5, 0, 0, 0, 0, 170, 28, 68, 40, 0, 0, 0, 0, 80, 229,
+    32, 66, 1, 0, 0, 0, 128, 42, 255, 16, 10, 0, 0, 0, 0, 84, 249, 135, 80, 0, 0, 0, 0, 160, 202, 61, 132, 2, 0, 0,
+    0, 0, 85, 238, 33, 20, 0, 0, 0, 0, 168, 242, 14, 161, 0, 0, 0, 0, 64, 149, 119, 8, 5, 0, 0, 0, 0, 170, 156, 67,
+    40, 0, 0, 0, 0, 80, 229, 28, 66, 1, 0, 0, 0, 128, 42, 223, 16, 10, 0, 0, 0, 0, 84, 249, 134, 80, 0, 0, 0, 0,
+    160, 202, 53, 132, 2, 0, 0, 0, 0, 85, 174, 33, 20, 0, 0, 0, 0, 168, 242, 12, 161, 0, 0, 0, 0, 64, 149, 103, 8,
+    5, 0, 0, 0, 0, 170, 28, 67, 40, 0, 0, 0, 0, 80, 229, 24, 66, 1, 0, 0, 0, 128, 42, 191, 16, 10, 0, 0, 0, 0, 84,
+    249, 133, 80, 0, 0, 0, 0, 160, 202, 45, 132, 2, 0, 0, 0, 0, 85, 110, 33, 20, 0, 0, 0, 0, 168, 242, 10, 161, 0,
+    0, 0, 0, 64, 149, 87, 8, 5, 0, 0, 0, 0, 170, 156, 66, 40, 0, 0, 0, 0, 80, 229, 20, 66, 1, 0, 0, 0, 128, 42, 159,
+    16, 10, 0, 0, 0, 0, 84, 249, 132, 80, 0, 0, 0, 0, 160, 202, 37, 132, 2, 0, 0, 0, 0, 85, 46, 33, 20, 0, 0, 0, 0,
+    168, 242, 8, 161, 0, 0, 0, 0, 64, 149, 71, 8, 5, 0, 0, 0, 0, 170, 28, 66, 40, 0, 0, 0, 0, 80, 229, 16, 66, 1, 0,
+    0, 0, 128, 42, 127, 16, 10, 0, 0, 0, 0, 84, 249, 131, 80, 0, 0, 0, 0, 160, 202, 29, 132, 2, 0, 0, 0, 0, 85, 238,
+    32, 20, 0, 0, 0, 0, 168, 242, 6, 161, 0, 0, 0, 0, 64, 149, 55, 8, 5, 0, 0, 0, 0, 170, 156, 65, 40, 0, 0, 0, 0,
+    80, 229, 12, 66, 1, 0, 0, 0, 128, 42, 95, 16, 10, 0, 0, 0, 0, 84, 249, 130, 80, 0, 0, 0, 0, 160, 202, 21, 132,
+    2, 0, 0, 0, 0, 85, 174, 32, 20, 0, 0, 0, 0, 168, 242, 4, 161, 0, 0, 0, 0, 64, 149, 39, 8, 5, 0, 0, 0, 0, 170,
+    28, 65, 40, 0, 0, 0, 0, 80, 229, 8, 66, 1, 0, 0, 0, 128, 42, 63, 16, 10, 0, 0, 0, 0, 84, 249, 129, 80, 0, 0, 0,
+    0, 160, 202, 13, 132, 2, 0, 0, 0, 0, 85, 110, 32, 20, 0, 0, 0, 0, 168, 242, 2, 161, 0, 0, 0, 0, 64, 149, 23, 8,
+    5, 0, 0, 0, 0, 170, 156, 64, 40, 0, 0, 0, 0, 80, 229, 4, 66, 1, 0, 0, 0, 128, 42, 31, 16, 10, 0, 0, 0, 0, 84,
+    249, 128, 80, 0, 0, 0, 0, 160, 202, 5, 132, 2, 0, 0, 0, 0, 85, 46, 32, 20, 0, 0, 0, 0, 168, 242, 0, 161, 0, 0,
+    0, 0, 64, 149, 7, 8, 5, 0, 0, 0, 0, 170, 28, 64, 40, 0, 0, 0, 0, 80, 229, 0, 66, 1, 0, 0, 0, 128, 42, 255, 15,
+    10, 0, 0, 0, 0, 84, 249, 127, 80, 0, 0, 0, 0, 160, 202, 253, 131, 2, 0, 0, 0, 0, 85, 238, 31, 20, 0, 0, 0, 0,
+    168, 242, 254, 160, 0, 0, 0, 0, 64, 149, 247, 7, 5, 0, 0, 0, 0, 170, 156, 63, 40, 0, 0, 0, 0, 80, 229, 252, 65,
+    1, 0, 0, 0, 128, 42, 223, 15, 10, 0, 0, 0, 0, 84, 249, 126, 80, 0, 0, 0, 0, 160, 202, 245, 131, 2, 0, 0, 0, 0,
+    85, 174, 31, 20, 0, 0, 0, 0, 168, 242, 252, 160, 0, 0, 0, 0, 64, 149, 231, 7, 5, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 200, 7, 136, 124, 62, 80, 228, 243, 1, 14, 192, 51, 7, 224, 153, 3, 240, 204,
+    1, 120, 230, 0, 60, 115, 0, 158, 57, 0, 207, 28, 128, 103, 14, 192, 51, 7, 224, 153, 3, 240, 204, 1, 120, 230,
+    0, 60, 115, 0, 158, 57, 0, 207, 28, 128, 103, 14, 192, 51, 148, 15,
 ]

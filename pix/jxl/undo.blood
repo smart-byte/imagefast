@@ -60,7 +60,7 @@ priv fn join_halves(mut m: Modular, s: Halving) fails { pix.Error } {
         m.planes[s.from + i] = if stays_split(if s.horizontal { low.shift_x } else { low.shift_y }, m.level) { move low }
         else if s.horizontal { join_columns(low, high)? } else { join_rows(low, high)? }
     }
-    for _i in 0..s.count { remove_plane(mut m, extra) }
+    splice(mut m, extra, s.count, [])
 }
 
 /// The difference to expect between two samples with average `a`, given the sample before and the average
@@ -264,6 +264,7 @@ priv fn expand_palette(mut m: Modular, from: u64, count: u64, deltas: u64, predi
     m.metas = if from >= m.metas - 1 { m.metas - 1 } else { m.metas + count - 2 }
     let index = std.mem.replace(mut m.planes[from], Plane { w: 0, h: 0 })
     let bits = std.num.min(m.bits, 24)
+    let channels: Vec<Plane> = Vec.with_capacity(count)
     for c in 0..count {
         let out = Plane { w: index.w, h: index.h, shift_x: index.shift_x, shift_y: index.shift_y }
         if index.w > 0 && index.h > 0 {
@@ -271,8 +272,9 @@ priv fn expand_palette(mut m: Modular, from: u64, count: u64, deltas: u64, predi
             out.data = if deltas == 0 && predictor == PREDICT_ZERO { list.plain(index.data.view_of()) }
             else { list.predicted(index, deltas, predictor, m.weights) }
         }
-        if c == 0 { m.planes[from] = move out } else { insert_plane(mut m, from + c, move out) }
+        channels.push(move out)
     }
+    splice(mut m, from, 1, move channels)
 }
 
 /// One channel of a palette. Indices outside of it stand for colours that the format defines.

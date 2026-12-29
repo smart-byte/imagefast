@@ -137,3 +137,12 @@ test "pixels that do not fill their size fail, and so do sides beyond the format
         assert (try encode(.Packed(strip), Options {})).err() == .Some(pix.Error.TooLarge { w: 14912513, h: 1 })
     }
 }
+
+test "a profile that the pixels do not fit is left out, as the pixels are then taken for sRGB" {
+    provide { std.tasks.PoolTasks } {
+        let r = pix.Raster { w: 8, h: 8, layout: .Gray, data: fill(64, 8, 4) }
+        let plain = encode(.Packed(r.clone()), Options { quality: 80 })?
+        let unfit = encode(.Packed(r), Options { quality: 80, icc: fill(700, 9, 4) })?
+        assert plain == unfit
+    }
+}

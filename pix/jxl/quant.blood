@@ -88,7 +88,7 @@ priv fn read_raw(mut r: Bits, rows: u64, cols: u64, spread: Spread, stream: u64)
     // The image is as wide as the rows are many: libjxl names the two sides the other way around here.
     let m = Modular { bits: 8 }
     for _c in 0..3 { m.planes.push(Plane { w: rows, h: cols }) }
-    decode_channels(mut m, mut r, spread.tree, stream, spread.group_dim, ANY_SIZE, ANY_SIZE)?
+    spread.read_image(mut m, mut r, stream, ANY_SIZE)?
     m.restore()?
     let out: Vec<f32> = Vec.with_capacity(rows * cols * 3)
     if m.planes.len() != 3 { fail .Malformed }

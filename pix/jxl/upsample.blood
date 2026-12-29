@@ -3,19 +3,19 @@
 namespace pix.jxl
 
 /// Expands the stored triangle of weights to 25 for each of `n * n` positions.
-priv fn spread_kernels(weights: [f32], n: u64) -> Vec<f32> {
+priv fn spread_kernels(weights: [f32], n: u64) -> Vec<[f32; 25]> {
     let half = n / 2
-    let out: Vec<f32> = Vec.filled(n * n * 25, 0.0)
+    let out: Vec<[f32; 25]> = Vec.filled(n * n, [0.0; 25])
     for j in 0..half * 5 {
         for i in 0..half * 5 {
             let (low, high) = (std.num.min(i, j), std.num.max(i, j))
             // Row `low` of the triangle begins after rows that get shorter by one each.
             let v = weights[5 * half * low + high - low * (low + 1) / 2]
             let (ky, kx, py, px) = (j / 5, i / 5, j % 5, i % 5)
-            out[(ky * n + kx) * 25 + py * 5 + px] = v
-            out[(ky * n + n - 1 - kx) * 25 + py * 5 + 4 - px] = v
-            out[((n - 1 - ky) * n + kx) * 25 + (4 - py) * 5 + px] = v
-            out[((n - 1 - ky) * n + n - 1 - kx) * 25 + (4 - py) * 5 + 4 - px] = v
+            out[ky * n + kx][py * 5 + px] = v
+            out[ky * n + n - 1 - kx][py * 5 + 4 - px] = v
+            out[(n - 1 - ky) * n + kx][(4 - py) * 5 + px] = v
+            out[(n - 1 - ky) * n + n - 1 - kx][(4 - py) * 5 + 4 - px] = v
         }
     }
     out
@@ -44,7 +44,7 @@ priv fn mirror(at: i64, n: u64) -> u64 {
 }
 
 @overflow(wrap)
-priv fn enlarge_row(near: [[f32]; 5], w: u64, n: u64, to_w: u64, kernels: [f32], mut out: [f32]) {
+priv fn enlarge_row(near: [[f32]; 5], w: u64, n: u64, to_w: u64, kernels: [[f32; 25]], mut out: [f32]) {
     let count = out.len() / to_w
     for x in 0..w {
         let taps: [f32; 25] = [0.0; 25]
@@ -59,7 +59,7 @@ priv fn enlarge_row(near: [[f32]; 5], w: u64, n: u64, to_w: u64, kernels: [f32],
         for oy in 0..count {
             for ox in 0..n {
                 if x * n + ox >= to_w { break }
-                let k = kernels[(oy * n + ox) * 25..(oy * n + ox + 1) * 25]
+                let k = kernels[oy * n + ox]
                 let (a, b, c) = (taps[0] * k[0], taps[1] * k[1], taps[2] * k[2])
                 for i in 1..8 {
                     a = pix.simd.mla1(taps[i * 3], k[i * 3], a)

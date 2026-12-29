@@ -63,6 +63,30 @@ test "patches from a frame that is not shown" {
     provide { std.tasks.PoolTasks } { assert shows(GLYPHS, 96, 64, GLYPHS_SHOWS)? }
 }
 
+test "spot colours are mixed with light, unless the frame is put onto others or kept in the picture's colours" {
+    let (light, late): ([[u8; 4]; 2], [[u8; 4]; 2]) = ([[10, 168, 138, 255], [10, 167, 140, 255]], [[7, 112, 83, 255], [7, 112, 86, 255]])
+    provide { std.tasks.PoolTasks } {
+        // Bits in the header of the frame: thrown away, kept before and after its colours are converted, and added to nothing.
+        for (bits, known) in [([4u8, 8, 0], light), ([4, 72, 1], light), ([4, 72, 0], late), ([132, 32, 0], late)] {
+            let file = INKED.to_vec()
+            std.slice.copy_from(mut file[20..23], bits[0..])
+            assert shows(file.view_of(), 2, 1, known[0..])?
+            // As numbers, the colours are what the file has, without the ink.
+            assert samples(file.view_of(), 1.0, pix.Options {})?.data == [29, 67, 140, 28, 70, 148]
+        }
+    }
+}
+
+/// Two pixels in XYB with a spot colour, in two frames, of which the first counts. The pixels are those of libjxl.
+const INKED: [u8; 174] = [
+    255, 10, 0, 0, 2, 8, 2, 48, 2, 0, 0, 0, 0, 7, 128, 6, 64, 231, 4, 8, 4, 8, 0, 0, 28, 1, 75, 18, 237, 7, 0, 0, 1, 0, 128, 16,
+    32, 12, 8, 2, 0, 232, 2, 0, 0, 0, 177, 15, 0, 0, 0, 180, 0, 0, 64, 0, 0, 64, 12, 0, 0, 0, 4, 2, 0, 32, 191, 12, 8, 0, 0, 0,
+    204, 227, 130, 120, 4, 201, 5, 103, 79, 246, 61, 206, 133, 179, 91, 68, 163, 137, 82, 43, 155, 109, 119, 200, 3, 8, 4, 40, 0,
+    0, 24, 1, 75, 18, 237, 7, 0, 0, 1, 0, 128, 16, 32, 12, 8, 2, 0, 196, 62, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 30, 0, 0,
+    0, 196, 20, 0, 32, 191, 12, 8, 0, 0, 0, 12, 142, 42, 190, 19, 86, 65, 219, 227, 11, 106, 59, 52, 165, 238, 165, 235, 98, 5,
+    145, 139, 248, 118, 152, 6,
+]
+
 const GRAIN: [u8; 38] = [
     255, 10, 200, 1, 100, 88, 96, 79, 24, 0, 128, 0, 0, 92, 0, 184, 124, 240, 65, 15, 133, 164, 212, 76,
     28, 114, 74, 76, 98, 174, 105, 74, 24, 147, 214, 32, 56, 1,

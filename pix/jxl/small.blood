@@ -60,7 +60,7 @@ priv fn low_picture(
     let l = Layer { w, h }
     for c in 0..3 { l.planes.push(stretch(std.mem.take(mut coarse.low[c]), view, c)) }
     for _e in head.extras { l.planes.push([]) }
-    paint_layer(mut l, paint_of(head, f)?)
+    paint_layer(mut l, paint_of(head, f)?, [])
     finish(l, head, p)?
 }
 

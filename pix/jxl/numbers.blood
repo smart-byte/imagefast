@@ -13,24 +13,27 @@ priv fn numbers_of(d: Depth, scale: f32) -> Numbers fails { pix.Error } {
     Numbers { one: top.to_f32(), top }
 }
 
-/// How many samples may be computed for a small picture. A raw file may have thousands, so it is less than for `decode`, but
-/// enough for some strokes and hidden frames.
-priv const TILE_SPENT: u64 = 1 << 24
+/// How many samples may be computed for a small picture, or for all parts of a file together if they are small. That is less
+/// than for `decode`, but enough for some strokes, and for hidden frames if fewer than 15 parts share it.
+priv const PARTS_SPENT: u64 = 1 << 24
 
-priv fn samples_of(stream: [u8], scale: f32, options: pix.Options) -> Samples needs { std.tasks.Tasks } fails { pix.Error } {
+priv fn samples_of(stream: [u8], scale: f32, options: pix.Options, parts: u64) -> Samples needs { std.tasks.Tasks } fails { pix.Error } {
+    let size = Header.basics(stream)?
+    options.admit(size.w, size.h)?
     let r = Bits { data: stream }
     let head = Header.read(mut r)?
-    options.admit(head.w, head.h)?
     if head.output() != head.color { fail .Unsupported }
     let all = packing_of(head)
     let p = Packing { n: all.colors, alpha: .None, inks: false, numbers: numbers_of(head.depth, scale)?, ..all }
-    let Shown { f, s, opened, saved, low, count, budget } = find_shown(mut r, head, options, TILE_SPENT)?
+    let Shown { f, s, opened, saved, low, count, budget } = find_shown(mut r, head, options, PARTS_SPENT / std.num.max(parts, 1))?
     let data = if is_plain(f, head) {
         plain_picture<u16>(stream, s, f, move opened, p)?
     } else if is_direct(f, head) {
         direct_picture<u16>(stream, s, f, f, head, mut opened, low, p, saved)?
     } else {
         let layer = decode_layer(stream, s, f, head, move opened, saved, low, count)?
+        // Spot colours stay out.
+        layer.inked = true
         pack_layer(compose(move layer, f, head, mut saved, mut budget)?, p)
     }
     Samples { w: head.w, h: head.h, channels: p.n, data }

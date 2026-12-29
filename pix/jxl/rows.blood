@@ -35,6 +35,7 @@ priv fn special_value(codes: Codes, cluster: u64, e: u64, mut s: Source) -> u32 
             return s.last
         }
     }
+    s.copy_left = 0 // the loops count a run on their own, so this is still what they began with
     s.last = token_value(codes.configs[cluster], token, mut s.bits)
     s.last
 }

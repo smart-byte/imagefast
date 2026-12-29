@@ -127,7 +127,8 @@ test "jxlp parts are joined by their numbers" {
     let last: u32 = 0x80000000
     assert codestream(in_parts(bare, [(0, 0, 3), (last | 1, 3, n)]).view_of())? == bare
     assert codestream(in_parts(bare, [(last | 2, 4, n), (0, 0, 3), (1, 3, 4)]).view_of())? == bare
-    for wrong in [in_parts(bare, [(0, 0, 3), (last, 3, n)]), in_parts(bare, [(0, 0, 3), (last | 2, 3, n)]), in_parts(bare, [(last | 0, 0, 3), (1, 3, n)])] {
+    assert codestream(in_parts(bare, [(0, 0, 3), (last | 2, 3, n)]).view_of())? == bare[0..3]
+    for wrong in [in_parts(bare, [(0, 0, 3), (last, 3, n)]), in_parts(bare, [(last | 0, 0, 3), (1, 3, n)])] {
         assert (try codestream(wrong.view_of())) is .Err(pix.Error.Malformed)
     }
 }
@@ -168,5 +169,33 @@ test "probe reports the size, decode refuses a picture without pixels or with to
         assert (try decode(data.view_of(), pix.Options {})) is .Err(_)
         let big = try { decode(data.view_of(), pix.Options { max_pixels: 100 })? }
         assert big is .Err(pix.Error.TooLarge { w: 32, h: 32 })
+    }
+}
+
+test "once probe has the header, a cut in a later part does not undo it" {
+    let bare = small_square()
+    let n = bare.len()
+    bare.push(0)
+    bare.push(0)
+    // In order, and with later parts in front of earlier ones, as libjxl can write them.
+    for file in [in_parts(bare, [(0, 0, n), (0x80000000 | 1, n, n + 2)]), in_parts(bare, [(0, 0, n), (0x80000000 | 2, n + 1, n + 2), (1, n, n + 1)])] {
+        let seen = false
+        for cut in 0..file.len() {
+            let ok = (try probe(file[0..cut])) is .Ok(_)
+            if ok { seen = true }
+            assert !seen || ok
+        }
+        assert seen
+    }
+}
+
+test "a cut file never has another size" {
+    let bare: Vec<u8> = [255, 10, 50, 78, 8, 119, 129, 72, 8, 2, 1, 0, 0, 0]
+    // Without the rest of the first part, the second one must not follow it.
+    let whole = in_parts(bare, [(0, 0, 3), (0x80000000 | 2, 6, bare.len()), (1, 3, 6)])
+    assert probe(whole.view_of())? == pix.Info { w: 3001, h: 2503 }
+    for cut in 0..whole.len() {
+        let seen = try probe(whole[0..cut])
+        assert seen is .Err(_) || seen is .Ok(pix.Info { w: 3001, h: 2503, .. })
     }
 }
