@@ -2,5 +2,5 @@
 namespace imagefast.heic.cli
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    provide { std.tasks.PoolTasks } { imagefast.cli.run(std.os.args(), true) { data, options => try imagefast.heic.decode(data, options) } }
+    provide { std.tasks.PoolTasks } { imagefast.shell.run(std.os.args(), true) { data, options => try imagefast.heic.decode(data, options) } }
 }

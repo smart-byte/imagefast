@@ -292,7 +292,7 @@ priv struct Finished { image: Option<Modular> = .None, error: Option<pix.Error> 
 
 /// The picture's samples, when the only frame is all of it and they need no more work. Each task packs a band of rows. It
 /// decodes tiles that nobody has begun until its own are there, so few of them are kept at any time.
-priv fn plain_picture<T: Sample + std.Copy + std.Portable>(
+priv fn plain_picture<T: Sample + std.Copy + std.Portable + std.Storable>(
     data: [u8], s: Sections, f: Frame, move opened: Opened, p: Packing,
 ) -> Vec<T> needs { std.tasks.Tasks } fails { pix.Error } {
     let (spread, line) = (move opened.spread, p.w * p.n)
@@ -328,9 +328,7 @@ priv fn plain_picture<T: Sample + std.Copy + std.Portable>(
         for k in 0..across {
             // Not all bands of a row begin with the same tile.
             let i = (band + k) % across
-            let part = Sample.rows_of_tile<T>(shelf, row * across + i, p, i * dim, row * dim, from, rows.len() / line)
-            let (x, stride) = (i * dim * p.n, std.num.min(dim, p.w - i * dim) * p.n)
-            for y in 0..part.len() / stride { std.slice.copy_from(mut rows[y * line + x..y * line + x + stride], part[y * stride..(y + 1) * stride]) }
+            Sample.pack_tile<T>(shelf, row * across + i, p, i * dim, row * dim, from, rows.len() / line, mut rows)
         }
         leave_row(shelf, row, across)
     }

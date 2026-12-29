@@ -40,7 +40,9 @@ impl Sample for u16 {
     fn zero() -> u16 { 0 }
 
     fn pack_rows(m: Modular, p: Packing, _x0: u64, _y0: u64, from: u64, rows: u64, mut out: [u16]) { pack_numbers(m, p, from, rows, mut out) }
-    fn rows_of_tile(shelf: Shelf, i: u64, p: Packing, _x0: u64, _y0: u64, from: u64, rows: u64) -> Vec<u16> { tile_numbers(shelf, i, p, from, rows) }
+    fn pack_tile(shelf: Shelf, i: u64, p: Packing, x0: u64, _y0: u64, from: u64, rows: u64, mut out: [u16]) {
+        put_tile(tile_numbers(shelf, i, p, from, rows).view_of(), rows, x0 * p.n, mut out)
+    }
     fn draw_line(paint: Paint, p: Packing, mut l: Line, w: u64, _x: u64, _y: u64, mut out: [u16]) {
         paint.apply(mut l.c[LEAD..], LINE_STRIDE, w)
         let (second, third) = (LINE_STRIDE + LEAD, 2 * LINE_STRIDE + LEAD)

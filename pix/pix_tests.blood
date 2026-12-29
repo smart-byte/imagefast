@@ -1,7 +1,7 @@
 namespace pix
 
-priv fn tiff_header(big_endian: bool) -> std.bytes.Writer {
-    let w = std.bytes.Writer.new()
+priv fn tiff_header(big_endian: bool) -> Vec<u8> {
+    let w = Vec.new<u8>()
     if big_endian { w.push_bytes(b"MM"); w.push_u16_be(42); w.push_u32_be(8) } else { w.push_bytes(b"II"); w.push_u16_le(42); w.push_u32_le(8) }
     w
 }
@@ -51,8 +51,8 @@ test "every prefix of a directory is safe to read" {
 }
 
 /// A big-endian BigTIFF file with one directory: `fields` are tag, type, count and the eight bytes of the value.
-priv fn big_tiff(fields: [(u16, u16, u64, u64)]) -> std.bytes.Writer {
-    let w = std.bytes.Writer.new()
+priv fn big_tiff(fields: [(u16, u16, u64, u64)]) -> Vec<u8> {
+    let w = Vec.new<u8>()
     w.push_bytes(b"MM"); w.push_u16_be(43); w.push_u16_be(8); w.push_u16_be(0); w.push_u64_be(16)
     w.push_u64_be(fields.len())
     for (tag, kind, count, value) in fields { w.push_u16_be(tag); w.push_u16_be(kind); w.push_u64_be(count); w.push_u64_be(value) }
@@ -86,7 +86,7 @@ test "a directory with more entries than tags is refused" {
 }
 
 test "directories come with their children, and circles end" {
-    let w = std.bytes.Writer.new()
+    let w = Vec.new<u8>()
     // The first one, at 8, lists one at 26 and one outside the file. The next one, at 32, leads back to it.
     w.push_bytes(b"MM\0\x2a\0\0\0\x08")
     w.push_u16_be(1); w.push_u16_be(330); w.push_u16_be(4); w.push_u32_be(2); w.push_u32_be(38); w.push_u32_be(32)
@@ -128,7 +128,7 @@ test "a directory gives numbers, names, the directories below it and the maker's
 }
 
 test "boxes stop at a size that leaves the file" {
-    let w = std.bytes.Writer.new()
+    let w = Vec.new<u8>()
     w.push_u32_be(12); w.push_bytes(b"ftyp"); w.push_u32_be(1)
     w.push_u32_be(1); w.push_bytes(b"meta"); w.push_u64_be(18); w.push_u16_be(7)
     w.push_u32_be(99); w.push_bytes(b"mdat")

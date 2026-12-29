@@ -15,7 +15,7 @@ The library is new: it has no release yet, and names can still change. For web p
 
 ## Use it
 
-Needs [Blood](https://github.com/anomalyco/blood) 0.0.23 and Clang. Apart from the first, all commands run here.
+Needs [Blood](https://github.com/anomalyco/blood) 0.0.26 and Clang. Apart from the first, all commands run here.
 
 **From Blood.** Add the library to your project by a commit or tag:
 
@@ -120,7 +120,7 @@ develop the sensor (`decode`, `convert` in the shell), while thumbnails take the
 ### Build options
 
 Build native code with `--lto thin`: without it the compiler cannot inline across object files, which costs up to 40 % of the
-speed. On Intel Macs it has to be `--lto full`, because Blood 0.0.23 fails to link anything else for them.
+speed.
 
 ## Platforms
 

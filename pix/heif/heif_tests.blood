@@ -1,38 +1,38 @@
 namespace pix.heif
 
 /// Numbers of two bytes each.
-priv fn words(values: [u16]) -> std.bytes.Writer {
-    let out = std.bytes.Writer.new()
+priv fn words(values: [u16]) -> Vec<u8> {
+    let out = Vec.new<u8>()
     for v in values { out.push_u16_be(v) }
     out
 }
 
-priv fn raw(bytes: [u8]) -> std.bytes.Writer {
-    let out = std.bytes.Writer.new()
+priv fn raw(bytes: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
     out.push_bytes(bytes)
     out
 }
 
 /// The parts one after the other.
-priv fn run(parts: [std.bytes.Writer]) -> std.bytes.Writer {
-    let out = std.bytes.Writer.new()
+priv fn run(parts: [Vec<u8>]) -> Vec<u8> {
+    let out = Vec.new<u8>()
     for p in parts { out.push_bytes(p.view_of()) }
     out
 }
 
 /// A box with the given type; `body` is its content.
-priv fn boxed(kind: [u8; 4], body: std.bytes.Writer) -> std.bytes.Writer {
-    let out = std.bytes.Writer.new()
+priv fn boxed(kind: [u8; 4], body: Vec<u8>) -> Vec<u8> {
+    let out = Vec.new<u8>()
     out.push_u32_be((8 + body.view_of().len()).to_u32())
     run([out, raw(kind), body.clone()])
 }
 
 /// A FullBox of `version` with no flags before `body`.
-priv fn full(kind: [u8; 4], version: u8, body: std.bytes.Writer) -> std.bytes.Writer {
+priv fn full(kind: [u8; 4], version: u8, body: Vec<u8>) -> Vec<u8> {
     boxed(kind, run([raw([version, 0, 0, 0]), body.clone()]))
 }
 
-priv fn file_with(meta: [std.bytes.Writer]) -> Vec<u8> {
+priv fn file_with(meta: [Vec<u8>]) -> Vec<u8> {
     let ftyp = boxed(b"ftyp", raw(b"heic\x00\x00\x00\x00mif1"))
     run([ftyp, full(b"meta", 0, run(meta))]).view_of().to_vec()
 }
@@ -45,13 +45,13 @@ priv struct Entry { kind: [u8; 4], w: u32, h: u32 }
 priv fn file_of(items: [Entry]) -> Vec<u8> {
     let n = items.len().to_u16()
     let (names, places, props) = (words([n]), words([0x4400, n]), boxed(b"irot", raw([1])))
-    let (links, refs) = (words([0, n]), std.bytes.Writer.new())
+    let (links, refs) = (words([0, n]), Vec.new<u8>())
     for i in 0..n {
         let (e, id) = (items[i.to_u64()], i + 1)
         names = run([names, full(b"infe", 2, run([words([id, 0]), raw(e.kind), raw([0])]))])
         // One extent in the `idat` box.
         places = run([places, words([id, 1, 0, 1, 0, 0, 0, 8])])
-        let size = std.bytes.Writer.new()
+        let size = Vec.new<u8>()
         size.push_u32_be(e.w)
         size.push_u32_be(e.h)
         props = run([props, full(b"ispe", 0, size)])
@@ -116,7 +116,7 @@ test "coded items are listed with their bytes" {
 }
 
 test "anything that is not a HEIF brand is refused" {
-    let w = std.bytes.Writer.new()
+    let w = Vec.new<u8>()
     w.push_bytes(b"AAAA")
     assert !sniff(w.view_of())
     assert (try open(w.view_of())).is_err()
@@ -283,27 +283,27 @@ test "a coded item may be decoded only a little beyond the size it states" {
     assert c.max_pixels(pix.Options { max_pixels: 1000 }) == 1000
 }
 
-priv fn section(b: std.bytes.Writer) -> pix.bmff.Section fails { pix.Error } {
+priv fn section(b: Vec<u8>) -> pix.bmff.Section fails { pix.Error } {
     pix.bmff.read(b.view_of(), 0, b.view_of().len()) ?? fail .Malformed
 }
 
 test "an item has a limited number of properties and auxiliary pictures" {
-    let ipma = std.bytes.Writer.new()
+    let ipma = Vec.new<u8>()
     ipma.push_u32_be(2)
     for _ in 0..2 {
         ipma.push_u16_be(1)
-        ipma.push_u8(200)
-        for _ in 0..200 { ipma.push_u8(1) }
+        ipma.push(200)
+        for _ in 0..200 { ipma.push(1) }
     }
     let many = full(b"ipma", 0, ipma)
     let t = Tables {}
     assert (try read_ipma(mut t, many.view_of(), section(many)?)) is .Err(.Malformed)
 
-    let auxl = std.bytes.Writer.new()
+    let auxl = Vec.new<u8>()
     auxl.push_u16_be(2)
     auxl.push_u16_be(40)
     for _ in 0..40 { auxl.push_u16_be(1) }
-    let refs = std.bytes.Writer.new()
+    let refs = Vec.new<u8>()
     refs.push_bytes(boxed(b"auxl", auxl).view_of())
     let iref = full(b"iref", 0, refs)
     assert (try read_iref(mut t, iref.view_of(), section(iref)?)) is .Err(.Malformed)
@@ -322,23 +322,23 @@ test "looking up extents is paid for, even when they hold nothing" {
 }
 
 test "a count that claims more than its box holds does not read on into the file" {
-    let dimg = std.bytes.Writer.new()
+    let dimg = Vec.new<u8>()
     dimg.push_u16_be(1)
     dimg.push_u16_be(65535)
-    let refs = std.bytes.Writer.new()
+    let refs = Vec.new<u8>()
     refs.push_bytes(boxed(b"dimg", dimg).view_of())
     let iref = full(b"iref", 0, refs)
     let s = section(iref)?
     // What follows the box in a file.
-    for _ in 0..200_000 { iref.push_u8(0) }
+    for _ in 0..200_000 { iref.push(0) }
     let t = Tables {}
     assert (try read_iref(mut t, iref.view_of(), s)) is .Err(.Malformed)
 }
 
 test "a second location table is refused" {
-    let meta = std.bytes.Writer.new()
+    let meta = Vec.new<u8>()
     for _ in 0..2 {
-        let iloc = std.bytes.Writer.new()
+        let iloc = Vec.new<u8>()
         iloc.push_u16_be(0)
         iloc.push_u16_be(0)
         meta.push_bytes(full(b"iloc", 0, iloc).view_of())

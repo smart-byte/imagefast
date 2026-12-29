@@ -49,7 +49,7 @@ priv fn new_yard(f: Frame) -> Yard {
 
 /// Decodes frame `f` and draws it as `v`, which is `f` itself or a smaller one with the same groups. Leaves the channels
 /// other than the colours in `opened`, if `v` has the full size.
-priv fn direct_picture<T: Sample + std.Copy + std.Portable>(
+priv fn direct_picture<T: Sample + std.Copy + std.Portable + std.Storable>(
     data: [u8], s: Sections, f: Frame, v: Frame, head: Header, mut opened: Opened, low: Option<Layer>, p: Packing, saved: Vec<Saved>,
 ) -> Vec<T> needs { std.tasks.Tasks } fails { pix.Error } {
     let setup = set_up(data, s, f, head, mut opened, low, v.level)?

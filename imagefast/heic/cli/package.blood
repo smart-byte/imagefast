@@ -4,7 +4,7 @@ Package {
     entry: "imagefast.heic.cli.main"
     caps: [.Env, .Fs, .Stdio, .Scheduler]
     deps: [
-        Dep { name: "imagefast.cli", caps: [.Env, .Fs, .Stdio, .Scheduler] }
         Dep { name: "imagefast.heic", caps: [.Scheduler] }
+        Dep { name: "imagefast.shell", caps: [.Fs, .Stdio, .Scheduler] }
     ]
 }

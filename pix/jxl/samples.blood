@@ -6,8 +6,8 @@ priv trait Sample {
     fn zero() -> Self;
     /// Packs the rows `from..from + rows` of the planes that `p` asks for. The planes lie at `(x0, y0)` in the picture.
     fn pack_rows(m: Modular, p: Packing, x0: u64, y0: u64, from: u64, rows: u64, mut out: [Self]);
-    /// The same rows of tile `i`, which other cores may be looking at; none if it is broken.
-    fn rows_of_tile(shelf: Shelf, i: u64, p: Packing, x0: u64, y0: u64, from: u64, rows: u64) -> Vec<Self>;
+    /// Packs tile `i`, which other cores may be looking at, into `rows` rows of the whole picture; nothing if it is broken.
+    fn pack_tile(shelf: Shelf, i: u64, p: Packing, x0: u64, y0: u64, from: u64, rows: u64, mut out: [Self]);
     /// Turns a line into the picture's colours and packs them as the `w` pixels from `(x, y)` on.
     fn draw_line(paint: Paint, p: Packing, mut l: Line, w: u64, x: u64, y: u64, mut out: [Self]);
 }
@@ -15,7 +15,9 @@ priv trait Sample {
 impl Sample for u8 {
     fn zero() -> u8 { 0 }
     fn pack_rows(m: Modular, p: Packing, x0: u64, y0: u64, from: u64, rows: u64, mut out: [u8]) { pack_bytes(m, p, x0, y0, from, rows, mut out) }
-    fn rows_of_tile(shelf: Shelf, i: u64, p: Packing, x0: u64, y0: u64, from: u64, rows: u64) -> Vec<u8> { tile_bytes(shelf, i, p, x0, y0, from, rows) }
+    fn pack_tile(shelf: Shelf, i: u64, p: Packing, x0: u64, y0: u64, from: u64, rows: u64, mut out: [u8]) {
+        put_tile(tile_bytes(shelf, i, p, x0, y0, from, rows).view_of(), rows, x0 * p.n, mut out)
+    }
     fn draw_line(paint: Paint, p: Packing, mut l: Line, w: u64, x: u64, y: u64, mut out: [u8]) { draw_bytes(paint, p, mut l, w, x, y, mut out) }
 }
 
@@ -58,6 +60,12 @@ priv fn unpack_float(v: u32, d: Depth) -> f32 {
 /// What to multiply integer samples with to get bytes, if that is exact.
 priv fn byte_factor(d: Depth) -> Option<i32> {
     if d.exponent == 0 && (d.bits == 8 || d.bits == 4 || d.bits == 2 || d.bits == 1) { .Some((255 / ((1u64 << d.bits) - 1)).to_i32()) } else { .None }
+}
+
+/// Copies `rows` rows of a tile to `x` in as many rows of the picture.
+priv fn put_tile<T: std.Copy>(part: [T], rows: u64, x: u64, mut out: [T]) {
+    let (line, stride) = (out.len() / rows, part.len() / rows)
+    for y in 0..rows { std.slice.copy_from(mut out[y * line + x..y * line + x + stride], part[y * stride..(y + 1) * stride]) }
 }
 
 priv fn tile_bytes(shelf: Shelf, i: u64, p: Packing, x0: u64, y0: u64, from: u64, rows: u64) -> Vec<u8> {

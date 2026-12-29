@@ -46,7 +46,7 @@ alone. `imagefast` is the front door; `pix.*` are the parts.
 | `pix.raw` | ties those together, finds the camera's own JPEGs and its name |
 | `imagefast` | finds the format and calls the right package; `imagefast.abi` is what the modules for C and WebAssembly share |
 | `imagefast.cabi`, `imagefast.web.*` | the C interface; WebAssembly modules for one format each, and `loader.js` |
-| `imagefast.cli` | the program for the shell |
+| `imagefast.shell`, `imagefast.cli` | the program for the shell, and its start |
 | `imagefast.heic`, `.heic.cabi`, `.heic.cli` | the same with HEIC files, which `imagefast` only recognises and measures |
 | `pix.harness`, `*.bench` | benchmark programs, not part of the library |
 

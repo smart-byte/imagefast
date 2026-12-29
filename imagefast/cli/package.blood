@@ -5,7 +5,6 @@ Package {
     caps: [.Env, .Fs, .Stdio, .Scheduler]
     deps: [
         Dep { name: "imagefast", caps: [.Scheduler] }
-        Dep { name: "pix" }
-        Dep { name: "pix.raw", caps: [.Scheduler] }
+        Dep { name: "imagefast.shell", caps: [.Fs, .Stdio, .Scheduler] }
     ]
 }

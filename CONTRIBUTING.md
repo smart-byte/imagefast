@@ -4,7 +4,7 @@ The library is written in [Blood](https://github.com/anomalyco/blood): `imagefas
 calls `pix/`, where every format is a package of its own. The npm package in `js/` has [its own guide](js/CONTRIBUTING.md).
 
 ```bash
-blood check && blood lint && blood test      # Blood 0.0.23, pinned in workspace.blood, and Clang
+blood check && blood lint && blood test      # Blood 0.0.26, pinned in workspace.blood, and Clang
 node --test imagefast/web/loader.test.mjs
 ```
 
