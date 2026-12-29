@@ -34,17 +34,7 @@ priv fn head_of(r: pix.Raster, t: Target, options: Options) -> Vec<u8> {
 
 /// A big-endian TIFF with one directory, whose only entry is the orientation.
 priv fn exif_of(o: pix.Orientation) -> Vec<u8> {
-    let value: u8 = match o {
-        .Up => 1,
-        .FlipX => 2,
-        .Rotate180 => 3,
-        .FlipY => 4,
-        .Transpose => 5,
-        .Rotate90 => 6,
-        .Transverse => 7,
-        .Rotate270 => 8,
-    }
-    [77, 77, 0, 42, 0, 0, 0, 8, 0, 1, 1, 18, 0, 3, 0, 0, 0, 1, 0, value, 0, 0, 0, 0, 0, 0]
+    [77, 77, 0, 42, 0, 0, 0, 8, 0, 1, 1, 18, 0, 3, 0, 0, 0, 1, 0, o.to_exif(), 0, 0, 0, 0, 0, 0]
 }
 
 /// The whole file: `head`, one chunk of image data for each part, and the end.

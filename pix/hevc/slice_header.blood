@@ -9,9 +9,8 @@ priv struct Header {
     first: bool,
     dependent: bool,
     pps_id: u32,
-    /// Coding order position of the first tree block of the segment, and of the slice it belongs to, as raster addresses.
+    /// Raster address of the first tree block of the segment.
     address: u64,
-    slice_address: u64,
     kind: SliceKind,
     sao_y: bool,
     sao_c: bool,
@@ -158,7 +157,6 @@ priv fn read_independent(mut b: Bits, u: Unit, s: Sps, p: Pps, first: bool, pps_
         dependent: false,
         pps_id,
         address,
-        slice_address: address,
         kind,
         sao_y,
         sao_c,
