@@ -1,10 +1,14 @@
 /// Sizes, thumbnails and conversions from the shell: all that the programs with and without HEIC share.
 namespace imagefast.shell
 
+/// Of the whole library: a release has the tag `v` and this number.
+priv const VERSION: str = "0.1.0"
+
 priv const USAGE: str = "usage:
   imagefast info FILE...
   imagefast convert IN OUT [--width N] [--height N] [--cover] [--quality 0-100] [--lossless] [--level 0-9]
                            [--camera-jpeg]
+  imagefast --version
 
 The name of OUT says the format: .jpg, .webp, .avif, .jxl, .png, .gif, .bmp, .qoi, .pnm or .tga. Without --width or
 --height the picture keeps its size; --height alone fits it to that height. --quality is for the first four,
@@ -148,6 +152,10 @@ pub fn run(words: [str], heic: bool, read_image: ([u8], pix.Options) -> Result<p
 {
     try {
         if words.is_empty() { fail Problem.Usage }
+        if words[0] == "--version" {
+            say("imagefast $VERSION\n")?
+            return 0
+        }
         let r = parse(words[1..])?
         match words[0] {
             "info" => info(r.paths)?,

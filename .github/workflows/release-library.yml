@@ -1,0 +1,65 @@
+name: Release library
+
+# Pushing a tag such as v0.2.0 tests and builds the library as library.yml does, and makes a GitHub release of the files with
+# the version's section of CHANGELOG.md. The npm package has tags of its own, js-v*, and release.yml.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash # unlike the default, it stops when a command in front of a pipe fails
+
+# Another tag, or the same one on another commit, replaces a run that is still going.
+concurrency:
+  group: release-library
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check the tag against the library's version, the commands in the README and the changelog
+        run: |
+          version=$(sed -nE 's/^priv const VERSION: str = "(.*)"$/\1/p' imagefast/shell/shell.blood)
+          [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "::error::tag $GITHUB_REF_NAME does not match version $version in imagefast/shell/shell.blood"; exit 1; }
+          [ "$(grep -oE 'imagefast@v[0-9.]+[0-9]' README.md | sort -u)" = "imagefast@v$version" ] || { echo "::error::README.md does not name version $version everywhere"; exit 1; }
+          grep -q "^## \[$version\] - [0-9]" CHANGELOG.md || { echo "::error::CHANGELOG.md has no dated section for $version"; exit 1; }
+
+  build:
+    needs: check
+    uses: ./.github/workflows/library.yml
+
+  release:
+    needs: build
+    if: github.repository == 'smart-byte/imagefast'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # create the GitHub release
+      id-token: write # sign the statement on where the files come from
+      attestations: write # store it
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Write the checksums and the notes
+        run: |
+          (cd dist && sha256sum -- *.tar.gz | tee SHA256SUMS)
+          awk -v heading="## [${GITHUB_REF_NAME#v}]" 'index($0, "## [") == 1 { on = index($0, heading) == 1; next } on' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+      - uses: actions/attest@v4
+        with:
+          subject-path: dist/*.tar.gz
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A run that is repeated later must not take the place of a newer version.
+          newest=$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" --jq '.[].ref | select(test("/v[0-9.]+$"))' | sort -V | tail -1)
+          if [ "$newest" = "$GITHUB_REF" ]; then latest=true; else latest=false; fi
+          gh release create "$GITHUB_REF_NAME" dist/* --title "imagefast ${GITHUB_REF_NAME#v}" --notes-file "$RUNNER_TEMP/notes.md" --verify-tag --latest="$latest"

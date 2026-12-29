@@ -16,7 +16,7 @@ jobs:
     if: github.repository == 'smart-byte/imagefast' # npm trusts only this repository
     runs-on: ubuntu-latest
     permissions:
-      contents: write # create the GitHub release
+      contents: read
       id-token: write # prove to npm which workflow this is; npm also signs the provenance statement with it
     defaults:
       run:
@@ -41,9 +41,19 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: npx playwright install --with-deps chromium
       - run: npm publish # prepublishOnly runs the type-check, the format check, the build and the tests first
+
+  # On its own, because the packages that the job above installs must not get the right to change releases.
+  release:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
       - name: Create the GitHub release
+        working-directory: js
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           awk -v heading="## [${GITHUB_REF_NAME#js-v}]" 'index($0, "## [") == 1 { on = index($0, heading) == 1; next } on' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
-          gh release create "$GITHUB_REF_NAME" --title "npm package ${GITHUB_REF_NAME#js-v}" --notes-file "$RUNNER_TEMP/notes.md" --verify-tag
+          gh release create "$GITHUB_REF_NAME" --title "npm package ${GITHUB_REF_NAME#js-v}" --notes-file "$RUNNER_TEMP/notes.md" --verify-tag --latest=false

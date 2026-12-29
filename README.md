@@ -10,23 +10,36 @@ let picture = imagefast.thumbnail(bytes, imagefast.Box { width: 1024 })?
 let file = imagefast.encode(picture.pixels, .Webp { quality: 80 })?
 ```
 
-The library is new: it has no release yet, and names can still change. For web pages there is the npm package
-[`imagefast`](js/README.md), which has been released and leaves most of the work to the browser.
+The library is new: this is an alpha, and names can still change. For web pages there is the npm package
+[`imagefast`](js/README.md), which leaves most of the work to the browser.
 
 ## Use it
 
-Needs [Blood](https://github.com/anomalyco/blood) 0.0.26 and Clang. Apart from the first, all commands run here.
-
-**From Blood.** Add the library to your project by a commit or tag:
+**Ready built.** A [release](https://github.com/smart-byte/imagefast/releases) has the program for the shell, the library for C
+and the WebAssembly modules, all without HEIC. `macos-arm64` needs macOS 15, `linux-x64` and `linux-arm64` need glibc 2.34, and
+`web` has the modules.
 
 ```bash
-blood pkg add github:smart-byte/imagefast@COMMIT --path imagefast --caps Scheduler
+curl -L https://github.com/smart-byte/imagefast/releases/latest/download/imagefast-macos-arm64.tar.gz | tar xz
+./imagefast-macos-arm64/imagefast convert photo.nef small.webp --width 1024 --quality 80
 ```
 
-Blood lets fetched packages use several threads only if you allow it, one by one. The command prints a `Grant` line for each:
-put them into `grants: [...]` of your `workspace.blood`, or of `package.blood` if there is no workspace, and run it again.
+Use `curl` for it: macOS refuses to start a program that a browser fetched and Apple has not checked.
+
+Everything else needs [Blood](https://github.com/anomalyco/blood) 0.0.26 and Clang. Apart from the first, all commands run here.
+
+**From Blood.** Add the shared types, the conversion to RGBA and the library to your project, in this order:
+
+```bash
+blood pkg add github:smart-byte/imagefast@v0.1.0 --path pix
+blood pkg add github:smart-byte/imagefast@v0.1.0 --path pix/color --name pix.color --caps Scheduler
+blood pkg add github:smart-byte/imagefast@v0.1.0 --path imagefast --caps Scheduler
+```
+
+Blood lets fetched packages use several threads only if you allow it, one by one. The last command prints a `Grant` line for
+each: put them into `grants: [...]` of your `workspace.blood`, or of `package.blood` if there is no workspace, and run it again.
 `imagefast` has every format but HEIC. Each one is also a package of its own, so a program that only reads JPEG files takes
-`--path pix/jpeg --name pix.jpeg` and links nothing else.
+`--path pix/jpeg --name pix.jpeg` instead of `imagefast` and links nothing else.
 
 The work runs on all cores through `std.tasks.Tasks`, which `main` provides:
 
@@ -125,10 +138,10 @@ speed.
 
 ## Platforms
 
-Tested on Apple silicon, on Intel under Rosetta, on Linux for ARM with glibc and with musl, and as WebAssembly. All write the
-same bytes, with three exceptions in WebAssembly: developed RAW files, lossy JPEG XL and a few AVIF files. It cannot multiply
-and add without rounding in between, so single samples differ slightly there. Static libraries for iOS build and link but have
-not been run, and Windows is untested.
+Tested on Apple silicon, on Linux for ARM with glibc and with musl, on macOS and Linux for Intel under Rosetta, and as
+WebAssembly. All write the same bytes, with three exceptions in WebAssembly: developed RAW files, lossy JPEG XL and a few AVIF
+files. It cannot multiply and add without rounding in between, so single samples differ slightly there. Static libraries for
+iOS build and link but have not been run, and Windows is untested.
 
 Intel builds need a processor with AVX2 and FMA, builds for Linux on ARM one with ARMv8.2 and dot product, and browsers need
 SIMD: Chrome 91, Firefox 89, Safari 16.4 or later. With musl, as on Alpine, a picture takes about twice as long as with glibc.
@@ -181,23 +194,23 @@ Sixty files in twelve formats, in random order, become JPEGs of 1024 pixels in 3
 library for each step of each file, fourteen in all, takes 1451 ms, although choosing them and handing pixels from one to the
 next costs nothing there. On one core that is 2.3 times as much.
 
-WebAssembly runs on one thread. Against what the npm package ships today, in Node:
+WebAssembly runs on one thread. Against version 0.1.0 of the npm package, in Node:
 
-| File | Today | These modules | Faster | Resized to 1024 px | To load, gzip: today / new |
+| File | npm package | These modules | Faster | Resized to 1024 px | To load, gzip: package / module |
 |---|--:|--:|--:|--:|--:|
-| HEIC, 12 MP in 48 tiles | 594 ms | 257 ms | 2.3x | 217 ms | 698 KB / 246 KB |
-| HEIC, 1280x720 | 33 ms | 13 ms | 2.6x | 15 ms | 698 KB / 246 KB |
+| HEIC, 12 MP in 48 tiles | 594 ms | 257 ms | 2.3x | 217 ms | 715 KB / 246 KB |
+| HEIC, 1280x720 | 33 ms | 13 ms | 2.6x | 15 ms | 715 KB / 246 KB |
 | TIFF, 12 MP LZW | 446 ms | 99 ms | 4.5x | 114 ms | 30 KB / 357 KB |
 | TIFF, 1080p Deflate | 97 ms | 16 ms | 6.1x | 24 ms | 30 KB / 357 KB |
 | PSD, 1080p | 28 ms | 6 ms | 4.9x | 13 ms | 1 KB / 198 KB |
-| RAW, CR2, half size | 598 ms | 97 ms | 6.2x | 86 ms | 400 KB / 976 KB |
-| RAW, NEF, half size | 222 ms | 35 ms | 6.3x | 33 ms | 400 KB / 976 KB |
-| RAW, ARW, half size | 112 ms | 33 ms | 3.3x | 30 ms | 400 KB / 976 KB |
+| RAW, CR2, half size | 598 ms | 97 ms | 6.2x | 86 ms | 410 KB / 976 KB |
+| RAW, NEF, half size | 222 ms | 35 ms | 6.3x | 33 ms | 410 KB / 976 KB |
+| RAW, ARW, half size | 112 ms | 33 ms | 3.3x | 30 ms | 410 KB / 976 KB |
 
 ## Size
 
-The library for C is one file of 5.4 MB for Apple silicon after `strip -x`, or 2.8 MB with gzip. HEIC adds 0.3 MB. It
-needs nothing but the system's C library. Seventeen libraries that are usual for the same formats, trimmed to this job and
+The library for C is one file of 5.4 MB for Apple silicon after `strip -x`, or 2.8 MB with gzip; with HEIC it is 5.6 MB.
+It needs nothing but the system's C library. Seventeen libraries that are usual for the same formats, trimmed to this job and
 linked into one file, take 7.5 MB against 5.6 MB for this library, both with HEIC. Compiled for size, with `--opt s`, it is
 5.7 MB against 4.0 MB ([bench/README.md](bench/README.md#size)). The full WebAssembly module is 5.2 MB, or 2.0 MB with gzip.
 

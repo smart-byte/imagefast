@@ -15,7 +15,18 @@ node --test imagefast/web/loader.test.mjs
   [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) with its licence.
 - One change per pull request.
 
-Releases of the library have tags such as `v0.2.0`, those of the npm package `js-v0.2.0`.
+## Releasing
+
+For maintainers. A tag that starts with `v` releases the library, `js-v` is [for the npm package](js/CONTRIBUTING.md#releasing).
+Each has its own version.
+
+1. In one commit, set `VERSION` in `imagefast/shell/shell.blood` and the version in the commands in `README.md`, and put the
+   date on that version's section in `CHANGELOG.md`.
+2. When it is on `main` and `library.yml` has passed there, tag it: `git tag v0.2.0 && git push origin v0.2.0`.
+
+`.github/workflows/release-library.yml` then checks the tag against `VERSION` and the changelog, tests on Linux and macOS,
+builds and tries the files, and creates the GitHub release with them and that section. The page waits for these files and is
+published after that. `.github/release.sh` builds and tries the files for one system, also on your computer.
 
 ## Reporting bugs
 

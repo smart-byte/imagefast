@@ -14,6 +14,6 @@
     "npm package: Close the ImageBitmap returned by bitmap() after drawing it, and revoke object URLs created from thumbnail blobs.",
     "npm package: RAW files are detected by file name or MIME type: pass a File, or a Blob with a type.",
     "npm package: imagefast is ESM only and runs in browsers only (Chrome and Edge 94+, Firefox 114+, Safari 17+). On a server, use sharp.",
-    "Library: default builds only recognise HEIC files. To decode them build imagefast.heic.cabi or imagefast.heic.cli.main, and read PATENTS.md first."
+    "Library: the files of a release and default builds only recognise HEIC files. To decode them build imagefast.heic.cabi or imagefast.heic.cli.main, and read PATENTS.md first."
   ]
 }
