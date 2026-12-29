@@ -53,9 +53,7 @@ priv const WIDEST: u64 = 2064
 
 /// What the lines above say about a line: predictions and contexts of its even samples, the first part of
 /// the contexts of its odd ones, and what the prediction of those adds at a peak, or -1.
-pub struct Plan { guess: [i32; 264], place: [i32; 264], slope: [i32; 264], peak: [i32; 264] }
-
-pub fn Plan.new() -> Plan { Plan { guess: [0; 264], place: [0; 264], slope: [0; 264], peak: [0; 264] } }
+pub struct Plan { guess: [i32; 264] = [0; 264], place: [i32; 264] = [0; 264], slope: [i32; 264] = [0; 264], peak: [i32; 264] = [0; 264] }
 
 /// Everything a strip carries from line to line.
 pub struct Coder {
@@ -74,8 +72,8 @@ pub struct Coder {
     plans: [Plan; 2],
 }
 
-/// On the heap, because the threads of a host program may have little stack. Only what is all zeros gets there without a
-/// copy on the stack.
+/// On the heap, because the threads of a host program may have little stack. Only zeros that are written out here or are
+/// default values get there without a copy on the stack.
 pub fn Coder.new(bits: u32) -> Box<Coder> {
     let made = Box.new(Coder {
         largest: 0,
@@ -85,7 +83,7 @@ pub fn Coder.new(bits: u32) -> Box<Coder> {
         classes: [0; 131072],
         states: [(0, 0); 1024],
         lines: [[0; 264]; 36],
-        plans: [Plan.new(), Plan.new()],
+        plans: [Plan {}, Plan {}],
     })
     let c = made.view_of_mut()
     c[0].start(bits)

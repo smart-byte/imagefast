@@ -18,7 +18,13 @@ priv fn info_of(maker: Maker, bytes: [u8], options: pix.Options) -> pix.Info fai
         },
         .Err(.Unsupported) => {
             let p = preview(bytes, 0xffff_ffff) ?? { fail .Unsupported }
-            pix.Info { w: p.w, h: p.h, orientation: if main_directory(bytes) is .Some(d) { d.orientation() } else { .Up } }
+            let (sensor_w, sensor_h, orientation): (u64, u64, pix.Orientation) = if main_directory(bytes) is .Some(d) {
+                (d.number(TAG_WIDTH) ?? 0, d.number(TAG_HEIGHT) ?? 0, d.orientation())
+            } else {
+                (0, 0, pix.Orientation.Up)
+            }
+            let turned_already = turned(p, sensor_w.to_u32(), sensor_h.to_u32(), orientation)
+            pix.Info { w: p.w, h: p.h, orientation: if turned_already { .Up } else { orientation } }
         },
         .Err(e) => fail e,
     }
@@ -34,9 +40,8 @@ pub fn decode(bytes: [u8], options: pix.Options) -> pix.Image needs { std.tasks.
     let info = info_of(maker, bytes, options)?
     if options.camera_jpeg {
         let least = if options.long_edge == 0 { std.num.max(info.w, info.h) } else { options.long_edge }
-        for p in previews(bytes) {
-            if p.edge() < least || !has_shape_of(p, info) { continue }
-            if shown(bytes, p, info, options) is .Some(image) { return image }
+        for p in fitting(previews(bytes), info) {
+            if p.edge() >= least && shown(bytes, p, info, options) is .Some(image) { return image }
         }
     }
     let r = developed(maker, bytes, options) catch {
@@ -73,7 +78,7 @@ pub fn look_of(bytes: [u8], s: pix.raw.sensor.Sensor, options: pix.Options) -> p
         let luma = if whole { pix.raw.develop.picture_brightness(small.pixels) } else { pix.raw.develop.brightness(small.pixels) }
         return pix.raw.develop.Look { exposure, metering: .Preview(luma) }
     }
-    if plain_thumbnail(bytes) is .Some(small) {
+    if plain_thumbnail(bytes, options) is .Some(small) {
         return pix.raw.develop.Look { exposure, metering: .Preview(pix.raw.develop.brightness(.Packed(move small))) }
     }
     pix.raw.develop.Look { exposure }
@@ -91,5 +96,16 @@ priv fn shown(bytes: [u8], p: Preview, info: pix.Info, options: pix.Options) -> 
     image.full_w = info.w
     image.full_h = info.h
     image.orientation = info.orientation
+    if turned(p, info.w, info.h, info.orientation) {
+        image.full_w = info.h
+        image.full_h = info.w
+        image.orientation = .Up
+    }
     .Some(image)
+}
+
+/// Whether the preview at `p` is turned already: its shape is that of the picture after `orientation`, not that of the
+/// sensor of `w` by `h`. A square picture, or one of unknown size, does not tell, and most previews are not.
+priv fn turned(p: Preview, w: u32, h: u32, orientation: pix.Orientation) -> bool {
+    w > 0 && h > 0 && orientation.swaps_axes() && ((w > h && p.w < p.h) || (w < h && p.w > p.h))
 }

@@ -61,7 +61,7 @@ pub fn read(bytes: [u8]) -> pix.raw.sensor.Sensor needs { std.tasks.Tasks } fail
             if c == 2 && large {
                 repair(mut part[0], 1, shape.top_w, s.repairs(shape.w * 2, shape.top_h, true))
             } else {
-                repair(mut part[0], 1, shape.w, list)
+                repair(mut part[0], 1, if c == 2 { shape.top_w } else { shape.w }, list)
             }
         }
     }

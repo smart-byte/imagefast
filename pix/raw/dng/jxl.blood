@@ -3,7 +3,7 @@ namespace pix.raw.dng
 
 /// Decodes a block. Its depth is that of the codestream, whatever the tags say; the numbers are on the scale of the tags.
 priv fn decode_jxl(src: [u8], l: Layout) -> pix.jxl.Samples needs { std.tasks.Tasks } fails { pix.Error } {
-    let s = pix.jxl.samples(src, l.scale.to_f32(), pix.Options { max_pixels: l.full_w * l.full_h })?
+    let s = pix.jxl.samples(src, l.scale.to_f32(), pix.Options { max_pixels: l.full_w * l.full_h }, l.chunks.len())?
     if s.channels != l.spp { fail .Malformed }
     s
 }

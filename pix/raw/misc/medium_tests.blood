@@ -142,3 +142,9 @@ test "damaged files of the medium formats and the old ones end in a value or an 
         }
     }
 }
+
+test "a Leaf scan header that ends the file is malformed" {
+    // A frame, then a scan header of length two at the very end.
+    let data: [u8; 19] = [0xff, 0xd8, 0xff, 0xc3, 0, 11, 16, 0, 16, 0, 16, 1, 0, 0x11, 0, 0xff, 0xda, 0, 2]
+    assert (try leaf_scan(data[..])).is_err()
+}

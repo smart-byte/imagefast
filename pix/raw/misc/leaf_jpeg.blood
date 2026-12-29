@@ -34,7 +34,7 @@ priv fn leaf_scan(data: [u8]) -> LeafScan fails { pix.Error } {
         }
         at += 2 + len
     }
-    if s.frame == 0 || s.end > LEAF_HEAD || len_of(data, s.scan) < 6 + 2 * data[s.scan].to_u64() { fail .Malformed }
+    if s.frame == 0 || s.end > LEAF_HEAD || s.scan >= data.len() || len_of(data, s.scan) < 6 + 2 * data[s.scan].to_u64() { fail .Malformed }
     s
 }
 

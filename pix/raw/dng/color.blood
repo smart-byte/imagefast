@@ -46,10 +46,13 @@ priv fn matrix(dir: pix.ifd.Directory, tag: u16) -> Option<pix.icc.Mat3> {
     .Some(pix.icc.Mat3 { m: [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8]] })
 }
 
+/// The camera calibration belongs to the profile only if both were made for the same reference camera.
+priv fn calibrated(dir: pix.ifd.Directory) -> bool { dir.text(TAG_CAMERA_SIGNATURE) == dir.text(TAG_PROFILE_SIGNATURE) }
+
 /// XYZ to camera under one of the two calibration lights: ColorMatrix, CameraCalibration, AnalogBalance.
 priv fn matrix_of(dir: pix.ifd.Directory, color: u16, calibration: u16) -> Option<pix.icc.Mat3> {
     let m = matrix(dir, color)?
-    if matrix(dir, calibration) is .Some(own) && own.m[0] > 0.0 && own.m[4] > 0.0 && own.m[8] > 0.0 { m = own.mul(m) }
+    if calibrated(dir) && matrix(dir, calibration) is .Some(own) && own.m[0] > 0.0 && own.m[4] > 0.0 && own.m[8] > 0.0 { m = own.mul(m) }
     let balance = tag_reals(dir, TAG_ANALOG_BALANCE)
     if balance.len() == 3 && balance[0] > 0.0 && balance[1] > 0.0 && balance[2] > 0.0 {
         for i in 0..9u64 { m.m[i] = m.m[i] * balance[i / 3] }

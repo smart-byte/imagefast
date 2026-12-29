@@ -3,6 +3,10 @@ namespace pix.raw.misc
 
 /// Where the table of row offsets starts, in the directory of the samples.
 priv const TAG_SRW_ROWS: u16 = 0xa010
+/// A tag of the note that points to a directory of its own, which holds a JPEG.
+priv const TAG_SRW_PREVIEW_DIR: u16 = 0x35
+priv const TAG_SRW_JPEG: u16 = 0x201
+priv const TAG_SRW_JPEG_BYTES: u16 = 0x202
 /// Numbers that the maker note adds to the levels and gains after them.
 priv const TAG_SRW_ADDED: u16 = 0xa020
 priv const TAG_SRW_GAINS: u16 = 0xa021
@@ -133,6 +137,15 @@ priv fn srw_note(first: pix.ifd.Directory) -> Option<pix.ifd.Directory> {
     let count = t.u16_at(0)?.to_u64()
     if 2 + count * 12 > t.data.len() { return .None }
     .Some(pix.ifd.Directory { tiff: t, at: 2, count, next: 0 })
+}
+
+/// The JPEG in the directory that the note points to. Its offsets count from the start of the note.
+priv fn srw_preview(first: pix.ifd.Directory) -> Option<(u64, u64)> {
+    if !first.text(TAG_MAKE).starts_with("SAMSUNG") { return .None }
+    let base = first.maker_note()?.at
+    let p = srw_note(first)?.child(TAG_SRW_PREVIEW_DIR)?
+    let from = base + p.number(TAG_SRW_JPEG)?
+    .Some((from, from + p.number(TAG_SRW_JPEG_BYTES)?))
 }
 
 /// Four values of the note without the numbers added to them.

@@ -176,6 +176,15 @@ priv fn sizes_of(i: pix.Image) -> (u32, u32, u32, u32) {
     match i.pixels { .Packed(r) => (r.w, r.h, i.full_w, i.full_h), .Planar(p) => (p.w, p.h, i.full_w, i.full_h) }
 }
 
+test "a TIFF picture that keeps private camera data is no RAW file" {
+    let dir = directory(8, [long(TAG_WIDTH, 96), long(TAG_HEIGHT, 64), short(TAG_BITS, 8), short(TAG_PHOTOMETRIC, 2), long(TAG_STRIP, 0), long(TAG_STRIP_BYTES, 18432), blob(TAG_SONY_PRIVATE, [1u8, 2, 3, 4, 5, 6, 7, 8])])
+    let at = 8 + dir.len()
+    let file: Vec<u8> = [0x49, 0x49, 42, 0, 8, 0, 0, 0]
+    file.push_bytes(directory(8, [long(TAG_WIDTH, 96), long(TAG_HEIGHT, 64), short(TAG_BITS, 8), short(TAG_PHOTOMETRIC, 2), long(TAG_STRIP, at), long(TAG_STRIP_BYTES, 18432), blob(TAG_SONY_PRIVATE, [1u8, 2, 3, 4, 5, 6, 7, 8])]))
+    file.push_bytes(Vec.filled<u8>(18432, 90))
+    assert !sniff(file)
+}
+
 test "a RAW file is one with samples of a sensor, whoever wrote it" {
     provide { std.tasks.PoolTasks } {
         assert sniff(dng([], 1)?)
@@ -227,6 +236,24 @@ test "a preview stands in for the picture if it is large enough and has its shap
         assert previews(mrw()?).len() == 1
         for long_edge in [0u32, 40] { assert sizes_of(decode(mrw()?, pix.Options { long_edge, camera_jpeg: true })?) == (48, 24, 32, 16) }
     }
+}
+
+priv fn sized(w: u32, h: u32) -> Preview { Preview { w, h, from: 0, to: 1 } }
+
+test "previews with black bars are passed over" {
+    // A picture of 4 to 3, which the camera put between bars in one of its previews.
+    let all = [sized(160, 120), sized(720, 480), sized(1032, 774), sized(8256, 6192)]
+    for (edge, w) in [(100u32, 160u32), (330, 1032), (1033, 8256), (9000, 8256)] { assert if first_of(all, edge) is .Some(p) { p.w == w } else { false } }
+    // A shot of 16 to 9 on a sensor of 4 to 3.
+    let wide = [sized(160, 120), sized(640, 360), sized(3648, 2048)]
+    assert fitting(wide, pix.Info { w: 4096, h: 3072 }).is_empty()
+    assert [p.w for p in fitting(wide, pix.Info { w: 3648, h: 2052 })] == [640, 3648]
+}
+
+test "a preview counts as turned only if picture and preview are no squares" {
+    let p = sized(1088, 1080)
+    assert !turned(p, 3648, 3648, .Rotate90) && turned(p, 3000, 4000, .Rotate90) && !turned(p, 4000, 3000, .Rotate90)
+    assert !turned(p, 3000, 4000, .Rotate180) && !turned(p, 0, 0, .Rotate90)
 }
 
 test "a preview in JPEG XL counts like a JPEG, but is not the camera's" {
@@ -292,7 +319,9 @@ test "a drawing in the place of a thumbnail says nothing about the light" {
         assert rows.len() == 78
         file.push_bytes(rows)
         for i in 0..1200u64 { file.push_bytes(if i < white { [255, 255, 255] } else { [90, 120, 70] }) }
-        assert (plain_thumbnail(file) is .Some(_)) == counts
+        assert (plain_thumbnail(file, pix.Options {}) is .Some(_)) == counts
+        // Beyond the caller's pixel limit it is not used either.
+        assert plain_thumbnail(file, pix.Options { max_pixels: 1000 }) is .None
     }
 }
 
@@ -391,6 +420,28 @@ priv fn with_exif(move file: Vec<u8>, fields: Vec<Field>) -> Vec<u8> {
     file
 }
 
+test "an EXIF block without a colour space leaves the word of the directory" {
+    for (space, adobe) in [(2u64, false), (3, true)] {
+        let tiff: Vec<u8> = b"MM\x00\x2a\x00\x00\x00\x08\x00\x01\x87\x69\x00\x04\x00\x00\x00\x01\x00\x00\x00\x1a\x00\x00\x00\x00".to_vec()
+        tiff.push_bytes(b"\x00\x01\x88\x27\x00\x03\x00\x00\x00\x01\x00\xc8\x00\x00\x00\x00\x00\x00")
+        let file: Vec<u8> = [0x49, 0x49, 42, 0, 8, 0, 0, 0]
+        file.push_bytes(directory(8, [long(TAG_STRIP, 38), long(TAG_PREVIEW_SPACE, space)]))
+        file.push_bytes(b"\xff\xd8\xff\xe1\x00\x34Exif\x00\x00")
+        file.push_bytes(tiff)
+        assert is_adobe_rgb(file, Preview { w: 72, h: 48, from: 38, to: file.len() }) == adobe
+    }
+}
+
+test "a JFIF segment may stand before the EXIF block of a preview" {
+    let jpeg: Vec<u8> = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xe1\x00\x34Exif\x00\x00".to_vec()
+    jpeg.push_bytes(b"MM\x00\x2a\x00\x00\x00\x08\x00\x01\x87\x69\x00\x04\x00\x00\x00\x01\x00\x00\x00\x1a\x00\x00\x00\x00")
+    jpeg.push_bytes(b"\x00\x01\xa0\x01\x00\x03\x00\x00\x00\x01\xff\xff\x00\x00\x00\x00\x00\x00")
+    assert is_adobe_rgb(jpeg, Preview { w: 72, h: 48, from: 0, to: jpeg.len() })
+    // Phones say the same of Display P3 and bring its profile.
+    jpeg.push_bytes(b"\xff\xff\xe2\x00\x10ICC_PROFILE\x00\x01\x01")
+    assert !is_adobe_rgb(jpeg, Preview { w: 72, h: 48, from: 0, to: jpeg.len() })
+}
+
 test "a preview in Adobe RGB brings a profile that says so" {
     provide { std.tasks.PoolTasks } {
         for (space, rules, adobe) in [(1u64, "", false), (65535, "", true), (65535, "R98", false), (65535, "R03", true)] {
@@ -442,6 +493,42 @@ priv fn bent() -> Vec<u8> needs { std.tasks.Tasks } fails { pix.Error } {
     for v in [1u32, 1, 0x0103_0000, 0, 68, 1] { list.push_u32_be(v) }
     for v in [1.02f64, -0.08, 0.03, -0.01, 0.002, -0.001, 0.5, 0.5] { list.push_u64_be(v.to_bits()) }
     file_of(Shot { fields: [dng_version(), Field { id: 51022, kind: 7, data: move list }] })?
+}
+
+test "a preview of a sensor that nobody can read is not turned twice" {
+    provide { std.tasks.PoolTasks } {
+        let upright = file_of(Shot { turn: 6, previews: [72], turned: true })?
+        assert probe(upright)? == pix.Info { w: 48, h: 72 }
+        let image = decode(upright, pix.Options {})?
+        assert sizes_of(image) == (48, 72, 48, 72) && image.orientation == .Up
+        let .Some(jpeg) = camera_jpeg(upright, 100) else { assert false; return }
+        assert pix.jpeg.probe(jpeg)? == pix.Info { w: 48, h: 72 }
+    }
+}
+
+test "a JPEG cut into strips is no preview" {
+    provide { std.tasks.PoolTasks } {
+        let file = file_of(Shot { fields: [dng_version(), long(TAG_CHILDREN, 0)] })?
+        let .Some(first) = pix.ifd.Directory.first(file) else { assert false; return }
+        let .Some(child) = first.find(TAG_CHILDREN) else { assert false; return }
+        let starts: Vec<u8> = []
+        let lengths: Vec<u8> = []
+        for strip in [drawing(48, 16)?, lamp(48, 16)?] {
+            starts.push_bytes(le(file.len(), 4))
+            lengths.push_bytes(le(strip.len(), 4))
+            file.push_bytes(strip)
+            if file.len() % 2 == 1 { file.push(0) }
+        }
+        let at = file.len()
+        for i in 0..4u64 { file[child.at + i] = (at >> (i * 8)).to_u8() }
+        file.push_bytes(directory(at, [
+            long(254, 1), long(TAG_WIDTH, 48), long(TAG_HEIGHT, 32), Field { id: TAG_BITS, kind: 3, data: [8, 0, 8, 0, 8, 0] },
+            short(TAG_COMPRESSION, 7), short(TAG_PHOTOMETRIC, 6), Field { id: TAG_STRIP, kind: 4, data: move starts },
+            short(TAG_SAMPLES_PER_PIXEL, 3), long(278, 16), Field { id: TAG_STRIP_BYTES, kind: 4, data: move lengths },
+        ]))
+        assert previews(file).is_empty()
+        assert camera_jpeg(file, 100) is .None
+    }
 }
 
 test "a DNG file can ask to be straightened" {

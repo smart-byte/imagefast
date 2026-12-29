@@ -534,3 +534,141 @@ priv fn mos_file(folded: bool) -> (Vec<u8>, Vec<u16>) {
     file.fix(4, ifd)
     (std.mem.take(mut file.out), samples)
 }
+
+/// A grey JPEG of the size, as the library's own encoder writes it.
+priv fn small_jpeg(w: u64, h: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { pix.Error } {
+    let data: Vec<u8> = [if i % 7 == 0 { 90 } else { 200 } for i in 0..w * h]
+    pix.jpeg.encode.encode(pix.Pixels.Packed(pix.Raster { w: w.to_u32(), h: h.to_u32(), layout: .Gray, data }), pix.jpeg.encode.Options {})?
+}
+
+/// The note is the last field of an EXIF directory of the first directory, which names the maker.
+priv fn finish_maker(mut w: Writer, make: str, note: u64, note_len: u64) -> Vec<u8> {
+    let exif = w.out.len()
+    w.put(1, 2)
+    w.put(37500, 2)
+    w.put(7, 2)
+    w.put(note_len, 4)
+    w.put(note, 4)
+    w.put(0, 4)
+    let ifd = w.directory([words(271, make), field(34665, 4, [exif])])
+    w.fix(4, ifd)
+    std.mem.take(mut w.out)
+}
+
+/// Epson: the JPEG sits in the note at tag 0x280, its first byte not 0xff, with offsets from the file's start.
+priv fn epson_file(jpeg: [u8]) -> Vec<u8> {
+    let w = writer(true)
+    let jpeg_copy: Vec<u8> = [if i == 0 { 0xee } else { jpeg[i] } for i in 0..jpeg.len()]
+    let at = w.bytes(jpeg_copy)
+    let note = w.out.len()
+    let _ = w.bytes(b"EPSON\0\x01\0")
+    w.put(1, 2)
+    w.put(0x280, 2)
+    w.put(7, 2)
+    w.put(jpeg.len(), 4)
+    w.put(at, 4)
+    w.put(0, 4)
+    finish_maker(mut w, "SEIKO EPSON CORP.", note, 26)
+}
+
+/// Leica: the JPEG sits in the note at tag 0x300, with offsets from the file's start.
+priv fn leica_file(jpeg: [u8]) -> Vec<u8> {
+    let w = writer(true)
+    let at = w.bytes(jpeg)
+    let note = w.out.len()
+    let _ = w.bytes(b"LEICA\0\0\0")
+    w.put(1, 2)
+    w.put(0x300, 2)
+    w.put(7, 2)
+    w.put(jpeg.len(), 4)
+    w.put(at, 4)
+    w.put(0, 4)
+    finish_maker(mut w, "LEICA CAMERA AG", note, 26)
+}
+
+/// Olympus: the thumbnail sits in the note at tag 0x100, and the offsets count from the note.
+priv fn olympus_file(jpeg: [u8]) -> Vec<u8> {
+    let w = writer(false)
+    let note = w.out.len()
+    let _ = w.bytes(b"OLYMPUS\0II\x03\0")
+    w.put(1, 2)
+    w.put(0x100, 2)
+    w.put(7, 2)
+    w.put(jpeg.len(), 4)
+    w.put(30, 4)
+    w.put(0, 4)
+    let _ = w.bytes(jpeg)
+    finish_maker(mut w, "OLYMPUS IMAGING CORP.", note, 30)
+}
+
+/// Pentax: the JPEG follows the note, and its offset counts from the note.
+priv fn pentax_file(jpeg: [u8]) -> Vec<u8> {
+    let w = writer(false)
+    let note = w.out.len()
+    let _ = w.bytes(b"PENTAX \0II")
+    w.put(2, 2)
+    w.put(4, 2)
+    w.put(4, 2)
+    w.put(1, 4)
+    w.put(40, 4)
+    w.put(3, 2)
+    w.put(4, 2)
+    w.put(1, 4)
+    w.put(jpeg.len(), 4)
+    w.put(0, 4)
+    let _ = w.bytes(jpeg)
+    finish_maker(mut w, "PENTAX Corporation", note, 40 + jpeg.len())
+}
+
+/// Samsung: tag 0x35 of the note points to a directory with the JPEG; the offsets count from the note.
+priv fn samsung_file(jpeg: [u8]) -> Vec<u8> {
+    let w = writer(false)
+    let note = w.out.len()
+    w.put(1, 2)
+    w.put(0x35, 2)
+    w.put(4, 2)
+    w.put(1, 4)
+    w.put(18, 4)
+    w.put(0, 4)
+    w.put(2, 2)
+    w.put(0x201, 2)
+    w.put(4, 2)
+    w.put(1, 4)
+    w.put(48, 4)
+    w.put(0x202, 2)
+    w.put(4, 2)
+    w.put(1, 4)
+    w.put(jpeg.len(), 4)
+    w.put(0, 4)
+    let _ = w.bytes(jpeg)
+    finish_maker(mut w, "SAMSUNG", note, 48 + jpeg.len())
+}
+
+/// Panasonic: a second JPEG in the first directory, at tag 0x127 of an RW2 file.
+priv fn panasonic_file(jpeg: [u8]) -> Vec<u8> {
+    let w = writer(false)
+    w.out[2] = 0x55
+    let of: Vec<u64> = [v.to_u64() for v in jpeg]
+    let ifd = w.directory([field(0x127, 7, of)])
+    w.fix(4, ifd)
+    std.mem.take(mut w.out)
+}
+
+priv fn has_preview(bytes: [u8], w: u32, h: u32) -> bool {
+    for p in pix.raw.previews(bytes) {
+        if p.w == w && p.h == h { return true }
+    }
+    false
+}
+
+test "the JPEGs in the notes of Epson, Leica, Olympus, Pentax, Samsung and Panasonic files are previews" {
+    provide { std.tasks.PoolTasks } {
+        let jpeg = small_jpeg(640, 424)?
+        assert has_preview(epson_file(jpeg.clone()), 640, 424)
+        assert has_preview(leica_file(jpeg.clone()), 640, 424)
+        assert has_preview(olympus_file(jpeg.clone()), 640, 424)
+        assert has_preview(pentax_file(jpeg.clone()), 640, 424)
+        assert has_preview(samsung_file(jpeg.clone()), 640, 424)
+        assert has_preview(panasonic_file(small_jpeg(1616, 1080)?), 1616, 1080)
+    }
+}

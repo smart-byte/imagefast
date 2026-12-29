@@ -66,6 +66,8 @@ priv struct Black {
     values: Vec<f64>,
     per_column: Vec<f64>,
     per_row: Vec<f64>,
+    /// WhiteLevel of each colour, when the file gives one for each.
+    whites: Vec<f64>,
 }
 
 priv fn black_tags(dir: pix.ifd.Directory, l: Layout) -> Black fails { pix.Error } {
@@ -77,13 +79,28 @@ priv fn black_tags(dir: pix.ifd.Directory, l: Layout) -> Black fails { pix.Error
         values: tag_reals(dir, TAG_BLACK),
         per_column: tag_reals(dir, TAG_BLACK_PER_COLUMN),
         per_row: tag_reals(dir, TAG_BLACK_PER_ROW),
+        whites: tag_reals(dir, TAG_WHITE),
     }
     if b.values.is_empty() { b.values.push(0.0) }
-    // One value stands for all planes and positions.
-    if b.values.len() == 1 { b.rows = 1; b.cols = 1; b.spp = 1 }
+    // One value stands for all planes and positions. Colours with a white of their own still keep a black of their own.
+    if b.values.len() == 1 {
+        b.rows = 1
+        b.cols = 1
+        if b.spp == 3 && b.whites.len() == 3 { b.values = Vec.from_fn(3) { _ => b.values[0] } } else { b.spp = 1 }
+    }
     if b.rows == 0 || b.cols == 0 || b.rows > 65536 || b.cols > 65536 { fail .Malformed }
     if b.values.len() < b.rows * b.cols * b.spp { fail .Malformed }
     if !are_levels(b.values) || !are_levels(b.per_column) || !are_levels(b.per_row) { fail .Malformed }
+    // A grid that gives each colour the same level everywhere is one level for each colour.
+    if b.per_column.is_empty() && b.per_row.is_empty() && b.rows * b.cols > 1 {
+        let same = true
+        for i in 0..b.rows * b.cols * b.spp { same = same && b.values[i] == b.values[i % b.spp] }
+        if same {
+            b.values = Vec.from_fn(b.spp) { s => b.values[s] }
+            b.rows = 1
+            b.cols = 1
+        }
+    }
     b
 }
 
@@ -100,6 +117,7 @@ priv fn Black.at(b: Black, lit: Lit, x: u64, y: u64, s: u64) -> f64 {
 /// True when a 2x2 tile holds the whole black level.
 priv fn Black.fits(b: Black) -> bool {
     if !b.per_column.is_empty() || !b.per_row.is_empty() { return false }
+    if b.spp == 3 && b.whites.len() == 3 && (b.whites[0] != b.whites[1] || b.whites[1] != b.whites[2]) { return false }
     let same = true
     for v in b.values { same = same && v == b.values[0] }
     same || (b.spp == 1 && b.rows <= 2 && b.cols <= 2)
@@ -119,17 +137,26 @@ priv fn even_black(b: Black, lit: Lit, l: Layout, white: f64, mut samples: Vec<u
     if b.spp == 3 && b.rows * b.cols == 1 && b.per_column.is_empty() && b.per_row.is_empty() {
         // Converters may raise one colour by far more than another. All still end at white.
         let tables: Vec<Vec<u16>> = Vec.from_fn(3) { c =>
-            line_table(b.values[c], if b.values[c] < white { (white - base) / (white - b.values[c]) } else { 1.0 }, base)
+            let own = if b.whites.len() == 3 { b.whites[c] } else { white }
+            line_table(b.values[c], if b.values[c] < own { (white - base) / (own - b.values[c]) } else { 1.0 }, base)
         }
         std.tasks.par_for_chunks_mut<u16>(mut samples.view_of_mut(), stride) { _, mut row =>
             for i in 0..row.len() { row[i] = tables[i % 3][row[i].to_u64()] }
         }
         return [base.round().to_u16(); 4]
     }
+    // Every colour still ends at white. Its range begins at its highest black, so that rows and columns keep their proportions.
+    let times: [f64; 3] = [1.0; 3]
+    if b.spp == 3 {
+        for c in 0..3u64 {
+            let own = if b.whites.len() == 3 { b.whites[c] } else { white }
+            let top = highest(Vec.from_fn(b.rows * b.cols) { i => b.values[i * 3 + c] }) + highest(b.per_column) + highest(b.per_row)
+            if top < own { times[c] = (white - base) / (own - top) }
+        }
+    }
     std.tasks.par_for_chunks_mut<u16>(mut samples.view_of_mut(), stride) { y, mut row =>
         for i in 0..row.len() {
-            let extra = b.at(lit, i / l.spp, y, i % l.spp) - base
-            row[i] = (row[i].to_f64() - extra).round().to_u16()
+            row[i] = ((row[i].to_f64() - b.at(lit, i / l.spp, y, i % l.spp)) * times[i % 3] + base).round().to_u16()
         }
     }
     [base.round().to_u16(); 4]
@@ -142,9 +169,20 @@ priv fn lowest(values: Vec<f64>) -> f64 {
     low
 }
 
+priv fn highest(values: Vec<f64>) -> f64 {
+    if values.is_empty() { return 0.0 }
+    let high = values[0]
+    for v in values { if v > high { high = v } }
+    high
+}
+
 /// The value of a full photosite: WhiteLevel, or the largest stored value.
 priv fn white_of(dir: pix.ifd.Directory, l: Layout) -> f64 {
     let levels = tag_reals(dir, TAG_WHITE)
+    // Each colour has its own white; the picture ends at the largest of them.
+    if l.spp == 3 && levels.len() == 3 && levels.all({ v => v > 0.0 && v.is_finite() }) {
+        return std.num.max(std.num.max(levels[0], levels[1]), levels[2])
+    }
     if !levels.is_empty() && levels[0] > 0.0 && levels[0].is_finite() { return levels[0] }
     if l.float { return 1.0 }
     if !l.table.is_empty() {

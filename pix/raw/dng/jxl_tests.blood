@@ -59,6 +59,17 @@ test "floats of linear RGB keep their scale" {
     }
 }
 
+test "tiles share what a small picture may take" {
+    for (n, fits) in [(4u64, true), (40, false)] {
+        let tags: Vec<Tag> = [short_tag(258, [8, 8, 8]), short_tag(259, [52546]), short_tag(262, [34892]), short_tag(277, [3])]
+        let file = dng_file(64, 64 * n, .Some((64, 64)), move tags, Vec.from_fn(n) { _i => HIDDEN_LOSSY.to_vec() })
+        provide { std.tasks.PoolTasks } {
+            let made = try read(file)
+            assert if fits { made is .Ok(_) } else { made is .Err(pix.Error.Unsupported) }
+        }
+    }
+}
+
 test "cut and damaged files with JPEG XL end in samples or an error" {
     provide { std.tasks.PoolTasks } {
         let state: u64 = 3
@@ -118,4 +129,10 @@ const FLOATS: [u8; 185] = [
     14, 64, 7, 160, 1, 48, 86, 0, 135, 5, 240, 229, 6, 128, 88, 1, 100, 192, 152, 128, 67, 5, 135, 3, 0, 65, 232, 0, 28,
     134, 6, 224, 114, 8, 146, 10, 19, 0, 207, 255, 139, 16, 154, 252, 165, 220, 0, 128, 245, 251, 235, 227, 189, 225,
     217, 129, 116, 176, 254, 123, 196, 176, 252, 113, 22, 243, 143, 187, 49, 253, 128, 106, 19, 73,
+]
+
+/// 64x64 RGB, a lossy frame that builds on a hidden one.
+const HIDDEN_LOSSY: [u8; 47] = [
+    255, 10, 248, 1, 126, 128, 72, 0, 128, 0, 0, 56, 0, 249, 63, 151, 207, 135, 24, 242, 223, 66, 129, 250, 254, 169,
+    124, 0, 64, 0, 0, 56, 0, 249, 63, 151, 207, 135, 24, 242, 223, 66, 129, 250, 254, 169, 124,
 ]

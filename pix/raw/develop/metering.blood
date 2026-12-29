@@ -187,7 +187,8 @@ priv fn luma_of(preview: pix.Pixels, barred: bool) -> f32 {
     let (top, left) = if barred { (bar(rows, w), bar(columns, h)) } else { (0u64, 0u64) }
     let sum: u64 = 0
     for v in rows[top..h - top] { sum += v }
-    // The columns of the side bars are next to nothing in these sums.
+    // With bars on all sides the corners go twice, but they are black as well.
+    for x in 0..left { sum = sum.saturating_sub(columns[x] + columns[w - 1 - x]) }
     sum.to_f32() / (255 * (h - 2 * top) * (w - 2 * left)).to_f32()
 }
 

@@ -13,7 +13,10 @@ priv struct Levels {
 /// The levels from every place that may have them. Newer files repeat them, readable, next to the sensor data.
 priv fn levels_of(first: pix.ifd.Directory, raw: pix.ifd.Directory) -> Levels {
     let open = directory_levels(raw)
-    if open.gains is .Some(_) && open.black is .Some(_) { open } else { private_levels(first) ?? Levels {} }
+    if open.gains is .Some(_) && open.black is .Some(_) { return open }
+    // Whatever the open fields lack comes from the private data, which may have it.
+    let private = private_levels(first) ?? Levels {}
+    Levels { gains: if open.gains is .Some(_) { open.gains } else { private.gains }, black: if open.black is .Some(_) { open.black } else { private.black } }
 }
 
 priv fn private_levels(first: pix.ifd.Directory) -> Option<Levels> {

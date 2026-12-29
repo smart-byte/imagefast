@@ -1,7 +1,8 @@
 /// Adobe DNG: the raw format of many makers, and the container that converters write.
 ///
 /// Reads strips and tiles that are uncompressed, deflated, lossless or lossy JPEG, or JPEG XL, with integer
-/// or floating point samples: mosaics of any pattern up to 6x6, monochrome and linear RGB.
+/// or floating point samples: Bayer and X-Trans mosaics (patterns that repeat over 2x2 or 6x6 photosites),
+/// monochrome and linear RGB.
 namespace pix.raw.dng
 
 /// Directories with more entries hold no image. Each look-up reads a whole directory, and links can
@@ -83,10 +84,12 @@ pub fn read(bytes: [u8]) -> pix.raw.sensor.Sensor needs { std.tasks.Tasks } fail
         for v in mut levels.values { v = v * l.scale }
         for v in mut levels.per_column { v = v * l.scale }
         for v in mut levels.per_row { v = v * l.scale }
+        for v in mut levels.whites { v = v * l.scale }
         white = 65535.0
     }
     let samples = read_samples(bytes, l)?
     repair(dir, l, mut samples)
+    if l.table_late { linearise_all(l, mut samples) }
     let black = even_black(levels, lit, l, white, mut samples)
     let top = white.round().to_u16()
     // What follows spreads the numbers between the two, and would turn the picture into its negative.

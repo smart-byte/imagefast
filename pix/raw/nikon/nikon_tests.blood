@@ -112,7 +112,7 @@ priv fn expected(s: view Shot, codes: [(u64, Code)], curve: Vec<u16>) -> Vec<u16
     let samples: Vec<u16> = Vec.with_capacity(65536)
     for i in 0..65536u64 {
         let v = if i >= 0x8000 { 0 } else { std.num.min(i, 0x3fff) }
-        samples.push(if v < curve.len() { curve[v] } else { v.to_u16() })
+        samples.push(if v < curve.len() { curve[v] } else if curve.is_empty() { v.to_u16() } else { curve[curve.len() - 1] })
     }
     let tables: Vec<(u64, pix.raw.stream.Table)> = []
     for (until, code) in codes { tables.push((until, pix.raw.stream.Table.of(words_of(code))?)) }
@@ -157,6 +157,36 @@ test "a curve in steps is interpolated and the code changes at the split row" {
     }
 }
 
+test "a curve that ends before the top of its range keeps its last sample" {
+    provide { std.tasks.PoolTasks } {
+        for (minor, bits) in [(0x20u8, 12u64), (0x40, 14)] {
+            // 99 steps of 41 do not reach the top of the range: the last knot is at 4059.
+            let curve = [(i * 40).to_u16() for i in 0..100u64]
+            let whole: Vec<u16> = []
+            for i in 0..4059u64 {
+                let (a, b) = (curve[i / 41].to_u64(), curve[i / 41 + 1].to_u64())
+                whole.push(((a * (41 - i % 41) + b * (i % 41)) / 41).to_u16())
+            }
+            whole.push(curve[99])
+            let s = Shot { w: 500, h: 600, bits, version: [0x44, minor], curve, split: 211, data: noise(890_000, bits) }
+            let (a, b) = if bits == 12 { (Code.Lossy12, Code.LossySplit12) } else { (Code.Lossy14, Code.LossySplit14) }
+            assert read(nef(s))?.samples == expected(s, [(211, a), (600, b)], whole)?
+        }
+    }
+}
+
+test "an uncompressed strip that declares less than its samples is refused" {
+    provide { std.tasks.PoolTasks } {
+        let file = nef(Shot { w: 96, h: 64, bits: 12, compression: 1, data: noise(9216, 5) })
+        assert read(file)?.samples.len() == 96 * 64
+        // The strip byte count of the picture, 9,216, becomes 4,608: the rest of the file is no sample.
+        let at: u64 = 0
+        for i in 0..file.len() - 8 { if file[i..i + 8].eq([0x17u8, 0x01, 0x04, 0x00, 0x01, 0, 0, 0]) { at = i + 8 } }
+        file[at + 1] = 0x12
+        assert (try read(file)) is .Err(.Malformed)
+    }
+}
+
 test "the maker note gives crop, levels and white balance" {
     provide { std.tasks.PoolTasks } {
         let file = nef(Shot { w: 40, h: 30, bits: 14, data: noise(4000, 5) })
@@ -193,6 +223,8 @@ test "a reduced file holds a finished picture" {
         }
         assert light_of(0.5) == 14027
         assert (try read(file[..file.len() - 1])).err() == .Some(pix.Error.Malformed)
+        // The size and the previews of a file that was cut short are still there.
+        assert probe(file[..file.len() - 1])? == probe(file)?
         // Only the black levels tell how much light white stands for.
         for i in 0..file.len() - 8 { if file[i..i + 8] == b"\x3d\0\x03\0\x04\0\0\0" { file[i] = 0x3e } }
         for refused in [(try probe(file)).err(), (try read(file)).err()] { assert refused == .Some(pix.Error.Unsupported) }
@@ -231,6 +263,12 @@ test "more strips than a picture can have rows are refused" {
         }
         assert (try read(file)).err() == .Some(pix.Error.Malformed)
     }
+}
+
+test "the table's white level counts only for the depth that it was taken from" {
+    assert white_of(3840, 12) == 3840 && white_of(15846, 14) == 15846
+    assert white_of(15846, 12) == 4095 && white_of(3840, 14) == 16383
+    assert white_of(0, 12) == 4095 && white_of(0, 14) == 16383
 }
 
 /// Whether reading ends in an error or in a whole image.

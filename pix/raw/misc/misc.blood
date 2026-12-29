@@ -83,12 +83,30 @@ pub fn previews(bytes: [u8]) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
     if mrw_preview(bytes) is .Some(p) { out.push(p) }
     if pix.ifd.Directory.first(bytes) is .Some(d) {
-        if rw2_sniff(bytes) && d.find(TAG_RW2_PREVIEW) is .Some(e) { out.push((e.at, e.at + e.count)) }
+        if rw2_sniff(bytes) {
+            for tag in [TAG_RW2_PREVIEW, TAG_RW2_JPEG] {
+                if d.find(tag) is .Some(e) { out.push((e.at, e.at + e.count)) }
+            }
+        }
         if orf_preview(d) is .Some(p) { out.push(p) }
+        if orf_thumbnail(d) is .Some(p) { out.push(p) }
         if pef_preview(d) is .Some(p) { out.push(p) }
         if leaf_notes(d).preview is .Some(p) { out.push(p) }
+        if epson_preview(d) is .Some(p) { out.push(p) }
+        if srw_preview(d) is .Some(p) { out.push(p) }
+        if leica_preview(d) is .Some(p) { out.push(p) }
     }
     out
+}
+
+priv const TAG_LEICA_PREVIEW: u16 = 0x300
+
+/// The JPEG in the note of Leica's DNG files, which counts from the start of the file.
+priv fn leica_preview(first: pix.ifd.Directory) -> Option<(u64, u64)> {
+    let e = first.maker_note()?
+    if !first.tiff.bytes(e).starts_with(b"LEICA") { return .None }
+    let t = first.tiff.directory(e.at + 8)?.find(TAG_LEICA_PREVIEW)?
+    .Some((t.at, t.at + t.count))
 }
 
 /// The directory that names the camera in a file that does not start with it. `.None` for other files.

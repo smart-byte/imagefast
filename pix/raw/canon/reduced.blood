@@ -42,7 +42,7 @@ priv fn read_reduced(strip: [u8], head: pix.ljpeg.Header, cut: pix.ljpeg.Columns
     let units_h = head.rows()
     // Slices count samples; each cuts whole groups of `values`.
     if cut.width % values != 0 || cut.count > row || cut.count * cut.width > row { fail .Malformed }
-    if row * units_h / 8 > strip.len() { fail .Malformed }
+    if row * units_h / 8 > strip.len() || row * units_h / 4 > w * h { fail .Malformed }
     let units = decode_strip(strip, cut, row, units_h)?
     let recipe = recipe_of(notes, lumas)
     let out: Vec<u16> = Vec.filled<u16>(w * h * 3, 0)

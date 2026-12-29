@@ -23,8 +23,8 @@ priv fn decode_strip(strip: [u8], cut: pix.ljpeg.Columns, w: u64, h: u64) -> Vec
 priv fn read_full(strip: [u8], head: pix.ljpeg.Header, cut: pix.ljpeg.Columns, w: u64, h: u64) -> Vec<u16>
     needs { std.tasks.Tasks } fails { pix.Error }
 {
-    // Every sample takes at least a bit, so a small file cannot ask for a large buffer.
-    if head.row() * head.rows() / 8 > strip.len() { fail .Malformed }
+    // Every sample takes at least a bit, so a small file cannot ask for a large buffer. Nor can a small picture.
+    if head.row() * head.rows() / 8 > strip.len() || head.row() * head.rows() / 2 > w * h { fail .Malformed }
     let samples = decode_strip(strip, cut, w, h)?
     if w == LEADING_WIDTH {
         std.slice.copy_within(mut samples.view_of_mut(), 0, 2, w * h - 2)

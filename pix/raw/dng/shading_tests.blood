@@ -89,3 +89,20 @@ test "a gain map with far more points than photosites is left out" {
         assert read(dng_file(8, 8, .None, move tags, [le16(scene(64))]))?.samples == scene(64)
     }
 }
+
+test "a gain below one darkens its photosites and leaves the others as they are" {
+    provide { std.tasks.PoolTasks } {
+        let unity = area_of(0, 0, 8, 8, 1)
+        gain_row(mut unity, 1, [1.0])
+        let half = area_of(0, 4, 8, 8, 1)
+        gain_row(mut half, 1, [0.5])
+        let plain: Vec<u8> = [0, 0, 0, 1]
+        push_opcode(mut plain, 9, unity)
+        let darker: Vec<u8> = [0, 0, 0, 1]
+        push_opcode(mut darker, 9, half)
+        let before = brightened(51009, plain)?
+        let after = brightened(51009, darker)?
+        assert after[0] == before[0] && after[3] == before[3]
+        assert after[4] < before[4] && after[7] < before[7]
+    }
+}

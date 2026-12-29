@@ -36,6 +36,16 @@ test "wavelet files give the samples that a plain encoder saw" {
     }
 }
 
+test "mixed planes are white at the depth they have, which may be another than that of the samples" {
+    provide { std.tasks.PoolTasks } {
+        let p = Plan { w: 40, h: 24, tile_w: 40, tile_h: 24, levels: 1, mixed: true, later: false, deeper: true }
+        assert right(p, 1)?
+        assert read(plain_file(p, 1).bytes)?.white == 16383
+        // Others are white at the depth of the samples.
+        assert read(plain_file(Plan { mixed: false, ..p }, 1).bytes)?.white == 4095
+    }
+}
+
 test "bands of a tile next to another are as long as in the files of cameras" {
     for (n, low, high) in [(1782u64, [893u64, 447, 224], [892u64, 447, 224]), (1722, [863, 433, 217], [862, 432, 217]),
         (1596, [799, 401, 201], [799, 400, 201]), (1572, [787, 395, 198], [787, 394, 198]), (1408, [705, 353, 177], [705, 353, 177])] {
@@ -72,6 +82,12 @@ test "the boxes tell levels, balance, picture and previews" {
         let empty = bytes.clone()
         for i in 0..4u64 { empty[format + 12 + i] = 0 }
         assert (try probe(empty)).is_err()
+        // A file that was cut off tells its size, but gives neither samples nor a JPEG that is not all there.
+        let cut = bytes.len() - 900
+        assert probe(bytes[0..cut])?.w == 40 && (try read(bytes[0..cut])).is_err()
+        let jpeg = bytes.clone()
+        std.slice.copy_from(mut jpeg[format..format + 4], b"JPEG")
+        assert previews(jpeg).len() == 2 && previews(jpeg[0..cut]).len() == 1
     }
 }
 

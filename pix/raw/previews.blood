@@ -41,6 +41,8 @@ pub fn previews(bytes: [u8]) -> Vec<Preview> {
 }
 
 priv fn place_of(d: pix.ifd.Directory, at: u16, len: u16) -> Option<(u64, u64)> {
+    // A picture in several strips or tiles is not one stream, and its first piece is no picture.
+    if d.find(at) is .Some(e) && e.count > 1 { return .None }
     let from = d.number(at)?
     .Some((from, from + d.number(len)?))
 }
@@ -79,13 +81,23 @@ pub fn jpeg_of(bytes: [u8], p: Preview) -> Vec<u8> {
     out
 }
 
-/// The preview for a picture whose longest edge is `long_edge` or more: the smallest that is large enough, or the largest that
-/// there is. It is stored like the sensor, not turned.
+/// The preview for a picture whose longest edge is `long_edge` or more: the smallest that is large enough and has the shape of
+/// the largest, or the largest that there is. Nearly all are stored like the sensor, not turned.
 pub fn preview(bytes: [u8], long_edge: u32) -> Option<Preview> { first_of(previews(bytes), long_edge) }
 
 priv fn first_of(all: [Preview], long_edge: u32) -> Option<Preview> {
-    for p in all { if p.edge() >= long_edge { return .Some(p) } }
-    if all.is_empty() { .None } else { .Some(all[all.len() - 1]) }
+    if all.is_empty() { return .None }
+    // Smaller ones of another shape have black bars.
+    let whole = all[all.len() - 1]
+    for p in all { if p.edge() >= long_edge && has_shape_of(p, pix.Info { w: whole.w, h: whole.h }) { return .Some(p) } }
+    .Some(whole)
+}
+
+/// Those that show the developed picture and nothing else. If the largest has another shape, a smaller one gets the right shape
+/// only by black bars.
+priv fn fitting(all: [Preview], info: pix.Info) -> Vec<Preview> {
+    if all.is_empty() || !has_shape_of(all[all.len() - 1], info) { return [] }
+    [p for p in all if has_shape_of(p, info)]
 }
 
 /// The camera's own JPEG as a file that every viewer shows upright: the one that `preview` would pick if there were no
@@ -96,8 +108,7 @@ pub fn camera_jpeg(bytes: [u8], long_edge: u32) -> Option<Vec<u8>> {
     let out = jpeg_of(bytes, p)
     let info = (try probe(bytes)).ok()?
     // Most of these pictures lie as the sensor does and do not say so, but a few have been turned already.
-    let turned = info.orientation.swaps_axes() && (p.w > p.h) != (info.w > info.h)
-    if turned || (try pix.jpeg.probe(out)).ok()?.orientation != .Up { return .Some(out) }
+    if turned(p, info.w, info.h, info.orientation) || (try pix.jpeg.probe(out)).ok()?.orientation != .Up { return .Some(out) }
     (try pix.jpeg.with_orientation(out, info.orientation)).ok()
 }
 
@@ -109,13 +120,13 @@ priv fn has_shape_of(p: Preview, info: pix.Info) -> bool {
 
 /// The first small picture that a directory holds as plain red, green and blue bytes. Files without a JPEG often have one,
 /// which is no substitute for the picture but tells how bright it should be.
-priv fn plain_thumbnail(bytes: [u8]) -> Option<pix.Raster> {
+priv fn plain_thumbnail(bytes: [u8], options: pix.Options) -> Option<pix.Raster> {
     let t = pix.ifd.Tiff.open(bytes)?
     for d in t.directories() {
         if d.number(TAG_PHOTOMETRIC) != .Some(2) || (d.number(TAG_COMPRESSION) ?? 1) != 1 { continue }
         let (w, h) = (d.number(TAG_WIDTH) ?? 0, d.number(TAG_HEIGHT) ?? 0)
         let (from, to) = place_of(d, TAG_STRIP, TAG_STRIP_BYTES) ?? { continue }
-        if w == 0 || h == 0 || w > THUMBNAIL_MAX || h > THUMBNAIL_MAX || to > bytes.len() || to - from != w * h * 3 { continue }
+        if w == 0 || h == 0 || w > THUMBNAIL_MAX || h > THUMBNAIL_MAX || w * h > options.max_pixels || to > bytes.len() || to - from != w * h * 3 { continue }
         // A drawing that some program put in the place of the picture. Photos have no paper around them.
         let white = [v for v in bytes[from..to] if v == 255].len()
         if white > (to - from) / 2 { continue }

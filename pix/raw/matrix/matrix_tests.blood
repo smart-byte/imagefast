@@ -8,6 +8,11 @@ test "a name finds its own row, not that of a shorter or longer one" {
     assert find("NIKON CORPORATION NIKON D800E").unwrap_or(srgb()).model == "Nikon D800"
 }
 
+test "the K-1 does not take the colours of the K100D and its kin" {
+    for name in ["PENTAX K-1", "PENTAX K-1 Mark II"] { assert find(name).unwrap_or(srgb()).from_xyz[0] == 0.8596 }
+    for name in ["PENTAX K100D", "PENTAX K100D Super", "PENTAX K110D"] { assert find(name).unwrap_or(srgb()).from_xyz[0] == 1.1095 }
+}
+
 test "case, spacing, punctuation and words between maker and model do not matter" {
     assert find("  canon   eos 5d mark iii ").is_some()
     assert find("Leica Camera AG M9 Digital Camera").unwrap_or(srgb()).model == "Leica M9"

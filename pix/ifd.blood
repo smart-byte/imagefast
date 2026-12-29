@@ -205,3 +205,20 @@ pub fn Directory.orientation(d: Directory) -> pix.Orientation { pix.Orientation.
 
 /// The field of the EXIF directory that cameras fill in their own way. `d` is the first directory.
 pub fn Directory.maker_note(d: Directory) -> Option<Entry> { d.child(TAG_EXIF)?.find(TAG_MAKER_NOTE) }
+
+/// The TIFF block in the EXIF segment of a JPEG file. Other segments, such as JFIF's, may come first.
+pub fn exif(jpeg: [u8]) -> Option<[u8]> {
+    let at: u64 = 2
+    while at + 4 <= jpeg.len() && jpeg[at] == 0xff && jpeg[at + 1] != 0xda {
+        // Any number of fill bytes may stand in front of a marker.
+        if jpeg[at + 1] == 0xff { at += 1; continue }
+        let len = std.bytes.load_u16_be(jpeg, at + 2).to_u64()
+        if jpeg[at + 1] == 0xe1 && at + 12 <= jpeg.len() && jpeg[at + 4] == 'E' && jpeg[at + 5] == 'x' {
+            // The length must leave room for the 8 bytes of a TIFF header behind the name.
+            if len < 16 || at + 2 + len > jpeg.len() { return .None }
+            return .Some(jpeg[at + 10..at + 2 + len])
+        }
+        at += 2 + len
+    }
+    .None
+}

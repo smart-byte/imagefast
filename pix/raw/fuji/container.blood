@@ -13,7 +13,7 @@ pub fn previews(bytes: [u8]) -> Vec<(u64, u64)> {
 /// The directory that names the camera, which is in that JPEG. `.None` for other files.
 pub fn main_directory(bytes: [u8]) -> Option<pix.ifd.Directory> {
     let .Ok(s) = try sections(bytes) else { return .None }
-    pix.ifd.Directory.first(exif(s.jpeg)?)
+    pix.ifd.Directory.first(pix.ifd.exif(s.jpeg)?)
 }
 
 /// The three sections of a file and what its table says about the raw one.
@@ -69,7 +69,11 @@ priv fn sections(bytes: [u8]) -> Sections fails { pix.Error } {
         return Sections { jpeg, tags, raw: bytes[from..], compression: 0, run_bytes: be32(bytes, 0x70)?, run_pitch: pitch }
     }
     let compression = if extended { be32(bytes, 0x6c)?.to_u32() } else { 0 }
-    Sections { jpeg, tags, raw: section(bytes, 0x64)?, compression, run_bytes: 0, run_pitch: 0 }
+    // `read` finds out whether all samples are there. Size and preview do not need them.
+    let from = be32(bytes, 0x64)?
+    if from > bytes.len() { fail .Malformed }
+    let raw = bytes[from..std.num.min(from + be32(bytes, 0x68)?, bytes.len())]
+    Sections { jpeg, tags, raw, compression, run_bytes: 0, run_pitch: 0 }
 }
 
 /// The bytes of a tag of the CFA header: a count, then tag, length and data of each, all big-endian.
@@ -112,16 +116,6 @@ priv fn body_name(bytes: [u8]) -> str {
     while end < 0x3c && end < bytes.len() && bytes[end] != 0 { end += 1 }
     if end == 0x1c { return "" }
     std.text.from_utf8_lossy(bytes[0x1c..end]).trim()
-}
-
-/// The TIFF block inside the embedded picture, behind its APP1 marker.
-priv fn exif(jpeg: [u8]) -> Option<[u8]> {
-    let head: u64 = 12
-    if jpeg.len() < head || jpeg[2] != 0xff || jpeg[3] != 0xe1 || jpeg[6] != 'E' || jpeg[7] != 'x' { return .None }
-    let len = std.bytes.load_u16_be(jpeg, 4).to_u64()
-    // The length must leave room for the 8 bytes of a TIFF header behind the name.
-    if len < head + 4 || len > jpeg.len() - 4 { return .None }
-    .Some(jpeg[head..4 + len])
 }
 
 /// The directory that describes the samples. Bodies before the X100 have none.

@@ -133,6 +133,26 @@ priv fn shading_with(more: [Setting]) -> Vec<Grid> fails { pix.Error } {
     f.shading(f.settings()?, "Sunlight")
 }
 
+test "padded top layers keep their stride in the repair of spots" {
+    provide { std.tasks.PoolTasks } {
+        for pad in [0u64, 6] {
+            let layers = grey_layers(.SizedSame, 64, 48, 0.2)
+            let of: Vec<u16> = []
+            for y in 0..48u64 {
+                for x in 0..64u64 { of.push(layers[2].of[y * 64 + x]) }
+                for _ in 0..pad { of.push(30) }
+            }
+            layers[2] = Layer { w: 64 + pad, h: 48, of }
+            layers[2].of[10 * (64 + pad) + 10] = 30
+            let more: Vec<Setting> = [.Whole("BadPixels", [1, 1, 1], [10 << 20 | 10 << 8])]
+            let s = read(file_of(.SizedSame, layers, packed(settings_for(.SizedSame, 64, 48, more), 5), []))?
+            let got = s.samples[(10 * 64 + 10) * 3 + 2]
+            let want = s.samples[(10 * 64 + 12) * 3 + 2]
+            assert (pad, got) == (pad, want)
+        }
+    }
+}
+
 test "between the measured apertures and distances lie the gains of the nodes around" {
     let nodes: [(str, f64); 4] = [("0_INF", 1.0), ("1_INF", 2.0), ("0_MOD", 3.0), ("1_MOD", 4.0)]
     // 1/4 is a third of the way from 1/8 to 1/2, and the distance is somewhere between the far end and the near one.
@@ -205,6 +225,20 @@ test "names and previews" {
     assert found.len() == 1 && bytes[found[0].0..found[0].1] == jpeg
     assert camera(bytes) == ("", "")
     assert !sniff(b"FOV") && !sniff(b"II*\0") && camera(b"FOVb").0.len() == 0 && previews(b"FOVb").is_empty()
+}
+
+test "files of version 4 have their turn and camera in the preview, also behind a JFIF segment" {
+    let none: [u8] = []
+    let exif = b"\xff\xe1\x00\x2eExif\x00\x00MM\x00\x2a\x00\x00\x00\x08\x00\x02\x01\x10\x00\x02\x00\x00\x00\x03sd\x00\x00\x01\x12\x00\x03\x00\x00\x00\x01\x00\x06\x00\x00\x00\x00\x00\x00"
+    for front in [none, b"\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"] {
+        let jpeg = b"\xff\xd8".to_vec()
+        jpeg.push_bytes(front)
+        jpeg.push_bytes(exif)
+        jpeg.push_bytes(b"\xff\xd9")
+        let bytes = file_of(.Sized, layers_for(.Sized, 64, 48), packed(settings_for(.Sized, 64, 48, []), 5), jpeg)
+        std.bytes.store_u32_le_slice(mut bytes, 4, VERSION_4)
+        assert File.open(bytes)?.orientation() == .Rotate90 && camera(bytes).1 == "sd"
+    }
 }
 
 /// Reads whatever `bytes` are. What the headers say has to hold for the samples.

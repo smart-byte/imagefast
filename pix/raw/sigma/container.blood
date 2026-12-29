@@ -89,10 +89,7 @@ pub fn previews(bytes: [u8]) -> Vec<(u64, u64)> {
 priv fn File.exif(f: File) -> Option<pix.ifd.Directory> {
     for p in f.jpegs() {
         let b = f.bytes[p.from..p.to]
-        if b.len() < 16 || !b[6..].starts_with(b"Exif\0\0") { continue }
-        let end = std.num.min(4 + std.bytes.load_u16_be(b, 4).to_u64(), b.len())
-        if end < 16 { continue }
-        if pix.ifd.Directory.first(b[12..end]) is .Some(d) { return .Some(d) }
+        if pix.ifd.exif(b) is .Some(tiff) && pix.ifd.Directory.first(tiff) is .Some(d) { return .Some(d) }
     }
     .None
 }

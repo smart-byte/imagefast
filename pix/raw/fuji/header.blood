@@ -64,7 +64,7 @@ priv fn described_block(d: pix.ifd.Directory, s: Sections) -> Block fails { pix.
 /// Older bodies store bare 16-bit words, in the byte order of the picture's EXIF block.
 priv fn bare_block(s: Sections) -> Block fails { pix.Error } {
     let .Some((h, w)) = pair(s.tags, 0x100) else { fail .Malformed }
-    let big = if exif(s.jpeg) is .Some(e) { e[0] == 'M' } else { false }
+    let big = if pix.ifd.exif(s.jpeg) is .Some(e) { e[0] == 'M' } else { false }
     let row = w.to_u64() * 2
     Block {
         w: w.to_u64(),
@@ -159,7 +159,7 @@ priv fn header(bytes: [u8]) -> Header fails { pix.Error } {
     let quirks = quirks_of(model, f.bits, d.is_some())
     let crop = crop_of(s.tags, lattice, gw, gh)
     let turned = lattice != .Square && crop.h > crop.w
-    let upright = if exif(s.jpeg) is .Some(e) { pix.Orientation.from_tiff(e) } else { pix.Orientation.Up }
+    let upright = if pix.ifd.exif(s.jpeg) is .Some(e) { pix.Orientation.from_tiff(e) } else { pix.Orientation.Up }
     Header {
         model,
         w: f.w.to_u32(),

@@ -141,7 +141,7 @@ priv fn lighten(dir: pix.ifd.Directory, l: Layout, lit: Lit, mosaic: pix.raw.sen
     let shades = shades_of(dir, l, lit)
     if shades.is_empty() { return false }
     let stride = l.w * l.spp
-    // The smallest gain becomes 1: what is full stays full, and nothing else is.
+    // The smallest gain becomes 1 if it is above 1: what is full stays full, and nothing else is.
     let least = std.f32.MAX
     for i in 0..PROBES * 2 {
         let y = lit.y + std.num.min(i / 2 * lit.h / (PROBES - 1) + (i & 1), lit.h - 1)
@@ -152,7 +152,8 @@ priv fn lighten(dir: pix.ifd.Directory, l: Layout, lit: Lit, mosaic: pix.raw.sen
     if !(least > 0.0) { return false }
     let blacks: Vec<Vec<f32>> = Vec.from_fn(2) { y => Vec.from_fn(stride) { i => black[y * 2 + i / l.spp % 2].to_f32() } }
     let range = white.to_f32() - (black[0].to_f32() + black[1].to_f32() + black[2].to_f32() + black[3].to_f32()) * 0.25
-    let scale = (std.u16.MAX - PEDESTAL).to_f32() / (range * least)
+    // Gains below one darken what they cover, and the rest of the picture keeps its level.
+    let scale = (std.u16.MAX - PEDESTAL).to_f32() / (range * std.num.max(least, 1.0))
     std.tasks.par_for_chunks_mut<u16>(mut samples.view_of_mut(), stride) { y, mut row =>
         let gains: Vec<f32> = Vec.filled(stride, scale)
         if y >= lit.y && y < lit.y + lit.h { for s in shades { s.multiply(l, lit, mosaic, y, mut gains.view_of_mut()) } }

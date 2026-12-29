@@ -59,7 +59,10 @@ priv fn pef_note(first: pix.ifd.Directory) -> Option<pix.ifd.Directory> {
 
 priv fn pef_preview(first: pix.ifd.Directory) -> Option<(u64, u64)> {
     let n = pef_note(first)?
-    let from = n.number(TAG_PEF_PREVIEW)?
+    let e = first.maker_note()?
+    // Notes that begin with PENTAX count from their own start, the others from the file's.
+    let base = if first.tiff.bytes(e).starts_with(b"PENTAX \0") { e.at } else { 0 }
+    let from = base + n.number(TAG_PEF_PREVIEW)?
     .Some((from, from + n.number(TAG_PEF_PREVIEW_BYTES)?))
 }
 

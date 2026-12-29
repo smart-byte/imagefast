@@ -19,3 +19,12 @@ test "packets in lanes give the samples of one packet at a time" {
         }
     }
 }
+
+test "a split block that ends in its second half needs the whole block" {
+    provide { std.tasks.PoolTasks } {
+        // 513 rows of 14 samples fill 8208 bytes, 24 more than the later part of the first block holds, so the whole block has to be there.
+        let data = noise(8300, 8)
+        assert (try unpack_packets(data, .Predicted12, true, 14, 513)).is_err()
+        assert (try unpack_packets(noise(BLOCK, 8), .Predicted12, true, 14, 513)).is_ok()
+    }
+}

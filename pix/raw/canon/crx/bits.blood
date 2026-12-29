@@ -71,14 +71,6 @@ priv fn take(mut b: Bits, n: u64) -> u64 {
     v
 }
 
-/// One bit if `n` is 1, none if it is 0.
-@inline(always)
-@overflow(wrap)
-priv fn take_bit(mut b: Bits, n: u64) {
-    b.window = b.window << n
-    b.have -= n
-}
-
 /// A Golomb code of parameter `k` right after `fill`.
 @inline(always)
 @overflow(wrap)

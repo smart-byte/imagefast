@@ -17,6 +17,8 @@ priv const TAG_RW2_ASPECT: u16 = 0x2f
 priv const TAG_RW2_DATA: u16 = 0x118
 /// The preview is the content of this field.
 priv const TAG_RW2_PREVIEW: u16 = 0x2e
+/// Another JPEG of the picture, larger than the preview.
+priv const TAG_RW2_JPEG: u16 = 0x127
 
 priv fn rw2_sniff(b: [u8]) -> bool { b.starts_with(b"IIU\0") }
 

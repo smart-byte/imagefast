@@ -158,6 +158,40 @@ priv fn reduced_file(lumas: u64) -> Vec<u8> {
 
 priv fn red_at(s: pix.raw.sensor.Sensor, x: u64, y: u64) -> i64 { s.samples[(y * s.w.to_u64() + x) * 3].to_i64() }
 
+/// The place of the first `pattern` in `bytes`, or the end.
+priv fn find_at(bytes: [u8], pattern: [u8; 8]) -> u64 {
+    for i in 0..bytes.len() - 8 { if bytes[i..i + 8].eq(pattern) { return i } }
+    bytes.len()
+}
+
+test "a balance list is read to the end of its bytes, however the field declares them" {
+    provide { std.tasks.PoolTasks } {
+        let shorts = reduced_file(2)
+        // The list starts with four records of 1,170. Move the green 1,170 of a later record to short 124, where only
+        // a field of 280 bytes reaches it.
+        let at = find_at(shorts, [0x92, 0x04, 0x92, 0x04, 0x92, 0x04, 0x92, 0x04])
+        for j in 68..72u64 { shorts[at + (j - 68) * 2] = 0; shorts[at + (j - 68) * 2 + 1] = 0 }
+        for (j, v) in [(123u64, 1000u16), (124, 1170), (126, 1000)] {
+            shorts[at + (j - 68) * 2] = (v & 0xff).to_u8()
+            shorts[at + (j - 68) * 2 + 1] = (v >> 8).to_u8()
+        }
+        let declared = shorts.clone()
+        let count_at = find_at(declared, [0x01, 0x40, 0x03, 0x00, 0xa2, 0x02, 0, 0])
+        // The same list, declared as 140 shorts.
+        declared[count_at + 4] = 0x8c
+        declared[count_at + 5] = 0
+        assert read(shorts)?.samples == read(declared)?.samples
+    }
+}
+
+test "a stream with many more samples than the picture is refused" {
+    provide { std.tasks.PoolTasks } {
+        let strip = jpeg_of(scene(60, 40), 30, 40, 2, 1)
+        assert read(cr2_file(strip, 60, 40, [0, 0, 0]))?.samples == scene(60, 40)
+        assert (try read(cr2_file(strip, 16, 16, [0, 0, 0]))) is .Err(.Malformed)
+    }
+}
+
 test "reduced files become RGB with chroma between its samples" {
     provide { std.tasks.PoolTasks } {
         for lumas in [2u64, 4] {

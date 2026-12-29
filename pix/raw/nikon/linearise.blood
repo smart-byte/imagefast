@@ -36,24 +36,28 @@ priv fn linearisation(d: pix.ifd.Directory, bits: u64) -> Linearisation fails { 
     let count = short(t, at + 8)?.to_u64()
     let values = at + 10
     let split: u64 = 0
-    // The last step may end behind the range.
+    let filled: u64 = 0
     let curve = [i.to_u16() for i in 0..0x8001u64]
-    let range = 1 << bits
-    let step = if count > 1 { range / (count - 1) } else { 0 }
+    let step = if count > 1 { (1 << bits) / (count - 1) } else { 0 }
     // Newer cameras code only a quarter of the range.
-    if v1 == 0x40 {
-        range /= 4
-        step /= 4
-    }
+    if v1 == 0x40 { step /= 4 }
     if v0 == 0x44 && (v1 == 0x20 || v1 == 0x40) && step > 0 {
         for i in 0..count { curve[i * step] = short(t, values + i * 2)? }
-        for i in 0..range {
+        let last = (count - 1) * step
+        for i in 0..last {
             let (from, part) = (i - i % step, i % step)
             curve[i] = ((curve[from].to_u64() * (step - part) + curve[from + step].to_u64() * part) / step).to_u16()
         }
+        filled = last + 1
         split = short(t, e.at + 562)?.to_u64()
     } else if count <= 0x4001 {
         for i in 0..count { curve[i] = short(t, values + i * 2)? }
+        filled = count
+    }
+    // Values past the last written entry keep its sample.
+    if filled > 0 {
+        let top = curve[filled - 1]
+        for i in filled..0x8000u64 { curve[i] = top }
     }
     let codes: Vec<(u64, Code)> = if split == 0 { [(std.u64.MAX, code)] } else { [(split, code), (std.u64.MAX, late)] }
     Linearisation { codes, start, curve: widen(curve) }

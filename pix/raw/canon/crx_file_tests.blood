@@ -2,9 +2,10 @@
 namespace pix.raw.canon
 
 /// What to write: photosites, tiles, wavelet levels, whether the planes are mixed, and the later version of
-/// the format with steps that change from place to place. `colors` as in `CrxFormat`.
+/// the format with steps that change from place to place. `colors` as in `CrxFormat`. With `deeper` the file names 12 bits
+/// for its samples and 14 for mixed planes.
 @derive(Copy)
-priv struct Plan { w: u64, h: u64, tile_w: u64, tile_h: u64, levels: u64, mixed: bool, later: bool, colors: u64 = 0 }
+priv struct Plan { w: u64, h: u64, tile_w: u64, tile_h: u64, levels: u64, mixed: bool, later: bool, colors: u64 = 0, deeper: bool = false }
 
 priv struct PlainFile { bytes: Vec<u8>, samples: Vec<u16> }
 
@@ -234,12 +235,17 @@ priv fn track_box(name: [u8; 4], entry: [u8], at: u64, size: u64) -> Vec<u8> {
 /// Puts a coded picture into boxes, with a model, an orientation, a picture area that leaves out 4 columns
 /// and 2 rows on every side, and the balance and black level.
 priv fn cr3_file(p: Plan, heads: u64, coded: Vec<u8>) -> Vec<u8> {
-    let format: Vec<u8> = [0xFF, 0xFF, 0, 48, if p.later { 2 } else { 1 }, 0, 0, 0]
+    let format: Vec<u8> = [0xFF, 0xFF, 0, if p.deeper { 84 } else { 48 }, if p.later { 2 } else { 1 }, 0, 0, 0]
     for v in [p.w, p.h, p.tile_w, p.tile_h] { format.push_u32_be(v.to_u32()) }
     let mix: u64 = if p.mixed { 0x30 } else { 0 }
-    format.push_bytes([14, (0x40 | p.colors).to_u8(), (mix + p.levels).to_u8(), if p.tile_w < p.w { 0x80 } else { 0 }])
+    format.push_bytes([if p.deeper { 12 } else { 14 }, (0x40 | p.colors).to_u8(), (mix + p.levels).to_u8(), if p.tile_w < p.w { 0x80 } else { 0 }])
     format.push_u32_be(heads.to_u32())
-    pad_to(mut format, 52)
+    pad_to(mut format, if p.deeper { 88 } else { 52 })
+    if p.deeper {
+        format[32] = 128
+        format[56] = 64
+        format[84] = 14
+    }
     let raw: Vec<u8> = Vec.filled<u8>(24, 0)
     for v in [p.w, p.h] { raw.push_u16_be(v.to_u16()) }
     pad_to(mut raw, ENTRY_HEAD)

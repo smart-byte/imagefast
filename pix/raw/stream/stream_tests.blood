@@ -133,6 +133,26 @@ test "a table keeps the first of overlapping codes and refuses impossible ones" 
     for w in refused { assert (try Table.of([w])).is_err() }
 }
 
+test "codes of a later table may be shorter than those of the first" {
+    provide { std.tasks.PoolTasks } {
+        let a = [Word { code: 0, len: 1, size: 7 }, Word { code: 1, len: 1, size: 8 }]
+        let b = [Word { code: 0, len: 1, size: 0 }, Word { code: 1, len: 1, size: 1 }]
+        let data = [0x40u8, 0x40, 0]
+        let s = Stream { data, w: 2, h: 5, claimed: 3, start: [[0; 4]; 2], chain: .Two }
+        let tables = [(1u64, Table.of(a)?), (5u64, Table.of(b)?)]
+        assert s.decode(tables)? == one_by_one(s, a, 1, b)
+    }
+}
+
+test "tables that end before the last row are refused" {
+    provide { std.tasks.PoolTasks } {
+        let a = [Word { code: 0, len: 1, size: 0 }, Word { code: 1, len: 1, size: 1 }]
+        let s = Stream { data: [0u8], w: 2, h: 3, claimed: 1, start: [[1; 4]; 2], chain: .Two }
+        assert (try s.decode([(1u64, Table.of(a)?)])) is .Err(.Malformed)
+        assert s.decode([(3u64, Table.of(a)?)])? == [1, 1, 1, 1, 1, 1]
+    }
+}
+
 test "a stream that ends too early is refused" {
     provide { std.tasks.PoolTasks } {
         let words = all_sizes()

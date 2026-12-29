@@ -58,6 +58,8 @@ priv fn open(bytes: [u8]) -> Arw fails { pix.Error } {
     let (w, h) = (raw.number(TAG_WIDTH) ?? 0, raw.number(TAG_HEIGHT) ?? 0)
     let compression = raw.number(TAG_COMPRESSION) ?? 1
     if compression == 7 {
+        // A picture that its tiles do not cover is none that `read` can give, so the probe refuses it as well.
+        if (try tiles_of(raw, w, h)) is .Err(.Unsupported) { fail .Unsupported }
         return Arw { first, raw, model, coding: .Tiles, data: [], full, tile, frame: frame_of(first, raw, model, w, h) }
     }
     if full || (compression != 1 && compression != 32767) { fail .Unsupported }

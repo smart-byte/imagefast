@@ -19,6 +19,8 @@ priv const TAG_NOTE_RED: u16 = 0x1017
 priv const TAG_ORF_CAMERA: u16 = 0x2020
 priv const TAG_ORF_PREVIEW: u16 = 0x101
 priv const TAG_ORF_PREVIEW_BYTES: u16 = 0x102
+/// A small JPEG in the note itself.
+priv const TAG_ORF_THUMBNAIL: u16 = 0x100
 
 priv fn orf_sniff(b: [u8]) -> bool {
     if b.len() < 8 { return false }
@@ -47,6 +49,13 @@ priv fn orf_inner(note: pix.ifd.Directory, tag: u16) -> Option<pix.ifd.Directory
 /// The directory that describes the picture.
 priv fn orf_picture(note: Option<pix.ifd.Directory>) -> Option<pix.ifd.Directory> {
     if orf_inner(note?, TAG_ORF_PICTURE) is .Some(p) { .Some(p) } else { orf_inner(note?, TAG_ORF_PICTURE_EARLY) }
+}
+
+priv fn orf_thumbnail(first: pix.ifd.Directory) -> Option<(u64, u64)> {
+    let e = first.maker_note()?
+    let base = if first.tiff.bytes(e).starts_with(b"OLYMP\0") { 0 } else { e.at }
+    let t = orf_note(first)?.find(TAG_ORF_THUMBNAIL)?
+    .Some((base + t.at, base + t.at + t.count))
 }
 
 priv fn orf_preview(first: pix.ifd.Directory) -> Option<(u64, u64)> {

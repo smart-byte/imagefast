@@ -127,6 +127,14 @@ test "a directory gives numbers, names, the directories below it and the maker's
     assert ifd.Directory.first(b"II") is .None
 }
 
+test "the EXIF block is found behind a JFIF segment and fill bytes" {
+    let jpeg: Vec<u8> = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00".to_vec()
+    jpeg.push_bytes(b"\xff\xff\xe1\x00\x10Exif\x00\x00MM\x00\x2a\x00\x00\x00\x08")
+    let .Some(tiff) = ifd.exif(jpeg) else { assert false; return }
+    assert tiff.len() == 8 && tiff[0] == 'M' && tiff[3] == 42
+    assert ifd.exif(b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00") is .None
+}
+
 test "boxes stop at a size that leaves the file" {
     let w = Vec.new<u8>()
     w.push_u32_be(12); w.push_bytes(b"ftyp"); w.push_u32_be(1)

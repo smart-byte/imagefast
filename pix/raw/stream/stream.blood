@@ -109,10 +109,16 @@ priv struct Progress { done: u64, pos: u64, state: State }
 /// the last row.
 pub fn Stream.decode(s: Stream, tables: [(u64, Table)]) -> Vec<u16> needs { std.tasks.Tasks } fails { pix.Error } {
     let total = s.w * s.h
-    if total == 0 || tables.len() == 0 || total > s.data.len() * 8 / tables[0].1.least { fail .Malformed }
+    if total == 0 || tables.len() == 0 { fail .Malformed }
+    // The shortest code of any table bounds how many symbols the data can hold.
+    let least = tables[0].1.least
+    for t in tables { least = std.num.min(least, t.1.least) }
+    if total > s.data.len() * 8 / least { fail .Malformed }
     let out = Vec.filled<u16>(total + s.w * s.missing, 0)
     let g = Progress { done: 0, pos: 0, state: State { last: [0; 4], rows: s.start } }
     for i in 0..tables.len() { decode_part(s, tables[i].1, std.num.min(tables[i].0, s.h) * s.w, mut g, mut out.view_of_mut())? }
+    // The tables must reach the last row, or the rows after their end would stay empty.
+    if g.done < total { fail .Malformed }
     out
 }
 

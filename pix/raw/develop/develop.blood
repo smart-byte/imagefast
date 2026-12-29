@@ -163,21 +163,15 @@ pub fn Method.of(j: Job, m: pix.raw.sensor.Mosaic) -> Method {
     if cell_shift(j) is .Some(c) { .XTrans(c) } else { .Plain }
 }
 
-/// Photosites per side of an output pixel: the largest that the method offers, the caller's longest edge allows
-/// and both sides of the picture have.
+/// Photosites per side of an output pixel: the largest that the method offers and the caller's longest edge allows, if whole
+/// blocks of that size leave out at most a 32nd of either side.
 pub fn Method.reduction(m: Method, j: Job, o: pix.Options) -> u64 {
-    let limit = std.num.min(o.reduction(j.w.to_u32(), j.h.to_u32()).to_u64(), std.num.min(j.w, j.h))
-    match m {
-        .Sampled | .Plain => limit,
-        .Bayer => std.num.max(limit / 2 * 2, 1),
-        .XTrans(c) => {
-            let n = limit / 3 * 3
-            while n > 0 {
-                let (w, h) = ((j.w - c.x) / n, (j.h - c.y) / n)
-                if w > 0 && h > 0 && std.num.max(w, h) >= o.long_edge.to_u64() { return n }
-                n -= 3
-            }
-            1
-        },
+    let (x, y, step) = match m { .Sampled | .Plain => (0u64, 0u64, 1u64), .Bayer => (0u64, 0u64, 2u64), .XTrans(c) => (c.x, c.y, 3u64) }
+    let n = std.num.min(o.reduction(j.w.to_u32(), j.h.to_u32()).to_u64(), std.num.min(j.w, j.h)) / step * step
+    while n > 1 {
+        let (w, h) = ((j.w - x) / n, (j.h - y) / n)
+        if std.num.max(w, h) >= o.long_edge.to_u64() && (j.w - w * n) * 32 <= j.w && (j.h - h * n) * 32 <= j.h { return n }
+        n -= step
     }
+    1
 }

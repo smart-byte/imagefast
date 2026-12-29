@@ -39,6 +39,8 @@ priv const TAG_MATRIX_1: u16 = 50721
 priv const TAG_MATRIX_2: u16 = 50722
 priv const TAG_CALIBRATION_1: u16 = 50723
 priv const TAG_CALIBRATION_2: u16 = 50724
+priv const TAG_CAMERA_SIGNATURE: u16 = 50931
+priv const TAG_PROFILE_SIGNATURE: u16 = 50932
 priv const TAG_ANALOG_BALANCE: u16 = 50727
 priv const TAG_NEUTRAL: u16 = 50728
 priv const TAG_WHITE_XY: u16 = 50729
@@ -50,6 +52,7 @@ priv const TAG_HUE_TABLE: u16 = 50937
 priv const TAG_TONE_CURVE: u16 = 50940
 priv const TAG_FORWARD_1: u16 = 50964
 priv const TAG_FORWARD_2: u16 = 50965
+priv const TAG_SUB_TILE: u16 = 50974
 priv const TAG_ROW_INTERLEAVE: u16 = 50975
 priv const TAG_LOOK_TABLE: u16 = 50981
 /// Opcodes for the samples as they are stored, for those in linear light, and for pixels that have all their colours.

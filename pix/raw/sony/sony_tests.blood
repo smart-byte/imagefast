@@ -171,6 +171,25 @@ test "tiles of squares" {
     }
 }
 
+test "tiles that do not cover the picture are refused by the probe too" {
+    provide { std.tasks.PoolTasks } {
+        let one = square_tile(drift(64 * 64, 8, 16383), 64)
+        let file = arw(Shot { w: 96, h: 64, compression: 7, tile: 64, data: one.clone(), sizes: [one.len()].to_vec() })
+        assert (try probe(file)) is .Err(.Unsupported)
+        assert (try read(file)) is .Err(.Unsupported)
+    }
+}
+
+test "a file whose last tile was cut off still tells its size" {
+    provide { std.tasks.PoolTasks } {
+        let one = square_tile(drift(32 * 32, 8, 16383), 32)
+        let file = arw(Shot { w: 32, h: 32, compression: 7, tile: 32, data: one.clone(), sizes: [one.len()].to_vec() })
+        let short = file[..file.len() - 1]
+        assert probe(short)? == probe(file)?
+        assert (try read(short)).is_err()
+    }
+}
+
 test "tiles that claim more bytes than the file has" {
     provide { std.tasks.PoolTasks } {
         let one = square_tile(drift(1024, 8, 16383), 32)

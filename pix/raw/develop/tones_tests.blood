@@ -223,3 +223,13 @@ test "maps without sense end in a picture or an error" {
         }
     }
 }
+
+test "a map too large for its places is refused" {
+    provide { std.tasks.PoolTasks } {
+        let s = waves(90, 50, 5, .Bayer(RGGB), 0, 0)
+        for (cols, points) in [(1u64, 1u64 << 23), (1 << 23, 2)] {
+            s.tones = .Some(map_over(100, 60, 1, cols, points) { _, _, _ => 1.0 })
+            assert (try develop(s, pix.Options {})) is .Err(.Unsupported)
+        }
+    }
+}

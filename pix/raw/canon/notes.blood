@@ -77,8 +77,9 @@ priv fn Notes.balance(mut n: Notes, dir: pix.ifd.Directory) {
         n.gains = gains_of(short(t, e, at), short(t, e, at + 1), short(t, e, at + 3))
         // A list of balances with their colour temperature follows. The one with green 1,170 is
         // what the camera scaled reduced files with.
+        let bytes = if e.kind == 3 { 2 * e.count } else { e.count }
         let k = at + 4
-        while 2 * at + 18 + (k - at - 4) * 2 <= e.count {
+        while 2 * k + 10 <= bytes {
             let r = short(t, e, k + 1) ?? { break }
             let g = short(t, e, k + 2) ?? { break }
             let b = short(t, e, k + 4) ?? { break }

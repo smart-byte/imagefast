@@ -18,6 +18,8 @@ priv struct Track {
     entry: pix.bmff.Section,
     from: u64,
     to: u64,
+    /// The file holds all of it.
+    whole: bool,
 }
 
 priv struct Cr3 {
@@ -59,7 +61,7 @@ priv fn open_cr3(d: [u8]) -> Cr3 fails { pix.Error } {
         }
     }
     for t in out.tracks {
-        if pix.bmff.find(d, t.entry.from, t.entry.to, pix.bmff.code(b"JPEG")).is_some() { out.previews.push((t.from, t.to)) }
+        if t.whole && pix.bmff.find(d, t.entry.from, t.entry.to, pix.bmff.code(b"JPEG")).is_some() { out.previews.push((t.from, t.to)) }
     }
     out
 }
@@ -95,8 +97,10 @@ priv fn track_of(d: [u8], track: pix.bmff.Section) -> Option<Track> {
         if c.to - c.from < 12 { return .None }
         word(d, c.from + 8)
     }
-    if from > d.len() || size > d.len() - from { return .None }
-    let t = Track { kind: entry.kind, entry, from, to: from + size }
+    // A track that is cut short stays, or a smaller picture would be taken for the main one.
+    let whole = from <= d.len() && size <= d.len() - from
+    from = std.num.min(from, d.len())
+    let t = Track { kind: entry.kind, entry, from, to: from + std.num.min(size, d.len() - from), whole }
     if entry.kind == pix.bmff.code(b"CRAW") {
         if entry.to - entry.from < ENTRY_HEAD { return .None }
         t.entry.from = entry.from + ENTRY_HEAD
@@ -121,7 +125,6 @@ pub fn directories(bytes: [u8]) -> Option<(pix.ifd.Directory, pix.ifd.Directory)
 
 /// The largest picture of photosites, of equal ones the first; the second belongs to dual-pixel files.
 priv fn main_picture(d: [u8], file: Cr3) -> (CrxFormat, Track) fails { pix.Error } {
-    // Tracks whose samples lie behind the end of the file have been left out.
     if file.tracks.is_empty() { fail .Malformed }
     let best: Option<(CrxFormat, Track)> = .None
     for t in file.tracks {
@@ -206,6 +209,6 @@ priv fn read_cr3(d: [u8]) -> pix.raw.sensor.Sensor needs { std.tasks.Tasks } fai
     let camera = pix.raw.matrix.find(name) ?? pix.raw.matrix.typical()
     pix.raw.sensor.Sensor {
         w: f.w.to_u32(), h: f.h.to_u32(), samples, mosaic: .Bayer(mosaic), crop: frame.crop, black,
-        white: ((1u32 << f.bits) - 1).to_u16(), gains: notes.gains, from_xyz: camera.from_xyz, orientation: frame.orientation,
+        white: ((1u32 << (if f.mixed { f.mixed_bits } else { f.bits })) - 1).to_u16(), gains: notes.gains, from_xyz: camera.from_xyz, orientation: frame.orientation,
     }
 }

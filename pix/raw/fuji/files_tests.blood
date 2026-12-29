@@ -261,3 +261,12 @@ test "probe refuses what read does not know" {
     let compressed = file("X", jpeg(false, 1), tags, block([(0xf001, 768), (0xf002, 6), (0xf003, 14)], scheme), [2, 0, 0])
     assert (try probe(compressed)).err() == .Some(.Unsupported)
 }
+
+test "a file whose samples were cut off still tells its size" {
+    provide { std.tasks.PoolTasks } {
+        let whole = file("X", jpeg(false, 1), Tags { count: 0, bytes: [] }, block([(0xf001, 48), (0xf002, 20), (0xf003, 14)], Vec.filled(1920, 1u8)), [0, 0, 0])
+        let short = whole[..whole.len() - 1]
+        assert (try read(whole)).is_ok() && probe(short)? == probe(whole)? && main_directory(short).is_some()
+        assert (try read(short)) is .Err(.Malformed)
+    }
+}

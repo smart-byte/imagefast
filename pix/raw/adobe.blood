@@ -9,11 +9,13 @@ priv const UNCALIBRATED: u64 = 65535
 /// The colour space of the preview in the same directory, which converters to DNG write: 2 sRGB, 3 Adobe RGB, 0 unknown.
 priv const TAG_PREVIEW_SPACE: u16 = 50970
 
-/// Whether the camera was set to Adobe RGB when it stored the preview at `p`.
+/// Whether the camera was set to Adobe RGB when it stored the preview at `p`, and the preview has no profile that says so.
 pub fn is_adobe_rgb(bytes: [u8], p: Preview) -> bool {
-    // The stream's own data, where it has some.
     let jpeg = bytes[p.from..p.to]
-    if jpeg.len() > 12 && jpeg[6..].starts_with(b"Exif\0\0") && pix.ifd.Directory.first(jpeg[12..]) is .Some(d) && d.child(TAG_EXIF) is .Some(exif) {
+    // Phones call Display P3 "not sRGB" too, and add its profile.
+    if has_profile(jpeg) { return false }
+    // The stream's own data, where it has a colour space.
+    if pix.ifd.exif(jpeg) is .Some(tiff) && pix.ifd.Directory.first(tiff) is .Some(d) && d.child(TAG_EXIF) is .Some(exif) && exif.number(TAG_COLOR_SPACE).is_some() {
         return says_adobe_rgb(exif)
     }
     if pix.ifd.Tiff.open(bytes) is .Some(t) {
@@ -21,11 +23,21 @@ pub fn is_adobe_rgb(bytes: [u8], p: Preview) -> bool {
             if d.number(TAG_STRIP) == .Some(p.from) && d.number(TAG_PREVIEW_SPACE) is .Some(space) && space != 0 { return space == 3 }
         }
     }
-    if pix.raw.canon.directories(bytes) is .Some((_, exif)) { return says_adobe_rgb(exif) }
+    if pix.raw.canon.directories(bytes) is .Some((_, exif)) && exif.number(TAG_COLOR_SPACE).is_some() { return says_adobe_rgb(exif) }
     if pix.raw.nikon.is_adobe_rgb(bytes) is .Some(yes) { return yes }
     if pix.raw.misc.is_adobe_rgb(bytes) is .Some(yes) { return yes }
     let main = pix.ifd.Directory.first(bytes) ?? { return false }
     if main.child(TAG_EXIF) is .Some(exif) { says_adobe_rgb(exif) } else { false }
+}
+
+priv fn has_profile(jpeg: [u8]) -> bool {
+    let at: u64 = 2
+    while at + 4 <= jpeg.len() && jpeg[at] == 0xff && jpeg[at + 1] != 0xda {
+        if jpeg[at + 1] == 0xff { at += 1; continue }
+        if jpeg[at + 1] == 0xe2 && jpeg[at + 4..].starts_with(b"ICC_PROFILE\0") { return true }
+        at += 2 + std.bytes.load_u16_be(jpeg, at + 2).to_u64()
+    }
+    false
 }
 
 /// Some cameras call sRGB uncalibrated too, but then name the rules of sRGB files, R98.

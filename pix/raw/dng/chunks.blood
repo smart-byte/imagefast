@@ -223,9 +223,9 @@ priv fn decode_chunk(src: [u8], l: Layout, c: Chunk, mut out: [u16], stride: u64
         COMPRESSION_LOSSY => decode_lossy(src, l, c, mut out, stride)?,
         COMPRESSION_JXL => place_jxl(decode_jxl(src, l)?, l, c, mut out, stride),
         COMPRESSION_DEFLATE => {
-            let size = row_bytes(l) * l.full_h
-            if size / 1032 > src.len() { fail .Malformed }
-            let plain: Vec<u8> = Vec.filled<u8>(size, 0)
+            // Deflate packs at most 1032 bytes into one, so the rows of this block need at least 1/1032 of their size.
+            if row_bytes(l) * c.h / 1032 > src.len() { fail .Malformed }
+            let plain: Vec<u8> = Vec.filled<u8>(row_bytes(l) * l.full_h, 0)
             let got = pix.flate.unzlib_into(src, mut plain.view_of_mut())?
             if got < row_bytes(l) * c.h { fail .Malformed }
             unpack(plain, l, c, mut out, stride)?
@@ -263,8 +263,14 @@ priv fn place(head: pix.ljpeg.Header, block: Vec<u16>, l: Layout, c: Chunk, mut 
 
 /// Sends the samples through the linearisation table.
 priv fn linearise(l: Layout, c: Chunk, mut out: [u16], stride: u64) {
-    if l.table.is_empty() || l.float { return }
+    if l.table.is_empty() || l.float || l.table_late { return }
     for y in 0..c.h { look_up(l.table, mut out[y * stride..y * stride + c.w * l.spp]) }
+}
+
+/// Sends all samples through the linearisation table, once the bad photosites are repaired.
+priv fn linearise_all(l: Layout, mut samples: Vec<u16>) needs { std.tasks.Tasks } {
+    if l.table.is_empty() || l.float { return }
+    std.tasks.par_for_chunks_mut<u16>(mut samples.view_of_mut(), l.w * l.spp) { _, mut row => look_up(l.table, mut row) }
 }
 
 @inline(never)

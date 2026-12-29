@@ -36,8 +36,10 @@ priv fn stored_at(at: u64, split: bool) -> u64 {
 priv fn unpack_packets(data: [u8], p: Packet, split: bool, w: u64, h: u64) -> Vec<u16> needs { std.tasks.Tasks } fails { pix.Error } {
     let row = w / samples_of(p) * 16
     let end = row * h
-    // The last packet of a split block may be followed by the part of the block that comes before it.
-    let needed = if split { std.num.max(end / BLOCK * BLOCK, stored_at(end - 8, true) + 8) } else { end }
+    // In a split block the first packets are stored at its end. Once the last packet reaches past the later part,
+    // the first ones lie in the bytes after it, so the whole block must be there.
+    let rest = end % BLOCK
+    let needed = if !split || rest == 0 { end } else if rest <= BLOCK - LATER_PART { end + LATER_PART } else { end - rest + BLOCK }
     if needed > data.len() { fail .Malformed }
     let cuts = if p == .Paired14 { packet_cuts(CUTS_14) } else { packet_cuts(CUTS_12) }
     let out = Vec.filled<u16>(w * h, 0)

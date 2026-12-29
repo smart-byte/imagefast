@@ -43,9 +43,10 @@ pub fn read(bytes: [u8]) -> pix.raw.sensor.Sensor needs { std.tasks.Tasks } fail
     let s = open(bytes)?
     let (w, h) = (s.frame.w, s.frame.h)
     pix.raw.sensor.admit(w, h)?
+    if s.strips.follow && s.strips.at + s.strips.len > bytes.len() { fail .Malformed }
     let copy: Vec<u8> = if s.strips.follow { [] } else { joined(s.raw.dir)? }
-    let data = if s.strips.follow { bytes[s.strips.at..] } else { copy.view_of() }
-    let from_xyz = (pix.raw.matrix.find("Nikon ${s.model}") ?? pix.raw.matrix.typical()).from_xyz
+    let data = if s.strips.follow { bytes[s.strips.at..s.strips.at + s.strips.len] } else { copy.view_of() }
+    let camera = pix.raw.matrix.find("Nikon ${s.model}") ?? pix.raw.matrix.typical()
     let samples = match s.coding {
         .Stream => decoded(s, data)?,
         .Packed(rows) => pix.raw.packed.unpack(data, rows, w, h)?,
@@ -53,7 +54,7 @@ pub fn read(bytes: [u8]) -> pix.raw.sensor.Sensor needs { std.tasks.Tasks } fail
             let black = s.black ?? { fail .Unsupported }
             return pix.raw.sensor.Sensor {
                 w: w.to_u32(), h: h.to_u32(), samples: read_reduced(data, w, h)?, mosaic: .Full, crop: s.frame.crop, black: [0; 4],
-                white: REDUCED_WHITE - std.num.min(black[1], REDUCED_WHITE), gains: [1.0; 3], from_xyz, orientation: s.frame.orientation,
+                white: REDUCED_WHITE - std.num.min(black[1], REDUCED_WHITE), gains: [1.0; 3], from_xyz: camera.from_xyz, orientation: s.frame.orientation,
             }
         },
     }
@@ -67,11 +68,17 @@ pub fn read(bytes: [u8]) -> pix.raw.sensor.Sensor needs { std.tasks.Tasks } fail
         mosaic: .Bayer(if s.model == "COOLPIX P6000" { [0, 1, 1, 2] } else { s.raw.tile }),
         crop: s.frame.crop,
         black: s.black ?? [model_of(s.model).black << (bits - 12); 4],
-        white: if s.model == "D5100" && bits == 14 { 0x3de6 } else { (1u16 << bits) - 1 },
+        white: white_of(camera.white, bits),
         gains: gains ?? [1.0; 3],
-        from_xyz,
+        from_xyz: camera.from_xyz,
         orientation: s.frame.orientation,
     }
+}
+
+/// The level of a full photosite. The one in the table counts if it was taken from files of this depth.
+priv fn white_of(listed: u16, bits: u16) -> u16 {
+    let most = (1u16 << bits) - 1
+    if listed > most / 2 && listed < most { listed } else { most }
 }
 
 /// Huffman coded samples.

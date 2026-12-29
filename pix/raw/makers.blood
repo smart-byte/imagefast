@@ -45,7 +45,8 @@ priv fn has_sensor(t: pix.ifd.Tiff) -> bool {
     // CR2 files say so in their header, in front of a first directory at 16. Bytes 8 and 9 alone may be a pixel of any file.
     if t.first == 16 && t.data.len() >= 12 && t.data[8..12] == b"CR\x02\x00" { return true }
     for d in t.directories() {
-        if d.find(TAG_MOSAIC).is_some() || holds_samples(d) || d.find(TAG_SONY_PRIVATE).is_some() { return true }
+        // Private camera data also rides along in converted pictures, but an RGB picture is for the eye.
+        if d.find(TAG_MOSAIC).is_some() || holds_samples(d) || (d.find(TAG_SONY_PRIVATE).is_some() && d.number(TAG_PHOTOMETRIC) != .Some(2)) { return true }
         // Compression methods that only cameras use.
         if d.number(TAG_COMPRESSION) is .Some(32766 | 32767 | 32769 | 32770 | 32772 | 34713 | 65535) { return true }
         // Sony's DSC-F828 names a size and 14 bits, but no place. A picture for others has strips or tiles.

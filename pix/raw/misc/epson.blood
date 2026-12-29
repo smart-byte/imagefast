@@ -3,6 +3,8 @@ namespace pix.raw.misc
 
 /// Size of the picture in the middle of the frame, black levels and a block with the gains, in Epson's note.
 priv const TAG_ERF_SIZE: u16 = 0x20b
+/// A JPEG in the note. Its first byte is not 0xff: `jpeg_of` puts that back.
+priv const TAG_ERF_PREVIEW: u16 = 0x280
 priv const TAG_ERF_BLACK: u16 = 0x401
 priv const TAG_ERF_GAINS: u16 = 0xe80
 
@@ -17,6 +19,11 @@ priv fn erf_gains(note: pix.ifd.Directory) -> [f32; 3] {
     if e.count != 256 { return [1.0, 1.0, 1.0] }
     let (red, blue) = (note.tiff.u16_at(e.at + 48) ?? 0, note.tiff.u16_at(e.at + 50) ?? 0)
     gains_of(red.to_f64() * 567.0 / 65536.0, 1.0, blue.to_f64() * 431.0 / 65536.0)
+}
+
+priv fn epson_preview(first: pix.ifd.Directory) -> Option<(u64, u64)> {
+    let e = erf_note(first)?.find(TAG_ERF_PREVIEW)?
+    .Some((e.at, e.at + e.count))
 }
 
 priv fn erf_note(first: pix.ifd.Directory) -> Option<pix.ifd.Directory> {
