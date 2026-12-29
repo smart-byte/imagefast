@@ -186,3 +186,96 @@ test "every shorter length and damaged copies end in a picture or an error" {
         }
     }
 }
+
+test "the beginning of a layered file tells that its picture has alpha" {
+    let file = provide { std.sys.SystemFs } { load("layers")? }
+    let .Some(meta) = pix.bmff.find(file, 0, file.len(), pix.bmff.code(b"meta")) else { fail pix.Error.Malformed }
+    assert probe(file)?.has_alpha
+    assert probe(file[0..meta.to])?.has_alpha
+}
+
+test "colours that only the coded stream states give the picture its profile" {
+    let file = provide { std.sys.SystemFs } { load("hdr-vui")? }
+    provide { std.tasks.PoolTasks } { assert decode(file, pix.Options {})?.icc.len() > 0 }
+}
+
+test "a sequence whose first chunk names a description that does not exist is malformed" {
+    let file = provide { std.sys.SystemFs } { load("sequence")? }
+    // The `stsc` box of the picture track, which follows its handler. The index of its entry is the last field of the entry.
+    let at: u64 = 0
+    while std.bytes.load_u32_be(file, at) != pix.bmff.code(b"pict") { at += 1 }
+    while std.bytes.load_u32_be(file, at) != pix.bmff.code(b"stsc") { at += 1 }
+    let broken = file.clone()
+    broken[at + 23] = 2
+    assert (try probe(broken)) is .Err(.Malformed)
+}
+
+/// Where `name` begins in the file.
+priv fn position(file: [u8], name: [u8]) -> u64 fails { pix.Error } {
+    for i in 0..file.len() - name.len() { if file[i..i + name.len()] == name { return i } }
+    fail .Malformed
+}
+
+test "colours are also found in parameter sets among the units of the picture" {
+    let file = provide { std.sys.SystemFs } { load("hdr-vui")? }
+    // The record of the copy has no units. They follow the file instead, each behind its length in four bytes, and then the picture.
+    let (moved, units) = (file.clone(), Vec.new<u8>())
+    let at = position(file, b"hvcC")? + 26
+    moved[at] = 0
+    let next = at + 1
+    for _ in 0..file[at] {
+        let count = std.bytes.load_u16_be(file, next + 1)
+        next += 3
+        for _ in 0..count {
+            let end = next + 2 + std.bytes.load_u16_be(file, next).to_u64()
+            units.push_bytes([0, 0])
+            units.push_bytes(file[next..end])
+            next = end
+        }
+    }
+    let place = position(file, b"iloc")? + 20
+    let (from, len) = (std.bytes.load_u32_be(file, place).to_u64(), std.bytes.load_u32_be(file, place + 4).to_u64())
+    units.push_bytes(file[from..from + len])
+    std.bytes.store_u32_be_slice(mut moved, place, file.len().to_u32())
+    std.bytes.store_u32_be_slice(mut moved, place + 4, units.len().to_u32())
+    moved.push_bytes(units)
+    provide { std.tasks.PoolTasks } {
+        let (one, other) = (decode(file, pix.Options {})?, decode(moved, pix.Options {})?)
+        assert one.icc.len() > 0 && other.icc == one.icc
+        assert hash_of(planes(other)?) == hash_of(planes(one)?)
+    }
+}
+
+test "gray needs no matrix, whatever its stream says" {
+    let file = provide { std.sys.SystemFs } { load("gray")? }
+    provide { std.tasks.PoolTasks } { assert decode(file, pix.Options {})?.pixels is .Packed(r) && r.layout == .Gray }
+}
+
+test "a matrix that only the stream states counts, and is unsupported if pix.Matrix cannot express it" {
+    let file = provide { std.sys.SystemFs } { load("hdr-vui")? }
+    // Primaries, transfer and matrix in the parameter set.
+    let at = position(file, [9, 16, 9])?
+    let nothing: Option<pix.heif.Nclx> = .None
+    let said = Option.Some(pix.heif.Nclx { primaries: 1, transfer: 13, matrix: 6, full_range: true })
+    provide { std.tasks.PoolTasks } {
+        for (primaries, transfer, matrix, wanted) in [
+            (9u8, 16u8, 9u8, Option.Some(pix.Matrix.Bt2020)), (9, 16, 12, .Some(.Bt2020)), (1, 13, 12, .Some(.Bt709)), (9, 16, 2, .Some(.Bt601)),
+            (9, 16, 10, .None), (2, 2, 11, .None),
+        ] {
+            file[at] = primaries
+            file[at + 1] = transfer
+            file[at + 2] = matrix
+            let out = try decode(file, pix.Options {})
+            assert if wanted is .Some(m) { out is .Ok(image) && planes(image)?.matrix == m } else { out is .Err(.Unsupported) }
+            // The same for a part of a picture of which the file says nothing. If it does, the stream does not matter.
+            let .Coded(item) = pix.heif.open(file)?.picture.shape else { fail pix.Error.Malformed }
+            let .Some(.Hevc(r)) = item.config else { fail pix.Error.Malformed }
+            let part = pix.heif.Coded { w: item.w, h: item.h, nclx: nothing, config: .Hevc(r), record: r.view(file)?.to_vec(), data: item.start(file, 1 << 20)? }
+            let m = pix.heif.Mosaic { cols: 1, w: item.w, h: item.h }
+            let out = try decode_parts([part.clone()], m, pix.Options {})
+            assert if wanted is .Some(m) { out is .Ok(shown) && shown[0].matrix == m } else { out is .Err(.Unsupported) }
+            part.nclx = said
+            assert (try decode_parts([part], m, pix.Options {})) is .Ok(_)
+        }
+    }
+}

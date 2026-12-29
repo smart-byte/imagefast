@@ -26,10 +26,11 @@ priv fn orientation_of(a: i64, b: i64, c: i64, d: i64) -> pix.Orientation {
     .Rotate270
 }
 
-/// Floor of `v`, which is the clean-aperture origin; a negative origin means the crop leaves the picture.
+/// Floor of `v`, which is the clean-aperture origin; a negative origin means the crop leaves the picture. Rounding can leave
+/// an origin that is a whole number a little below it.
 priv fn origin(v: f64) -> i64 fails { pix.Error } {
-    if v < 0.0 { fail .Malformed }
-    v.to_i64()
+    if v < -1e-9 { fail .Malformed }
+    (v + 1e-9).to_i64()
 }
 
 /// Applies the transform properties of one item to a picture of `w` by `h` stored pixels.

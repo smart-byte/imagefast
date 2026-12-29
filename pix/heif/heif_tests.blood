@@ -272,6 +272,12 @@ test "a thumbnail of the same shape is kept, one that cannot be decoded is left 
     assert open(file_of([picture, Entry { kind: b"grid", w: 160, h: 120 }]))?.smaller.len() == 0
 }
 
+test "only so many smaller copies are looked at" {
+    let items: Vec<Entry> = [Entry { kind: b"hvc1", w: 640, h: 480 }]
+    for _ in 0..40 { items.push(Entry { kind: b"hvc1", w: 160, h: 120 }) }
+    assert open(file_of(items))?.smaller.len() == 32
+}
+
 test "sizes near the limit of 32 bits are compared without overflow" {
     let huge = [Entry { kind: b"hvc1", w: 0xffff_ffff, h: 0xffff_ffff }, Entry { kind: b"hvc1", w: 0xffff_fffe, h: 0xffff_fffe }]
     assert open(file_of(huge))?.smaller.len() == 1
@@ -397,5 +403,315 @@ test "the canvases of nested overlays count as work" {
             .Err(.Malformed)
         }
         assert out is .Err(.TooLarge)
+    }
+}
+
+test "the sample limit of a coded item does not overflow at the largest sizes" {
+    let c = Coded { w: 0xffff_ffff, h: 0xffff_ffff, config: .Hevc(ByteRange { from: 0, to: 0 }), record: [], data: [] }
+    assert c.max_pixels(pix.Options { max_pixels: std.u64.MAX }) == std.u64.MAX
+}
+
+test "a stored copy whose samples fall short of its long edge is left out" {
+    provide { std.tasks.PoolTasks } {
+        let item = Item { id: 1, w: 264, h: 200, ranges: [], config: .Some(.Hevc(ByteRange { from: 0, to: 0 })) }
+        let small = Item { id: 2, w: 128, h: 96, ranges: [], config: .Some(.Hevc(ByteRange { from: 0, to: 0 })) }
+        let plan = Plan {
+            picture: Picture { shape: .Coded(move item), w: 264, h: 200, transform: Transform {} },
+            smaller: [Picture { shape: .Coded(move small), w: 128, h: 96, transform: Transform {} }],
+        }
+        let out = render_with([], plan, pix.Options { long_edge: 128 }) { parts, _, _ =>
+            if parts[0].w == 128 { .Ok(gray(64, 48)) } else { .Ok(gray(132, 100)) }
+        }?
+        let .Packed(r) = out.pixels else { assert false; return }
+        assert (r.w, r.h) == (132, 100)
+    }
+}
+
+/// The same pictures with colour in them.
+priv fn coloured_planes(w: u32, h: u32) -> Vec<pix.Yuv> {
+    let out = gray(w, h)
+    out[0].cb = pix.Plane { w, h, stride: w.to_u64(), data: Vec.filled((w * h).to_u64(), 60) }
+    out[0].cr = pix.Plane { w, h, stride: w.to_u64(), data: Vec.filled((w * h).to_u64(), 200) }
+    out
+}
+
+/// Code points with a full range.
+priv fn points(primaries: u32, transfer: u32, matrix: u32) -> Option<Nclx> { .Some(Nclx { primaries, transfer, matrix, full_range: true }) }
+
+/// Coded picture `id` of 16 by 16 samples with what the file says about its colours.
+priv fn coded_picture(id: u32, nclx: Option<Nclx>, icc: Option<ByteRange>) -> Picture {
+    let item = Item { id, w: 16, h: 16, ranges: [], config: .Some(.Hevc(ByteRange { from: 0, to: 0 })) }
+    Picture { shape: .Coded(move item), w: 16, h: 16, transform: Transform {}, nclx, icc }
+}
+
+test "a colour matrix that pix.Matrix cannot express is unsupported, and gray needs none" {
+    provide { std.tasks.PoolTasks } {
+        for code in [10u32, 11, 13, 14, 15, 16, 17] {
+            let out = try render_with([], Plan { picture: coded_picture(1, points(1, 1, code), .None) }, pix.Options {}) { _, _, _ => .Ok(coloured_planes(16, 16)) }
+            assert out is .Err(.Unsupported)
+            assert (try render_with([], Plan { picture: coded_picture(1, points(1, 1, code), .None) }, pix.Options {}) { _, _, _ => .Ok(gray(16, 16)) }) is .Ok(_)
+        }
+    }
+}
+
+test "matrix 12 takes its weights from the primaries" {
+    for (primaries, matrix) in [(1u32, pix.Matrix.Bt709), (2, .Bt709), (4, .Bt601), (5, .Bt709), (6, .Bt709), (8, .Bt2020), (9, .Bt2020), (12, .Bt709)] {
+        let .Some(n) = points(primaries, 1, 12) else { assert false; return }
+        assert n.weights()? == matrix
+    }
+}
+
+/// A picture made of `inner`.
+priv fn identity(move inner: Picture, nclx: Option<Nclx>) -> Picture {
+    Picture { shape: .Identity([move inner]), w: 16, h: 16, transform: Transform {}, nclx }
+}
+
+test "what a derived picture says about its colours counts for its inputs" {
+    provide { std.tasks.PoolTasks } {
+        for own in [points(1, 1, 6), .None] {
+            for whole in [points(1, 1, 1), .None] {
+                let grid = Picture { shape: .Grid { cols: 1, tiles: [coded_picture(1, own, .None)] }, w: 16, h: 16, transform: Transform {}, nclx: whole }
+                for picture in [identity(coded_picture(1, own, .None), whole), grid] {
+                    let wanted = if whole is .Some(_) { whole } else { own }
+                    let told = std.sync.Atomic.new<u64>(99)
+                    let out = render_with([], Plan { picture: picture.clone() }, pix.Options {}) { parts, _, _ =>
+                        told.store(if parts[0].nclx is .Some(n) { n.matrix.to_u64() } else { 0 }, .Relaxed)
+                        .Ok(coloured_planes(16, 16))
+                    }?
+                    let .Planar(y) = out.pixels else { assert false; return }
+                    assert told.load(.Relaxed) == (if wanted is .Some(n) { n.matrix.to_u64() } else { 0 })
+                    assert y.matrix == (if whole is .Some(_) { pix.Matrix.Bt709 } else { pix.Matrix.Bt601 })
+                }
+            }
+        }
+        let turned = coded_picture(1, .None, .None)
+        turned.transform.orientation = .Rotate180
+        let grid = Picture { shape: .Grid { cols: 1, tiles: [move turned] }, w: 16, h: 16, transform: Transform {}, nclx: points(1, 1, 1) }
+        let out = render_with([], Plan { picture: move grid }, pix.Options {}) { _, _, _ => .Ok(coloured_planes(16, 16)) }?
+        let same = render_with([], Plan { picture: coded_picture(1, points(1, 1, 1), .None) }, pix.Options {}) { _, _, _ => .Ok(coloured_planes(16, 16)) }?
+        assert pix.color.into_rgba(move out.pixels).data == pix.color.into_rgba(move same.pixels).data
+    }
+}
+
+test "a property box that is too short for its fields is malformed" {
+    let short = full(b"ispe", 0, words([0, 8]))
+    let both = run([short.clone(), boxed(b"pixi", raw([1, 8, 8, 8]))])
+    assert (try read_prop(both.view_of(), section(short)?)) is .Err(.Malformed)
+}
+
+test "a pixi box without channels does not make the file malformed" {
+    let b = full(b"pixi", 0, raw([0]))
+    assert read_prop(b.view_of(), section(b)?)? == Prop.Pixi
+}
+
+test "an auxiliary type that only starts with the alpha name is not alpha" {
+    let alpha = full(b"auxC", 0, raw(b"urn:mpeg:hevc:2015:auxid:1\x00"))
+    assert (try read_prop(alpha.view_of(), section(alpha)?)) is .Ok(.Alpha)
+    let longer = full(b"auxC", 0, raw(b"urn:mpeg:hevc:2015:auxid:10\x00"))
+    assert (try read_prop(longer.view_of(), section(longer)?)) is .Ok(.Note)
+}
+
+test "properties that leave the samples as they are may be essential" {
+    let t = Tables {}
+    for b in [boxed(b"pasp", words([0, 1, 0, 1])), boxed(b"a1op", raw([0])), boxed(b"lsel", words([0xffff]))] {
+        t.props.push(read_prop(b.view_of(), section(b)?)?)
+    }
+    assert (try t.props_of(ItemInfo { id: 1, links: [(1, true), (2, true), (3, true)] })) is .Ok(_)
+    for b in [boxed(b"a1op", raw([1])), boxed(b"lsel", words([0])), boxed(b"iscl", words([1, 2, 1, 2]))] {
+        assert read_prop(b.view_of(), section(b)?)? == Prop.Other
+    }
+}
+
+test "a clean aperture origin that is a whole number does not lose one to rounding" {
+    // Three times 136/3 fills the width, and (264 - 776/3) / 2 + 4/3 is 4.
+    let zero = fold([Prop.Clap { wn: 136, wd: 3, hn: 104, hd: 3, hon: -136, hod: 3, von: -104, vod: 3 }], 136, 104)?
+    assert zero.crop is .Some(r) && (r.x, r.y) == (0, 0)
+    let four = fold([Prop.Clap { wn: 776, wd: 3, hn: 200, hd: 1, hon: 4, hod: 3, von: 0, vod: 1 }], 264, 200)?
+    assert four.crop is .Some(r) && (r.x, r.y) == (4, 0)
+}
+
+/// Names item `id` and its type.
+priv fn named_item(id: u16, kind: [u8; 4]) -> Vec<u8> { full(b"infe", 2, run([words([id, 0]), raw(kind), raw([0])])) }
+
+test "the tables of a partial file tell that an identity of a picture with alpha has alpha" {
+    // Picture 1 shows picture 2 as it is, whose auxiliary picture 3 is alpha or something else.
+    for (name, alpha) in [(b"urn:mpeg:hevc:2015:auxid:1\x00", true), (b"urn:mpeg:hevc:2015:auxid:2\x00", false)] {
+        let props = boxed(b"ipco", run([full(b"ispe", 0, words([0, 16, 0, 16])), full(b"auxC", 0, raw(name))]))
+        let file = file_with([
+            full(b"pitm", 0, words([1])),
+            full(b"iinf", 0, run([words([3]), named_item(1, b"iden"), named_item(2, b"hvc1"), named_item(3, b"hvc1")])),
+            boxed(b"iprp", run([props, full(b"ipma", 0, run([words([0, 3, 1]), raw([1, 1]), words([2]), raw([1, 1]), words([3]), raw([2, 1, 2])]))])),
+            full(b"iref", 0, run([boxed(b"dimg", words([1, 1, 2])), boxed(b"auxl", words([3, 1, 2]))])),
+        ])
+        assert info_of(file, .Err(.Malformed))? == (pix.Info { w: 16, h: 16, has_alpha: alpha })
+    }
+}
+
+test "the beginning of an item can lie in several ranges" {
+    let file: [u8] = [0, 1, 2, 3, 4, 5, 6, 7]
+    let item = Item { id: 1, w: 1, h: 1, ranges: [ByteRange { from: 6, to: 8 }, ByteRange { from: 1, to: 5 }, ByteRange { from: 0, to: 99 }], config: .None }
+    assert item.start(file, 5)? == [6, 7, 1, 2, 3]
+    assert (try item.start(file, 7)) is .Err(.Malformed)
+}
+
+test "an essential property this package does not read makes its item unsupported" {
+    let t = Tables {}
+    t.props.push(Prop.Other)
+    assert (try t.props_of(ItemInfo { id: 1, links: [(1, true)] })) is .Err(.Unsupported)
+    assert (try t.props_of(ItemInfo { id: 1, links: [(1, false)] })) is .Ok(_)
+}
+
+/// A track whose samples last 100 units each. The first is shown `offset` after it is decoded, and the edit list holds `edits`.
+priv fn edited_track(offset: u16, edits: Vec<u8>) -> Vec<u8> {
+    let tables = run([full(b"stts", 0, words([0, 1, 0, 8, 0, 100])), full(b"ctts", 0, words([0, 1, 0, 8, 0, offset]))])
+    boxed(b"trak", run([boxed(b"edts", full(b"elst", 0, edits)), boxed(b"mdia", boxed(b"minf", boxed(b"stbl", tables)))]))
+}
+
+test "an edit list may delay the first sample but not leave it out" {
+    for (offset, begin, shown) in [(0u16, 0u16, true), (0, 99, true), (0, 100, false), (200, 200, true), (200, 300, false)] {
+        // A pause of one unit, and then the media from `begin` on.
+        let trak = edited_track(offset, words([0, 2, 0, 1, 0xffff, 0xffff, 1, 0, 0, 800, 0, begin, 1, 0]))
+        let checked = try check_edits(trak.view_of(), section(trak)?)
+        assert if shown { checked is .Ok(_) } else { checked is .Err(.Unsupported) }
+    }
+    let short = edited_track(0, words([0, 1]))
+    assert (try check_edits(short.view_of(), section(short)?)) is .Err(.Malformed)
+}
+
+test "the track header turns the picture of a sequence" {
+    let (none, one, minus) = ([0u16, 0], [1u16, 0], [0xffffu16, 0])
+    for (a, b, c, d, turn) in [
+        (one, none, none, one, pix.Orientation.Up), (none, one, minus, none, pix.Orientation.Rotate90), (minus, none, none, minus, pix.Orientation.Rotate180),
+        (none, minus, one, none, pix.Orientation.Rotate270), (minus, none, none, one, pix.Orientation.FlipX),
+    ] {
+        let head = full(b"tkhd", 0, run([raw([0; 36]), words(a), words(b), words(none), words(c), words(d), words(none)]))
+        let trak = boxed(b"trak", head)
+        assert turn_of(trak.view_of(), section(trak)?)? == turn
+    }
+    let skewed = boxed(b"trak", full(b"tkhd", 0, run([raw([0; 36]), words([1, 0, 1, 0, 0, 0, 0, 0, 1, 0])])))
+    assert (try turn_of(skewed.view_of(), section(skewed)?)) is .Err(.Unsupported)
+}
+
+test "only smaller copies with the colours of the picture stand in for it" {
+    // The first profile twice, and another one.
+    let file: [u8] = [1, 2, 3, 1, 2, 3, 4, 5, 6]
+    let (one, again, other) = (Option.Some(ByteRange { from: 0, to: 3 }), Option.Some(ByteRange { from: 3, to: 6 }), Option.Some(ByteRange { from: 6, to: 9 }))
+    let none: Option<ByteRange> = .None
+    let silent: Option<Nclx> = .None
+    let (srgb, p3, open) = (points(1, 13, 6), points(12, 13, 6), points(2, 2, 6))
+    // What the picture says, what the copy says, and whether the copy stays.
+    let cases: Vec<((Option<Nclx>, Option<ByteRange>), (Option<Nclx>, Option<ByteRange>), bool)> = [
+        ((silent, one), (silent, none), true),
+        ((silent, one), (open, none), true),
+        ((silent, one), (silent, again), true),
+        ((silent, one), (silent, other), false),
+        ((silent, one), (srgb, none), false),
+        ((silent, none), (srgb, none), true),
+        ((silent, none), (silent, one), false),
+        ((p3, one), (points(12, 13, 1), none), true),
+        ((p3, none), (p3, none), true),
+        ((p3, none), (srgb, none), false),
+    ]
+    for (p, copy, stays) in cases {
+        for derived in [false, true] {
+            let small = coded_picture(2, copy.0, copy.1)
+            let plan = Plan { picture: coded_picture(1, p.0, p.1), smaller: [if derived { identity(move small, .None) } else { small }] }
+            assert (move plan).with_colours(file) { _ => .Ok(.None) }?.smaller.len() == (if stays { 1u64 } else { 0 })
+        }
+    }
+}
+
+test "the coded data tells the colours where the file does not" {
+    let file: [u8] = [1, 2, 3]
+    let icc = Option.Some(ByteRange { from: 0, to: 3 })
+    let coded = Plan { picture: coded_picture(1, .None, .None), smaller: [coded_picture(2, .None, .None)] }
+    let plan = (move coded).with_colours(file) { item => .Ok(if item.id == 1 { points(9, 16, 9) } else { points(1, 13, 6) }) }?
+    assert plan.picture.nclx == points(9, 16, 9)
+    assert plan.smaller.len() == 0
+    // The profile of an input counts more than its code points, and the derived picture gets no others.
+    let derived = Plan { picture: identity(coded_picture(1, points(1, 13, 6), icc), .None), smaller: [coded_picture(2, .None, icc)] }
+    let plan = (move derived).with_colours(file) { _ => .Ok(points(9, 16, 9)) }?
+    assert plan.picture.nclx is .None && plan.smaller.len() == 1
+    // So does the profile of a picture itself.
+    let coded = Plan { picture: coded_picture(1, .None, icc), smaller: [coded_picture(2, points(1, 13, 6), .None)] }
+    let plan = (move coded).with_colours(file) { _ => .Ok(points(1, 13, 6)) }?
+    assert plan.picture.nclx is .None && plan.smaller.len() == 0
+}
+
+/// A track of one picture for `handler`, with `extra` boxes beside its media. Its first chunk uses description `index`.
+priv fn track(handler: [u8; 4], extra: [Vec<u8>], descriptions: [Vec<u8>], index: u16) -> Vec<u8> {
+    let tables = run([
+        full(b"stsd", 0, run([words([0, descriptions.len().to_u16()]), run(descriptions)])),
+        full(b"stsc", 0, words([0, 1, 0, 1, 0, 1, 0, index])), full(b"stsz", 0, words([0, 4, 0, 1])), full(b"stco", 0, words([0, 1, 0, 8])),
+    ])
+    let media = run([full(b"hdlr", 0, run([words([0, 0]), raw(handler)])), boxed(b"minf", boxed(b"stbl", tables))])
+    boxed(b"trak", run([run(extra), boxed(b"mdia", media)]))
+}
+
+/// Describes samples of `w` by `h`. `more` follows the fixed fields.
+priv fn description(w: u16, h: u16, more: Vec<u8>) -> Vec<u8> {
+    boxed(b"hvc1", run([raw([0; 24]), words([w, h]), raw([0; 50]), more.clone()]))
+}
+
+priv fn sequence_of(tracks: [Vec<u8>]) -> Picture fails { pix.Error } {
+    let moov = boxed(b"moov", run(tracks))
+    first_of_sequence(moov.view_of(), section(moov)?)?
+}
+
+test "thumbnail and depth tracks are not the picture of a sequence, and one with alpha is unsupported" {
+    let nothing = Vec.new<u8>()
+    let small = track(b"pict", [boxed(b"tref", boxed(b"thmb", words([0, 1])))], [description(8, 6, nothing)], 1)
+    let picture = track(b"pict", [], [description(64, 48, nothing)], 1)
+    let auxiliary = boxed(b"tref", boxed(b"auxl", words([0, 1])))
+    let depth = track(b"pict", [auxiliary.clone()], [description(16, 12, full(b"auxi", 0, raw(b"urn:mpeg:mpegB:cicp:systems:auxiliary:depth\x00")))], 1)
+    let alpha = track(b"pict", [auxiliary.clone()], [description(16, 12, full(b"auxi", 0, raw(b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha\x00")))], 1)
+    let unnamed = track(b"pict", [auxiliary], [description(16, 12, nothing)], 1)
+    assert sequence_of([small.clone(), depth, picture.clone()])?.size() == (64, 48)
+    assert (try sequence_of([picture.clone(), alpha])) is .Err(.Unsupported)
+    assert (try sequence_of([picture, unnamed])) is .Err(.Unsupported)
+    assert (try sequence_of([small])) is .Err(.Unsupported)
+}
+
+test "a track without samples does not count" {
+    let nothing = Vec.new<u8>()
+    let picture = track(b"pict", [], [description(64, 48, nothing)], 1)
+    for extra in [Vec.new<u8>(), boxed(b"tref", boxed(b"auxl", words([0, 1])))] {
+        let empty = track(b"pict", [extra.clone()], [description(8, 6, nothing)], 1)
+        let bytes = empty.view_of().to_vec()
+        let .Some(stsc) = pix.bmff.inside(bytes, section(empty)?, [b"mdia", b"minf", b"stbl", b"stsc"]) else { assert false; return }
+        bytes[stsc.from + 7] = 0
+        assert sequence_of([raw(bytes), picture.clone()])?.size() == (64, 48)
+    }
+}
+
+test "the first chunk of a track chooses the description of its picture" {
+    let nothing = Vec.new<u8>()
+    let two = [description(8, 6, nothing), description(64, 48, nothing)]
+    assert sequence_of([track(b"pict", [], two, 1)])?.size() == (8, 6)
+    assert sequence_of([track(b"pict", [], two, 2)])?.size() == (64, 48)
+    for index in [0u16, 3] { assert (try sequence_of([track(b"pict", [], two, index)])) is .Err(.Malformed) }
+}
+
+test "the picture of a sequence is cropped and turned as its track says, and must be shown" {
+    let clap = boxed(b"clap", words([0, 32, 0, 1, 0, 24, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]))
+    let quarter = full(b"tkhd", 0, run([raw([0; 36]), words([0, 0, 1, 0, 0, 0, 0xffff, 0, 0, 0])]))
+    let p = sequence_of([track(b"pict", [quarter], [description(64, 48, clap)], 1)])?
+    assert p.size() == (32, 24) && p.transform.orientation == .Rotate90
+    let late = boxed(b"edts", full(b"elst", 0, words([0, 1, 0, 800, 0, 100, 1, 0])))
+    assert (try sequence_of([track(b"pict", [late], [description(64, 48, clap)], 1)])) is .Err(.Unsupported)
+}
+
+test "the matrix of an alpha picture does not matter" {
+    provide { std.tasks.PoolTasks } {
+        let p = coded_picture(1, points(1, 1, 9), .None)
+        p.alpha = [coded_picture(2, .None, .None)]
+        // As a decoder that refuses the matrix of the stream where the file says nothing.
+        let out = render_with([], Plan { picture: p.clone() }, pix.Options {}) { parts, _, _ => if parts[0].nclx is .None { .Err(.Unsupported) } else { .Ok(coloured_planes(16, 16)) } }?
+        let .Planar(y) = out.pixels else { assert false; return }
+        assert y.matrix == .Bt2020 && y.alpha is .Some(_)
+        // Nor does that of a colour description of its own.
+        p.alpha = [coded_picture(2, points(1, 1, 10), .None)]
+        let out = render_with([], Plan { picture: p }, pix.Options {}) { _, _, _ => .Ok(coloured_planes(16, 16)) }?
+        assert out.pixels is .Planar(y) && y.alpha is .Some(_)
     }
 }

@@ -5,6 +5,8 @@ namespace pix.heif
 pub struct Coded {
     pub w: u32,
     pub h: u32,
+    /// What the file says about its colours, or the picture that shows it as it is.
+    pub nclx: Option<Nclx> = .None,
     pub config: Config,
     pub record: Vec<u8>,
     pub data: Vec<u8>,
@@ -13,7 +15,7 @@ pub struct Coded {
 /// The most samples that the decoder may accept. The coded picture is the item's size or a little more, which its
 /// conformance window cuts off. Without this limit a small item could be decoded at any size before the mismatch shows.
 pub fn Coded.max_pixels(c: Coded, options: pix.Options) -> u64 {
-    std.num.min(options.max_pixels, (c.w.to_u64() + CODED_MARGIN) * (c.h.to_u64() + CODED_MARGIN))
+    std.num.min(options.max_pixels, (c.w.to_u64() + CODED_MARGIN).saturating_mul(c.h.to_u64() + CODED_MARGIN))
 }
 
 /// How coded pictures of the same size form a larger one: `cols` of them to a row, from the top left on. The last row and
@@ -27,21 +29,6 @@ pub struct Mosaic {
 
 /// Samples per side that a coded picture may have beyond the size its item states.
 priv const CODED_MARGIN: u64 = 128
-
-/// The size, alpha and orientation of a plan's picture.
-pub fn Plan.info(p: Plan) -> pix.Info {
-    let (w, h) = p.picture.size()
-    pix.Info { w, h, has_alpha: p.picture.has_alpha(), orientation: p.picture.transform.orientation }
-}
-
-priv fn Picture.has_alpha(p: Picture) -> bool {
-    if p.alpha.len() > 0 { return true }
-    match p.shape {
-        .Overlay { fill, .. } => fill[3] < 0xffff,
-        .Identity(inner) => inner[0].has_alpha(),
-        _ => false,
-    }
-}
 
 /// Pixels of all coded items and canvases that the picture is made of, counted as often as they are used.
 priv fn Picture.work(p: Picture) -> u64 {
@@ -123,6 +110,52 @@ priv fn Plan.pick(p: Plan, options: pix.Options) -> Option<u64> {
     best
 }
 
+/// Fills in the colours that only the coded data states, which `stream` reads, and leaves out smaller copies with other colours
+/// than the picture, because they would be shown with its profile.
+pub fn Plan.with_colours(move plan: Plan, file: [u8], stream: (Item) -> std.Result<Option<Nclx>, pix.Error> from {}) -> Plan fails { pix.Error } {
+    plan.picture.nclx = plan.picture.described(stream)?
+    if plan.smaller.len() == 0 { return plan }
+    let profile = plan.picture.inherited_icc(file)?
+    let copies: Vec<Picture> = []
+    for p in move plan.smaller {
+        let .Ok(own) = try p.described(stream) else { continue }
+        p.nclx = own
+        if p.same_colours(plan.picture, profile, file) { copies.push(move p) }
+    }
+    plan.smaller = move copies
+    plan
+}
+
+/// The code points that the file or, where it says nothing, the coded data states for a picture. A derived picture without any
+/// has those of its first input, unless that has a profile, which counts more.
+priv fn Picture.described(p: Picture, stream: (Item) -> std.Result<Option<Nclx>, pix.Error> from {}) -> Option<Nclx> fails { pix.Error } {
+    if p.nclx is .Some(n) { return .Some(n) }
+    if p.icc is .Some(_) { return .None }
+    match p.shape {
+        .Coded(item) => stream(item)?,
+        .Identity(inner) => inner[0].passed_on(stream)?,
+        .Grid { tiles, .. } => tiles[0].passed_on(stream)?,
+        .Overlay { parts, .. } => if parts.len() > 0 { parts[0].picture.passed_on(stream)? } else { .None },
+    }
+}
+
+priv fn Picture.passed_on(p: Picture, stream: (Item) -> std.Result<Option<Nclx>, pix.Error> from {}) -> Option<Nclx> fails { pix.Error } {
+    if p.icc is .Some(_) { .None } else { p.described(stream)? }
+}
+
+/// Whether a smaller copy has the colours of the picture, whose profile is `profile`. Matrix and range belong to the coding and
+/// may differ. A copy that says nothing about its colours is taken to have those of the picture.
+priv fn Picture.same_colours(small: Picture, p: Picture, profile: [u8], file: [u8]) -> bool {
+    let silent = small.nclx is .None
+    if small.icc is .None && small.nclx is .Some(a) {
+        if p.nclx is .Some(b) && (a.primaries, a.transfer) == (b.primaries, b.transfer) { return true }
+        // 2 leaves them open.
+        silent = a.primaries == 2 && a.transfer == 2
+    }
+    let .Ok(own) = try small.inherited_icc(file) else { return false }
+    own == profile || own.is_empty() && silent
+}
+
 /// The colour profile of the first input, which stands for a derived picture that has no colour of its own.
 priv fn Picture.inherited_icc(p: Picture, file: [u8]) -> Vec<u8> fails { pix.Error } {
     if p.icc is .Some(r) { return r.view(file)?.to_vec() }
@@ -141,7 +174,17 @@ priv fn stored(file: [u8], p: Picture, options: pix.Options, decode: ([Coded], M
 {
     let pixels = painted(file, p, options, decode)?
     if p.alpha.len() > 0 {
-        let alpha = luma_of(painted(file, p.alpha[0], options, decode)?)
+        // Only its luma counts, so that its stream may name any matrix.
+        let alpha = luma_of(painted(file, p.alpha[0], options) { parts, m, options =>
+            let plain: Vec<Coded> = [Coded { nclx: .Some(Nclx { primaries: 1, transfer: 13, matrix: 6, full_range: true }), ..c.clone() } for c in parts]
+            // Nor does the matrix of a colour description that the file gives it.
+            let done = decode(plain, m, options)?
+            for i in 0..done.len() {
+                done[i].cb.data = []
+                done[i].cr.data = []
+            }
+            .Ok(done)
+        }?)
         pixels = with_alpha(move pixels, fitted(move alpha, p.w, p.h))
         if p.premultiplied {
             let r = pix.color.into_rgba(move pixels)
@@ -156,6 +199,13 @@ priv fn stored(file: [u8], p: Picture, options: pix.Options, decode: ([Coded], M
         .Some(r) => cropped(move pixels, r),
         .None => pixels,
     }
+}
+
+/// An input whose samples `p` shows as they are. What `p` says about them counts more than what the input says.
+priv fn Picture.described_by(input: Picture, p: Picture) -> Picture {
+    let out = input.clone()
+    if p.nclx is .Some(_) { out.nclx = p.nclx }
+    out
 }
 
 /// The picture as an input of a derived one: cropped and upright.
@@ -174,12 +224,12 @@ priv fn painted(file: [u8], p: Picture, options: pix.Options, decode: ([Coded], 
     options.admit(p.w, p.h)?
     match p.shape {
         .Coded(item) => {
-            let parts: Vec<Coded> = [coded(file, item)?]
+            let parts: Vec<Coded> = [coded(file, item, p.nclx)?]
             let done = decode(parts, Mosaic { cols: 1, w: item.w, h: item.h }, options)?
             let yuv = done.try_pop() ?? fail .Malformed
             coloured(move yuv, p.nclx, item.w, item.h, options)?
         },
-        .Identity(inner) => upright(file, inner[0], options, decode)?,
+        .Identity(inner) => upright(file, inner[0].described_by(p), options, decode)?,
         .Grid { cols, tiles } => grid(file, p, cols, tiles, options, decode)?,
         .Overlay { fill, parts } => {
             let canvas = pix.Raster { w: p.w, h: p.h, layout: .Rgba, data: filled_canvas(p.w.to_u64() * p.h.to_u64(), fill) }
@@ -201,7 +251,7 @@ priv fn grid(
     for t in tiles {
         // Each tile is checked against the grid first, so all of them together stay near its size.
         options.admit(t.w, t.h)?
-        if t.shape is .Coded(item) && t.transform == (Transform {}) { parts.push(coded(file, item)?) }
+        if t.shape is .Coded(item) && t.transform == (Transform {}) { parts.push(coded(file, item, t.described_by(p).nclx)?) }
     }
     let whole: Vec<pix.Pixels> = []
     if parts.len() == tiles.len() {
@@ -216,15 +266,15 @@ priv fn grid(
             i += 1
         }
     } else {
-        for t in tiles { whole.push(upright(file, t, options, decode)?) }
+        for t in tiles { whole.push(upright(file, t.described_by(p), options, decode)?) }
     }
     joined_tiles(move whole, cols.to_u64(), p.w, p.h)?
 }
 
-priv fn coded(file: [u8], item: Item) -> Coded fails { pix.Error } {
+priv fn coded(file: [u8], item: Item, nclx: Option<Nclx>) -> Coded fails { pix.Error } {
     let .Some(config) = item.config else { fail .Malformed }
     let record = match config { .Hevc(r) | .Av1(r) => r.view(file)? }
-    Coded { w: item.w, h: item.h, config, record: record.to_vec(), data: joined(file, item.ranges)? }
+    Coded { w: item.w, h: item.h, nclx, config, record: record.to_vec(), data: joined(file, item.ranges)? }
 }
 
 /// Checks the size of a decoded picture. The file's colour description counts more than that of the coded data.
@@ -236,23 +286,14 @@ priv fn coloured(move yuv: pix.Yuv, nclx: Option<Nclx>, w: u32, h: u32, options:
     let (long, got) = if w > h { (w, yuv.w) } else { (h, yuv.h) }
     while options.long_edge > 0 && k < 8 && (long - 1) / k + 1 > got { k *= 2 }
     if yuv.w != (w - 1) / k + 1 || yuv.h != (h - 1) / k + 1 { fail .Malformed }
+    // A reduced picture must still reach the long edge asked for, or the picture as it is when that is smaller.
+    if options.long_edge > 0 && std.num.min(options.long_edge, long) > got { fail .Malformed }
     if nclx is .Some(n) {
         yuv.full_range = n.full_range
-        // 2 leaves the matrix open.
-        if n.matrix != 2 { yuv.matrix = matrix_of(n.matrix) }
+        // 2 leaves the matrix open, and gray needs none.
+        if n.matrix != 2 && yuv.cb.data.len() > 0 { yuv.matrix = n.weights()? }
     }
     if yuv.cb.data.len() > 0 { return .Planar(move yuv) }
     let gray = luma_of(.Planar(move yuv))
     .Packed(pix.Raster { w: gray.w, h: gray.h, layout: .Gray, data: move gray.data })
-}
-
-/// The matrix of an H.273 code point.
-pub fn matrix_of(code: u32) -> pix.Matrix {
-    match code {
-        0 => .Identity,
-        1 => .Bt709,
-        8 => .YCgCo,
-        9 | 10 => .Bt2020,
-        _ => .Bt601,
-    }
 }

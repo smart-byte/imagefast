@@ -110,12 +110,13 @@ priv fn deep_of(move f: Finished) -> Deep {
     }
 }
 
+/// BT.601 for codes that are no plain matrix; a container that states them has to tell better.
 priv fn matrix_of(c: Colour) -> pix.Matrix {
     match c.matrix {
         0 => .Identity,
-        1 => .Bt709,
+        1 | 7 => .Bt709,
         8 => .YCgCo,
-        9 | 10 => .Bt2020,
+        9 => .Bt2020,
         _ => .Bt601,
     }
 }
@@ -214,9 +215,40 @@ priv fn survey(move units: Vec<Unit>, options: pix.Options) -> Survey fails { pi
 }
 
 /// Decodes a coded item to 8 bits per sample. `hvcc` is its decoder configuration record, `data` its bytes. The chroma
-/// planes are empty for monochrome pictures. Matrix and range are those of the stream; a file may state others.
+/// planes are empty for monochrome pictures. Matrix and range are those of the stream, BT.601 where it names a matrix that
+/// `pix.Matrix` has not or that depends on the primaries; a file may state others.
 pub fn decode_item(hvcc: [u8], data: [u8], options: pix.Options) -> pix.Yuv needs { std.tasks.Tasks } fails { pix.Error } {
     yuv_of(decode(units_of_item(hvcc, data)?, options, Aim {})?)
+}
+
+/// The colour description that the sequence parameter set in a configuration record states, if it has one.
+pub fn record_colour(hvcc: [u8]) -> Option<Colour> fails { pix.Error } {
+    for range in read_record(hvcc)?.sets {
+        if unit_colour(hvcc[range.0..range.1])? is .Some(c) { return .Some(c) }
+    }
+    .None
+}
+
+/// The same for a parameter set among the first units of an item. `start` is the beginning of its bytes.
+pub fn start_colour(hvcc: [u8], start: [u8]) -> Option<Colour> fails { pix.Error } {
+    let prefix = read_record(hvcc)?.prefix
+    let at: u64 = 0
+    while start.len() - at > prefix {
+        let len: u64 = 0
+        for i in 0..prefix { len = (len << 8) | start[at + i].to_u64() }
+        at += prefix
+        if len > start.len() - at { break }
+        if len > 0 && unit_colour(start[at..at + len])? is .Some(c) { return .Some(c) }
+        at += len
+    }
+    .None
+}
+
+priv fn unit_colour(raw: [u8]) -> Option<Colour> fails { pix.Error } {
+    let u = unit_of(raw)?
+    if u.kind != NAL_SPS || u.layer != 0 { return .None }
+    let bits = Bits { data: u.data }
+    .Some(read_sps(mut bits)?.colour)
 }
 
 /// A coded item: its decoder configuration record, its bytes, and the most samples it may have.
@@ -233,6 +265,7 @@ pub struct Item {
 pub fn decode_tiles(items: [Item], across: u32, width: u32, height: u32, options: pix.Options) -> Vec<pix.Yuv>
     needs { std.tasks.Tasks } fails { pix.Error } requires items.len() > 0 && across > 0
 {
+    options.admit(width, height)?
     let drafts = std.tasks.par_map_dynamic<Item, std.Result<Draft, pix.Error>>(items, 1) { i =>
         try open_item(i, options)
     }
@@ -262,7 +295,8 @@ pub fn decode_tiles(items: [Item], across: u32, width: u32, height: u32, options
 }
 
 priv fn open_item(i: Item, options: pix.Options) -> Draft fails { pix.Error } {
-    Draft.read(units_of_item(i.hvcc, i.data)?, pix.Options { max_pixels: i.max_pixels, ..options }, Aim {}, true)?
+    let limit = std.num.min(i.max_pixels, options.max_pixels)
+    Draft.read(units_of_item(i.hvcc, i.data)?, pix.Options { max_pixels: limit, ..options }, Aim {}, true)?
 }
 
 /// The largest power of two up to `most` by which tiles can shrink, as a power of two up to 3. Every sample of the result

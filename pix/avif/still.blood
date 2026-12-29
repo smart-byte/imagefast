@@ -10,6 +10,8 @@ priv struct Item {
     size: u64 = 0,
     /// Where in the file its link to a property lies that nothing here reads, 0 for none.
     spare: u64 = 0,
+    /// Bytes of that link, which depend on the `ipma` box it is in.
+    spare_width: u64 = 1,
 }
 
 priv struct Links {
@@ -77,12 +79,17 @@ priv fn Links.read_ipma(mut t: Links, own: [u8], from: u64, props: [pix.heif.Pro
         let item = t.items.get_cloned(id) ?? Item {}
         for _ in 0..count {
             // The top bit marks properties that a reader must understand.
-            let k = pix.heif.rd(own, at, t.width)? & ((1u64 << (t.width * 8 - 1)) - 1)
+            let (link, top) = (pix.heif.rd(own, at, t.width)?, 1u64 << (t.width * 8 - 1))
+            let k = link & (top - 1)
             if k > 0 && k <= props.len() {
                 match props[k - 1] {
                     .Alpha => item.is_alpha = true,
                     .Ispe => item.size = k,
-                    .Pixi | .Other => item.spare = at,
+                    // An unknown one that the reader must understand stays, because it makes the item unsupported.
+                    .Pixi | .Note | .Other => if link < top || !(props[k - 1] is .Other) {
+                        item.spare = at
+                        item.spare_width = t.width
+                    }
                     _ => {},
                 }
             }
@@ -100,8 +107,10 @@ priv fn Links.with_sizes(t: Links, file: [u8]) -> Option<Vec<u8>> {
         let a = t.items.get_cloned(alpha) ?? Item {}
         let size = (t.items.get_cloned(whole) ?? Item {}).size
         if !a.is_alpha || a.size != 0 || a.spare == 0 || size == 0 { continue }
+        // The top bit of a link is a flag, so the number must fit below it.
+        if size >= (1u64 << (a.spare_width * 8 - 1)) { continue }
         let out = (move copy) ?? file.to_vec()
-        write(mut out, a.spare, t.width, size)
+        write(mut out, a.spare, a.spare_width, size)
         copy = .Some(move out)
     }
     copy

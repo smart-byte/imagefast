@@ -32,8 +32,8 @@ priv struct ItemInfo {
     /// The data lies in another file.
     elsewhere: bool = false,
     extents: Vec<Extent> = [],
-    /// Associated properties, counted from 1, in the order they apply.
-    links: Vec<u32> = [],
+    /// Associated properties, counted from 1, in the order they apply, each with whether the file marks it essential.
+    links: Vec<(u32, bool)> = [],
     /// Inputs of a derived picture.
     inputs: Vec<u32> = [],
     /// Items that method 2 takes its data from.
@@ -72,7 +72,7 @@ pub fn Tables.place(mut t: Tables, id: u32) -> u64 {
 
 /// Whether the item is an auxiliary alpha picture.
 pub fn Tables.is_alpha(t: Tables, info: ItemInfo) -> bool {
-    for link in info.links {
+    for (link, _) in info.links {
         if link > 0 && link <= t.props.len() && t.props[link - 1] == Prop.Alpha { return true }
     }
     false
@@ -81,10 +81,13 @@ pub fn Tables.is_alpha(t: Tables, info: ItemInfo) -> bool {
 /// The properties of an item, in the order they apply.
 pub fn Tables.props_of(t: Tables, info: ItemInfo) -> Vec<Prop> fails { pix.Error } {
     let out: Vec<Prop> = []
-    for link in info.links {
+    for (link, essential) in info.links {
         if link == 0 { continue }
         if link > t.props.len() { fail .Malformed }
-        out.push(t.props[link - 1])
+        let p = t.props[link - 1]
+        // Without a property that the file requires, nobody knows how the picture looks.
+        if essential && p == Prop.Other { fail .Unsupported }
+        out.push(p)
     }
     out
 }
@@ -216,9 +219,10 @@ priv fn read_ipma(mut t: Tables, file: [u8], s: pix.bmff.Section) fails { pix.Er
         if t.infos[i].links.len() + links > MAX_LINKS { fail .Malformed }
         for _ in 0..links {
             // The top bit marks properties that a reader must understand.
-            let link = if wide { rd(own, at, 2)? & 0x7fff } else { rd(own, at, 1)? & 0x7f }
+            let top: u64 = if wide { 0x8000 } else { 0x80 }
+            let word = if wide { rd(own, at, 2)? } else { rd(own, at, 1)? }
             at += if wide { 2 } else { 1 }
-            t.infos[i].links.push(link.to_u32())
+            t.infos[i].links.push(((word & (top - 1)).to_u32(), word & top != 0))
         }
     }
 }

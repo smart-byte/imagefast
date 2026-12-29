@@ -51,6 +51,15 @@ test "alpha without a size of its own has that of the picture" {
     }
 }
 
+test "a second ipma box with wider links leaves the size of the alpha picture narrow" {
+    let file = provide { std.sys.SystemFs } { load("alpha_two_ipma")? }
+    assert sniff(file)
+    provide { std.tasks.PoolTasks } {
+        let image = decode(file, pix.Options {})?
+        assert hash_of(planes(image)?) == 0x9bb2_e369_c3f7_20c6
+    }
+}
+
 test "the beginning of a file is enough to know its size" {
     for name in ["alpha_no_size", "turned", "layers"] {
         let file = provide { std.sys.SystemFs } { load(name)? }
@@ -93,6 +102,24 @@ test "a sequence without a primary item gives the first samples of its colour an
     }
 }
 
+/// Writes primaries and matrix into every `nclx` description of a file.
+priv fn with_primaries(file: [u8], primaries: u8, matrix: u8) -> Vec<u8> {
+    let out = with_matrix(file, matrix, true)
+    for i in 0..file.len() - 11 {
+        if file[i..i + 4] == b"nclx" { out[i + 5] = primaries }
+    }
+    out
+}
+
+test "matrix 12 takes the weights of the primaries" {
+    let file = provide { std.sys.SystemFs } { load("grid_tile_alpha")? }
+    provide { std.tasks.PoolTasks } {
+        for (primaries, matrix) in [(1u8, pix.Matrix.Bt709), (4, .Bt601), (6, .Bt709), (9, .Bt2020)] {
+            assert planes(decode(with_primaries(file, primaries, 12), pix.Options {})?)?.matrix == matrix
+        }
+    }
+}
+
 test "matrices and ranges that the planes cannot name are replaced or refused" {
     let file = provide { std.sys.SystemFs } { load("grid_tile_alpha")? }
     provide { std.tasks.PoolTasks } {
@@ -108,7 +135,12 @@ test "matrices and ranges that the planes cannot name are replaced or refused" {
             assert !y.full_range
             assert hash_of(y) == 0xa4e4_9dd3_8062_f448
         }
-        for code in [10u8, 14, 16] { assert (try decode(with_matrix(file, code, true), pix.Options {})) is .Err(.Unsupported) }
+        for code in [10u8, 14, 16] {
+            let other = with_matrix(file, code, true)
+            assert (try decode(other, pix.Options {})) is .Err(.Unsupported)
+            // Its size is known all the same.
+            assert probe(other)? == probe(file)?
+        }
     }
 }
 
@@ -168,5 +200,123 @@ test "every shorter length and damaged copies end in a picture or an error" {
                 let _ = try decode(bad, pix.Options { max_pixels: 1_000_000, long_edge: (round * 7 % 100).to_u32() })
             }
         }
+    }
+}
+
+/// Where `name` begins in the file, at `from` or behind it.
+priv fn position(file: [u8], from: u64, name: [u8]) -> u64 fails { pix.Error } {
+    for i in from..file.len() - name.len() { if file[i..i + name.len()] == name { return i } }
+    fail .Malformed
+}
+
+test "the size of an alpha picture takes the place of a note, but not of a property that is required" {
+    let file = provide { std.sys.SystemFs } { load("alpha_no_size")? }
+    // The second `pixi` box, whose link is the last one, belongs to the alpha picture alone.
+    let kind = position(file, position(file, 0, b"pixi")? + 1, b"pixi")?
+    let link = position(file, 0, b"mdat")? - 5
+    provide { std.tasks.PoolTasks } {
+        for (name, essential, opens) in [(b"pasp", false, true), (b"a1lx", true, true), (b"zzzz", false, true), (b"zzzz", true, false)] {
+            let other = file.clone()
+            for i in 0..4 { other[kind + i] = name[i] }
+            if essential { other[link] |= 0x80 }
+            let out = try decode(other, pix.Options {})
+            assert if opens { out is .Ok(image) && hash_of(planes(image)?) == 0x9bb2_e369_c3f7_20c6 } else { out is .Err(.Unsupported) }
+        }
+    }
+}
+
+test "the sequence header is found behind the first range of an item too" {
+    let file = provide { std.sys.SystemFs } { load("alpha_no_size")? }
+    let picture = plan_of(file)?.picture
+    let .Coded(item) = picture.shape else { fail pix.Error.Malformed }
+    let whole = stream_colours(item, file)?
+    assert whole is .Some(n) && n.full_range
+    // The file has no description of its own.
+    assert picture.nclx == whole
+    let r = item.ranges[0]
+    item.ranges = [pix.heif.ByteRange { from: r.from, to: r.from + 3 }, pix.heif.ByteRange { from: r.from + 3, to: r.to }]
+    assert stream_colours(item, file)? == whole
+}
+
+/// The file with `trak` as a further track, in front of the others or behind them. The samples stay where they are.
+priv fn with_track(file: [u8], trak: [u8], in_front: bool) -> Vec<u8> fails { pix.Error } {
+    let .Some(moov) = pix.bmff.find(file, 0, file.len(), pix.bmff.code(b"moov")) else { fail pix.Error.Malformed }
+    let out = file.to_vec()
+    for i in 0..4 { out[moov.from - 4 + i] = b"free"[i] }
+    out.push_bytes([0; 4])
+    out.push_bytes(b"moov")
+    std.bytes.store_u32_be_slice(mut out, file.len(), (moov.to - moov.from + trak.len() + 8).to_u32())
+    if in_front { out.push_bytes(trak) }
+    out.push_bytes(file[moov.from..moov.to])
+    if !in_front { out.push_bytes(trak) }
+    out
+}
+
+/// Track `index` of a file, eight pixels wide, with other names for some of its parts.
+priv fn narrow_track(file: [u8], index: u64, names: [([u8; 4], [u8; 4])]) -> Vec<u8> fails { pix.Error } {
+    let .Some(moov) = pix.bmff.find(file, 0, file.len(), pix.bmff.code(b"moov")) else { fail pix.Error.Malformed }
+    let traks: Vec<pix.bmff.Section> = [b for b in pix.bmff.list(file, moov.from, moov.to) if b.kind == pix.bmff.code(b"trak")]
+    let out = file[traks[index].from - 8..traks[index].to].to_vec()
+    out[position(out, 0, b"av01")? + 29] = 8
+    for (from, to) in names {
+        let at = position(out, 0, from)?
+        for i in 0..4 { out[at + i] = to[i] }
+    }
+    out
+}
+
+test "only the first track of colours and its alpha make the picture of a sequence" {
+    let file = provide { std.sys.SystemFs } { load("sequence")? }
+    let thumbnail = narrow_track(file, 0, [(b"prem", b"thmb")])?
+    let depth = narrow_track(file, 1, [(b"auxv", b"pict"), (b"alph", b"dept")])?
+    let foreign = narrow_track(file, 0, [(b"av01", b"hvc1")])?
+    let empty = narrow_track(file, 0, [])?
+    empty[position(empty, 0, b"stsc")? + 11] = 0
+    // Nobody needs these two, so that it does not matter what is wrong with them.
+    let foreign_depth = narrow_track(file, 1, [(b"alph", b"dept"), (b"av01", b"hvc1")])?
+    let broken_depth = narrow_track(file, 1, [(b"alph", b"dept")])?
+    broken_depth[position(broken_depth, 0, b"stsc")? + 23] = 2
+    for (trak, in_front) in [
+        (thumbnail, true), (depth, true), (foreign, false), (empty.clone(), true), (empty, false), (foreign_depth, true), (broken_depth, false),
+    ] {
+        assert probe(with_track(file, trak, in_front)?)? == probe(file)?
+    }
+}
+
+test "the whole name of an auxiliary track tells whether it is alpha" {
+    let file = provide { std.sys.SystemFs } { load("sequence")? }
+    let at = position(file, position(file, 0, b"moov")?, b"auxi")? + 8
+    let longer = file.clone()
+    // Behind "alpha", where the name ended.
+    longer[at + 43] = 50
+    assert !probe(longer)?.has_alpha
+    let hevc = file.clone()
+    let name = b"urn:mpeg:hevc:2015:auxid:1\x00"
+    for i in 0..name.len() { hevc[at + i] = name[i] }
+    assert probe(hevc)?.has_alpha
+    // Old files name nothing, and then it is alpha.
+    let old = file.clone()
+    for i in 0..4 { old[at - 8 + i] = b"free"[i] }
+    assert probe(old)?.has_alpha
+}
+
+test "the first chunk of a track chooses the description of its first sample" {
+    let file = provide { std.sys.SystemFs } { load("sequence")? }
+    // The last field of the only entry. There is one description.
+    file[position(file, 0, b"stsc")? + 23] = 2
+    assert (try probe(file)) is .Err(.Malformed)
+}
+
+test "the matrix of the stream counts only where the file has none" {
+    let file = provide { std.sys.SystemFs } { load("grid_tile_alpha")? }
+    for (name, matrix, wanted) in [(b"nclx", 10u8, Option.Some(pix.Matrix.Bt601)), (b"prof", 1, .Some(.Bt709)), (b"prof", 10, .None)] {
+        let other = file.clone()
+        for i in 0..file.len() - 4 {
+            if file[i..i + 4] == b"nclx" { for k in 0..4 { other[i + k] = name[k] } }
+            // Primaries 1, transfer 13 and matrix 6 of a sequence header, moved up by a bit.
+            if file[i..i + 3] == [0x02, 0x1a, 0x0d] { other[i + 2] = matrix << 1 | 1 }
+        }
+        let out = provide { std.tasks.PoolTasks } { try decode(other, pix.Options {}) }
+        assert if wanted is .Some(m) { out is .Ok(image) && planes(image)?.matrix == m } else { out is .Err(.Unsupported) }
     }
 }

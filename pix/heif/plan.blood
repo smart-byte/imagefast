@@ -45,6 +45,20 @@ pub struct Nclx {
 /// Empty for sRGB.
 pub fn Nclx.profile(n: Nclx) -> Vec<u8> { pix.icc.Primaries.from_code(n.primaries).profile(pix.icc.Tone.from_code(n.transfer)) }
 
+/// The matrix of the code points; fails for those that are no weights over RGB. SMPTE 240M is taken as BT.709, which is close.
+pub fn Nclx.weights(n: Nclx) -> pix.Matrix fails { pix.Error } {
+    match n.matrix {
+        0 => .Identity,
+        1 | 7 => .Bt709,
+        8 => .YCgCo,
+        9 => .Bt2020,
+        10 | 11 | 13 | 14 | 15 | 16 | 17 => fail .Unsupported,
+        // The primaries tell the weights. Those of BT.601 come close to the matrix of BT.709, not to that of BT.601.
+        12 => match n.primaries { 4 => .Bt601, 8 | 9 => .Bt2020, _ => .Bt709 },
+        _ => .Bt601,
+    }
+}
+
 /// A coded or derived picture with what applies to it.
 pub struct Picture {
     pub shape: Shape,
@@ -129,9 +143,27 @@ priv fn stated(bytes: [u8]) -> pix.Info fails { pix.Error } {
         w = r.w
         h = r.h
     }
-    let has_alpha = false
+    let has_alpha = t.canvas_alpha(bytes, info, 0)?
     for id in info.auxiliary { if t.is_alpha(t.find(id)?) { has_alpha = true } }
     pix.Info { w, h, has_alpha, orientation: transform.orientation }
+}
+
+/// Whether the picture of `info` is a canvas with transparent fill, or an identity of one or of a picture with alpha. Only the
+/// description of the canvas is read.
+priv fn Tables.canvas_alpha(t: Tables, bytes: [u8], info: ItemInfo, depth: u32) -> bool fails { pix.Error } {
+    if depth > MAX_DEPTH { fail .Malformed }
+    if info.kind == pix.bmff.code(b"iden") && info.inputs.len() == 1 {
+        let inner = t.find(info.inputs[0])?
+        for id in inner.auxiliary { if t.is_alpha(t.find(id)?) { return true } }
+        return t.canvas_alpha(bytes, inner, depth + 1)?
+    }
+    if info.kind != pix.bmff.code(b"iovl") { return false }
+    let work = work_for(bytes)
+    // The description may lie in `mdat`, beyond the bytes of a partial file. Then the file does not tell.
+    match try joined(bytes, t.ranges(bytes, info, 0, mut work)?) {
+        .Ok(data) => rd(data, 8, 2)? < 0xffff,
+        .Err(_) => false,
+    }
 }
 
 /// Like `open`, for another picture of the file than the primary one.
@@ -148,6 +180,17 @@ pub fn coded_items(bytes: [u8]) -> Vec<Item> fails { pix.Error } {
     let work = work_for(bytes)
     for info in t.infos {
         if is_coded(info.kind) { out.push(coded_item(t, bytes, info, t.props_of(info)?, mut work)?) }
+    }
+    out
+}
+
+/// Up to `most` bytes from the beginning of an item's data.
+pub fn Item.start(item: Item, file: [u8], most: u64) -> Vec<u8> fails { pix.Error } {
+    let out: Vec<u8> = []
+    for r in item.ranges {
+        if out.len() == most { break }
+        let part = r.view(file)?
+        out.push_bytes(part[0..std.num.min(part.len(), most - out.len())])
     }
     out
 }
@@ -171,6 +214,9 @@ pub fn exif(bytes: [u8]) -> Vec<u8> fails { pix.Error } {
     []
 }
 
+/// Smaller copies that are looked at. Comparing the profile of each one with that of the picture takes time.
+priv const MAX_SMALLER: u64 = 32
+
 /// Thumbnails and pyramid levels join the plan only if they can stand in for the picture.
 priv fn plan_of(t: Tables, bytes: [u8], id: u32) -> Plan fails { pix.Error } {
     let budget = Budget { bytes: work_for(bytes) }
@@ -183,7 +229,7 @@ priv fn plan_of(t: Tables, bytes: [u8], id: u32) -> Plan fails { pix.Error } {
     for other in ids {
         if other == id { continue }
         let .Ok(p) = try picture_of(t, bytes, other, 0, true, mut budget) else { continue }
-        if picture.stands_in(p) { smaller.push(p) }
+        if smaller.len() < MAX_SMALLER && picture.stands_in(p) { smaller.push(p) }
     }
     Plan { picture: move picture, smaller: move smaller }
 }
@@ -197,10 +243,25 @@ priv fn Picture.stands_in(p: Picture, small: Picture) -> bool {
     let (a, b) = (w.to_u64() * sh.to_u64(), h.to_u64() * sw.to_u64())
     let skew = if a > b { a - b } else { b - a }
     small.transform.orientation == p.transform.orientation
-        && small.alpha.len() == p.alpha.len()
+        && small.has_alpha() == p.has_alpha()
         && small.premultiplied == p.premultiplied
         && sw < w && sh < h
         && skew <= std.num.max(w, h).to_u64()
+}
+
+/// The size, alpha and orientation of a plan's picture.
+pub fn Plan.info(p: Plan) -> pix.Info {
+    let (w, h) = p.picture.size()
+    pix.Info { w, h, has_alpha: p.picture.has_alpha(), orientation: p.picture.transform.orientation }
+}
+
+priv fn Picture.has_alpha(p: Picture) -> bool {
+    if p.alpha.len() > 0 { return true }
+    match p.shape {
+        .Overlay { fill, .. } => fill[3] < 0xffff,
+        .Identity(inner) => inner[0].has_alpha(),
+        _ => false,
+    }
 }
 
 /// Stored size after the crop.
@@ -339,4 +400,11 @@ priv fn coded_item(t: Tables, bytes: [u8], info: ItemInfo, props: [Prop], mut wo
         }
     }
     item
+}
+
+test "an opaque copy does not stand in for a picture with transparent parts" {
+    let transparent = Picture { shape: .Overlay { fill: [0; 4], parts: [] }, w: 200, h: 200, transform: Transform {} }
+    let item = Item { id: 2, w: 100, h: 100, ranges: [], config: .None }
+    let opaque = Picture { shape: .Coded(move item), w: 100, h: 100, transform: Transform {} }
+    assert !transparent.stands_in(opaque)
 }

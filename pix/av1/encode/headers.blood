@@ -40,7 +40,7 @@ priv fn write_sequence(s: pix.av1.Sequence, level: u64) -> Vec<u8> {
     b.f(4, s.frame_height_bits - 1)
     b.f(s.frame_width_bits, s.max_width - 1)
     b.f(s.frame_height_bits, s.max_height - 1)
-    // Superblocks of 128, filter intra, the edge filter; superres, CDEF, restoration.
+    // 64x64 superblocks, no filter intra, the edge filter and CDEF on, no superres or restoration.
     b.f(6, 0b001010)
     // 8 bits per sample
     b.flag(false)

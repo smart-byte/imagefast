@@ -19,12 +19,33 @@ pub fn decode(bytes: [u8], options: pix.Options) -> pix.Image needs { std.tasks.
 /// Like `decode`, for the item with the given id.
 pub fn decode_item(bytes: [u8], id: u32, options: pix.Options) -> pix.Image needs { std.tasks.Tasks } fails { pix.Error } {
     if !sniff(bytes) { fail .Malformed }
-    render(bytes, pix.heif.open_item(bytes, id)?, options)?
+    render(bytes, with_stream_colours(pix.heif.open_item(bytes, id)?, bytes)?, options)?
 }
 
 priv fn open(bytes: [u8]) -> pix.heif.Plan fails { pix.Error } {
     if !sniff(bytes) { fail .Malformed }
-    pix.heif.open(bytes)?
+    with_stream_colours(pix.heif.open(bytes)?, bytes)?
+}
+
+priv fn with_stream_colours(move plan: pix.heif.Plan, file: [u8]) -> pix.heif.Plan fails { pix.Error } {
+    (move plan).with_colours(file) { item => try stream_colours(item, file) }?
+}
+
+/// The code points in the sequence parameter set of a coded item, `None` where they leave the colours open.
+priv fn stream_colours(item: pix.heif.Item, file: [u8]) -> Option<pix.heif.Nclx> fails { pix.Error } {
+    let .Some(.Hevc(r)) = item.config else { return .None }
+    let .Some(n) = coded_colours(r.view(file)?, item.start(file, 0x1000)?)? else { return .None }
+    // 2 leaves them open.
+    if n.primaries == 2 && n.transfer == 2 { .None } else { .Some(n) }
+}
+
+/// The code points in the configuration record of a coded item, or in `start`, the beginning of its data: an item of type `hev1`
+/// may have its parameter sets there.
+priv fn coded_colours(record: [u8], start: [u8]) -> Option<pix.heif.Nclx> fails { pix.Error } {
+    let stated = pix.hevc.record_colour(record)?
+    if stated is .None { stated = pix.hevc.start_colour(record, start)? }
+    let .Some(c) = stated else { return .None }
+    .Some(pix.heif.Nclx { primaries: c.primaries, transfer: c.transfer, matrix: c.matrix, full_range: c.full_range })
 }
 
 priv fn render(bytes: [u8], plan: pix.heif.Plan, options: pix.Options) -> pix.Image needs { std.tasks.Tasks } fails { pix.Error } {
@@ -39,5 +60,11 @@ priv fn decode_parts(parts: [pix.heif.Coded], m: pix.heif.Mosaic, options: pix.O
         if c.config is .Av1(_) { fail .Unsupported }
         items.push(pix.hevc.Item { hvcc: c.record, data: c.data, max_pixels: c.max_pixels(options) })
     }
-    pix.hevc.decode_tiles(items, m.cols, m.w, m.h, options)?
+    let out = pix.hevc.decode_tiles(items, m.cols, m.w, m.h, options)?
+    for i in 0..out.len() {
+        // The decoder knows the plain matrices only. What the file says replaces them later, and gray needs none.
+        if out[i].cb.data.len() == 0 || parts[i].nclx is .Some(n) && n.matrix != 2 { continue }
+        if coded_colours(parts[i].record, parts[i].data)? is .Some(n) && n.matrix != 2 { out[i].matrix = n.weights()? }
+    }
+    out
 }

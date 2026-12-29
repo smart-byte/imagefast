@@ -28,6 +28,13 @@ test "fixed-width and variable-length descriptors" {
     assert b.leb128()? == 0
 }
 
+test "uvlc with 32 or more leading zeros is the largest 32-bit value" {
+    let data = pack("000000000000000000000000000000001101")
+    let b = Bits { data, pos: 0 }
+    assert b.uvlc()? == 0xffff_ffff
+    assert b.f(3)? == 5
+}
+
 test "leb128 reads multi-byte values" {
     let data = pack("1000000100000001")
     let b = Bits { data, pos: 0 }

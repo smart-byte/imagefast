@@ -5,7 +5,6 @@ namespace pix.hevc
 /// right along the top. The corner sits here; the left sample of row y at `CORNER - 1 - y`, the top one of column x at
 /// `CORNER + 1 + x`. Vector loads may read past the 129 samples in use.
 priv const CORNER: u64 = 64
-priv const LINE: u64 = 160
 
 /// Which reference samples exist: how many past the ends of the left side and the top side, and `sides`, made of
 /// `SIDE_LEFT`, `SIDE_CORNER` and `SIDE_TOP`.

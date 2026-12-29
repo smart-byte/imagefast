@@ -15,11 +15,3 @@ priv fn rd_i32(data: [u8], at: u64) -> i64 fails { pix.Error } {
     rd(data, at, 4)?.to_u32().to_i32().to_i64()
 }
 
-/// Whether the `lit.len()` bytes at `at` spell `lit`.
-pub fn spells(data: [u8], at: u64, lit: str) -> bool {
-    if at > data.len() || data.len() - at < lit.len() { return false }
-    for i in 0..lit.len() {
-        if data[at + i] != lit.byte(i) { return false }
-    }
-    true
-}

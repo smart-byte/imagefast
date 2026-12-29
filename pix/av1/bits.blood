@@ -29,11 +29,8 @@ pub fn Bits.flag(mut b: Bits) -> bool fails { pix.Error } { b.f(1)? == 1 }
 /// uvlc(): a number with a unary length prefix, used for timing values.
 pub fn Bits.uvlc(mut b: Bits) -> u64 fails { pix.Error } {
     let zeros: u64 = 0
-    while b.f(1)? == 0 {
-        zeros += 1
-        if zeros >= 32 { fail .Malformed }
-    }
-    if zeros == 0 { 0 } else { b.f(zeros)? + (1 << zeros) - 1 }
+    while b.f(1)? == 0 { zeros += 1 }
+    if zeros >= 32 { 0xffff_ffff } else if zeros == 0 { 0 } else { b.f(zeros)? + (1 << zeros) - 1 }
 }
 
 /// le(n): n bytes, least significant first, byte aligned.

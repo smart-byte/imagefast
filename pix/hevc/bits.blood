@@ -52,15 +52,6 @@ pub fn Bits.se(mut b: Bits, most: i32) -> i32 fails { pix.Error } {
     v
 }
 
-/// Whether anything but the stop bit and its padding is left.
-pub fn Bits.more(b: Bits) -> bool {
-    let end = b.data.len()
-    while end > 0 && b.data[end - 1] == 0 { end -= 1 }
-    if end == 0 { return false }
-    let stop = end * 8 - 1 - b.data[end - 1].trailing_zeros().to_u64()
-    b.at < stop
-}
-
 /// The first byte after the current position, which must sit on a stop bit followed by zeros.
 pub fn Bits.align(mut b: Bits) -> u64 fails { pix.Error } {
     if !b.flag()? { fail .Malformed }
