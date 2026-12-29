@@ -1,6 +1,6 @@
 # imagefast
 
-> Image dimensions, thumbnails and RAW previews in the browser, on a worker pool. Zero dependencies, 11 KB gzipped, with opt-in decoders for camera RAW, HEIC, TIFF and PSD. ESM only; runs in browsers (Chrome and Edge 94+, Firefox 114+, Safari 17+), not in Node.
+> Image dimensions, thumbnails and RAW previews in the browser, on a worker pool. Zero dependencies, 13 KB gzipped, with opt-in decoders for camera RAW, HEIC, TIFF and PSD. ESM only; runs in browsers (Chrome and Edge 94+, Firefox 114+, Safari 17+), not in Node.
 
 Install with `npm install imagefast`.
 
@@ -24,7 +24,7 @@ const { bitmap } = await fast.bitmap(file, { width: 800, height: 600, fit: 'cove
 
 ## Docs
 
-- [Full documentation](https://imagefast.dev/llms-full.txt): every option with its default, result fields, error codes, formats, the plugin interface and browser requirements
+- [Full documentation](https://imagefast.dev/js/llms-full.txt): every option with its default, result fields, error codes, formats, the plugin interface and browser requirements
 - [Benchmarks](https://github.com/smart-byte/imagefast/blob/main/js/BENCHMARKS.md): method and results
 - [Changelog](https://github.com/smart-byte/imagefast/blob/main/js/CHANGELOG.md)
 

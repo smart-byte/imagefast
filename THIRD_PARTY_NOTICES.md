@@ -2,11 +2,12 @@
 
 Code in the library that was adapted from other projects, and their licences. This file, [LICENSE](LICENSE) and
 [PATENTS.md](PATENTS.md) have to go along with every build. The npm package has
-[a list of its own](js/THIRD_PARTY_NOTICES.md).
+[a list of its own](js/THIRD_PARTY_NOTICES.md). The fonts of imagefast.dev are cut out of Roboto Serif and IBM Plex Mono,
+under the [SIL Open Font License 1.1](site/fonts/OFL.txt). Its photos come from [raw.pixls.us](https://raw.pixls.us), all CC0.
 
-| Project | Licence | Used in |
+| Project and licence | What was taken | Used in |
 |---|---|---|
-| jxl-oxide 0.12 (`jxl-image`, `jxl-bitstream`, `jxl-frame`, MIT or Apache-2.0) | Header field order and distributions, read as a reference | `pix/jxl/header.blood`, `pix/jxl/bits.blood` |
+| jxl-oxide 0.12 (`jxl-image`, `jxl-bitstream`, `jxl-frame`, MIT or Apache-2.0) | Header field order and distributions, read as a reference; no code copied | `pix/jxl/header.blood`, `pix/jxl/bits.blood` |
 | libjxl 0.13 (BSD-3-Clause) | VarDCT mode (block shapes, scan orders, quantisation tables, contexts, inverse transforms, smoothing of the lowest frequencies, XYB and YCbCr to RGB, transfer curves), Modular mode (predictors, weighted predictor, palette, colour transforms, squeeze), entropy codes, ICC decoding, patches, splines, noise, blending, spot colours, restoration filters, upsampling, dithering and their constant tables, ported | `pix/jxl/*.blood` |
 | libjxl 0.13 (BSD-3-Clause) | Lossless encoding: field order of the headers, writing of ANS distributions and alias tables, bit counts of symbols and ICC header prediction, after the encoder and the decoder | `pix/jxl/encode/*.blood` |
 | libjxl 0.13 and libjxl-tiny (BSD-3-Clause) | Lossy encoding: XYB and its constants, forward transforms, quantisation weights, the rules from quality to steps, colour from brightness, contexts and orders of coefficients, layout of the sections, adapted | `pix/jxl/encode/vardct/*.blood` |
@@ -23,7 +24,7 @@ Code in the library that was adapted from other projects, and their licences. Th
 | dcraw 9.28 (free for all uses except its RESTRICTED Foveon functions, which were not used) | Olympus coder, Panasonic format 4 and the split of its blocks, layout of the Pentax code table, Samsung compressions 1 to 3, packing variants, maker note tags, picture borders per sensor size, black from masked columns; Phase One formats 1 to 5, order of the bits and pairs in Hasselblad files, Leaf's tags, Kodak's segments, the DC50 coder with its tables and the two forms of the DC120, Kodak and Epson balance tags, Minolta's header | `pix/raw/misc/*.blood` |
 | dcraw 9.28 (free for all uses except its RESTRICTED Foveon functions, which were not used) | Places of previews in maker notes | `pix/raw/previews.blood` |
 | dcraw 9.28 (free for all uses except its RESTRICTED Foveon functions, which were not used) | CRW files: records of the container, code tables and layout of the blocks, the test for the lowest bits, dark borders per sensor size, places of the white balance, matrices of the PowerShot G1 and Pro90 | `pix/raw/crw/*.blood` |
-| libjpeg-turbo 3.2.1 (IJG licence and BSD-3-Clause) | Arithmetic of the colour conversion, chroma averaging, accurate forward DCT (`jfdctint`) and quantiser rounding, edge and dummy block rules, construction of optimal Huffman tables, the standard progressive scan script; reimplemented, no code copied | `pix/jpeg/encode/*.blood`, `pix/color/*.blood` |
+| libjpeg-turbo 3.2.1 (IJG licence) | Arithmetic of the colour conversion, chroma averaging, accurate forward DCT (`jfdctint`) and quantiser rounding, edge and dummy block rules, construction of optimal Huffman tables, the standard progressive scan script; reimplemented, no code copied | `pix/jpeg/encode/*.blood`, `pix/color/*.blood` |
 | libdeflate 1.27 (MIT, Copyright 2016 Eric Biggers, Copyright 2024 Google LLC) | Inflate: layout and building of the decoding tables and the fast loop. Deflate: hash chains and pairs, greedy and lazy parsing with their limits, block splitting, code lengths. Ported | `pix/flate/tables.blood`, `pix/flate/fast.blood`, `pix/flate/marks.blood`, `pix/flate/match.blood`, `pix/flate/quick.blood`, `pix/flate/parse.blood`, `pix/flate/block.blood`, `pix/flate/codes.blood` |
 | pugz (MIT), rapidgzip (MIT or Apache-2.0) | The method of decoding from the middle of a stream with symbols for the unknown window; no code copied | `pix/flate/marks.blood`, `pix/flate/search.blood`, `pix/flate/parallel.blood` |
 | dav1d 1.6.0 (BSD-2-Clause) | Constant tables (default probabilities, scans, contexts, quantisers, filter taps, noise) and the logic of header, block, coefficient and motion vector parsing, prediction, inverse transforms, the filters after reconstruction and film grain, ported | `pix/av1/*.blood` |
@@ -32,8 +33,8 @@ Code in the library that was adapted from other projects, and their licences. Th
 | Little CMS 2.20 (MIT, Copyright 2023 Marti Maria Saguer) | Meaning of the parametric curves, coding of the connection space, choice of tables, tetrahedral interpolation, grid sizes and the rules for axes that follow the tone curve; reimplemented, no code copied | `pix/icc/*.blood` |
 | libwebp 1.6 (BSD-3-Clause) | Smooth chroma and conversion to RGB, reimplemented | `pix/tiff/webp_blocks.blood` |
 | LibTIFF 4.7.2 (libtiff licence) | Arithmetic of the conversion of uncompressed YCbCr samples, ported; its behaviour used as the reference elsewhere | `pix/tiff/ycc.blood` |
-| libjpeg-turbo 3.2.1 (IJG licence and BSD-3-Clause) | Accurate integer inverse DCT (`jidctint`), reimplemented | `pix/tiff/plain_jpeg.blood` |
-| libjpeg-turbo 3.2.1 (IJG licence and BSD-3-Clause) | Accurate integer inverse DCT (`jidctint`) for 8 and 12 bits, smooth chroma for 12 (`jdsample`), arithmetic decoding with its state table (`jdarith`, `jaricom`), rounding of the smooth chroma, behaviour with damaged files; reimplemented | `pix/jpeg/*.blood`, `pix/color/chroma.blood` |
+| libjpeg-turbo 3.2.1 (IJG licence) | Accurate integer inverse DCT (`jidctint`), reimplemented | `pix/tiff/plain_jpeg.blood` |
+| libjpeg-turbo 3.2.1 (IJG licence) | Accurate integer inverse DCT (`jidctint`) for 8 and 12 bits, smooth chroma for 12 (`jdsample`), arithmetic decoding with its state table (`jdarith`, `jaricom`), rounding of the smooth chroma, behaviour with damaged files; reimplemented | `pix/jpeg/*.blood`, `pix/color/chroma.blood` |
 | x3f tools, 2015 (BSD-3-Clause) | Layout of the container and its sections, unpacking of the settings, codes and prediction of the samples, names and use of the settings for black, white, balance, colours, shading and bad photosites; adapted | `pix/raw/sigma/*.blood` |
 
 ## libwebp
@@ -229,7 +230,9 @@ SOFTWARE.
 ## dav1d
 
 ```
-Copyright © 2018-2019, VideoLAN and dav1d authors
+Copyright © 2018-2025, VideoLAN and dav1d authors
+Copyright © 2018-2023, Two Orioles, LLC
+Copyright © 2018, Niklas Haas
 All rights reserved.
 
 Redistribution and use in source and binary forms, with or without

@@ -18,6 +18,7 @@ const supported = typeof Worker !== 'undefined' && typeof createImageBitmap === 
 let engine;
 let engineKey = '';
 let files = [];
+let chosen = [];
 let results = [];
 let sample;
 let samplePromise;
@@ -99,6 +100,7 @@ function setState(next) {
     next === 'processing' ? 'Cancel' : next === 'dirty' ? 'Apply settings' : mode === 'batch' ? 'Run batch' : 'Run';
   $('download').disabled = mode !== 'single' || !results[0]?.thumbnail || next === 'processing' || next === 'dirty';
   $('download').hidden = mode === 'batch';
+  $('batch-results').inert = next === 'dirty';
   updateSnapshot();
 }
 function updateLog() {
@@ -176,7 +178,15 @@ async function getEngine(selectedFiles, currentToken) {
   const required = [...new Set(containers.filter((container) => container !== 'native'))].sort();
   const plugins = await Promise.all(
     required.map((container) => {
-      if (!pluginPromises.has(container)) pluginPromises.set(container, pluginLoaders[container]());
+      // A failed import is forgotten, so the next file of this type tries to load the plugin again.
+      if (!pluginPromises.has(container))
+        pluginPromises.set(
+          container,
+          pluginLoaders[container]().catch((error) => {
+            pluginPromises.delete(container);
+            throw error;
+          }),
+        );
       return pluginPromises.get(container);
     }),
   );
@@ -398,7 +408,7 @@ async function chooseFiles(selected) {
     return;
   }
   cancelWork(false);
-  files = [...selected];
+  files = chosen = [...selected];
   usingSample = false;
   setMode(files.length > 1 ? 'batch' : 'single');
   updateSource();
@@ -471,7 +481,7 @@ document.querySelectorAll('.mode-switch button').forEach((button) => {
     setMode(button.dataset.mode);
     if (usingSample || !files.length) await useSample();
     else {
-      if (mode === 'single') files = [files[0]];
+      files = mode === 'single' ? chosen.slice(0, 1) : chosen;
       updateSource();
       await processImages();
     }

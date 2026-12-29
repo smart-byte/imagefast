@@ -26,9 +26,10 @@ jobs:
       - run: npx playwright install --with-deps chromium
       - run: npm run type-check
       - run: npm run format:check
-      # The JavaScript of the library beside this package.
-      - run: npx prettier --check ../imagefast/web/*.{js,mjs} ../bench/*.{mjs,json}
+      # The JavaScript of the library and of its page, beside this package.
+      - run: npx prettier --check ../imagefast/web/*.{js,mjs} ../bench/*.{mjs,json} ../site/{index.html,build.mjs,build.test.mjs,race.json,wrangler.jsonc} ../site/app/*.js
       - run: node --test ../imagefast/web/loader.test.mjs
+      - run: node --test ../site/build.test.mjs
       - run: npm run build # the browser suite also smoke-tests dist/
       - run: npm test
       - run: npm run site:build

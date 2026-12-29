@@ -1,0 +1,40 @@
+# imagefast
+
+> One library that reads 15 image formats and writes 10 of them, made for turning images into smaller ones. Written in Blood without dependencies, for Blood, C, Swift, Python, the shell and WebAssembly. Alpha: names can still change.
+
+- Reads camera RAW, JPEG, PNG, WebP, HEIC, AVIF, JPEG XL, TIFF, PSD, GIF, BMP, ICO, QOI, PNM and TGA.
+- Writes JPEG, WebP, AVIF, JPEG XL, PNG, GIF, BMP, QOI, PNM and TGA.
+
+For web pages there is an npm package of the same name. It is another product with another API: [its summary](https://imagefast.dev/js/llms.txt).
+
+Releases have the program for the shell, the library for C with its header, and the WebAssembly modules with `loader.js`, all without HEIC: `imagefast-macos-arm64.tar.gz`, `imagefast-linux-x64.tar.gz`, `imagefast-linux-arm64.tar.gz` and `imagefast-web.tar.gz`.
+
+```bash
+curl -L https://github.com/smart-byte/imagefast/releases/latest/download/imagefast-macos-arm64.tar.gz | tar xz
+./imagefast-macos-arm64/imagefast info photo.nef
+./imagefast-macos-arm64/imagefast convert photo.nef small.webp --width 1024 --quality 80
+```
+
+From Blood 0.0.26, after `blood pkg add github:smart-byte/imagefast@v{{version}} --path pix` (types and errors) and `blood pkg add github:smart-byte/imagefast@v{{version}} --path imagefast --caps Scheduler`, under `provide { std.tasks.PoolTasks }`:
+
+```blood
+let picture = imagefast.thumbnail(bytes, imagefast.Box { width: 1024 })?
+let file = imagefast.encode(picture.pixels, .Webp { quality: 80 })?
+```
+
+- Releases and default builds only recognise HEIC files. `imagefast.heic.cli.main` and `imagefast.heic.cabi`, which you build yourself, decode them: read the patent notes first.
+- From RAW files `thumbnail` takes the JPEG that the camera left in them, if it is large enough. `convert` in the shell develops the sensor, unless `--camera-jpeg` is given.
+- Thumbnails are upright, in sRGB and carry no metadata. Pictures have 8 bits per channel, and of an animation only the first picture counts.
+- Tested on Apple silicon, on Linux for ARM, on macOS and Linux for Intel under Rosetta, and as WebAssembly. Windows is untested.
+
+## Docs
+
+- [README](https://github.com/smart-byte/imagefast/blob/main/README.md): how to use it from Blood, the shell, C and JavaScript, platforms, speed, size and limits
+- [Benchmarks](https://github.com/smart-byte/imagefast/blob/main/bench/RESULTS.md): all jobs, and [how they were measured](https://github.com/smart-byte/imagefast/blob/main/bench/README.md)
+- [Functions for C](https://github.com/smart-byte/imagefast/blob/main/imagefast/cabi/cabi.blood): flags, encodings and results
+- [Patents](https://github.com/smart-byte/imagefast/blob/main/PATENTS.md): HEIC, AVIF and DNG
+
+## Optional
+
+- [Design](https://github.com/smart-byte/imagefast/blob/main/DESIGN.md)
+- [Third-party notices](https://github.com/smart-byte/imagefast/blob/main/THIRD_PARTY_NOTICES.md)

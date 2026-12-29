@@ -15,6 +15,10 @@ node --test imagefast/web/loader.test.mjs
   [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) with its licence.
 - One change per pull request.
 
+[imagefast.dev](https://imagefast.dev) is made of `site/`, with the page of the npm package below `/js/`. To see a change,
+build the WebAssembly module as in [README.md](README.md), run `npm run site:build` in `js` and `node site/build.mjs`, and
+serve `site/dist`.
+
 ## Releasing
 
 For maintainers. A tag that starts with `v` releases the library, `js-v` is [for the npm package](js/CONTRIBUTING.md#releasing).
