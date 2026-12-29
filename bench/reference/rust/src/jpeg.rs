@@ -4,18 +4,18 @@ use crate::bench::Out;
 use crate::common::{self, Job, Opts};
 use std::io::Cursor;
 use zune_core::colorspace::ColorSpace;
-use zune_core::options::DecoderOptions;
+use zune_core::options::{DecoderOptions, JpegScale};
 
 pub fn job(lib: &str, op: &str, pos: &[String], o: &Opts) -> Result<Job, String> {
     match (lib, op) {
         ("zune-jpeg", "decode") => {
             let file = common::arg(pos, 0, "file")?.to_string();
             let data = common::read(&file)?;
-            // zune-jpeg has no reduced-size decode, so --want is ignored.
+            let want = o.want;
             Ok(Job {
                 file,
                 threads: 1,
-                run: Box::new(move || decode_zune(&data)),
+                run: Box::new(move || decode_zune(&data, |w, h| want.is_some_and(|n| w.max(h) >= n))),
             })
         }
         ("jpeg-decoder", "decode") => {
@@ -50,9 +50,31 @@ pub fn job(lib: &str, op: &str, pos: &[String], o: &Opts) -> Result<Job, String>
     }
 }
 
-pub(crate) fn decode_zune(data: &[u8]) -> Result<Out, String> {
+/// The scales that zune-jpeg reduces to, from one eighth up.
+const SCALES: [JpegScale; 7] = [
+    JpegScale::Eighth,
+    JpegScale::Quarter,
+    JpegScale::ThreeEighths,
+    JpegScale::Half,
+    JpegScale::FiveEighths,
+    JpegScale::ThreeQuarters,
+    JpegScale::SevenEighths,
+];
+
+/// The smallest picture that is large `enough` in width and height, or the whole one.
+pub(crate) fn decode_zune(data: &[u8], enough: impl Fn(u32, u32) -> bool) -> Result<Out, String> {
     let opts = DecoderOptions::new_fast().jpeg_set_out_colorspace(ColorSpace::RGBA);
     let mut dec = zune_jpeg::JpegDecoder::new_with_options(zune_core::bytestream::ZCursor::new(data), opts);
+    dec.decode_headers().map_err(|e| format!("zune-jpeg: {e:?}"))?;
+    for scale in SCALES {
+        let (w, h) = dec.scaled_dimensions(scale).ok_or("zune-jpeg: no size")?;
+        let (w, h) = (w as u32, h as u32);
+        if enough(w, h) {
+            let mut bytes = vec![0; dec.scaled_output_buffer_size(scale).ok_or("zune-jpeg: no size")?];
+            dec.decode_scaled_into(scale, &mut bytes).map_err(|e| format!("zune-jpeg: {e:?}"))?;
+            return Ok(Out { w, h, bytes });
+        }
+    }
     let px = dec.decode().map_err(|e| format!("zune-jpeg: {e:?}"))?;
     let info = dec.info().ok_or("zune-jpeg: no info")?;
     Ok(Out { w: info.width as u32, h: info.height as u32, bytes: px })
@@ -63,7 +85,7 @@ fn decode_jpeg_decoder(data: &[u8], want: Option<u32>) -> Result<Out, String> {
     dec.read_info().map_err(|e| format!("jpeg-decoder: {e}"))?;
     let info = dec.info().ok_or("jpeg-decoder: no info")?;
     if let Some(n) = want {
-        // Keep the longest edge at or above n; the decoder picks the largest DCT scale that fits.
+        // Keep the longest edge at or above n; the decoder picks the smallest DCT scale that is large enough.
         let (w, h) = (info.width as f64, info.height as f64);
         let longest = w.max(h);
         if (n as f64) < longest {

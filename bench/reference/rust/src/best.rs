@@ -1,6 +1,5 @@
-//! `best-rs thumb`: the fastest Rust pipeline found by the benchmarks.
-//! JPEG decode (zune-jpeg), fast_image_resize (premultiplied Lanczos3),
-//! then jpeg-encoder, image-webp (lossy) or png (fastest) encode.
+//! `best-rs thumb`: a thumbnail made in Rust alone. zune-jpeg, png or image-webp decodes, fast_image_resize (premultiplied
+//! Lanczos3) resizes, then jpeg-encoder, image-webp (lossy) or png (fastest) encodes.
 
 use crate::bench::Out;
 use crate::common::{self, Job, Opts};
@@ -35,7 +34,7 @@ fn thumb(
     to: &str,
     q: u8,
 ) -> Result<Out, String> {
-    let decoded = decode_any(data)?;
+    let decoded = decode_any(data, target)?;
     let (w, h) = (decoded.w, decoded.h);
     let (tw, th) = if target >= w {
         (w, h)
@@ -66,9 +65,9 @@ fn thumb(
     }
 }
 
-fn decode_any(data: &[u8]) -> Result<Out, String> {
+fn decode_any(data: &[u8], width: u32) -> Result<Out, String> {
     if data.starts_with(&[0xFF, 0xD8]) {
-        jpeg::decode_zune(data)
+        jpeg::decode_zune(data, |w, _| w >= width)
     } else if data.starts_with(&[0x89, b'P', b'N', b'G']) {
         png::decode_png(data)
     } else if data.len() > 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
