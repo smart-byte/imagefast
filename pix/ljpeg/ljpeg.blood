@@ -102,7 +102,11 @@ priv fn walk(bytes: [u8], mut tables: [Option<Table>; 4], mut restart: u64) -> (
     loop {
         let seg = segment_at(bytes, at)?
         match seg.code {
-            0xC3 => found = .Some((parse_frame(bytes, seg)?, seg.start)),
+            0xC3 => {
+                // `probe` tells callers the size of the first frame.
+                if found is .Some(_) { fail .Malformed }
+                found = .Some((parse_frame(bytes, seg)?, seg.start))
+            },
             0xC4 => parse_tables(bytes, seg, mut tables)?,
             0xDD => restart = be16(bytes, seg.start)?.to_u64(),
             0xDA => {
@@ -145,9 +149,11 @@ priv fn open(bytes: [u8]) -> Scan fails { pix.Error } {
     let (header, frame, sos) = walk(bytes, mut tables, mut restart)?
     let n = header.components.to_u64()
     let p = sos.start
-    if sos.end < p + 4 + 2 * n { fail .Malformed }
+    if sos.end < p + 1 { fail .Malformed }
+    let scanned = bytes[p].to_u64()
+    if sos.end < p + 4 + 2 * scanned { fail .Malformed }
     // One scan with every component in frame order is the only layout raw files use.
-    if bytes[p].to_u64() != n { fail .Unsupported }
+    if scanned != n { fail .Unsupported }
     let used: Vec<Table> = []
     for i in 0..n {
         if bytes[p + 1 + 2 * i] != bytes[frame + 6 + 3 * i] { fail .Unsupported }
@@ -282,19 +288,21 @@ priv fn shape_of(scan: Scan, y: u64) -> Shape {
 /// bytes it is given, so an interval must not come with the rest of the stream.
 priv fn interval_at(bytes: [u8], from: u64, more: bool) -> (u64, u64) fails { pix.Error } {
     if !more { return (bytes.len(), bytes.len()) }
-    let next = after_restart(bytes, from)?
-    (next - 2, next)
+    after_restart(bytes, from)?
 }
 
-/// The offset behind the next restart marker.
-priv fn after_restart(bytes: [u8], from: u64) -> u64 fails { pix.Error } {
+/// Where the entropy-coded bytes from `from` end, and the offset behind the next restart marker. Fill bytes
+/// may come in front of the marker.
+priv fn after_restart(bytes: [u8], from: u64) -> (u64, u64) fails { pix.Error } {
     let p = from
     loop {
         p = std.bytes.find_byte(bytes, p, bytes.len(), 0xFF)
-        if p + 1 >= bytes.len() { fail .Malformed }
-        let code = bytes[p + 1]
-        if code >= 0xD0 && code <= 0xD7 { return p + 2 }
-        if code != 0 { fail .Malformed }
+        let q = p + 1
+        while q < bytes.len() && bytes[q] == 0xFF { q += 1 }
+        if q >= bytes.len() { fail .Malformed }
+        let code = bytes[q]
+        if code >= 0xD0 && code <= 0xD7 { return (p, q + 1) }
+        if code != 0 || q != p + 1 { fail .Malformed }
         p += 2
     }
 }

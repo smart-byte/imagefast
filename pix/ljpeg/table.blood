@@ -4,9 +4,8 @@ namespace pix.ljpeg
 /// Bits that index a table of `Tables.entries`, and one of `Tables.short`.
 priv const FAST_BITS: u64 = 11
 priv const SHORT_BITS: u64 = 10
-/// Places in `Tables.short` that a lane's tables take, and all that there are.
+/// Places in `Tables.short` that a lane's tables take.
 priv const SET: u64 = 4
-priv const PLACES: u64 = 32
 /// An entry that `rare` has to look up. Its length is more than a window holds.
 priv const ENTRY_RARE: u32 = 128
 

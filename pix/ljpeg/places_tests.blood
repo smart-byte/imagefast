@@ -128,3 +128,39 @@ test "a damaged tile gives samples or an error, as it does by itself" {
         assert (try decode_parts_into([part], mut out.view_of_mut(), 80)).err() == .Some(pix.Error.Malformed)
     }
 }
+
+test "columns of every width and count put their samples where the picture has them" {
+    provide { std.tasks.PoolTasks } {
+        // Pictures and frames of the same number of samples, so that columns may be wider than a row of the frame.
+        for n in [1u64, 2, 3, 4, 6, 8, 12, 24] {
+            for a in 1..n + 1 {
+                if n % a != 0 { continue }
+                let src = walk_samples(n, 14, n + a)
+                let stream = encode(Job { w: a, h: n / a }, src)
+                for c in 1..n + 1 {
+                    if n % c != 0 { continue }
+                    let d = n / c
+                    for count in 0..c + 1 {
+                        for width in 1..c + 1 {
+                            if count * width > c { continue }
+                            let out: Vec<u16> = Vec.filled<u16>(n, 0)
+                            let cut = Columns { count, width }
+                            decode_columns_into(stream, mut out.view_of_mut(), c, d, cut)?
+                            let kept = if count == 0 { 0 } else { std.num.min(count, (c - 1) / width) }
+                            let at: u64 = 0
+                            for s in 0..kept + 1 {
+                                let wide = if s < kept { width } else { c - kept * width }
+                                for y in 0..d {
+                                    for x in 0..wide {
+                                        assert out[y * c + s * width + x] == src[at]
+                                        at += 1
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
