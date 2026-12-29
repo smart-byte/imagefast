@@ -40,9 +40,9 @@ pub fn PlainJpeg.new(tables: [u8]) -> PlainJpeg {
     j
 }
 
-/// Decodes `src`, a block of `w` by `h` pixels, into rows of interleaved samples of `bits` bits with `n` samples each.
-/// Returns the number of bytes, 0 if nothing could be decoded.
-pub fn PlainJpeg.decode(mut j: PlainJpeg, src: [u8], w: u64, h: u64, n: u64, bits: u64, mut out: [u8]) -> u64 {
+/// Decodes `src`, a block `w` pixels wide, into rows of interleaved samples of `bits` bits with `n` samples each. Its picture
+/// may have `most` pixels. Returns the number of bytes, 0 if nothing could be decoded.
+pub fn PlainJpeg.decode(mut j: PlainJpeg, src: [u8], w: u64, most: u64, n: u64, bits: u64, mut out: [u8]) -> u64 {
     j.parts.clear()
     j.restart = 0
     let .Ok(at) = try j.read_markers(src) else { return 0 }
@@ -51,7 +51,7 @@ pub fn PlainJpeg.decode(mut j: PlainJpeg, src: [u8], w: u64, h: u64, n: u64, bit
     let (max_h, max_v) = j.largest()
     // A frame much larger than its block would get planes out of all proportion. Each block takes at least one bit.
     let units = ((j.w + max_h * 8 - 1) / (max_h * 8)) * ((j.h + max_v * 8 - 1) / (max_v * 8))
-    if units / 8 > src.len() - at + 4096 || j.w > w + 64 || j.h > h + 64 { return 0 }
+    if units / 8 > src.len() - at + 4096 || j.w * j.h > most { return 0 }
     j.scan(src, at)
     let line = (w * n * bits + 7) / 8
     for y in 0..rows { j.pack_row(y, w, max_h, max_v, mut out[y * line..(y + 1) * line]) }

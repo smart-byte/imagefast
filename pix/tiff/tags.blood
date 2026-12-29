@@ -14,6 +14,7 @@ priv const TAG_SAMPLES: u16 = 277
 priv const TAG_ROWS_PER_STRIP: u16 = 278
 priv const TAG_STRIP_COUNTS: u16 = 279
 priv const TAG_PLANAR: u16 = 284
+priv const TAG_PAGE_NUMBER: u16 = 297
 priv const TAG_T4_OPTIONS: u16 = 292
 priv const TAG_PREDICTOR: u16 = 317
 priv const TAG_COLOR_MAP: u16 = 320

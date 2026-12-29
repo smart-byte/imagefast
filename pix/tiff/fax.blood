@@ -54,8 +54,8 @@ pub fn Fax.decode(mut f: Fax, src: [u8], compression: u64, options: u64, w: u64,
             if b.ended() { break }
             f.row_1d(mut b, w)
         }
-        if !whole && compression != FAX_G3 { break }
         paint_runs(f.here, w, mut out[at..at + stride])
+        if !whole && compression != FAX_G3 { break }
         std.mem.swap(mut f.here, mut f.above)
         at += stride
         if compression == FAX_RLE { b.bit = (b.bit + 7) & ~7 }
@@ -106,9 +106,10 @@ priv fn FaxBits.run(mut b: FaxBits, table: [u16; 8192], most: u64) -> Option<u64
     }
 }
 
-/// Ends the row's changes, so that looking for one always finds the width.
-priv fn close_row(mut here: Vec<u32>, count: u64, w: u64) {
+/// Ends the row's changes at `at`, so that looking for one always finds the width. Behind a wrong code the row is white.
+priv fn close_row(mut here: Vec<u32>, count: u64, at: u64, w: u64) {
     for i in count..std.num.min(count + 4, here.len()) { here[i] = w.to_u32() }
+    if count & 1 == 1 { here[count] = at.to_u32() }
 }
 
 /// Decodes a row of runs. False if it holds a wrong code; what came before stays.
@@ -131,7 +132,7 @@ priv fn Fax.row_1d(mut f: Fax, mut b: FaxBits, w: u64) -> bool {
         f.here[count] = at.to_u32()
         count += 1
     }
-    close_row(mut f.here, count, w)
+    close_row(mut f.here, count, at, w)
     good
 }
 
@@ -187,24 +188,28 @@ priv fn Fax.row_2d(mut f: Fax, mut b: FaxBits, w: u64) -> bool {
                     good = false
                     break
                 }
-                let second = if black_first { b.run(white, w - at - n) } else { b.run(black, w - at - n) }
+                at += n
+                f.here[count] = at.to_u32()
+                count += 1
+                let second = if black_first { b.run(white, w - at) } else { b.run(black, w - at) }
                 let .Some(m) = second else {
                     good = false
                     break
                 }
-                f.here[count] = (at + n).to_u32()
-                f.here[count + 1] = (at + n + m).to_u32()
-                count += 2
-                at += n + m
+                at += m
+                f.here[count] = at.to_u32()
+                count += 1
             },
             .Bad => {
+                // An early end of the line, or uncompressed data. libtiff gives the rest of the row the colour it is at.
+                at = w
                 good = false
                 break
             },
         }
         started = true
     }
-    close_row(mut f.here, count, w)
+    close_row(mut f.here, count, at, w)
     good
 }
 

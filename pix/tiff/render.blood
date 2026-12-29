@@ -53,6 +53,7 @@ priv fn Codec.load_wide(mut c: Codec, p: view Page, data: [u8], mut out: [u8]) n
             starts.push(total)
             total += part.len()
         }
+        if total == 0 { fail .Malformed }
         std.tasks.par_for_chunks_mut(mut out, chunk) { i, mut rows =>
             gather(parts, starts, i * chunk, mut rows)
             if p.predictor > 1 { undo_predictor(p, mut rows) }
@@ -60,7 +61,8 @@ priv fn Codec.load_wide(mut c: Codec, p: view Page, data: [u8], mut out: [u8]) n
         return
     }
     let got = if (p.compression == DEFLATE || p.compression == OLD_DEFLATE) && !p.reversed {
-        pix.flate.unzlib_parallel_into(src, mut out) catch { pix.Error.Malformed | pix.Error.Unsupported | pix.Error.TooLarge { .. } => kept(out) }
+        // Fails if the strip holds more rows than the picture, too.
+        pix.flate.unzlib_parallel_into(src, mut out) catch { pix.Error.Malformed | pix.Error.Unsupported | pix.Error.TooLarge { .. } => pix.flate.unzlib_part_into(src, mut out) }
     } else {
         c.unpack(p, src, mut out)
     }
@@ -75,8 +77,9 @@ pub fn Page.sound(p: view Page, data: [u8], wanted: [u64]) fails { pix.Error } {
     if p.block_w > p.w + 65536 { fail .Malformed }
     let planes = if p.planar { wanted.len() } else { 1 }
     let pixels = p.w.saturating_mul(p.h)
-    if p.band_size(planes) > pixels.saturating_mul(32).saturating_add(data.len() * 1024 + (1 << 20)) { fail .Malformed }
+    if p.band_size(planes) > pixels.saturating_mul(32).saturating_add(data.len() * 1024 + (1 << 26)) { fail .Malformed }
     let decoded: u64 = 0
+    let jpeg = p.compression == JPEG || p.compression == OLD_JPEG
     if !p.stored_plain() {
         let blocks = p.across * p.down
         for plane in 0..planes {
@@ -84,9 +87,14 @@ pub fn Page.sound(p: view Page, data: [u8], wanted: [u64]) fails { pix.Error } {
             for i in first..std.num.min(first + blocks, p.offsets.len()) { if !p.stored(data, i).is_empty() { decoded += 1 } }
         }
         decoded = decoded.saturating_mul(p.block_size(0))
+        // Empty tiles may all name one block, which is short, except that JPEG can have its tables there.
+        if p.claimed(data) > shared_limit(data).saturating_add(decoded / (if jpeg { 8 } else { 32 })) { fail .Malformed }
     }
     let shown = pixels.saturating_mul((p.chunk_samples() * planes * p.bits + 7) / 8)
-    if std.num.max(decoded, shown) > pixels.saturating_mul(64).saturating_add(data.len() * 4096 + (1 << 20)) { fail .Malformed }
+    // JPEG takes time for even tiles, too, and does not pack them as well.
+    let explained = if jpeg { data.len() * 512 + (1 << 22) } else { data.len() * 4096 + (1 << 26) }
+    let around = std.num.max(shown.saturating_mul(8), if jpeg { 0 } else { pixels.saturating_mul(64) })
+    if shown > pixels.saturating_mul(64).saturating_add(explained) || decoded > around.saturating_add(explained) { fail .Malformed }
 }
 
 /// How many bands one task takes, given the bytes that a band leads to.

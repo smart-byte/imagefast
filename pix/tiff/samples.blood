@@ -38,10 +38,6 @@ pub fn Depth.new(bits: u64, format: Format, big_endian: bool, lowest: f64, highe
     d
 }
 
-/// Bytes that `n` samples take.
-@inline
-priv fn Depth.size(d: Depth, n: u64) -> u64 { (n * d.bits + 7) / 8 }
-
 /// Converts the first `n` samples of `src`.
 pub fn Depth.to_bytes(d: Depth, src: [u8], n: u64, mut out: [u8]) requires src.len() * 8 >= n * d.bits && out.len() >= n {
     if d.format == .Real { return d.reals(src, n, mut out) }

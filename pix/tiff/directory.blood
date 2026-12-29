@@ -12,8 +12,15 @@ priv fn overview(main: pix.ifd.Directory, p: view Page, options: pix.Options) ->
         let .Ok((dw, dh)) = try size_of(d) else { continue }
         // The first bit marks a smaller version of another picture.
         let kind = number_or(d, TAG_SUBFILE, 0)
+        // What comes behind the next whole picture belongs to that one.
+        if d.at != main.at && kind & 5 == 0 { break }
         let edge = std.num.max(dw, dh)
         if kind & 1 == 0 || kind & 4 != 0 || edge >= least || edge < options.long_edge.to_u64() { continue }
+        // Most overviews name no page, orientation or profile: those of the picture are meant. One that names others is
+        // left out.
+        let (page, turn) = (number_or(main, TAG_PAGE_NUMBER, 0), number_or(main, TAG_ORIENTATION, 1))
+        if number_or(d, TAG_PAGE_NUMBER, page) != page || number_or(d, TAG_ORIENTATION, turn) != turn { continue }
+        if d.find(TAG_ICC).is_some() && bytes_of(d, TAG_ICC) != bytes_of(main, TAG_ICC) { continue }
         // Rounding may change the shorter side by a pixel.
         if std.num.max(dw * h, dh * w) - std.num.min(dw * h, dh * w) > std.num.max(w, h) * 2 { continue }
         let .Ok(q) = try Page.read(d) else { continue }

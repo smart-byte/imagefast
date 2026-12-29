@@ -5,6 +5,8 @@ namespace pix.tiff
 pub struct Paint {
     pub layout: pix.Layout,
     pub depth: Depth,
+    /// That of real alpha with bounds, which are its own.
+    priv alpha_depth: Option<Depth>,
     /// The samples that matter: colours, then alpha.
     pub wanted: Vec<u64>,
     /// Colours of a palette, red lowest.
@@ -30,24 +32,45 @@ pub fn Paint.new(dir: pix.ifd.Directory, p: view Page, profile: [u8]) -> Paint n
     if p.alpha is .Some(a) { wanted.push(a) }
     let gray = p.space == .White || p.space == .Black
     let layout: pix.Layout = if gray { if has_alpha { .GrayAlpha } else { .Gray } } else if has_alpha { .Rgba } else { .Rgb }
+    // One scale serves all colours: from the lowest of their bounds to the highest.
     let (lowest, highest) = (real_of(dir, TAG_LOWEST, 0, 0.0), real_of(dir, TAG_HIGHEST, 0, 1.0))
+    for i in 1..colour_samples(p.space) {
+        lowest = std.num.min(lowest, real_of(dir, TAG_LOWEST, i, lowest))
+        highest = std.num.max(highest, real_of(dir, TAG_HIGHEST, i, highest))
+    }
     let bounded = dir.find(TAG_LOWEST).is_some() && dir.find(TAG_HIGHEST).is_some()
+    let alpha_depth: Option<Depth> = match p.alpha {
+        .Some(a) if bounded && p.format == .Real => .Some(Depth.new(p.bits, .Real, p.big_endian, real_of(dir, TAG_LOWEST, a, lowest), real_of(dir, TAG_HIGHEST, a, highest))),
+        _ => .None,
+    }
     Paint {
-        layout, wanted,
+        layout, wanted, alpha_depth: move alpha_depth,
         depth: Depth.new(p.bits, p.format, p.big_endian, if bounded { lowest } else { 0.0 }, if bounded { highest } else { 1.0 }),
         map: if p.space == .Palette { palette_of(dir, p.bits)? } else { [] },
-        ycc: if p.space == .Ycc { .Some(ycc_of(dir)?) } else { .None },
+        ycc: if p.space == .Ycc { .Some(ycc_of(dir, if p.format == .Real { 8 } else { p.bits })?) } else { .None },
         lab: if p.space == .Lab || p.space == .LabOffset { .Some(pix.icc.LabToSrgb.new()?) } else { .None },
         inks: if p.space == .Inks && !profile.is_empty() { (try pix.icc.Transform.new(profile)).ok() } else { .None },
     }
 }
 
-priv fn ycc_of(dir: pix.ifd.Directory) -> YccTables fails { pix.Error } {
+/// The levels of the picture's YCbCr samples with `bits` bits each, as 8-bit codes for the tables.
+priv fn levels_of(dir: pix.ifd.Directory, bits: u64) -> [f64; 6] {
+    // The shift of 64 bits would overflow, so the top value is written out.
+    let top: f64 = if bits == 64 { 18446744073709551615.0 } else { ((1u64 << bits) - 1).to_f64() }
+    let middle = (top + 1.0) / 2.0
+    let fallback: [f64; 6] = [0.0, top, middle, top, middle, top]
+    let range: [f64; 6] = [0.0; 6]
+    for i in 0..6u64 {
+        let v = real_of(dir, TAG_REFERENCE_BLACK_WHITE, i, fallback[i])
+        range[i] = if bits == 8 { v } else { (v * 255.0 / top + 0.5).to_i32().to_f64() }
+    }
+    range
+}
+
+priv fn ycc_of(dir: pix.ifd.Directory, bits: u64) -> YccTables fails { pix.Error } {
     let weights: [f64; 3] = [0.299, 0.587, 0.114]
     for i in 0..3u64 { weights[i] = real_of(dir, TAG_YCC_WEIGHTS, i, weights[i]) }
-    let range: [f64; 6] = [0.0, 255.0, 128.0, 255.0, 128.0, 255.0]
-    for i in 0..6u64 { range[i] = real_of(dir, TAG_REFERENCE_BLACK_WHITE, i, range[i]) }
-    YccTables.new(weights, range)?
+    YccTables.new(weights, levels_of(dir, bits))?
 }
 
 /// All reds, all greens, all blues, each with 16 bits; some writers use only the lower eight.
@@ -107,6 +130,13 @@ priv fn Paint.unpack(paint: view Paint, p: view Page, band: Band, plane: u64, y:
         // Data that ends early leaves the rest at 0.
         let there = std.num.min(count, src.len() * 8 / p.bits)
         paint.depth.to_bytes(src, there, mut out[left * n..left * n + count])
+        if paint.alpha_depth is .Some(d) && p.alpha is .Some(a) {
+            if !p.planar {
+                for i in 0..there / n { d.to_bytes(src[(i * n + a) * p.bits / 8..], 1, mut out[(left + i) * n + a..]) }
+            } else if paint.wanted[plane] == a {
+                d.to_bytes(src, there, mut out[left..left + count])
+            }
+        }
         for i in there..count { out[left * n + i] = 0 }
     }
 }

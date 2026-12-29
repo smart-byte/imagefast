@@ -47,6 +47,8 @@ priv fn decode_pixels(dir: pix.ifd.Directory, p: Page, icc: [u8], options: pix.O
     needs { std.tasks.Tasks } fails { pix.Error }
 {
     let data = dir.tiff.data
+    // JPEG streams get JPEG's own weights and levels whatever the tags of the page say, as in libtiff. Only old-style ones may
+    // have the range of video.
     if p.is_common_jpeg() {
         let pixels = if p.compression == OLD_JPEG { p.old_jpeg_pixels(dir, options)? } else { p.jpeg_pixels(data, options)? }
         return if p.space == .White { flipped(move pixels) } else { pixels }

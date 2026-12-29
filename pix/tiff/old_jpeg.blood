@@ -21,13 +21,14 @@ priv fn Page.any_old_jpeg(p: view Page, dir: pix.ifd.Directory, options: pix.Opt
     let at = number_of(dir, TAG_JPEG_STREAM, 0)?
     if at > 0 && at < data.len() && pix.jpeg.sniff(data[at..]) {
         // The length that belongs to it is often wrong.
-        if p.whole_jpeg(data[at..], k, options) is .Some(pixels) { return pixels }
+        if p.whole_jpeg(data[at..], k) is .Some(pixels) { return pixels }
     }
     if pix.jpeg.sniff(p.stored(data, 0)) { return p.jpeg_pixels(data, options)? }
+    p.sound(data, [0])?
     let count = p.across * p.down
     let h = if p.tiled { p.block_h * count } else { p.h }
     let stream = p.rebuilt(dir, h)?
-    let image = pix.jpeg.decode_with_tables(stream, [], p.space == .Rgb, pix.jpeg.MOST_SCANS, k, block_pixels(p.block_w, h, options))?
+    let image = pix.jpeg.decode_with_tables(stream, [], p.space == .Rgb, pix.jpeg.MOST_SCANS, k, most_at_once(options))?
     let canvas = Canvas.new(k)
     if !canvas.place(p, image, 0, count) { fail .Malformed }
     canvas.pixels(p, p.space == .Rgb)?
