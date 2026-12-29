@@ -217,6 +217,12 @@ test "neither tiny reduced frames nor a tiny screen let a small file cost any am
         assert (try frames(gif_of(1, 1, sheets), options)).err() == .Some(pix.Error.TooLarge { w: 1, h: 1 })
         sheets.truncate(16)
         assert frames(gif_of(1, 1, sheets), options)?.len() == 16
+        // Work is counted in whole units of the limit: 17 screens of 19 pixels are 323, above 20 times 16.
+        let row: Vec<Drawing> = []
+        for x in 0..17u64 { row.push(Drawing { x, y: 0, w: 1, h: 1, interlace: false, disposal: .Keep, transparent: NO_INDEX, pixels: [1] }) }
+        let wide = gif_of(19, 1, row)
+        assert (try frames(wide.clone(), pix.Options { long_edge: 1, max_pixels: 20 })).err() == .Some(pix.Error.TooLarge { w: 19, h: 1 })
+        assert frames(wide, pix.Options { long_edge: 1, max_pixels: 21 })?.len() == 17
     }
 }
 
@@ -252,5 +258,30 @@ test "a frame without data, a table or a screen size is still a picture" {
         let .Packed(blank) = decode(file.view_of()[0..24], pix.Options {})?.pixels else { fail pix.Error.Unsupported }
         assert blank.data == [0u8; 8]
         assert (try decode(file, pix.Options { max_pixels: 1 })).err() == .Some(pix.Error.TooLarge { w: 2, h: 1 })
+    }
+}
+
+test "a plain text extension uses up the graphic control before it" {
+    provide { std.tasks.PoolTasks } {
+        let file: Vec<u8> = [71, 73, 70, 56, 57, 97, 1, 0, 1, 0, 0x80, 0, 0, 0, 0, 0, 0, 255, 0, 0]
+        file.push_bytes([0x21, 0xf9, 4, 1, 0, 0, 0, 0])
+        file.push_bytes([0x21, 0x01, 12, 0, 0, 0, 0, 1, 0, 1, 0, 1, 1, 0, 1, 1, 0x41, 0])
+        file.push_bytes([0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 0x01, 0, 0x3b])
+        let .Packed(r) = decode(file, pix.Options {})?.pixels else { fail pix.Error.Unsupported }
+        assert r.data == [0u8, 0, 0, 255]
+    }
+}
+
+test "an ICC profile in an application extension comes with the picture" {
+    provide { std.tasks.PoolTasks } {
+        let file: Vec<u8> = [71, 73, 70, 56, 57, 97, 1, 0, 1, 0, 0x80, 0, 0, 0, 0, 0, 0, 255, 0, 0]
+        for data in [[0u8].to_vec(), [2u8, 9, 8, 1, 7, 0].to_vec()] {
+            file.push_bytes([0x21, 0xff, 11])
+            file.push_bytes(b"ICCRGBG1012")
+            file.push_bytes(data)
+        }
+        file.push_bytes([0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 0x01, 0, 0x3b])
+        let image = decode(file, pix.Options {})?
+        assert image.icc == [9u8, 8, 7]
     }
 }

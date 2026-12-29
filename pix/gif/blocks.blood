@@ -32,7 +32,8 @@ priv struct Piece {
 @derive(Copy, Eq)
 priv enum Disposal { Keep, Clear, Restore }
 
-priv struct Movie { w: u32, h: u32, pieces: Vec<Piece> }
+/// `icc_at` is where the blocks of the colour profile start, or 0.
+priv struct Movie { w: u32, h: u32, pieces: Vec<Piece>, icc_at: u64 }
 
 /// The settings of a graphic control extension, which hold for the next frame only.
 @derive(Copy)
@@ -74,11 +75,18 @@ priv fn movie(b: [u8], first_only: bool) -> Movie fails { pix.Error } {
     let (global, start) = table_at(b[10], 13)
     let at = start
     let control = Control {}
+    let icc_at: u64 = 0
     let pieces: Vec<Piece> = []
     while at < b.len() {
         let tag = b[at]
         if tag == 0x21 && at + 2 < b.len() {
             if b[at + 1] == 0xf9 && b[at + 2] >= 4 && at + 7 <= b.len() { control = control_at(b, at + 3) }
+            // Plain text is drawn like a picture, so it takes the control of the frame before.
+            if b[at + 1] == 0x01 { control = Control {} }
+            // One without data is no profile.
+            if b[at + 1] == 0xff && b[at + 2] == 11 && at + 14 < b.len() && icc_at == 0 && b[at + 14] != 0 && b[at + 3..at + 14] == b"ICCRGBG1012" {
+                icc_at = at + 14
+            }
             let (_, next, _) = chain(b, at + 2)
             at = next
         } else if tag == 0x2c && at + 11 <= b.len() {
@@ -107,7 +115,22 @@ priv fn movie(b: [u8], first_only: bool) -> Movie fails { pix.Error } {
         w: if w == 0 { (first.x + first.w).to_u32() } else { w },
         h: if h == 0 { (first.y + first.h).to_u32() } else { h },
         pieces: move pieces,
+        icc_at,
     }
+}
+
+/// The data of a chain of sub-blocks, joined: the profile of an application extension.
+priv fn sub_blocks(b: [u8], from: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at = from
+    while at < b.len() {
+        let n = b[at].to_u64()
+        if n == 0 { break }
+        let end = std.num.min(at + 1 + n, b.len())
+        out.push_bytes(b[at + 1..end])
+        at = end
+    }
+    out
 }
 
 priv fn control_at(b: [u8], at: u64) -> Control {

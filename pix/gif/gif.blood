@@ -44,6 +44,7 @@ pub fn decode(bytes: [u8], options: pix.Options) -> pix.Image needs { std.tasks.
         pixels: .Packed(pix.Raster { w: w.to_u32(), h: h.to_u32(), layout: .Rgba, data: move data }),
         full_w: m.w,
         full_h: m.h,
+        icc: if m.icc_at == 0 { [] } else { sub_blocks(bytes, m.icc_at) },
     }
 }
 

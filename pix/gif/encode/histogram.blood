@@ -148,9 +148,10 @@ priv fn bands_of(s: Source, stride: u64) -> Vec<Band> {
     [Band { from: std.num.min(s.area.h, b * rows), to: std.num.min(s.area.h, (b + 1) * rows) } for b in 0..tasks]
 }
 
-/// The first sample of a row. It moves from row to row, so that columns are not taken or left out as a whole.
+/// The first sample of a row. It moves from row to row, so that columns are not taken or left out as a whole. The
+/// division moves it against the rows' own parity too, which a stride of two would otherwise keep, as in a checkerboard.
 @inline @overflow(wrap)
-priv fn first_of(y: u64, stride: u64) -> u64 { (y * 65_537) % stride }
+priv fn first_of(y: u64, stride: u64) -> u64 { (y + y / stride) % stride }
 
 /// Shares the palette out as an optimal quantiser would, whose colours lie as densely as the number of pixels to the
 /// power of 3/5, and gives every cube bins for its share. No bins at all mean that the cubes are fine enough.

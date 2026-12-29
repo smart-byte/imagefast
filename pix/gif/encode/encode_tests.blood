@@ -182,3 +182,21 @@ test "what cannot be written is refused" {
         assert encode(.Packed(r), Options { colors: 2 })?.len() > 0
     }
 }
+
+test "a checkerboard of black and many reds keeps its reds, also when the sampling skips pixels" {
+    provide { std.tasks.PoolTasks } {
+        for size in [(800u64, 501u64), (800, 500), (1000, 1001)] {
+            let data: Vec<u8> = []
+            for y in 0..size.1 {
+                for x in 0..size.0 {
+                    if (x + y) % 2 == 1 { data.push_bytes([255u8, ((x * 7) % 256).to_u8(), 0, 255]) } else { data.push_bytes([0u8, 0, 0, 255]) }
+                }
+            }
+            let r = pix.Raster { w: size.0.to_u32(), h: size.1.to_u32(), layout: .Rgba, data }
+            let .Packed(back) = pix.gif.decode(encode(.Packed(r), Options {})?, pix.Options {})?.pixels else { fail pix.Error.Unsupported }
+            let reds: u64 = 0
+            for i in 0..back.data.len() / 4 { if back.data[i * 4] > 200 { reds += 1 } }
+            assert reds * 3 > back.data.len() / 4
+        }
+    }
+}

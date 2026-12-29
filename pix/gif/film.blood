@@ -17,7 +17,7 @@ pub fn frames(bytes: [u8], options: pix.Options) -> Vec<Frame> needs { std.tasks
     let each = ((m.w.to_u64() + step - 1) / step) * ((m.h.to_u64() + step - 1) / step)
     let work: u64 = 0
     for p in m.pieces { work += std.num.max(m.w.to_u64() * m.h.to_u64(), p.w * p.h) }
-    if each * m.pieces.len() > options.max_pixels || work / WORK_PER_LIMIT > options.max_pixels { fail .TooLarge { w: m.w, h: m.h } }
+    if each * m.pieces.len() > options.max_pixels || work > options.max_pixels.saturating_mul(WORK_PER_LIMIT) { fail .TooLarge { w: m.w, h: m.h } }
     let all = Vec.with_capacity<Frame>(m.pieces.len())
     show_all(bytes, m, options) { move frame => all.push(move frame) }?
     all
