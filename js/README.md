@@ -1,13 +1,13 @@
 # imagefast
 
-Image dimensions, thumbnails and RAW previews in the browser, on a worker pool. Zero dependencies, 11 KB gzipped,
+Image dimensions, thumbnails and RAW previews in the browser, on a worker pool. Zero dependencies, 13 KB gzipped,
 with opt-in decoders for camera RAW, HEIC, TIFF and PSD.
 
 [![npm](https://img.shields.io/npm/v/imagefast.svg)](https://www.npmjs.com/package/imagefast)
 [![CI](https://github.com/smart-byte/imagefast/actions/workflows/ci.yml/badge.svg)](https://github.com/smart-byte/imagefast/actions/workflows/ci.yml)
 [![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**[Live demo at imagefast.dev](https://imagefast.dev)**
+**[Live demo at imagefast.dev/js](https://imagefast.dev/js/)**
 
 This is the package for web pages. Its repository also holds the
 [imagefast library](https://github.com/smart-byte/imagefast) for C, Swift, Python and the shell, which reads and writes the
@@ -26,12 +26,12 @@ const { width, height } = await fast.dimensions(file); // reads the header: no d
 const { blob } = await fast.thumbnail(file, { width: 1024 }); // decoded, resized and encoded in a worker
 ```
 
-- **Dimensions without decoding.** Width, height and format come from the file header, EXIF orientation applied:
+- **Dimensions without decoding.** Width, height and format come from the file header, EXIF orientation applied (not for WebP):
   0.3 ms for a 12 MP JPEG instead of 54 ms.
 - **The page keeps painting.** 40 twelve-megapixel JPEGs become thumbnails in 303 ms on the worker pool, and no
   frame arrives late (longest gap 17 ms at 60 Hz).
-- **RAW in tens of milliseconds.** The camera's embedded preview is used before any demosaic: 7 RAW files (160 MB)
-  in 52 ms.
+- **RAW in tens of milliseconds.** The camera's embedded preview is used before any demosaic: a thumbnail of a 75 MB
+  NEF takes 38 ms.
 - **Pay for what you use.** The RAW, HEIC, TIFF and PSD decoders are plugins that download when the first such file
   arrives.
 - **Safe output.** Thumbnails are oriented, never upscaled and carry no EXIF, so GPS tags do not leak.
@@ -100,12 +100,12 @@ inputs. `ms` is the time spent in the worker, without queueing.
 
 | option                  | default        |                                                                                                              |
 | ----------------------- | -------------- | ------------------------------------------------------------------------------------------------------------ |
-| `width`                 | `1024`         | box width; the result is never upscaled                                                                      |
+| `width`                 | `1024`         | box width, rounded to whole pixels; the result is never upscaled                                             |
 | `height`                | none           | box height                                                                                                   |
 | `fit`                   | `'contain'`    | `'cover'` fills the box and crops around the centre                                                          |
 | `resampling`            | `'medium'`     | scaler filter: `'pixelated'`, `'low'`, `'medium'` or `'high'`                                                |
 | `raw`                   |                | `decodeRaw` options, used for RAW inputs; its `width` can ask for a larger preview than the box, not a smaller |
-| `type`                  | `'image/jpeg'` | `thumbnail` only: or `'image/webp'`, `'image/png'`                                                           |
+| `type`                  | `'image/jpeg'` | `thumbnail` only: or `'image/webp'`, `'image/png'`. Safari cannot write WebP and gives a PNG, see `blob.type`  |
 | `quality`               | `0.8`          | `thumbnail` only: encoder quality from 0 to 1                                                                |
 | `reuseSourceBelowBytes` | `250000`       | `thumbnail` only: a source of the right type that fits the box, is smaller than this and has no EXIF, XMP or IPTC is returned untouched (`reusedSource: true`); `0` always re-encodes |
 
@@ -139,14 +139,15 @@ tag: browsers apply it, a consumer that strips EXIF sees the unrotated image. Fo
 ## Formats
 
 Whatever the browser decodes works without a plugin: JPEG, PNG, WebP, GIF, AVIF, BMP. `dimensions` reads the header
-of JPEG, PNG, GIF, WebP, AVIF, HEIC, JPEG XL, BMP, TIFF and PSD without any plugin or decode.
+of JPEG, PNG, GIF, WebP, AVIF, HEIC, JPEG XL, BMP, TIFF and PSD without any plugin or decode. A cropped HEIC or AVIF
+picture is decoded instead, which for HEIC takes the plugin.
 
 | plugin           | reads                                                                                         | decoder                         | download (gzip), on first use        |
 | ---------------- | --------------------------------------------------------------------------------------------- | ------------------------------- | ------------------------------------ |
-| `imagefast/raw`  | camera RAW from 1,200+ cameras: CR2, CR3, NEF, ARW, DNG, RAF, ORF, RW2 and more                | LibRaw 0.22.1 as WebAssembly    | 7.5 KB + `libraw.wasm` 402 KB        |
-| `imagefast/heic` | HEIC and HEIF, rotation and mirroring applied; not fetched where the browser decodes HEIC     | libheif-js 1.23.5 (LGPL-3)      | 0.8 KB + `libheif.js` 714 KB         |
-| `imagefast/tiff` | uncompressed, LZW, PackBits, Deflate and JPEG-in-TIFF; 16-bit, CMYK, orientation              | UTIF                            | 30 KB                                |
-| `imagefast/psd`  | the flattened composite (raw or RLE, 8/16-bit, RGB, gray, CMYK), else the embedded thumbnail  | built in                        | 1.5 KB                               |
+| `imagefast/raw`  | camera RAW from 1,200+ cameras: CR2, CR3, NEF, ARW, DNG, RAF, ORF, RW2 and more                | LibRaw 0.22.1 as WebAssembly    | 8.3 KB + `libraw.wasm` 402 KB        |
+| `imagefast/heic` | HEIC and HEIF, rotation and mirroring applied; not fetched where the browser decodes HEIC     | libheif-js 1.23.5 (LGPL-3)      | 0.9 KB + `libheif.js` 714 KB         |
+| `imagefast/tiff` | uncompressed, LZW, PackBits, Deflate, fax and JPEG-in-TIFF; 16-bit, CMYK, orientation         | built in, UTIF for JPEG data    | 34 KB                                |
+| `imagefast/psd`  | the flattened composite (raw or RLE, 8/16-bit, RGB, gray, CMYK), else the embedded thumbnail  | built in                        | 2.0 KB                               |
 
 - RAW files are recognised by file name or MIME type (`isRawFile`), so pass a `File`, or a `Blob` with a `type`.
 - DNG 1.7 with JPEG XL data and Nikon HE/HE\* NEF cannot be demosaiced; their embedded previews still work.
@@ -167,7 +168,7 @@ export const container = 'xyz'; // any name; 'raw', 'tiff', 'psd' or 'heic' repl
 export const matches = (bytes: Uint8Array) => bytes[0] === 0x58; // sees the first 64 bytes; built-in formats win
 export const configure = (options: Record<string, string>) => {}; // optional: receives the plugin's `options`
 export const decoder: Decoder = {
-  // `box` is { width, height?, fit? }: downscale to fitSize(fullWidth, fullHeight, box), no further
+  // `box` is { width, height?, fit?, resampling? }: downscale to fitSize(fullWidth, fullHeight, box), no further
   decode: async (file, box) => ({ blob, width, height }), // or { bitmap, width, height }
 };
 
@@ -178,8 +179,12 @@ import moduleUrl from './my-decoder.ts?worker&url'; // Vite; other bundlers have
 export const xyz: ImageFastPlugin = { module: moduleUrl, options: { wasm: new URL('./my.wasm', import.meta.url).href } };
 ```
 
+Its module is imported with the first call, because `matches` has to see every file. A plugin that replaces a built-in
+decoder can name it in `container` (`{ module, container: 'psd' }`) and is then imported with the first such file.
+
 Vite builds `?worker&url` modules as standalone scripts and drops their exports. Keep them with
-`worker: { plugins: () => [{ name: 'keep-exports', options: (o) => ({ ...o, preserveEntrySignatures: 'strict' }) }] }`.
+`worker: { format: 'es', plugins: () => [{ name: 'keep-exports', options: (o) => ({ ...o, preserveEntrySignatures: 'strict' }) }] }`.
+Vite's default worker format is IIFE, which has no exports for `loadPlugin` to read.
 A decoder module shipped pre-built in a package must be a single file: reference anything it fetches through `options`
 URLs.
 
@@ -188,8 +193,8 @@ URLs.
 - **Browsers:** Chrome and Edge 94+, Firefox 114+, Safari 17+. It needs module workers, `OffscreenCanvas` and
   `createImageBitmap` with `imageOrientation`, and ships as ES2022. There is no polyfill path.
 - **Bundlers:** ESM only, with TypeScript types. Works with any bundler that emits `new URL('./file', import.meta.url)`
-  assets and module workers (Vite, webpack 5, Rollup, Parcel 2, esbuild with `--splitting`), and unbundled from a
-  `<script type="module">`.
+  assets and module workers (Vite, webpack 5, Rollup, Parcel 2), and unbundled from a `<script type="module">`. esbuild
+  does not emit those worker files, so with it they must be copied next to the bundle.
 
 ## Lower-level exports
 
@@ -197,7 +202,7 @@ Not covered by semver before 1.0.
 
 | export                                                | what                                                                              |
 | ----------------------------------------------------- | --------------------------------------------------------------------------------- |
-| `probeDimensions(bytes)`                              | `{ format, width, height }` from a file's first bytes, or `null`                  |
+| `probeDimensions(bytes)`                              | `{ format, width, height }` from a file's first 64 KB, or `null`                  |
 | `jpegOrientation(bytes)`                              | EXIF orientation 1 to 8 of a JPEG, or `null`                                      |
 | `hasMetadata(bytes)`                                  | whether a JPEG, PNG or WebP carries EXIF, XMP or IPTC                             |
 | `fitSize(width, height, box)`                         | the size an image scales to for `{ width, height?, fit? }`; for plugin decoders   |
@@ -223,7 +228,7 @@ From each project's README as of September 2026; sizes are min+gzip from bundlep
 | Camera RAW                  | ✅ plugin, 1,200+ cameras                                     | ❌                            | ❌                        | ❌               | ❌                      | ❌                       | ❌              |
 | TIFF, PSD, HEIC decode      | ✅ plugins                                                    | ❌                            | ❌                        | ❌               | ❌                      | ❌                       | sizes only      |
 | Runtime dependencies        | 0                                                             | 1                             | 2                         | 2                | 0                       | 0                        | 0               |
-| Size (gzip)                 | 6.8 KB + 4.5 KB worker                                        | 19.6 KB                       | 16.6 KB                   | 4.6 KB           | 9.1 KB                  | 26 KB                    | 4.2 KB          |
+| Size (gzip)                 | 7.7 KB + 5.2 KB worker                                        | 19.6 KB                       | 16.6 KB                   | 4.6 KB           | 9.1 KB                  | 26 KB                    | 4.2 KB          |
 | 40 × 12 MP → 1024 px        | 303 ms                                                        | 501 ms                        | 2,923 ms                  | 2,763 ms         | 2,585 ms                | n/a                      | n/a             |
 | Longest frame gap           | 17 ms                                                         | 18 ms                         | 228 ms                    | 119 ms           | 124 ms                  | n/a                      | n/a             |
 | Runs in                     | browser                                                       | browser                       | browser                   | browser          | browser                 | browser, Node            | Node, browser   |

@@ -1,5 +1,5 @@
-import { ImageFastError } from './errors';
-import type { Reply } from './serve';
+import { ImageFastError } from './errors.js';
+import type { Reply } from './serve.js';
 
 export interface PoolOptions {
   /** Max workers (>= 1). Spawned lazily. */
@@ -103,7 +103,18 @@ export class WorkerPool {
     clearTimeout(this.idleTimer);
     while (this.queue.length) {
       let slot = this.slots.find((s) => !s.busy);
-      if (!slot && this.slots.length < this.opts.size) slot = this.spawn();
+      if (!slot && this.slots.length < this.opts.size) {
+        try {
+          slot = this.spawn();
+        } catch (e) {
+          // The browser or `create` refused a worker (CSP, a bad URL, a message that cannot be posted). Busy workers take the
+          // queue as they finish; without any, the next spawn would fail the same way.
+          if (this.slots.length) return;
+          const error = new ImageFastError('worker-crashed', `worker could not start (check its URL and CSP): ${e instanceof Error ? e.message : String(e)}`);
+          for (const job of this.queue.splice(0)) this.settle(job, false, error);
+          continue;
+        }
+      }
       if (!slot) return;
       const job = this.queue.shift()!;
       slot.busy = true;

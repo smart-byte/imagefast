@@ -1,9 +1,9 @@
 import createLibRaw, { type LibRawModule } from './libraw.js';
-import { bitmapToBlob, fitSize, orientBitmap, rgbToRgba } from './canvas';
-import { jpegOrientation, orientJpeg, probeDimensions } from './probe';
-import { ImageFastError } from './errors';
-import { lazy } from './lazy';
-import type { DecodeOptions, Decoder } from './plugin';
+import { bitmapToBlob, canvasToBlob, fitSize, grayToRgba, orientBitmap, rgbToRgba } from './canvas.js';
+import { jpegOrientation, orientJpeg, probeDimensions } from './probe.js';
+import { ImageFastError } from './errors.js';
+import { lazy } from './lazy.js';
+import type { DecodeOptions, Decoder, Size } from './plugin.js';
 
 let wasmUrl: string | undefined;
 
@@ -25,6 +25,7 @@ export const loadLibRaw = lazy((): Promise<LibRawModule> =>
 const ITHUMB_JPEG = 4;
 const ITHUMB_PPM = 7;
 const IMAGE_JPEG = 1; // libraw_processed_image_t.type
+const IMAGE_BITMAP = 2;
 
 export interface RawPreviewInfo {
   format: 'jpeg' | 'bitmap' | 'other';
@@ -77,6 +78,46 @@ function check(m: LibRawModule, code: number, what: string): void {
   if (code !== 0) throw new ImageFastError('decode-failed', `libraw ${what} failed: ${m.UTF8ToString(m._lr_strerror(code))}`);
 }
 
+/**
+ * The oriented size from LibRaw's, which already swaps for flips 5 and 6 but not for 4 and 7 (the transposed
+ * mirror and the transposed 180 degree turn).
+ */
+export function orientedSize(libWidth: number, libHeight: number, flip: number): Size {
+  return flip === 4 || flip === 7 ? { width: libHeight, height: libWidth } : { width: libWidth, height: libHeight };
+}
+
+/**
+ * Whether LibRaw's default preview covers `need`. Its own size is not exposed, so it is found among the listed previews
+ * by width; with no listed preview of that width, its width alone has to be large enough.
+ */
+export function defaultPreviewCovers(previews: RawPreviewInfo[], defaultWidth: number, full: Size, need: Size, flip: number): boolean {
+  const listed = previews.find((t) => t.width === defaultWidth);
+  return listed ? previewCovers(listed, full, need, flip) : defaultWidth >= Math.max(need.width, need.height);
+}
+
+/**
+ * Whether a JPEG preview of `size` is already upright: the size of the turned picture. A square picture cannot tell,
+ * so its preview is always turned.
+ */
+export function isUpright(size: Size, full: Size, flip: number): boolean {
+  return flip >= 4 && full.width !== full.height && size.width === full.width && size.height === full.height;
+}
+
+/**
+ * Whether an embedded preview covers `need` (a box of the full picture's proportions) once it is turned as the
+ * flip says. Previews are stored unrotated; a turn that swaps the axes is flips 4 to 7. Long edges are compared,
+ * because a preview's short edge is often a pixel or two off.
+ */
+export function previewCovers(preview: Size, full: Size, need: Size, flip: number): boolean {
+  if (Math.max(preview.width, preview.height) < Math.max(need.width, need.height)) return false;
+  // LibRaw gives the size of Fujifilm's diagonal sensors before the picture is turned by 45 degrees: not its proportions.
+  if (Math.abs(full.width - full.height) === 1) return true;
+  const turned = flip >= 4;
+  const aspect = turned ? preview.height / preview.width : preview.width / preview.height;
+  // Cameras round the sides of small previews to multiples of 8: Leica's 320 x 216 is 1.4 % off. Black borders make 4.8 % or more.
+  return Math.abs((aspect * full.height) / full.width - 1) <= 0.02;
+}
+
 function readInfo({ m, p }: Session): RawInfo {
   const previews: RawPreviewInfo[] = [];
   const n = m._lr_thumb_count(p);
@@ -88,10 +129,10 @@ function readInfo({ m, p }: Session): RawInfo {
       height: m._lr_thumb_height(p, i),
     });
   }
+  const flip = m._lr_flip(p);
   return {
-    width: m._lr_width(p),
-    height: m._lr_height(p),
-    flip: m._lr_flip(p),
+    ...orientedSize(m._lr_width(p), m._lr_height(p), flip),
+    flip,
     camera: `${m.UTF8ToString(m._lr_make(p))} ${m.UTF8ToString(m._lr_model(p))}`.trim(),
     previews,
   };
@@ -134,32 +175,41 @@ export function decodeRaw(file: Blob, opts: DecodeOptions): Promise<RawDecodeRes
   return withRaw(file, async (s) => {
     const { m, p } = s;
     const info = readInfo(s);
-    // Smallest listed preview that still covers the box; else LibRaw's default (largest) preview if it does (some
-    // entries, e.g. the full-size JPEG in CR3, are listed with unknown 0x0 size); else demosaic. Previews are stored
-    // unrotated and share the image's aspect ratio, so long edges compare regardless of orientation.
+    // Smallest listed preview that covers the box with the picture's proportions; else LibRaw's default preview if it
+    // covers the box too (some entries, e.g. the full-size JPEG in CR3, are listed with unknown 0x0 size); else
+    // demosaic. A preview of other proportions has black borders or the wrong frame: it is the last resort.
+    const full = { width: info.width, height: info.height };
     const need = fitSize(info.width, info.height, opts);
-    const long = Math.max(need.width, need.height);
-    const candidates = info.previews
-      .map((t, i) => ({ ...t, i, long: Math.max(t.width, t.height) }))
-      .filter((t) => t.format !== 'other' && t.long >= long)
-      .sort((a, b) => a.long - b.long);
-    const thumbIndex = candidates.length ? candidates[0]!.i : m._lr_thumb_default_width(p) >= long ? -1 : null;
-    // A preview LibRaw cannot unpack (corrupt, unsupported codec) is not fatal: demosaic instead.
-    const embedded = thumbIndex !== null && m._lr_unpack_thumb(p, thumbIndex) === 0;
+    const large = info.previews
+      .map((t, i) => ({ ...t, i }))
+      .filter((t) => t.format !== 'other' && Math.max(t.width, t.height) >= Math.max(need.width, need.height))
+      .sort((a, b) => a.width * a.height - b.width * b.height);
+    const good = large.filter((t) => previewCovers(t, full, need, info.flip)).map((t) => t.i);
+    if (!good.length && defaultPreviewCovers(info.previews, m._lr_thumb_default_width(p), full, need, info.flip)) good.push(-1);
     let img = 0;
+    // A preview that LibRaw cannot read (corrupt, unsupported codec) is not fatal: the next one follows, then a demosaic.
+    const take = (i: number) => {
+      if (m._lr_unpack_thumb(p, i) !== 0 || !(img = m._lr_make_thumb(p))) return false;
+      if ([IMAGE_JPEG, IMAGE_BITMAP].includes(m._lr_img_type(img))) return true;
+      // LibRaw hands over the HEVC previews of Canon's HDR files undecoded.
+      m._lr_free_image(img);
+      img = 0;
+      return false;
+    };
+    let embedded = good.some(take);
     try {
-      if (embedded) img = m._lr_make_thumb(p);
-      else {
-        check(m, m._lr_process(p, 1, 1, 0, 0, 0), 'process');
-        img = m._lr_make_image(p);
+      if (!embedded) {
+        const code = m._lr_process(p, 1, 1, 0, 0, 0);
+        // After an error LibRaw has let go of the file, so its previews are there only once it is open again.
+        embedded = code !== 0 && m._lr_open(p, s.buf, file.size) === 0 && large.some((t) => take(t.i));
+        if (!embedded) {
+          check(m, code, 'process');
+          img = m._lr_make_image(p);
+        }
       }
-      if (!img)
-        throw new ImageFastError(
-          'decode-failed',
-          `libraw ${embedded ? 'make_thumb' : 'make_image'} failed: ${m.UTF8ToString(m._lr_strerror(m._lr_last_error()))}`,
-        );
+      if (!img) throw new ImageFastError('decode-failed', `libraw make_image failed: ${m.UTF8ToString(m._lr_strerror(m._lr_last_error()))}`);
       // Demosaic output already has the camera flip applied by dcraw_process; embedded previews do not.
-      const preview = await imageToJpeg(m, img, embedded ? info.flip : 0, opts.quality);
+      const preview = await imageToJpeg(m, img, embedded ? info.flip : 0, opts.quality, full);
       return {
         blob: preview.blob,
         width: info.width,
@@ -184,16 +234,19 @@ interface Jpeg {
 }
 
 /** libraw_processed_image_t -> JPEG, applying `flip` as an EXIF tag (JPEG previews) or to the pixels (bitmaps). */
-async function imageToJpeg(m: LibRawModule, img: number, flip: number, quality: number): Promise<Jpeg> {
+async function imageToJpeg(m: LibRawModule, img: number, flip: number, quality: number, full: Size): Promise<Jpeg> {
   const size = m._lr_img_size(img);
   const data = m.HEAPU8.slice(m._lr_img_data(img), m._lr_img_data(img) + size);
   if (m._lr_img_type(img) === IMAGE_JPEG) {
     // A preview that carries its own EXIF orientation is left alone (browsers apply it on decode, and Chrome
     // no longer lets us opt out via imageOrientation: 'none'). An untagged preview, or the lazy `1` some cameras
-    // write, gets LibRaw's flip written into an EXIF tag: the camera's own pixels are kept byte for byte.
+    // write, gets LibRaw's flip written into an EXIF tag: the camera's own pixels are kept byte for byte. A
+    // preview that already has the picture's oriented size is upright, and gets no turn.
     const exif = FLIP_TO_EXIF[flip] ?? 1;
     const tagged = jpegOrientation(data);
-    const oriented = exif !== 1 && (tagged == null || tagged === 1) ? orientJpeg(data, exif) : data;
+    const dims = probeDimensions(data);
+    const upright = dims != null && isUpright(dims, full, flip);
+    const oriented = exif !== 1 && !upright && (tagged == null || tagged === 1) ? orientJpeg(data, exif) : data;
     if (oriented) {
       const blob = new Blob([oriented], { type: 'image/jpeg' });
       const probed = probeDimensions(oriented);
@@ -205,15 +258,17 @@ async function imageToJpeg(m: LibRawModule, img: number, flip: number, quality: 
   }
   const width = m._lr_img_width(img);
   const height = m._lr_img_height(img);
-  if (m._lr_img_colors(img) !== 3 || m._lr_img_bits(img) !== 8) throw new ImageFastError('decode-failed', 'unexpected libraw bitmap layout');
+  const colors = m._lr_img_colors(img);
+  if ((colors !== 1 && colors !== 3) || m._lr_img_bits(img) !== 8) throw new ImageFastError('decode-failed', 'unexpected libraw bitmap layout');
+  const rgba = colors === 1 ? grayToRgba(data, width, height) : rgbToRgba(data, width, height);
   const canvas = new OffscreenCanvas(width, height);
-  canvas.getContext('2d')!.putImageData(new ImageData(rgbToRgba(data, width, height), width, height), 0, 0);
-  if (!flip) return { blob: await canvas.convertToBlob({ type: 'image/jpeg', quality }), width, height };
+  canvas.getContext('2d')!.putImageData(new ImageData(rgba, width, height), 0, 0);
+  if (!flip) return { blob: await canvasToBlob(canvas, 'image/jpeg', quality), width, height };
   return rotate(canvas.transferToImageBitmap(), flip, quality);
 }
 
-/** dcraw flip code -> EXIF orientation. */
-const FLIP_TO_EXIF: Record<number, number> = { 0: 1, 3: 3, 5: 8, 6: 6 };
+/** LibRaw flip code -> EXIF orientation: the inverse of the flip LibRaw reports for each orientation. */
+export const FLIP_TO_EXIF: Record<number, number> = { 0: 1, 1: 2, 2: 4, 3: 3, 4: 5, 5: 8, 6: 6, 7: 7 };
 
 async function rotate(bmp: ImageBitmap, flip: number, quality: number): Promise<Jpeg> {
   const oriented = await orientBitmap(bmp, FLIP_TO_EXIF[flip] ?? 1);

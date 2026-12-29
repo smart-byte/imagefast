@@ -7,7 +7,7 @@ export const matches: PluginModule['matches'] = (bytes) => String.fromCharCode(.
 export const decoder: PluginModule['decoder'] = {
   decode: async (file) => {
     const blob = file.slice(4, file.size, 'image/png');
-    const size = probeDimensions(new Uint8Array(await blob.slice(0, 64).arrayBuffer()));
+    const size = probeDimensions(new Uint8Array(await blob.slice(0, 64 * 1024).arrayBuffer()));
     if (!size) throw new Error('xyz: bad payload');
     return { blob, width: size.width, height: size.height };
   },

@@ -1,4 +1,4 @@
-import type { Size } from './plugin';
+import type { Size } from './plugin.js';
 
 export type ProbedFormat = 'jpeg' | 'png' | 'gif' | 'webp' | 'tiff' | 'heic' | 'avif' | 'jxl' | 'bmp' | 'psd';
 
@@ -8,13 +8,19 @@ export interface Probed extends Size {
 
 /** Oriented width, height and format from a file's first bytes, without decoding. Null for an unknown format or a header that is not in `bytes`. */
 export function probeDimensions(bytes: Uint8Array): Probed | null {
+  const probed = probeHeader(bytes);
+  return probed && probed.width > 0 && probed.height > 0 ? probed : null;
+}
+
+function probeHeader(bytes: Uint8Array): Probed | null {
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const u8 = (i: number) => bytes[i]!;
   const ascii = (i: number, n: number) => String.fromCharCode(...bytes.subarray(i, i + n));
   if (bytes.length < 16) return null;
 
   if (ascii(1, 3) === 'PNG' && u8(0) === 0x89 && ascii(12, 4) === 'IHDR' && bytes.length >= 24) {
-    return { format: 'png', width: dv.getUint32(16), height: dv.getUint32(20) };
+    const o = pngOrientation(bytes, dv);
+    return o === undefined ? null : oriented('png', dv.getUint32(16), dv.getUint32(20), o);
   }
   if (ascii(0, 4) === 'GIF8') {
     return { format: 'gif', width: dv.getUint16(6, true), height: dv.getUint16(8, true) };
@@ -53,6 +59,28 @@ export function probeDimensions(bytes: Uint8Array): Probed | null {
   return null;
 }
 
+/** Swaps width and height for the EXIF orientations 5 to 8 (a rotation of 90 or 270 degrees). */
+function oriented(format: ProbedFormat, width: number, height: number, orientation: number): Probed {
+  const swap = orientation >= 5 && orientation <= 8;
+  return { format, width: swap ? height : width, height: swap ? width : height };
+}
+
+/**
+ * EXIF orientation of a PNG, from the eXIf chunk that comes before the image data. Undefined when the chunks run out
+ * of `bytes` before that point, so the caller can read more.
+ */
+function pngOrientation(bytes: Uint8Array, dv: DataView): number | undefined {
+  for (let pos = 8; pos + 8 <= bytes.length; pos += 12 + dv.getUint32(pos)) {
+    const type = String.fromCharCode(...bytes.subarray(pos + 4, pos + 8));
+    if (type === 'IDAT') return 1;
+    if (type === 'eXIf') {
+      const end = pos + 8 + dv.getUint32(pos);
+      return end > bytes.length ? undefined : (exifOrientation(dv, pos + 8, end)?.value ?? 1);
+    }
+  }
+  return undefined;
+}
+
 /** BMP info header sizes (core, V1 to V5). */
 const BMP_HEADERS = new Set([12, 40, 52, 56, 64, 108, 124]);
 
@@ -71,8 +99,10 @@ export function hasMetadata(bytes: Uint8Array): boolean {
       const marker = bytes[pos + 1]!;
       if (marker === 0xff)
         pos++; // fill byte
-      else if (marker === 0xda || marker === 0xd9)
-        return false; // SOS / EOI: no more metadata segments
+      else if (marker === 0xd9)
+        return false; // EOI
+      else if (marker === 0xda)
+        pos = nextMarker(bytes, pos + 2 + dv.getUint16(pos + 2)); // SOS: scan data, then maybe more segments
       else if (marker === 0xe1 || marker === 0xed) return true;
       else pos += 2 + dv.getUint16(pos + 2);
     }
@@ -90,6 +120,12 @@ export function hasMetadata(bytes: Uint8Array): boolean {
     }
   }
   return false;
+}
+
+/** Position of the next marker at or after `pos`, past entropy-coded data (stuffed `FF 00` bytes and restart markers). */
+function nextMarker(bytes: Uint8Array, pos: number): number {
+  while (pos + 1 < bytes.length && !(bytes[pos] === 0xff && bytes[pos + 1] !== 0 && (bytes[pos + 1]! & 0xf8) !== 0xd0)) pos++;
+  return pos;
 }
 
 /** Photoshop document magic (`8BPS`). */
@@ -121,7 +157,7 @@ export function parseTiffIfd(bytes: Uint8Array, ifd: number, le: boolean): Probe
   let orientation = 1;
   for (let i = 0; i < count; i++) {
     const e = ifd + 2 + i * 12;
-    if (e + 12 > bytes.length) break;
+    if (e + 12 > bytes.length) return null;
     const tag = dv.getUint16(e, le);
     const type = dv.getUint16(e + 2, le);
     const value = type === 3 ? dv.getUint16(e + 8, le) : dv.getUint32(e + 8, le);
@@ -155,11 +191,19 @@ export function isHeic(bytes: Uint8Array): boolean {
   return !!brands && !brands.some(isAvifBrand) && brands.some((b) => HEIC_BRANDS.has(b));
 }
 
-/** Largest `ispe` (pixel size) box, swapped for `irot` 90°/270°. */
+/** One child of an `ipco` box: its type, and the pixel size or rotation where it has one. */
+type IsobmffProperty = { type: string; size?: Size; turns?: number };
+
+/**
+ * Size of the primary item (`pitm`): its `ispe` box, swapped for `irot` 90°/270°. Null when the primary item has no
+ * size of its own, or has a clean aperture (`clap`) to crop to, so the caller decodes the file instead.
+ */
 function probeIsobmff(bytes: Uint8Array, dv: DataView, format: 'heic' | 'avif'): Probed | null {
-  let best: Size | null = null;
-  let rot = 0;
-  const walk = (start: number, end: number) => {
+  let primary = -1;
+  const props: IsobmffProperty[] = [];
+  const links = new Map<number, number[]>(); // item ID -> 1-based property indexes (`ipma`)
+  const walk = (start: number, end: number, depth: number, inIpco = false) => {
+    if (depth > 4) return; // meta > iprp > ipco is the deepest that matters; the limit keeps hostile nesting off the stack
     let pos = start;
     while (pos + 8 <= end) {
       let size = dv.getUint32(pos);
@@ -172,22 +216,59 @@ function probeIsobmff(bytes: Uint8Array, dv: DataView, format: 'heic' | 'avif'):
       } else if (size === 0) size = end - pos; // box extends to the end
       if (size < head) return;
       const boxEnd = Math.min(pos + size, end);
-      if (type === 'meta')
-        walk(pos + head + 4, boxEnd); // full box
-      else if (type === 'iprp' || type === 'ipco') walk(pos + head, boxEnd);
-      else if (type === 'ispe' && pos + head + 12 <= boxEnd) {
-        const w = dv.getUint32(pos + head + 4);
-        const h = dv.getUint32(pos + head + 8);
-        if (!best || w * h > best.width * best.height) best = { width: w, height: h };
-      } else if (type === 'irot' && pos + head + 1 <= boxEnd) rot = bytes[pos + head]! & 3;
+      const body = pos + head;
+      if (inIpco) props.push(isobmffProperty(bytes, dv, type, body, boxEnd));
+      else if (type === 'meta')
+        walk(body + 4, boxEnd, depth + 1); // full box
+      else if (type === 'iprp') walk(body, boxEnd, depth + 1);
+      else if (type === 'ipco') walk(body, boxEnd, depth + 1, true);
+      else if (type === 'pitm' && body + 4 <= boxEnd) {
+        const wide = bytes[body] !== 0; // version 1 has 32-bit item IDs
+        if (body + (wide ? 8 : 6) <= boxEnd) primary = wide ? dv.getUint32(body + 4) : dv.getUint16(body + 4);
+      } else if (type === 'ipma') readIpma(bytes, dv, body, boxEnd, links);
       pos = boxEnd;
     }
   };
-  walk(0, bytes.length);
-  if (!best) return null;
-  const b: Size = best;
-  const swap = rot === 1 || rot === 3;
-  return { format, width: swap ? b.height : b.width, height: swap ? b.width : b.height };
+  walk(0, bytes.length, 0);
+  const own = links.get(primary) ?? [];
+  let size: Size | undefined;
+  let turns = 0;
+  for (const index of own) {
+    const p = props[index - 1];
+    if (p?.type === 'clap') return null;
+    if (p?.type === 'ispe' && !size) size = p.size;
+    if (p?.type === 'irot') turns = p.turns!;
+  }
+  if (!size) return null;
+  const swap = turns === 1 || turns === 3;
+  return { format, width: swap ? size.height : size.width, height: swap ? size.width : size.height };
+}
+
+/** The fields of one `ipco` child that the probe reads. */
+function isobmffProperty(bytes: Uint8Array, dv: DataView, type: string, at: number, end: number): IsobmffProperty {
+  if (type === 'ispe' && at + 12 <= end) return { type, size: { width: dv.getUint32(at + 4), height: dv.getUint32(at + 8) } };
+  if (type === 'irot' && at + 1 <= end) return { type, turns: bytes[at]! & 3 };
+  return { type };
+}
+
+/** Reads `ipma`: which property indexes belong to each item, as far as the box goes. */
+function readIpma(bytes: Uint8Array, dv: DataView, at: number, end: number, links: Map<number, number[]>): void {
+  if (at + 8 > end) return;
+  const version = bytes[at]!;
+  const wide = (bytes[at + 3]! & 1) === 1; // flags: 15-bit property indexes
+  const idSize = version < 1 ? 2 : 4;
+  let p = at + 8; // version and flags, entry_count
+  for (let i = dv.getUint32(at + 4); i > 0 && p + idSize + 1 <= end; i--) {
+    const item = idSize === 2 ? dv.getUint16(p) : dv.getUint32(p);
+    const count = bytes[p + idSize]!;
+    p += idSize + 1;
+    const list = links.get(item) ?? [];
+    for (let j = 0; j < count && p + (wide ? 2 : 1) <= end; j++) {
+      list.push(wide ? dv.getUint16(p) & 0x7fff : bytes[p]! & 0x7f);
+      p += wide ? 2 : 1;
+    }
+    links.set(item, list);
+  }
 }
 
 /** SizeHeader aspect ratios (index = the 3-bit `ratio` field), as numerator/denominator. */
@@ -196,14 +277,16 @@ const JXL_RATIOS = [null, [1, 1], [12, 10], [4, 3], [3, 2], [16, 9], [5, 4], [2,
 /** SizeHeader and orientation of a JPEG XL codestream (ISO/IEC 18181-1), bare or inside the ISO-BMFF container. */
 function probeJxl(bytes: Uint8Array, dv: DataView): Probed | null {
   let start = 0;
+  let limit = bytes.length; // end of the box the header starts in: a jxlp box is one piece of the codestream
   if (bytes[0] !== 0xff) {
     // Container: the codestream sits in a jxlc box, or is split over jxlp boxes that start with a 4-byte index.
     start = -1;
     for (let pos = 0; pos + 8 <= bytes.length && start < 0;) {
       const size = dv.getUint32(pos);
       const type = String.fromCharCode(...bytes.subarray(pos + 4, pos + 8));
-      if (type === 'jxlc') start = pos + 8;
-      else if (type === 'jxlp') start = pos + 12;
+      const boxEnd = Math.min(size ? pos + size : bytes.length, bytes.length);
+      if (type === 'jxlc') [start, limit] = [pos + 8, boxEnd];
+      else if (type === 'jxlp') [start, limit] = [pos + 12, boxEnd];
       else if (size < 8) return null;
       else pos += size;
     }
@@ -221,7 +304,7 @@ function probeJxl(bytes: Uint8Array, dv: DataView): Probed | null {
   const ratio = JXL_RATIOS[read(3)];
   const width = ratio ? Math.floor((height * ratio[0]) / ratio[1]) : small ? (read(5) + 1) * 8 : u32();
   const orientation = !read(1) /* all_default */ && read(1) /* extra_fields */ ? read(3) + 1 : 1;
-  if (bit > bytes.length * 8) return null; // truncated
+  if (bit > limit * 8) return null; // truncated, or split over boxes
   const swap = orientation > 4;
   return { format: 'jxl', width: swap ? height : width, height: swap ? width : height };
 }

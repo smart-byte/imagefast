@@ -5,6 +5,7 @@ const bytes = (...parts: (number[] | string)[]) => new Uint8Array(parts.flatMap(
 const u16 = (n: number) => [n >> 8, n & 0xff];
 const u16le = (n: number) => [n & 0xff, n >> 8];
 const u32 = (n: number) => [(n >>> 24) & 0xff, (n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff];
+const u32le = (n: number) => [n & 0xff, (n >> 8) & 0xff, (n >> 16) & 0xff, (n >>> 24) & 0xff];
 const str = (s: string) => [...s].map((c) => c.charCodeAt(0));
 
 const sof = (w: number, h: number) => [0xff, 0xc0, ...u16(17), 8, ...u16(h), ...u16(w), 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1];
@@ -20,7 +21,7 @@ const exifJpeg = (orientation: number, w = 4000, h = 3000) => {
 
 describe('probeDimensions', () => {
   it('png', () => {
-    const png = bytes([0x89], 'PNG', [0x0d, 0x0a, 0x1a, 0x0a], u32(13), 'IHDR', u32(640), u32(480), [8, 6, 0, 0, 0]);
+    const png = bytes([0x89], 'PNG', [0x0d, 0x0a, 0x1a, 0x0a], u32(13), 'IHDR', u32(640), u32(480), [8, 6, 0, 0, 0], u32(0), u32(0), 'IDAT');
     expect(probeDimensions(png)).toEqual({ format: 'png', width: 640, height: 480 });
   });
 
@@ -56,6 +57,10 @@ describe('probeDimensions', () => {
     expect(probeDimensions(new Uint8Array(4))).toBeNull();
     expect(probeDimensions(bytes([0x89], 'PNG', [0x0d, 0x0a, 0x1a, 0x0a], u32(13), 'IHDR', [0, 0]))).toBeNull();
     expect(probeDimensions(bytes('BM', new Array(14).fill(0)))).toBeNull(); // ends before the header-size field
+    expect(
+      probeDimensions(bytes([0x89], 'PNG', [0x0d, 0x0a, 0x1a, 0x0a], u32(13), 'IHDR', u32(96), u32(0), [8, 6, 0, 0, 0], u32(0), u32(0), 'IDAT')),
+    ).toBeNull();
+    expect(probeDimensions(bytes('BM', u32le(0), u32le(0), u32le(54), u32le(40), u32le(-100), u32le(100), u16le(1), u16le(24)))).toBeNull();
   });
 
   it('jpeg: only the first Exif APP1 counts, even when it has no orientation tag (what Chromium decodes by)', () => {
@@ -103,7 +108,11 @@ describe('probeDimensions', () => {
     const ftyp = box('ftyp', [...str('heic'), ...u32(0), ...str('mif1'), ...str('heic')]);
     const ispe = (w: number, h: number) => box('ispe', [...u32(0), ...u32(w), ...u32(h)]);
     const ipco = box('ipco', [...ispe(320, 240), ...ispe(4032, 3024), ...box('irot', [1])]);
-    const meta = box('meta', [...u32(0), ...box('iprp', ipco)]);
+    const meta = box('meta', [
+      ...u32(0),
+      ...box('pitm', [...u32(0), ...u16(1)]),
+      ...box('iprp', [...ipco, ...box('ipma', [...u32(0), ...u32(1), ...u16(1), 2, 2, 3])]),
+    ]);
     const heic = bytes(ftyp, meta);
     expect(isHeic(heic)).toBe(true);
     expect(probeDimensions(heic)).toEqual({ format: 'heic', width: 3024, height: 4032 });
@@ -113,9 +122,75 @@ describe('probeDimensions', () => {
   it('avif ispe + irot', () => {
     const box = (type: string, body: number[]) => [...u32(8 + body.length), ...str(type), ...body];
     const ispe = box('ispe', [...u32(0), ...u32(1920), ...u32(1080)]);
-    const meta = box('meta', [...u32(0), ...box('iprp', box('ipco', [...ispe, ...box('irot', [3])]))]);
+    const meta = box('meta', [
+      ...u32(0),
+      ...box('pitm', [...u32(0), ...u16(1)]),
+      ...box('iprp', [...box('ipco', [...ispe, ...box('irot', [3])]), ...box('ipma', [...u32(0), ...u32(1), ...u16(1), 2, 1, 2])]),
+    ]);
     const avif = bytes(box('ftyp', [...str('avif'), ...u32(0), ...str('mif1'), ...str('miaf')]), meta);
     expect(probeDimensions(avif)).toEqual({ format: 'avif', width: 1080, height: 1920 });
+  });
+
+  describe('heic and avif primary item', () => {
+    const box = (type: string, body: number[]) => [...u32(8 + body.length), ...str(type), ...body];
+    const ispe = (w: number, h: number) => box('ispe', [...u32(0), ...u32(w), ...u32(h)]);
+    const pitm = (item: number) => box('pitm', [...u32(0), ...u16(item)]);
+    /** Entries of [item, property indexes] (one byte each). */
+    const ipma = (...entries: [number, number[]][]) =>
+      box('ipma', [...u32(0), ...u32(entries.length), ...entries.flatMap(([item, p]) => [...u16(item), p.length, ...p])]);
+    const file = (props: number[][], assoc: number[]) =>
+      bytes(
+        box('ftyp', [...str('heic'), ...u32(0), ...str('mif1')]),
+        box('meta', [...u32(0), ...pitm(1), ...box('iprp', [...box('ipco', props.flat()), ...ipma([1, assoc])])]),
+      );
+
+    it('reads the size of the primary item, not of a larger auxiliary one', () => {
+      const heic = bytes(
+        box('ftyp', [...str('heic'), ...u32(0), ...str('mif1')]),
+        box('meta', [...u32(0), ...pitm(1), ...box('iprp', [...box('ipco', [...ispe(128, 72), ...ispe(384, 144)]), ...ipma([1, [1]], [2, [2]])])]),
+      );
+      expect(probeDimensions(heic)).toEqual({ format: 'heic', width: 128, height: 72 });
+    });
+
+    it('applies only the rotation that belongs to the primary item', () => {
+      expect(probeDimensions(file([ispe(400, 300), ispe(800, 600), box('irot', [1])], [1, 3]))).toEqual({ format: 'heic', width: 300, height: 400 });
+      expect(probeDimensions(file([ispe(400, 300), ispe(800, 600), box('irot', [1])], [1]))).toEqual({ format: 'heic', width: 400, height: 300 });
+    });
+
+    it('returns null for a clean aperture, so the file is decoded instead', () => {
+      expect(probeDimensions(file([ispe(400, 300), box('clap', new Array(32).fill(0))], [1, 2]))).toBeNull();
+    });
+
+    it('stops at a deeply nested box tree instead of recursing through it', () => {
+      const depth = 20000;
+      const nested = Array.from({ length: depth }, (_, i) => [...u32(8 * (depth - i)), ...str('iprp')]).flat();
+      const deep = bytes(box('ftyp', [...str('heic'), ...u32(0), ...str('mif1')]), box('meta', [...u32(0), ...pitm(1), ...nested]));
+      expect(probeDimensions(deep)).toBeNull();
+    });
+  });
+
+  it('png: EXIF orientation swaps the size, and an eXIf chunk beyond the bytes gives null', () => {
+    const exifTiff = [...str('II'), ...u16le(0x2a), 8, 0, 0, 0, ...u16le(1), ...u16le(0x0112), ...u16le(3), 1, 0, 0, 0, ...u16le(6), 0, 0, 0, 0];
+    const png = (...chunks: number[][]) =>
+      bytes([0x89], 'PNG', [0x0d, 0x0a, 0x1a, 0x0a], u32(13), 'IHDR', u32(200), u32(100), [8, 6, 0, 0, 0], u32(0), ...chunks, u32(0), 'IDAT');
+    const exifChunk = [...u32(exifTiff.length), ...str('eXIf'), ...exifTiff, ...u32(0)];
+    expect(probeDimensions(png(exifChunk))).toEqual({ format: 'png', width: 100, height: 200 });
+    expect(probeDimensions(png())).toEqual({ format: 'png', width: 200, height: 100 });
+    expect(probeDimensions(png([...u32(exifTiff.length), ...str('eXIf'), ...exifTiff.slice(0, 10)]))).toBeNull();
+
+    // Browsers do not turn a WebP for its EXIF orientation, so its size stays as it is in the header.
+    const webp = bytes(
+      'RIFF',
+      u32(0),
+      'WEBP',
+      'VP8X',
+      u32le(10),
+      [0x08, 0, 0, 0],
+      [0x63, 0, 0],
+      [0x1f, 0, 0],
+      [...str('EXIF'), ...u32le(exifTiff.length), ...exifTiff],
+    );
+    expect(probeDimensions(webp)).toEqual({ format: 'webp', width: 100, height: 32 });
   });
 
   it('bmp: BITMAPINFOHEADER (negative height = top-down) and the old 12-byte core header', () => {
@@ -147,6 +222,18 @@ describe('probeDimensions', () => {
       width: 200,
       height: 300,
     });
+    // The header is cut by the next jxlp box: its bytes are not codestream bits, so there is no size to report.
+    const split = bytes(signature, ftyp, box('jxlp', [...u32(0), 0xff, 0x0a, 0x38]), box('jxlp', [...u32(1), 0x06, 0x56, 0x5a, 0, 0]));
+    expect(probeDimensions(split)).toBeNull();
+    // A codestream box that says it is longer than the bytes: the header is not all there.
+    const cut = bytes(signature, ftyp, [...u32(1000), ...str('jxlc'), 0xff, 0x0a, 0x00, 0x00]);
+    expect(probeDimensions(cut)).toBeNull();
+  });
+
+  it('tiff: a directory cut off by the end of the bytes is incomplete, not a size with its tail missing', () => {
+    const entryLE = (tag: number, v: number) => [...u16le(tag), ...u16le(3), ...[1, 0, 0, 0], ...u16le(v), 0, 0];
+    const cut = bytes('II', u16le(42), [8, 0, 0, 0], u16le(3), entryLE(256, 3), entryLE(257, 100), [0, 0]);
+    expect(parseTiffIfd(cut, 8, true)).toBeNull();
   });
 });
 
@@ -210,6 +297,14 @@ describe('hasMetadata', () => {
     expect(hasMetadata(webp(riff('VP8 ', [1, 2, 3])))).toBe(false);
     expect(hasMetadata(webp(riff('VP8X', [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), riff('VP8 ', [1]), riff('EXIF', [1, 2, 3])))).toBe(true);
     expect(hasMetadata(webp(riff('VP8X', [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), riff('VP8 ', [1]), riff('XMP ', [1, 2])))).toBe(true);
+  });
+
+  it('looks past a scan for segments that a progressive JPEG puts between its scans', () => {
+    const scan = [0xff, 0xda, 0, 8, 1, 1, 0, 0, 0x3f, 0];
+    const between = (...middle: number[][]) =>
+      bytes([0xff, 0xd8], sof(40, 30), scan, [0x12, 0xff, 0x00, 0x34], ...middle, scan, [0x56, 0xff, 0xd0, 0x78], [0xff, 0xd9]);
+    expect(hasMetadata(between(app(0xe1, ['Exif\0\0', [1, 2]])))).toBe(true);
+    expect(hasMetadata(between(app(0xe2, ['ICC_PROFILE\0', [1, 1]])))).toBe(false);
   });
 
   it('stops at a WebP chunk whose size points past the file instead of looping on it', () => {

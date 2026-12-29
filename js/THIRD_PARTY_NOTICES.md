@@ -17,7 +17,9 @@ components are compiled or bundled into the distributed files. Their licences ap
 - **libjpeg** (via the emscripten port) — Independent JPEG Group; "this software is based in part on the work of
   the Independent JPEG Group".
 - **zlib** (via the emscripten port) — Copyright (C) 1995-2024 Jean-loup Gailly and Mark Adler, zlib licence.
-- **Emscripten runtime** — MIT / University of Illinois/NCSA.
+- **Emscripten runtime** — Copyright (c) 2010-2014 Emscripten authors, with **musl**, Copyright (c) 2005-2020 Rich Felker,
+  et al., both MIT licence (text: `dist/libraw.LICENSE.txt`), and the C++ libraries of **LLVM**, Apache-2.0 with LLVM
+  exceptions.
 
 Not enabled in this build: the Adobe DNG SDK, LibRaw demosaic packs (GPL), RawSpeed, LCMS.
 

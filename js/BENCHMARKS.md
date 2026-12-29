@@ -102,7 +102,7 @@ What the rows tell you:
 
 ## RAW — `imagefast/raw` (LibRaw 0.22.1 → WebAssembly), 1 worker
 
-Real camera files. The Canon 1000D / 350D files are private test files; the others are free sample
+Real camera files. The Canon 1000D / 350D files are not published; the others are free sample
 RAWs from signatureedits.com. Camera names are what LibRaw reports. One worker so the
 1 MB wasm module is instantiated exactly once ("cold" row includes that). `decodeRaw` picks the
 smallest embedded preview ≥ 1024 px and returns it as stored, which is why it costs little more than
@@ -122,6 +122,9 @@ half-size `dcraw_process`.
 All seven files at once on a fresh pool, LibRaw instantiating cold in every worker:
 **52 ms for 160 MB**, longest main-thread frame gap 16.9 ms.
 
+- **The run was made with 0.1.0.** Since then a preview counts only if it has the picture's proportions. That of the
+  EOS 7D DNG does not (1024×866), so this file is developed, as in the column "forced demosaic", and the sum of all
+  seven is higher.
 - **The D60 row shows the trade-off honestly:** its only embedded preview is almost full size, so
   `thumbnail` has to decode and downscale a 10 MP JPEG (63 ms). Still 3× faster than demosaicing.
 - **The 7M4 embeds a preview as large as the image**, so imagefast never needs to demosaic it.
@@ -129,18 +132,18 @@ All seven files at once on a fresh pool, LibRaw instantiating cold in every work
 ## Bundle size (`dist/`, Vite library build)
 
 What a page actually fetches, per path. Every decoder is one self-contained module, loaded by workers and by
-`workers: 0` alike, and only once a file needs it. Measured on the build of November 9, 2026 (gzip level 9).
+`workers: 0` alike, and only once a file needs it. Measured on the build of December 29, 2026 (gzip level 9).
 
 | what | raw | gzip |
 |---|---|---|
-| core: `imagefast.js` | 19.6 KB | 6.8 KB |
-| core worker (fetched on first call) | 11.2 KB | 4.5 KB |
-| each plugin entry (`imagefast/raw`, `/tiff`, `/psd`, `/heic`) | ≤ 233 B | ≤ 190 B |
-| `imagefast/raw` decoder module (fetched on first RAW file) | 18.3 KB | 7.5 KB |
+| core: `imagefast.js` | 22.6 KB | 7.7 KB |
+| core worker (fetched on first call) | 13.1 KB | 5.2 KB |
+| each plugin entry (`imagefast/raw`, `/tiff`, `/psd`, `/heic`) | ≤ 253 B | ≤ 203 B |
+| `imagefast/raw` decoder module (fetched on first RAW file) | 20.4 KB | 8.3 KB |
 | `libraw.wasm` (fetched on first RAW file, compiled while it streams) | 1.08 MB | 402 KB |
-| `imagefast/tiff` decoder module (UTIF + pako) | 86.6 KB | 30.2 KB |
-| `imagefast/psd` decoder module | 3.0 KB | 1.5 KB |
-| `imagefast/heic` decoder module | 1.3 KB | 0.8 KB |
+| `imagefast/tiff` decoder module (with UTIF and pako) | 96.0 KB | 34.4 KB |
+| `imagefast/psd` decoder module | 4.0 KB | 2.0 KB |
+| `imagefast/heic` decoder module | 1.8 KB | 0.9 KB |
 | `libheif.js` (fetched on the first HEIC the browser cannot decode itself) | 2.04 MB | 714 KB |
 
 ## Caveats
@@ -171,6 +174,7 @@ What a page actually fetches, per path. Every decoder is one self-contained modu
 ## Reproduce
 
 ```bash
+bun install
 cd bench && npm install && npx playwright install chromium && cd ..
 npm run bench
 # optional real files (never copied into the repo):

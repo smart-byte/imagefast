@@ -46,8 +46,8 @@ const runtimeFiles: Plugin = {
 export default defineConfig({
   plugins: [runtimeFiles],
   build: {
-    // ES2022 runs in Chrome 94, Firefox 93 and Safari 16.4, all at or below the documented floor (README, Browser
-    // support). An older target lowers optional chaining and class fields through helpers: +8% for browsers from 2020.
+    // ES2022 runs in Chrome 94, Firefox 93 and Safari 16.4, all at or below the documented floor (README,
+    // Requirements). An older target lowers optional chaining and class fields through helpers: +8% for browsers from 2020.
     target: 'es2022',
     sourcemap: true,
     lib: {

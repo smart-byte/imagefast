@@ -37,7 +37,7 @@ RAW and HEIC decoding need real camera files, which are not in the repo; `bench/
   `RUNTIME_FILES` in `vite.config.ts` and reach the module as `options` URLs.
 - Errors thrown to users are `ImageFastError`s with a `code` (`src/errors.ts`); do not throw bare `Error`s.
 - Third-party code that ends up in `dist/` must be listed in `THIRD_PARTY_NOTICES.md` with its licence.
-- Run `npm run type-check && npm run format:check && npm test && npm run build` before pushing; CI runs the same.
+- Run `npm run type-check && npm run format:check && npm run build && npm test` before pushing; CI runs the same.
 
 ## Releasing
 
@@ -46,7 +46,7 @@ For maintainers. Pushing a tag that starts with `js-v` publishes to npm; plain `
 1. In one commit, set `version` in `package.json` and put the date on that version's section in `CHANGELOG.md`.
 2. Tag that commit and push both: `git tag js-v0.2.0 && git push origin main js-v0.2.0`.
 
-`.github/workflows/release.yml` then checks that the tag, `package.json` and the changelog agree, runs the tests,
+`../.github/workflows/release.yml` then checks that the tag, `package.json` and the changelog agree, runs the tests,
 publishes with provenance and creates the GitHub release from the changelog section. npm trusts that workflow directly
 (trusted publishing), so no token is stored anywhere.
 

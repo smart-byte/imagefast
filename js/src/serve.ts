@@ -1,7 +1,7 @@
-import { bitmap, decodeRaw, dimensions, loadPlugin, thumbnail } from './ops';
-import { ImageFastError, toImageFastError } from './errors';
-import { lazy } from './lazy';
-import type { ImageFastPlugin } from './plugin';
+import { bitmap, decodeRaw, dimensions, loadPlugin, thumbnail } from './ops.js';
+import { ImageFastError, toImageFastError } from './errors.js';
+import { lazy } from './lazy.js';
+import type { ImageFastPlugin } from './plugin.js';
 
 /** RPC ops a worker answers. `load` imports the plugin modules and must be posted first. */
 const OPS = { dimensions, thumbnail, bitmap, decodeRaw };

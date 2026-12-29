@@ -2,8 +2,9 @@ import { describe, expect, it } from 'vitest';
 import { build } from 'vite';
 import { loadPlugin } from './ops';
 import type { ImageFastPlugin } from './plugin';
+import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, posix, resolve } from 'node:path';
 
@@ -58,7 +59,8 @@ describe('dist/ inside a consumer build', () => {
     if (!existsSync(join(DIST, 'imagefast.js'))) throw new Error('dist/ missing: run `npm run build` before this spec');
     for (const name of PLUGINS) {
       const plugin: ImageFastPlugin = (await import(/* @vite-ignore */ join(DIST, `${name}.js`)))[name];
-      await expect(loadPlugin(plugin)).resolves.toBeUndefined();
+      // Without its container's name the module is imported at once.
+      await expect(loadPlugin({ ...plugin, container: undefined })).resolves.toBeUndefined();
     }
   });
 
@@ -67,16 +69,39 @@ describe('dist/ inside a consumer build', () => {
     expect(licences.filter((file) => !existsSync(join(DIST, file)))).toEqual([]);
   });
 
-  it('ships type declarations whose relative imports all resolve (a consumer without skipLibCheck type-checks them)', async () => {
-    const broken: string[] = [];
-    for (const name of (await readdir(DIST)).filter((file) => file.endsWith('.d.ts'))) {
-      const code = (await readFile(join(DIST, name), 'utf8')).replace(/\/\*[\s\S]*?\*\//g, ''); // doc comments quote example imports
-      for (const spec of references(code)) {
-        if (spec.startsWith('.') && !existsSync(join(DIST, `${spec.replace(/\.js$/, '')}.d.ts`))) broken.push(`${name} -> ${spec}`);
-      }
+  it('ships type declarations that a consumer with strict Node resolution can check', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'imagefast-types-')));
+    try {
+      await mkdir(join(root, 'node_modules'));
+      await symlink(resolve(DIST, '..'), join(root, 'node_modules/imagefast'));
+      const imports = PLUGINS.map((p) => `import { ${p} } from 'imagefast/${p}';`);
+      const use = [
+        `const fast = createImageFast({ plugins: [${PLUGINS}] });`,
+        '// @ts-expect-error: the types must not have collapsed to `any`',
+        'fast.nothing;',
+      ];
+      await writeFile(join(root, 'main.mts'), ["import { createImageFast } from 'imagefast';", ...imports, ...use].join('\n'));
+      const tsc = resolve(DIST, '../node_modules/.bin/tsc');
+      const flags = [
+        '--noEmit',
+        '--strict',
+        '--preserveSymlinks',
+        '--types',
+        '',
+        '--target',
+        'es2022',
+        '--lib',
+        'es2022,dom',
+        '--module',
+        'nodenext',
+        '--moduleResolution',
+        'nodenext',
+      ];
+      expect(spawnSync(tsc, [...flags, 'main.mts'], { cwd: root, encoding: 'utf8' }).stdout).toBe('');
+    } finally {
+      await rm(root, { recursive: true, force: true });
     }
-    expect(broken).toEqual([]);
-  });
+  }, 60_000);
 
   it('emits every file the main thread and the workers load at runtime', async () => {
     const { out, modules } = await consumerBuild();

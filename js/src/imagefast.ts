@@ -1,11 +1,11 @@
-import * as ops from './ops';
-import { WorkerPool, type PoolStats } from './pool';
-import { ImageFastError, toImageFastError } from './errors';
-import { lazy } from './lazy';
-import type { Op } from './serve';
-import type { RawDecodeOptions, RawDecodeResult } from './rawdecode';
-import type { BitmapOptions, BitmapResult, Dimensions, ThumbnailOptions, ThumbnailResult } from './ops';
-import type { ImageFastPlugin } from './plugin';
+import * as ops from './ops.js';
+import { WorkerPool, type PoolStats } from './pool.js';
+import { ImageFastError, toImageFastError } from './errors.js';
+import { lazy } from './lazy.js';
+import type { Op } from './serve.js';
+import type { RawDecodeOptions, RawDecodeResult } from './rawdecode.js';
+import type { BitmapOptions, BitmapResult, Dimensions, ThumbnailOptions, ThumbnailResult } from './ops.js';
+import type { ImageFastPlugin } from './plugin.js';
 
 export interface ImageFastOptions {
   /** Decoders for formats browsers cannot open: `imagefast/raw`, `imagefast/tiff`, `imagefast/psd`, `imagefast/heic`. */
@@ -63,22 +63,31 @@ export function createImageFast(options: ImageFastOptions = {}): ImageFast {
           create: () => {
             const w = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module', name: 'imagefast' });
             // id 0 is never awaited: the next op imports the plugins again and rejects with the import error if that fails too.
-            if (plugins.length) w.postMessage({ id: 0, op: 'load', args: plugins });
+            try {
+              if (plugins.length) w.postMessage({ id: 0, op: 'load', args: plugins });
+            } catch (e) {
+              w.terminate();
+              throw e;
+            }
             return w;
           },
         })
       : null;
   const loaded = lazy(() => Promise.all(plugins.map(ops.loadPlugin)));
+  // Calls made on the calling thread: `terminate` rejects them too (they cannot be stopped, only abandoned).
+  const onThread = new Set<(reason: unknown) => void>();
   const call = <R>(op: Op, args: [file: Blob, box?: Box], signal?: AbortSignal): Promise<R> => {
     const bad = invalid(...args);
     if (bad) return Promise.reject(bad);
     if (pool) return pool.call<R>(op, args, signal);
     if (signal?.aborted) return Promise.reject(new ImageFastError('aborted', `${op} aborted`));
-    return loaded()
-      .then(() => (ops[op] as (...a: unknown[]) => Promise<R>)(...args))
-      .catch((e: unknown) => {
-        throw toImageFastError(e);
-      });
+    return new Promise<R>((resolve, reject) => {
+      onThread.add(reject);
+      loaded()
+        .then(() => (ops[op] as (...a: unknown[]) => Promise<R>)(...args))
+        .then(resolve, (e: unknown) => reject(toImageFastError(e)))
+        .finally(() => onThread.delete(reject));
+    });
   };
   return {
     dimensions: (file, { signal } = {}) => call('dimensions', [file], signal),
@@ -86,7 +95,11 @@ export function createImageFast(options: ImageFastOptions = {}): ImageFast {
     bitmap: (file, { signal, ...opts } = {}) => call('bitmap', [file, opts], signal),
     decodeRaw: (file, { signal, ...opts } = {}) => call('decodeRaw', [file, opts], signal),
     stats: () => pool?.stats() ?? { size: 0, workers: 0, busy: 0, queued: 0 },
-    terminate: () => pool?.terminate(),
+    terminate: () => {
+      pool?.terminate();
+      for (const reject of onThread) reject(new ImageFastError('terminated', 'pool terminated'));
+      onThread.clear();
+    },
   };
 }
 

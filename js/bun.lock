@@ -10,6 +10,7 @@
         "@types/node": "^22",
         "@vitest/browser-playwright": "5.0.5",
         "libheif-js": "1.23.5",
+        "pako": "1.0.11",
         "playwright": "1.64.1",
         "prettier": "^3.9.10",
         "typescript": "^7.0.2",

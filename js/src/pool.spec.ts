@@ -158,6 +158,35 @@ describe('WorkerPool', () => {
     p.terminate();
   });
 
+  it('rejects the job whose worker cannot be created and serves the next one', async () => {
+    let created = 0;
+    const p = new WorkerPool({
+      size: 1,
+      create: () => {
+        if (++created === 1) throw new DOMException('blocked by CSP', 'SecurityError');
+        return new FakeWorker() as unknown as Worker;
+      },
+    });
+    const first = p.call('echo', [1]);
+    expect(p.stats().queued).toBe(0);
+    await expect(first).rejects.toMatchObject({ code: 'worker-crashed', message: expect.stringContaining('could not start') });
+    await expect(p.call('echo', [2])).resolves.toEqual([2]);
+    p.terminate();
+  });
+
+  it('leaves the queue to the running worker when no other one can be created', async () => {
+    let created = 0;
+    const p = new WorkerPool({
+      size: 2,
+      create: () => {
+        if (++created > 1) throw new DOMException('blocked by CSP', 'SecurityError');
+        return new FakeWorker() as unknown as Worker;
+      },
+    });
+    expect(await Promise.all([1, 2, 3].map((n) => p.call('echo', [n])))).toEqual([[1], [2], [3]]);
+    p.terminate();
+  });
+
   it('rejects a job whose arguments cannot be cloned and keeps its worker free for the next one', async () => {
     const p = pool(1);
     await expect(p.call('echo', [() => {}])).rejects.toMatchObject({ name: 'DataCloneError' });

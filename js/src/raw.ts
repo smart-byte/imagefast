@@ -2,6 +2,7 @@
 export const RAW_MIME_TYPES = new Set([
   'image/x-sony-arw',
   'image/x-canon-cr2',
+  'image/x-canon-cr3',
   'image/x-canon-crw',
   'image/x-kodak-dcr',
   'image/x-adobe-dng',
@@ -11,7 +12,9 @@ export const RAW_MIME_TYPES = new Set([
   'image/x-minolta-mrw',
   'image/x-nikon-nef',
   'image/x-olympus-orf',
+  'image/x-panasonic-rw2',
   'image/x-pentax-pef',
+  'image/x-samsung-srw',
   'image/x-fujifilm-raf',
   'image/x-panasonic-raw',
   'image/x-sony-sr2',
@@ -41,6 +44,7 @@ export const RAW_EXTENSIONS = new Set([
   'rw2',
   'sr2',
   'srf',
+  'srw',
 ]);
 
 /** Whether a file is camera RAW, by MIME type or extension. The content is not inspected: most RAW formats are TIFF inside. */

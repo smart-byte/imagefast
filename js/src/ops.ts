@@ -1,29 +1,40 @@
-import { isRawFile } from './raw';
-import { fitSize } from './canvas';
-import { hasMetadata, isHeic, isPsd, parseTiffIfd, probeDimensions, tiffHeader, type ProbedFormat } from './probe';
-import { ImageFastError } from './errors';
-import type { Container, DecodeOptions, Decoder, Fit, ImageFastPlugin, Matcher, PluginModule, Size } from './plugin';
-import type { RawDecodeOptions, RawDecodeResult } from './rawdecode';
+import { isRawFile } from './raw.js';
+import { canvasToBlob, fitSize } from './canvas.js';
+import { hasMetadata, isHeic, isPsd, parseTiffIfd, probeDimensions, tiffHeader, type ProbedFormat } from './probe.js';
+import { ImageFastError } from './errors.js';
+import { lazy } from './lazy.js';
+import type { Container, DecodeOptions, Decoder, Fit, ImageFastPlugin, Matcher, PluginModule, Size } from './plugin.js';
+import type { RawDecodeOptions, RawDecodeResult } from './rawdecode.js';
 
 /** Resampling filter used when the bitmap is drawn down to the target size. Does not affect the encoder. */
 export type Resampling = 'pixelated' | 'low' | 'medium' | 'high';
 
-const decoders = new Map<Container, { decoder: Decoder; matches?: Matcher }>();
+const decoders = new Map<Container, { load: () => Promise<Decoder>; matches?: Matcher }>();
 
 /** Makes `container` decodable. Built-in formats are detected before `matches` is asked. */
 export function registerDecoder(container: Exclude<Container, 'native'>, decoder: Decoder, matches?: Matcher): void {
-  decoders.set(container, { decoder, matches });
+  decoders.set(container, { load: async () => decoder, matches });
 }
 
-/** Imports, configures and registers a plugin's decoder module. */
-export async function loadPlugin({ module, options = {} }: ImageFastPlugin): Promise<void> {
+/** Registers a plugin. One that names its container is imported when a file needs it, any other at once: its matcher is in the module. */
+export async function loadPlugin(plugin: ImageFastPlugin): Promise<void> {
+  const load = lazy(() => importPlugin(plugin));
+  if (plugin.container) {
+    decoders.set(plugin.container, { load: async () => (await load()).decoder });
+  } else {
+    const { container, decoder, matches } = await load();
+    registerDecoder(container, decoder, matches);
+  }
+}
+
+async function importPlugin({ module, options = {} }: ImageFastPlugin): Promise<PluginModule> {
   const mod: Partial<PluginModule> = await import(/* @vite-ignore */ /* webpackIgnore: true */ module);
   // An empty chunk (bundler dropped the exports) would otherwise register `undefined` and fail later as 'no-decoder'.
   if (typeof mod.container !== 'string' || typeof mod.decoder?.decode !== 'function') {
     throw new ImageFastError('no-decoder', `plugin module ${module} has no \`container\` / \`decoder\` export (see PluginModule)`);
   }
   mod.configure?.(options);
-  registerDecoder(mod.container, mod.decoder, mod.matches);
+  return mod as PluginModule;
 }
 
 const BUILTIN = new Set(['raw', 'tiff', 'psd', 'heic']);
@@ -50,9 +61,13 @@ export function detect(file: Blob, bytes: Uint8Array): Container {
   if (isPsd(bytes)) return 'psd';
   if (tiffHeader(bytes)) return 'tiff';
   if (isHeic(bytes)) return 'heic';
+  if (NATIVE.test(String.fromCharCode(...bytes.subarray(0, 12)))) return 'native';
   for (const [container, d] of decoders) if (d.matches?.(bytes, file)) return container;
   return 'native';
 }
+
+/** Signatures of what every browser decodes: JPEG, PNG, GIF, WebP, BMP and AVIF. Few decode JPEG XL, so a plugin may take that. */
+const NATIVE = /^(\xff\xd8|\x89PNG|GIF8|RIFF....WEBP|BM|....ftypavi[fs])/s;
 
 export interface Dimensions extends Size {
   /** 'header' = parsed from the file header (no decode), 'decode' = pixels were decoded, 'plugin' = a plugin read the metadata (LibRaw for RAW). */
@@ -76,7 +91,7 @@ export async function dimensions(file: Blob): Promise<Dimensions> {
     ms: performance.now() - t0,
   });
   if (container === 'raw') {
-    const d = decoders.get('raw')?.decoder;
+    const d = await decoders.get('raw')?.load();
     if (!d?.dimensions) throw notLoaded('raw');
     return done(await d.dimensions(file), 'plugin');
   }
@@ -88,7 +103,7 @@ export async function dimensions(file: Blob): Promise<Dimensions> {
     probed = parseTiffIfd(new Uint8Array(await file.slice(ifd, ifd + 64 * 1024).arrayBuffer()), 0, le);
   }
   if (probed) return done(probed, 'header', probed.format);
-  const decoder = decoders.get(container)?.decoder;
+  const decoder = await decoders.get(container)?.load();
   if (decoder?.dimensions) return done(await decoder.dimensions(file), 'plugin');
   const bmp = await decodeToBitmap(file, container, { width: 1, quality: 0.5 });
   try {
@@ -161,27 +176,37 @@ interface Source {
 const NATIVE_FIRST = new Set<Container>(['heic', 'tiff']);
 
 async function decodeToBitmap(file: Blob, container: Container, opts: DecodeOptions): Promise<Source> {
-  const decoder = decoders.get(container)?.decoder;
-  if (container !== 'raw' && (!decoder || NATIVE_FIRST.has(container))) {
+  const plugin = decoders.get(container);
+  if (container !== 'raw' && (!plugin || NATIVE_FIRST.has(container))) {
     try {
       const bitmap = await createImageBitmap(file, ORIENTED);
       return { bitmap, width: bitmap.width, height: bitmap.height, blob: file };
     } catch (e) {
-      if (!decoder) throw container === 'native' ? new ImageFastError('decode-failed', e instanceof Error ? e.message : String(e)) : notLoaded(container);
+      if (!plugin) throw container === 'native' ? new ImageFastError('decode-failed', e instanceof Error ? e.message : String(e)) : notLoaded(container);
     }
   }
-  if (!decoder) throw notLoaded(container);
-  const out = await decoder.decode(file, opts);
+  if (!plugin) throw notLoaded(container);
+  const out = await (await plugin.load()).decode(file, opts);
   const bitmap = 'bitmap' in out ? out.bitmap : await createImageBitmap(out.blob, ORIENTED);
   return { bitmap, width: out.width, height: out.height, blob: 'blob' in out ? out.blob : undefined, decodedBy: container, raw: out.raw };
 }
 
 async function decodeIntoBox(file: Blob, opts: BitmapOptions, quality: number) {
-  const box = { width: opts.width ?? 1024, height: opts.height, fit: opts.fit };
+  // A canvas has whole pixels, and callers pass CSS pixels times devicePixelRatio.
+  const whole = (side: number) => Math.max(1, Math.round(side));
+  const box = { width: whole(opts.width ?? 1024), height: opts.height && whole(opts.height), fit: opts.fit, resampling: opts.resampling };
   const container = detect(file, await head(file, DETECT_BYTES));
   // `raw.width` is a floor for the preview, never a shrink: the output must still reach the requested box.
   const raw = container === 'raw' ? opts.raw : undefined;
-  const src = await decodeToBitmap(file, container, { ...box, quality, ...raw, width: Math.max(box.width, raw?.width ?? 0) });
+  // With raw.width the preview is chosen by its width alone: a short box height would otherwise pick a smaller preview.
+  // `cover` needs the height too, because the picture has to fill the box on both sides.
+  const src = await decodeToBitmap(file, container, {
+    ...box,
+    quality,
+    ...raw,
+    width: Math.max(box.width, raw?.width ?? 0),
+    height: raw?.width && box.fit !== 'cover' ? undefined : box.height,
+  });
   // `cover` overflows the box on one side; the canvas is the box and the overflow is cropped around the centre.
   const scaled = fitSize(src.bitmap.width, src.bitmap.height, box);
   const width = Math.min(scaled.width, box.width);
@@ -209,10 +234,14 @@ export async function thumbnail(file: Blob, opts: ThumbnailOptions = {}): Promis
   try {
     const { blob: source } = src;
     const asIs = base.width === base.sourceWidth && base.height === base.sourceHeight;
-    if (asIs && source?.type === type && source.size <= reuseSourceBelowBytes && !hasMetadata(new Uint8Array(await source.arrayBuffer()))) {
-      return { ...base, blob: source, reusedSource: true, ms: performance.now() - t0 };
+    if (asIs && source?.type === type && source.size <= reuseSourceBelowBytes) {
+      // The Blob type is only a label: the bytes must be that format, and a re-encode would drop their metadata.
+      const bytes = new Uint8Array(await source.arrayBuffer());
+      if (`image/${probeDimensions(bytes)?.format}` === type && !hasMetadata(bytes)) {
+        return { ...base, blob: source, reusedSource: true, ms: performance.now() - t0 };
+      }
     }
-    const blob = await draw().convertToBlob({ type, quality });
+    const blob = await canvasToBlob(draw(), type, quality);
     return { ...base, blob, reusedSource: false, ms: performance.now() - t0 };
   } finally {
     src.bitmap.close();
@@ -230,7 +259,7 @@ export async function bitmap(file: Blob, opts: BitmapOptions = {}): Promise<Bitm
 }
 
 export async function decodeRaw(file: Blob, opts: RawDecodeOptions = {}): Promise<RawDecodeResult> {
-  const d = decoders.get('raw')?.decoder;
+  const d = await decoders.get('raw')?.load();
   if (!d) throw notLoaded('raw');
   const out = await d.decode(file, { width: opts.width ?? 1024, quality: opts.quality ?? 0.9 });
   if (!out.raw) throw new ImageFastError('decode-failed', 'raw decoder returned no RawDecodeResult');

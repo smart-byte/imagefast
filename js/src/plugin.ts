@@ -1,4 +1,4 @@
-import type { RawDecodeResult } from './rawdecode';
+import type { RawDecodeResult } from './rawdecode.js';
 
 export interface Size {
   width: number;
@@ -19,6 +19,8 @@ export interface DecodeOptions {
   width: number;
   height?: number;
   fit?: Fit;
+  /** Filter for the plugin's own downscale; the caller draws the rest. */
+  resampling?: 'pixelated' | 'low' | 'medium' | 'high';
   /** Encoder quality 0..1, for decoders that have to produce a JPEG. */
   quality: number;
 }
@@ -56,6 +58,11 @@ export interface ImageFastPlugin {
    * pre-built module shipped in a package must not import other files: their names change in the consumer's build.
    */
   module: string;
+  /**
+   * The built-in container that the module decodes, which is then imported with the first such file. Leave it out for a
+   * format of your own: its `matches` is needed for every file, so the module is imported with the first call.
+   */
+  container?: 'raw' | 'tiff' | 'psd' | 'heic';
   /** Passed to the module's `configure()` on every thread, e.g. URLs of files it fetches lazily. */
   options?: Record<string, string>;
 }

@@ -1,12 +1,13 @@
 #!/usr/bin/env node
-// The library's WebAssembly modules against the decoders that this package has today: libheif-js, UTIF, the PSD reader in
-// src/ and LibRaw as WebAssembly. Everything runs in this process on one thread, as it would in one worker.
+// The library's WebAssembly modules against libheif-js, UTIF, and the PSD reader and LibRaw module of this package.
+// Everything runs in this process on one thread, as it would in one worker.
 //
 //   node js/bench/web.mjs [NAME...] [--rounds 5]
 //
-// Needs `bun install` in js/. Environment: IFX_WEB (folder with heic.wasm, tiff.wasm, psd.wasm and raw.wasm, built from imagefast.web.*)
-// and IFX_CORPUS (the test files).
-import { existsSync, readFileSync } from 'node:fs';
+// Needs `bun install` and `npm run build` in js/ (the download sizes are read from dist/). Environment: IFX_WEB (folder
+// with heic.wasm, tiff.wasm, psd.wasm and raw.wasm, built from imagefast.web.*) and IFX_CORPUS (the test files, see
+// ../../bench/README.md).
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { gzipSync } from 'node:zlib';
@@ -26,13 +27,19 @@ const vite = await createServer({
   server: { middlewareMode: true, hmr: false, ws: false, watch: null },
 });
 
-/** Decoders of today: file bytes to RGBA at the size that they produce, and what a page has to load for them. */
-const today = {
+/** The emitted worker chunks of the package that start with `prefix`: what a page downloads for that decoder. */
+const emitted = (prefix) =>
+  readdirSync(join(root, 'dist/assets'))
+    .filter((f) => f.startsWith(prefix) && f.endsWith('.js'))
+    .map((f) => `dist/assets/${f}`);
+
+/** The other side: file bytes to pixels at the size that each decoder produces, and what a page has to load for it. */
+const theirs = {
   heic: async () => {
     const { default: factory } = await import('libheif-js/libheif-wasm/libheif-bundle.mjs');
     const heif = await factory();
     return {
-      files: ['node_modules/libheif-js/libheif-wasm/libheif-bundle.mjs'],
+      files: [...emitted('worker-heic-'), 'dist/libheif.js'],
       decode: async (bytes) => {
         const images = new heif.HeifDecoder().decode(bytes);
         const image = images.find((i) => i.is_primary()) ?? images[0];
@@ -47,7 +54,7 @@ const today = {
   tiff: async () => {
     const { default: UTIF } = await import('utif');
     return {
-      files: ['node_modules/utif/UTIF.js'],
+      files: emitted('worker-tiff-'),
       decode: (bytes) => {
         const pages = UTIF.decode(bytes.buffer);
         UTIF.decodeImage(bytes.buffer, pages[0], pages);
@@ -58,14 +65,14 @@ const today = {
   },
   psd: async () => {
     const { decodePsd } = await vite.ssrLoadModule('/src/psddecode.ts');
-    return { files: ['src/psddecode.ts'], decode: (bytes) => decodePsd(bytes) };
+    return { files: emitted('worker-psd-'), decode: (bytes) => decodePsd(bytes) };
   },
   raw: async () => {
     const { default: factory } = await vite.ssrLoadModule('/src/libraw.js');
     const url = `data:application/wasm;base64,${readFileSync(join(root, 'src/libraw.wasm')).toString('base64')}`;
     const m = await factory({ locateFile: () => url });
     return {
-      files: ['src/libraw.js', 'src/libraw.wasm'],
+      files: [...emitted('worker-raw-'), 'dist/libraw.wasm'],
       // Half size, as the package does for files without a preview.
       decode: (bytes) => {
         const at = m._malloc(bytes.length);
@@ -104,7 +111,7 @@ async function timed(f) {
   return { ms: performance.now() - start, result };
 }
 
-const kb = (parts) => `${Math.round(parts.reduce((sum, p) => sum + gzipSync(p).length, 0) / 1024)} KB`;
+const kb = (parts) => `${Math.round(parts.reduce((sum, p) => sum + gzipSync(p).length, 0) / 1000)} KB`;
 const cache = {};
 console.log('| File | npm package | Library | Speedup | Library, 1024 px | Speedup | To load, gzip: package / library |');
 console.log('|---|---|---|---|---|---|---|');
@@ -112,7 +119,7 @@ for (const [name, kind, path] of jobs) {
   const module = join(IFX_WEB, `${kind}.wasm`);
   if (!existsSync(module)) continue;
   const wasm = readFileSync(module);
-  const { old, ours } = (cache[kind] ??= { old: await today[kind](), ours: await load(wasm) });
+  const { old, ours } = (cache[kind] ??= { old: await theirs[kind](), ours: await load(wasm) });
   const file = readFileSync(join(IFX_CORPUS, path));
   const bytes = new Uint8Array(file.buffer.slice(file.byteOffset, file.byteOffset + file.length));
   const best = { old: Infinity, full: Infinity, small: Infinity };
