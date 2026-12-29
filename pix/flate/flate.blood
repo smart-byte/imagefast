@@ -11,6 +11,16 @@ pub fn unzlib_into(input: [u8], mut out: [u8]) -> u64 fails { pix.Error } {
     written
 }
 
+/// Inflates as much of a zlib stream as is sound and fits into `out`, for callers that make do with a part, and returns how
+/// many bytes that gave. The checksum is not compared.
+pub fn unzlib_part_into(input: [u8], mut out: [u8]) -> u64 {
+    let .Ok(body) = try zlib_body(input) else { return 0 }
+    let t = new_tables()
+    let s = State { at: 0, buf: 0, left: 0, pos: 0 }
+    while (try inflate_block(body, mut out, mut s, mut t)) is .Ok(false) {}
+    s.pos
+}
+
 /// The bytes after the two-byte header.
 priv fn zlib_body(input: [u8]) -> [u8] fails { pix.Error } {
     if input.len() < 6 { fail .Malformed }

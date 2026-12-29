@@ -49,7 +49,9 @@ pub fn Unzlib.run(mut z: Unzlib, input: [u8], mut out: [u8], from: u64, goal: u6
                 let (last, kind) = block_header(input, mut z.s)
                 z.last = last
                 if kind == 0 {
-                    z.part = .Stored(stored_length(input, mut z.s)?)
+                    let len = stored_length(input, mut z.s)?
+                    if len > input.len() - z.s.at { fail .Malformed }
+                    z.part = .Stored(len)
                 } else {
                     block_tables(input, mut z.s, mut z.t, kind, true)?
                     z.part = .Inside

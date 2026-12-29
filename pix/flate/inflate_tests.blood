@@ -107,3 +107,71 @@ priv fn unzlib_steps(packed: [u8]) fails { pix.Error } {
     let buffer = Vec.filled<u8>(400000 + ROOM, 0)
     let _end = z.run(packed, mut buffer.view_of_mut(), 0, 400000)?
 }
+
+test "a part of a stream is all that is sound and fits, to the byte" {
+    // The letters have codes of 4 bits, which the tables take in pairs.
+    let data: Vec<u8> = [97 + (b & 15) for b in sample(12000, 3)]
+    data.push_bytes(Vec.zeroed_u8(3000))
+    for level in [0u8, 1, 6] {
+        let packed = zlib(data, level)
+        for room in [1u64, 700, 9041, 9042, 9043, 9044, 9045, 9046, 14000, 15000, 16000] {
+            let out = Vec.filled<u8>(room, 77)
+            let n = std.num.min(room, data.len())
+            assert unzlib_part_into(packed, mut out.view_of_mut()) == n
+            assert out[0..n] == data[0..n]
+        }
+        packed[packed.len() - 1] = packed[packed.len() - 1] ^ 1
+        let out = Vec.zeroed_u8(data.len())
+        assert (try unzlib_into(packed, mut out.view_of_mut())).is_err()
+        assert unzlib_part_into(packed, mut out.view_of_mut()) == data.len()
+    }
+    let out = Vec.zeroed_u8(2)
+    assert unzlib_part_into([0x78u8, 0x9d, 1, 2, 3, 4, 5], mut out.view_of_mut()) == 0
+}
+
+test "a stored block that is cut off gives its bytes before the cut" {
+    let data = sample(3000, 4)
+    let packed = zlib(data, 0)
+    for len in [7u64, 8, 900, 3006] {
+        let out = Vec.zeroed_u8(3000)
+        assert unzlib_part_into(packed[0..len], mut out.view_of_mut()) == len - 7
+        assert out[0..len - 7] == data[0..len - 7]
+        assert (try unzlib_into(packed[0..len], mut out.view_of_mut())).is_err()
+    }
+}
+
+test "a stored block that is larger than the room is an error, even if the rest of it looks like the checksum" {
+    let data = sample(100, 4)
+    let body = data.clone()
+    body.push_bytes([(adler32(data) >> s).to_u8() for s in [24u32, 16, 8, 0]])
+    let out = Vec.zeroed_u8(100)
+    assert (try unzlib_into(zlib(body, 0), mut out.view_of_mut())).is_err()
+    assert out == data
+}
+
+test "a stream that is cut off gives the symbols before the cut" {
+    // Fixed codes: 2000 letters of 8 bits behind the three bits of the header, then two matches of three letters, 12 bits each.
+    let s = sink_for(2010)
+    put(mut s, 3, 3)
+    for _ in 0..2000 {
+        put(mut s, FIXED.lits['a'].to_u64() >> 8, 8)
+        flush(mut s)
+    }
+    for _ in 0..2 {
+        put(mut s, FIXED.lits[257].to_u64() >> 8, 7)
+        put(mut s, FIXED.dists[0].to_u64() >> 8, 5)
+        flush(mut s)
+    }
+    align(mut s)
+    let packed: Vec<u8> = [0x78, 0x9c]
+    packed.push_bytes(finish(move s))
+    for len in [6u64, 7, 20, 40, 900, 1999, 2000] {
+        let out = Vec.zeroed_u8(3000)
+        assert unzlib_part_into(packed[0..len], mut out.view_of_mut()) == len - 3
+        assert out[0..len - 3] == Vec.filled<u8>(len - 3, 'a')
+        assert out[len - 3] == 0
+    }
+    // The cut lies in the distance of the second match.
+    let out = Vec.zeroed_u8(3000)
+    assert unzlib_part_into(packed[0..2005], mut out.view_of_mut()) == 2003
+}

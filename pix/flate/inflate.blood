@@ -13,7 +13,8 @@ priv fn inflate_blocks(input: [u8], mut out: [u8]) -> (u64, u64) fails { pix.Err
     (s.pos, (bits_used(s) + 7) / 8)
 }
 
-/// Inflates one block; returns whether it was the last one.
+/// Inflates one block; returns whether it was the last one. After an error, `out` holds everything before the damage, or all
+/// that fits, up to `s.pos`.
 priv fn inflate_block(input: [u8], mut out: [u8], mut s: State, mut t: Tables) -> bool fails { pix.Error } {
     let (last, kind) = block_header(input, mut s)
     if kind == 0 {
@@ -76,17 +77,18 @@ priv fn take(mut s: State, n: u64) -> u64 {
 
 priv fn stored_block(input: [u8], mut out: [u8], mut s: State) fails { pix.Error } {
     let len = stored_length(input, mut s)?
-    if len > out.len() - s.pos { fail .Malformed }
-    copy_stored(input, mut out, mut s, len)
+    let most = std.num.min(out.len() - s.pos, input.len() - s.at)
+    copy_stored(input, mut out, mut s, std.num.min(len, most))
+    if len > most { fail .Malformed }
 }
 
-/// Reads the length of a stored block and moves to its first byte. The input holds the whole block.
+/// Reads the length of a stored block and moves to its first byte. The input can end before the block does.
 priv fn stored_length(input: [u8], mut s: State) -> u64 fails { pix.Error } {
     let from = (bits_used(s) + 7) / 8
     if from + 4 > input.len() { fail .Malformed }
     let head = std.bytes.load_u32_le(input, from).to_u64()
     let len = head & 0xffff
-    if len != (head >> 16) ^ 0xffff || len > input.len() - from - 4 { fail .Malformed }
+    if len != (head >> 16) ^ 0xffff { fail .Malformed }
     s = State { at: from + 4, buf: 0, left: 0, pos: s.pos }
     len
 }
@@ -175,7 +177,6 @@ priv fn decode_careful(input: [u8], mut out: [u8], mut s: State, t: Tables, unti
     loop {
         if s.pos >= until { return .Margin }
         refill(input, mut s)
-        if is_past(s, input) { return .Broken }
         let e = lit[s.buf & mask].to_u64()
         if e & LITERAL.to_u64() == 0 && e & SUBTABLE.to_u64() != 0 {
             take(mut s, e & 63)
@@ -183,17 +184,16 @@ priv fn decode_careful(input: [u8], mut out: [u8], mut s: State, t: Tables, unti
         }
         let seen = s.buf
         take(mut s, e & 63)
+        if is_past(s, input) { return .Broken }
         if e & LITERAL.to_u64() != 0 {
-            let n = 1 + ((e >> 12) & 1)
-            if n > out.len() - s.pos { return .Broken }
-            out[s.pos] = (e >> 15).to_u8()
-            if n == 2 { out[s.pos + 1] = (e >> 23).to_u8() }
-            s.pos += n
+            for k in 0..1 + ((e >> 12) & 1) {
+                if s.pos >= out.len() { return .Broken }
+                out[s.pos] = (e >> (15 + 8 * k)).to_u8()
+                s.pos += 1
+            }
             continue
         }
-        if e & EXCEPTIONAL.to_u64() != 0 {
-            return if e & INVALID.to_u64() != 0 || is_past(s, input) { .Broken } else { .BlockEnd }
-        }
+        if e & EXCEPTIONAL.to_u64() != 0 { return if e & INVALID.to_u64() != 0 { .Broken } else { .BlockEnd } }
         let base = (e >> 16) & 0x1ff
         if e & FUSED.to_u64() != 0 {
             if s.pos >= out.len() { return .Broken }
@@ -210,8 +210,10 @@ priv fn decode_careful(input: [u8], mut out: [u8], mut s: State, t: Tables, unti
         if d & EXCEPTIONAL.to_u64() != 0 { return .Broken }
         let distance = (d >> 16) + extra_of(d, s.buf)
         take(mut s, d & 63)
-        if distance > s.pos || length > out.len() - s.pos { return .Broken }
-        for k in s.pos..s.pos + length { out[k] = out[k - distance] }
-        s.pos += length
+        if is_past(s, input) || distance > s.pos { return .Broken }
+        let fits = std.num.min(length, out.len() - s.pos)
+        for k in s.pos..s.pos + fits { out[k] = out[k - distance] }
+        s.pos += fits
+        if fits < length { return .Broken }
     }
 }
