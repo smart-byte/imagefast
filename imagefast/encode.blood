@@ -22,8 +22,8 @@ pub enum Encoding {
 /// Whether the file stores planes. A picture for one that does not is better scaled to RGBA: see `Box.packed`.
 pub fn Encoding.takes_planes(e: Encoding) -> bool { e is .Jpeg | .Webp | .Avif }
 
-/// Writes a picture as a file. Fails `TooLarge` for sides that the format has no room for: above 16383 pixels in WebP,
-/// above 65535 in JPEG, GIF and TGA, and above 65536 in AVIF.
+/// Writes a picture as a file. Fails `TooLarge` for sides that the format has no room for: above 16383 pixels in lossy WebP,
+/// above 16384 in lossless WebP, above 65535 in JPEG, GIF and TGA, and above 65536 in AVIF.
 pub fn encode(pixels: pix.Pixels, encoding: Encoding) -> Vec<u8> needs { std.tasks.Tasks } fails { pix.Error } {
     let _ = pixels.size()?
     if !encoding.takes_planes() && pixels is .Planar(planes) { return encode(.Packed(pix.color.yuv_to_rgba(planes)), encoding)? }
@@ -31,7 +31,11 @@ pub fn encode(pixels: pix.Pixels, encoding: Encoding) -> Vec<u8> needs { std.tas
         .Jpeg { quality } => pix.jpeg.encode.encode(pixels, pix.jpeg.encode.Options { quality })?,
         .Webp { quality } => pix.webp.encode.encode(pixels, pix.webp.encode.Options { quality })?,
         .WebpLossless => pix.webp.encode.encode(pixels, pix.webp.encode.Options { lossless: true })?,
-        .Avif { quality } => pix.avif.encode.encode(pixels, pix.avif.encode.Options { quality })?,
+        .Avif { quality } => {
+            // AV1 has one size for both chroma planes, and a few JPEG files have two.
+            if pixels is .Planar(p) && (p.cb.w, p.cb.h) != (p.cr.w, p.cr.h) { return encode(.Packed(pix.color.yuv_to_rgba(p)), encoding)? }
+            pix.avif.encode.encode(pixels, pix.avif.encode.Options { quality })?
+        },
         .Jxl { quality } => pix.jxl.encode.encode(pixels, pix.jxl.encode.Options { quality })?,
         .JxlLossless => pix.jxl.encode.encode(pixels, pix.jxl.encode.Options { lossless: true })?,
         .Png { level } => pix.png.encode.encode(pixels, pix.png.encode.Options { level })?,

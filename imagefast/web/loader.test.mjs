@@ -3,6 +3,7 @@
 // A module made of JavaScript stands in for the real one, so that it can fail on demand and tell what it was given.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import vm from 'node:vm';
 import { load } from './loader.js';
 
 const EMPTY = Uint8Array.of(0, 0x61, 0x73, 0x6d, 1, 0, 0, 0);
@@ -156,4 +157,30 @@ test('what a RAW file lacks is no error, but what a module lacks is', async (t) 
   await assert.rejects(images.cameraJpeg(EMPTY), { code: 'malformed' });
   const other = await load(exporting('imagefast_probe'));
   for (const name of ['cameraJpeg', 'cameraName', 'transcode']) await assert.rejects(other[name](EMPTY, { width: 1 }), { code: 'unsupported' });
+});
+
+test('a header that claims more pixels than the module takes is refused before the module decodes', async (t) => {
+  const calls = [];
+  const { images } = await stand(t, 20000, 20000, ({ name }) => {
+    calls.push(name);
+  });
+  await assert.rejects(images.thumbnail(EMPTY, { width: 64 }), { code: 'too-large' });
+  await assert.rejects(images.transcode(EMPTY, { width: 64, type: 'image/jpeg' }), { code: 'too-large' });
+  assert.deepEqual(calls, ['probe', 'probe']);
+});
+
+test('a header that claims a large picture does not take all the memory for it in advance', async (t) => {
+  const grow = t.mock.method(WebAssembly.Memory.prototype, 'grow');
+  const { images } = await stand(t, 16384, 16384);
+  await images.thumbnail(EMPTY, { width: 64 });
+  const most = Math.max(...grow.mock.calls.map((call) => call.arguments[0] * 65536));
+  assert.ok(most <= 257 * 2 ** 20, `${most} bytes in one step`);
+});
+
+test('buffers and modules from another realm load without a response', async () => {
+  const bytes = Array.from(EMPTY);
+  const buffer = vm.runInNewContext('new Uint8Array(bytes).buffer', { bytes });
+  const module = vm.runInNewContext('new WebAssembly.Module(new Uint8Array(bytes))', { bytes });
+  assert.ok(await load(buffer));
+  assert.ok(await load(module));
 });

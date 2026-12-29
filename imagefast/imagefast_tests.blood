@@ -167,3 +167,151 @@ test "a package that runs on several threads says so in its manifest" {
         }
     }
 }
+
+/// The PNG file with an orientation chunk after its header, as cameras and editors write them.
+priv fn turned(png: [u8]) -> Vec<u8> {
+    let exif: Vec<u8> = [77, 77, 0, 42, 0, 0, 0, 8, 0, 1, 1, 18, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0]
+    let out: Vec<u8> = []
+    out.push_bytes(png[0..33])
+    out.push_u32_be(exif.len().to_u32())
+    let from = out.len()
+    out.push_bytes(b"eXIf")
+    out.push_bytes(exif)
+    out.push_u32_be(std.hash.crc32(out[from..out.len()]))
+    out.push_bytes(png[33..png.len()])
+    out
+}
+
+test "an icon with a turned PNG inside is probed as that PNG is decoded" {
+    provide { std.tasks.PoolTasks } {
+        let file = icon(turned(encode(map(200, 100), .Png { level: 1 })?), 16, 16)
+        let i = probe(file)?
+        assert (i.w, i.h, i.orientation) == (200, 100, .Rotate90)
+        let p = thumbnail(file, Box { width: 50, packed: true })?
+        assert (p.w, p.h, p.source_w, p.source_h) == (50, 100, 100, 200)
+    }
+}
+
+test "a thumbnail is scaled from the size and orientation that the decoder found" {
+    provide { std.tasks.PoolTasks } {
+        // The header says 200 by 100 and upright, but the picture is stored 200 by 100 and turned.
+        let info = pix.Info { w: 200, h: 100, orientation: .Up }
+        let p = thumbnail_with([0u8], Box { width: 60, packed: true }, info) { _data, _options => .Ok(pix.Image { pixels: .Packed(pix.Raster { w: 200, h: 100, layout: .Rgba, data: Vec.filled<u8>(80000, 128) }), full_w: 200, full_h: 100, orientation: .Rotate90 }) }?
+        assert (p.w, p.h, p.source_w, p.source_h) == (60, 120, 100, 200)
+    }
+}
+
+test "a preview smaller than its picture is not enlarged" {
+    provide { std.tasks.PoolTasks } {
+        let info = pix.Info { w: 400, h: 359, orientation: .Up }
+        let p = thumbnail_with([0u8], Box { width: 300, packed: true }, info) { _data, _options => .Ok(pix.Image { pixels: .Packed(pix.Raster { w: 160, h: 144, layout: .Rgba, data: Vec.filled<u8>(92160, 128) }), full_w: 400, full_h: 359, orientation: .Up }) }?
+        assert (p.w, p.h, p.source_w, p.source_h) == (160, 144, 400, 359)
+    }
+}
+
+/// A gray picture in 4:1:1 whose last chroma sample, the one for a single pixel, is blue.
+priv fn quarter_chroma(o: pix.Orientation) -> pix.Raster needs { std.tasks.Tasks } fails { pix.Error } {
+    let info = pix.Info { w: 17, h: 8, orientation: o }
+    let p = thumbnail_with([0u8], Box { width: 17 }, info) { _data, _options =>
+        let blue: Vec<u8> = [if i % 5 == 4 { 255 } else { 128 } for i in 0..40]
+        let planes = pix.Yuv {
+            w: 17, h: 8,
+            y: pix.Plane { w: 17, h: 8, stride: 17, data: Vec.filled<u8>(136, 128) },
+            cb: pix.Plane { w: 5, h: 8, stride: 5, data: blue },
+            cr: pix.Plane { w: 5, h: 8, stride: 5, data: Vec.filled<u8>(40, 128) },
+            alpha: .None, matrix: pix.Matrix.Bt601, full_range: true,
+        }
+        .Ok(pix.Image { pixels: .Planar(planes), full_w: 17, full_h: 8, orientation: o })
+    }?
+    pix.color.into_rgba(p.pixels)
+}
+
+test "a flip keeps the colours of a 4:1:1 picture on their pixels" {
+    provide { std.tasks.PoolTasks } {
+        let (up, flipped) = (quarter_chroma(.Up)?, quarter_chroma(.FlipX)?)
+        for y in 0..8 {
+            for x in 0..17 { assert up.data[(y * 17 + x) * 4 + 2] == flipped.data[(y * 17 + 16 - x) * 4 + 2] }
+        }
+    }
+}
+
+test "a gray picture with a profile for colours gets the colour of a neutral pixel" {
+    provide { std.tasks.PoolTasks } {
+        let icc = pix.icc.Primaries.from_code(12).profile(.Gamma(2.0))
+        let info = pix.Info { w: 1, h: 1, orientation: .Up }
+        let gray = thumbnail_with([0u8], Box { width: 1, packed: true }, info) { _data, _options => .Ok(pix.Image { pixels: .Packed(pix.Raster { w: 1, h: 1, layout: .Gray, data: [128u8] }), full_w: 1, full_h: 1, icc: icc.clone() }) }?
+        let rgb = thumbnail_with([0u8], Box { width: 1, packed: true }, info) { _data, _options => .Ok(pix.Image { pixels: .Packed(pix.Raster { w: 1, h: 1, layout: .Rgb, data: [128u8, 128, 128] }), full_w: 1, full_h: 1, icc: icc.clone() }) }?
+        let .Packed(a) = gray.pixels else { assert false; return }
+        let .Packed(b) = rgb.pixels else { assert false; return }
+        assert a.data[0..3] == b.data[0..3]
+    }
+}
+
+test "the beginning of an icon of PNG files tells the size of its largest one" {
+    provide { std.tasks.PoolTasks } {
+        let pngs = [encode(map(16, 16), .Png { level: 1 })?, encode(map(200, 100), .Png { level: 1 })?]
+        let file: Vec<u8> = [0, 0, 1, 0, 2, 0]
+        let at: u32 = 38
+        for i in 0..2u64 {
+            let side: u8 = if i == 0 { 16 } else { 200 }
+            file.push_bytes([side, side, 0, 0, 1, 0, 32, 0])
+            for v in [pngs[i].len().to_u32(), at] { file.push_bytes([(v & 255).to_u8(), (v >> 8).to_u8(), 0, 0]) }
+            at += pngs[i].len().to_u32()
+        }
+        for png in pngs { file.push_bytes(png) }
+        for end in [file.len(), 38 + pngs[0].len() + 60] {
+            let i = probe(file[..end])?
+            assert (i.w, i.h) == (200, 100)
+        }
+    }
+}
+
+test "a preview whose shape is a little off still fills the box" {
+    provide { std.tasks.PoolTasks } {
+        // As in CRW files of the Canon D60: a sensor of 3072 by 2048 with a JPEG of 2048 by 1360, at half its size.
+        let info = pix.Info { w: 3072, h: 2048 }
+        let p = thumbnail_with([], Box { width: 682, height: 682, fit: .Cover }, info) { _data, _options =>
+            .Ok(pix.Image {
+                pixels: .Packed(pix.Raster { w: 1024, h: 680, layout: .Gray, data: Vec.filled(1024 * 680, 128) }),
+                full_w: 3072, full_h: 2048,
+            })
+        }?
+        assert (p.w, p.h) == (682, 682)
+    }
+}
+
+test "planes whose two chroma planes differ in size are written in every format" {
+    provide { std.tasks.PoolTasks } {
+        // As a JPEG with the sampling factors 2x1, 1x1 and 2x1 decodes.
+        let whole = pix.Plane { w: 16, h: 16, stride: 16, data: Vec.filled(256, 128) }
+        let half = pix.Plane { w: 8, h: 16, stride: 8, data: Vec.filled(128, 128) }
+        let planes = pix.Yuv { w: 16, h: 16, y: whole.clone(), cb: half, cr: whole, matrix: .Bt601, full_range: true }
+        for e in [Encoding.Jpeg { quality: 80 }, .Webp { quality: 80 }, .Avif { quality: 60 }, .Jxl { quality: 80 }, .Png { level: 1 }] {
+            let i = probe(encode(.Planar(planes.clone()), e)?)?
+            assert (i.w, i.h) == (16, 16)
+        }
+    }
+}
+
+/// A gray picture of 18 by 8 pixels, whose blue chroma has half the width and whose red chroma a quarter of it. The last red
+/// sample of a row, which stands for two pixels, is red.
+priv fn quarter_red(o: pix.Orientation) -> pix.Raster needs { std.tasks.Tasks } fails { pix.Error } {
+    let p = thumbnail_with([], Box { width: 18 }, pix.Info { w: 18, h: 8, orientation: o }) { _data, _options =>
+        let red: Vec<u8> = [if i % 5 == 4 { 255 } else { 128 } for i in 0..40]
+        let planes = pix.Yuv {
+            w: 18, h: 8, matrix: .Bt601, full_range: true,
+            y: pix.Plane { w: 18, h: 8, stride: 18, data: Vec.filled(144, 128) },
+            cb: pix.Plane { w: 9, h: 8, stride: 9, data: Vec.filled(72, 128) },
+            cr: pix.Plane { w: 5, h: 8, stride: 5, data: red },
+        }
+        .Ok(pix.Image { pixels: .Planar(planes), full_w: 18, full_h: 8, orientation: o })
+    }?
+    pix.color.into_rgba(p.pixels)
+}
+
+test "a flip keeps the colours on their pixels where only the red chroma has a quarter of the width" {
+    provide { std.tasks.PoolTasks } {
+        let (up, flipped) = (quarter_red(.Up)?, quarter_red(.FlipX)?)
+        for i in 0..144u64 { assert up.data[4 * i] == flipped.data[4 * (i / 18 * 18 + 17 - i % 18)] }
+    }
+}

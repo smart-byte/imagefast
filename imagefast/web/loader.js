@@ -27,6 +27,10 @@ const ENCODINGS = {
 };
 /** Memory never shrinks inside an instance, so one that grew past this is not used again. */
 const KEEP_BYTES = 128 * 2 ** 20;
+/** The most pixels the module takes, as its default `max_pixels`. */
+const MAX_PIXELS = 268_435_456;
+/** Memory that is grown to in one step before a decode. Beyond it the module grows its memory as it needs more. */
+const MAX_STEP = 256 * 2 ** 20;
 
 /**
  * `code` is `malformed`, `unsupported`, `too-large`, `out-of-memory`, `buffer-too-small` (a result beyond 1 GB), or
@@ -51,12 +55,13 @@ const without = (value) => (error) => {
  * @param {BufferSource | WebAssembly.Module | Response | Promise<Response>} source
  */
 export async function load(source) {
-  const module =
-    source instanceof WebAssembly.Module
-      ? source
-      : ArrayBuffer.isView(source) || source instanceof ArrayBuffer
-        ? await WebAssembly.compile(source)
-        : await WebAssembly.compileStreaming(source);
+  // Checked by tag, not by constructor, so that buffers and modules from another realm (an iframe) count too.
+  const tagged = (name) => Object.prototype.toString.call(source) === `[object ${name}]`;
+  const module = tagged('WebAssembly.Module')
+    ? source
+    : ArrayBuffer.isView(source) || tagged('ArrayBuffer')
+      ? await WebAssembly.compile(source)
+      : await WebAssembly.compileStreaming(source);
   const exported = new Set(WebAssembly.Module.exports(module).map((e) => e.name));
   const demand = (name) => {
     if (!exported.has(name)) throw new ImageFastWasmError('unsupported');
@@ -138,7 +143,7 @@ export async function load(source) {
 
   /**
    * Stored size and orientation from the header. The first 64 KB of a file nearly always suffice, but TIFF and RAW files have
-   * to be complete.
+   * to be complete, and so do WebP and PNG files that carry their orientation behind the image data.
    * @param {BufferSource} bytes @returns {Promise<Info>}
    */
   const probe = (bytes) =>
@@ -151,7 +156,13 @@ export async function load(source) {
     );
 
   /** Pictures of 12 to 24 megapixels take about this much, whatever the format. @param {BufferSource} bytes @param {Info} i @param {number} size */
-  const need = (bytes, i, size) => bytes.byteLength + 2 * size + 4 * i.width * i.height;
+  const need = (bytes, i, size) => bytes.byteLength + 2 * size + Math.min(4 * i.width * i.height, MAX_STEP);
+
+  /** A header that claims more pixels than the module takes is refused before any memory is reserved for it. */
+  const admit = (i) => {
+    if (i.width * i.height > MAX_PIXELS) throw new ImageFastWasmError('too-large');
+    return i;
+  };
 
   const side = (n) => Math.min(Math.max(Math.floor(n), 1), 2 ** 32 - 1);
 
@@ -179,7 +190,7 @@ export async function load(source) {
      */
     async thumbnail(bytes, box) {
       const { width, height, flags } = whole(box);
-      const source = await probe(bytes);
+      const source = admit(await probe(bytes));
       const size = room(source, { width, height });
       return run(
         bytes,
@@ -200,10 +211,10 @@ export async function load(source) {
       const { type = 'image/jpeg' } = options;
       const { quality = type === 'image/avif' ? 60 : 80 } = options;
       demand('imagefast_transcode');
-      const encoding = Object.hasOwn(ENCODINGS, type) ? ENCODINGS[type] : undefined;
-      if (encoding === undefined) throw new ImageFastWasmError('unsupported');
+      if (!Object.keys(ENCODINGS).includes(type)) throw new ImageFastWasmError('unsupported');
+      const encoding = ENCODINGS[type];
       const { width, height, flags } = whole(options);
-      const source = await probe(bytes);
+      const source = admit(await probe(bytes));
       // Files take less room than RGBA, except for noise, where some need up to twice as much.
       for (let size = room(source, { width, height }) + 65536; ; size *= 2) {
         try {
@@ -222,9 +233,9 @@ export async function load(source) {
     },
 
     /**
-     * The JPEG that the camera left in a RAW file, `null` without one: the smallest whose longer side has at least `longEdge`
-     * pixels, or else the largest, which is also what 0 asks for. Browsers show it upright, and the sizes are those of the
-     * upright pictures. Only in modules that read RAW files.
+     * The JPEG that the camera left in a RAW file, `null` without one: the smallest without black bars whose longer side has
+     * at least `longEdge` pixels, or else the largest, which is also what 0 asks for. Browsers show it upright, and the sizes
+     * are those of the upright pictures. Only in modules that read RAW files.
      * @param {BufferSource} bytes @param {number} [longEdge]
      * @returns {Promise<(Info & { file: Uint8Array }) | null>}
      */

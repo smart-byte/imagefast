@@ -18,7 +18,7 @@ pub struct Box {
     /// Otherwise pictures from JPEG, WebP, HEIC and AVIF files stay planes, which is what a lossy encoder wants.
     pub packed: bool = false,
     /// Whether the JPEG that the camera left in a RAW file will do if it is large enough, as usual for thumbnails. `false`
-    /// always develops the sensor, which takes many times longer.
+    /// always develops the sensor, which takes two to five times as long.
     pub camera_jpeg: bool = true,
     pub max_pixels: u64 = 268_435_456,
 }
@@ -51,16 +51,24 @@ pub fn thumbnail_with(
     bytes: [u8], b: Box, info: pix.Info, read: ([u8], pix.Options) -> Result<pix.Image, pix.Error> from {},
 ) -> Picture needs { std.tasks.Tasks } fails { pix.Error } {
     if b.width == 0 { fail .Unsupported }
-    let (source_w, source_h) = info.upright()
-    let (tw, th) = b.scale(source_w, source_h)
+    let (probed_w, probed_h) = info.upright()
+    let (tw, th) = b.scale(probed_w, probed_h)
     let image = match read(bytes, pix.Options { long_edge: std.num.max(tw, th), camera_jpeg: b.camera_jpeg, max_pixels: b.max_pixels }) {
         .Ok(image) => image,
         .Err(e) => fail e,
     }
+    // The decoder has the size and orientation that count: a header may leave them out or disagree with the picture.
     let orientation = image.orientation
+    let (source_w, source_h) = pix.Info { w: image.full_w, h: image.full_h, orientation }.upright()
+    let (pw, ph) = pix.Pixels.size(image.pixels)?
+    let (pixels_w, pixels_h) = if orientation.swaps_axes() { (ph, pw) } else { (pw, ph) }
+    let (tw, th) = b.scale(source_w, source_h)
+    // A preview can be smaller than the picture it belongs to. It is not enlarged; a single pixel is only rounding. The longer
+    // edges tell, because the shape of a camera's JPEG can be off by some rows.
+    let (tw, th) = if std.num.max(tw, th) > std.num.max(pixels_w, pixels_h) + 1 { b.scale(pixels_w, pixels_h) } else { (tw, th) }
     let (rw, rh) = if orientation.swaps_axes() { (th, tw) } else { (tw, th) }
     let foreign = !image.icc.is_empty() && !pix.icc.is_srgb(image.icc)
-    let small: pix.Pixels = if (b.packed || foreign || splits_chroma(orientation, rw, rh)) && image.pixels is .Planar(_) {
+    let small: pix.Pixels = if (b.packed || foreign || splits_chroma(orientation, image.pixels, rw, rh)) && image.pixels is .Planar(_) {
         .Packed(pix.resize.resize_to_rgba(image.pixels, rw, rh, b.filter))
     } else {
         pix.resize.into_size(move image.pixels, rw, rh, b.filter)
@@ -71,27 +79,32 @@ pub fn thumbnail_with(
     Picture { pixels: move pixels, w, h, source_w, source_h }
 }
 
-/// Whether applying it to planes would move halved chroma by a pixel: at an odd size the last sample stands for one pixel
-/// instead of two, and a flip makes it the first.
-priv fn splits_chroma(o: pix.Orientation, w: u32, h: u32) -> bool {
+/// Whether applying it to planes would move the chroma: at an odd size the last sample of halved chroma stands for one
+/// pixel instead of two, and a flip makes it the first. Chroma of other ratios, as in 4:1:1, has such a sample at most sizes.
+priv fn splits_chroma(o: pix.Orientation, pixels: pix.Pixels, w: u32, h: u32) -> bool {
+    let .Planar(p) = pixels else { return false }
     let (flips_x, flips_y) = match o {
         .Up | .Transpose => (false, false),
         .FlipX | .Rotate270 => (true, false),
         .FlipY | .Rotate90 => (false, true),
         .Rotate180 | .Transverse => (true, true),
     }
+    let (pw, ph) = (p.w.to_u64(), p.h.to_u64())
+    if pix.color.Ratio.of(p.cb, pw, ph) == .Other || pix.color.Ratio.of(p.cr, pw, ph) == .Other { return flips_x || flips_y }
     flips_x && w % 2 == 1 || flips_y && h % 2 == 1
 }
 
 /// Converts pixels with a foreign ICC profile. One that cannot be read is ignored, as browsers do.
 priv fn into_srgb(move pixels: pix.Pixels, icc: [u8]) -> pix.Pixels needs { std.tasks.Tasks } {
-    // Gray stays gray: its profile may know nothing else.
     let raster = match move pixels {
         .Packed(r) => r,
         .Planar(yuv) => pix.color.yuv_to_rgba(yuv),
     }
-    let _ = try pix.icc.to_srgb(mut raster, icc)
-    .Packed(move raster)
+    // A profile for colours turns a gray value into three different ones, so gray pictures take all three channels.
+    let gray = raster.layout == .Gray || raster.layout == .GrayAlpha
+    let colours = if gray && !pix.icc.is_gray(icc) { pix.color.into_rgba(.Packed(move raster)) } else { move raster }
+    let _ = try pix.icc.to_srgb(mut colours, icc)
+    .Packed(move colours)
 }
 
 /// Applies the orientation; planes are turned one by one and keep their colour space.
