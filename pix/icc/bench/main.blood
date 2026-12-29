@@ -109,7 +109,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std
             let counters = hw.read()
             let start = std.perf.now_ns()
             if args[0] == "apply" {
-                if kind == "cmyk" { prepared.apply_cmyk(mut raster, false)? } else { prepared.apply(mut raster)? }
+                if kind == "cmyk" || kind == "inverted" { prepared.apply_cmyk(mut raster, kind == "inverted")? } else { prepared.apply(mut raster)? }
             } else {
                 convert(kind, profile, mut raster)?
             }

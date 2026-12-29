@@ -14,7 +14,8 @@ pub enum Tone {
     Hlg,
 }
 
-/// By the code points of ITU-T H.273. The curves of television without high dynamic range pass for that of sRGB.
+/// By the code points of ITU-T H.273. The curves of television without high dynamic range pass for that of sRGB, as in
+/// browsers: they describe cameras, and the pictures are meant for screens much like those of sRGB.
 pub fn Tone.from_code(transfer: u32) -> Tone {
     match transfer {
         4 => .Gamma(2.2),
@@ -140,7 +141,7 @@ priv fn text(s: str) -> Vec<u8> {
 priv const CURVE_SAMPLES: u64 = 1024
 
 /// The curve as a profile holds it: a plain power as its number, others as samples.
-priv fn Tone.element(t: Tone) -> Vec<u8> {
+pub fn Tone.element(t: Tone) -> Vec<u8> {
     if t is .Gamma(g) { return numbers("para", [0.0, g]) }
     let out: Vec<u8> = []
     out.push_str("curv")

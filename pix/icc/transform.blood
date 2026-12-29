@@ -14,7 +14,8 @@ pub enum Kind { Nothing, Gray([u8; 256]), Matrix(Shaper), Table(Grid) }
 
 /// Prepares the conversion from a gray, RGB or CMYK profile.
 pub fn Transform.new(profile: [u8]) -> Transform needs { std.tasks.Tasks } fails { pix.Error } {
-    if is_srgb(profile) { return Transform { kind: .Nothing } }
+    // A gray profile that is sRGB still makes the picture gray, so it keeps the identity for gray only.
+    if is_srgb(profile) { return Transform { kind: if is_gray(profile) { .Gray(identity_codes()) } else { .Nothing } } }
     let p = Profile.parse(profile)?
     if p.table() is .Some(t) {
         let lut = Lut.parse(profile[t.at..t.at + t.len], p.lab)?
@@ -34,6 +35,20 @@ pub fn Transform.new(profile: [u8]) -> Transform needs { std.tasks.Tasks } fails
     for c in 0..3u64 { curves[c] = p.curve(profile, tags[c])?.table() }
     let m = xyz_to_srgb()?.mul(p.colorants(profile)?)
     Transform { kind: .Matrix(Shaper.new(curves, m, [0.0, 0.0, 0.0])) }
+}
+
+/// True for a profile of gray.
+pub fn is_gray(profile: [u8]) -> bool {
+    match (try Profile.parse(profile)).ok() {
+        .Some(p) => p.space == SPACE_GRAY,
+        .None => false,
+    }
+}
+
+priv fn identity_codes() -> [u8; 256] {
+    let out: [u8; 256] = [0; 256]
+    for i in 0..256u64 { out[i] = i.to_u8() }
+    out
 }
 
 priv fn gray_codes(light: [f64; 256]) -> [u8; 256] {

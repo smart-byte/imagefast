@@ -345,6 +345,7 @@ priv fn shown(profile: [u8], rgb: [u8]) -> Vec<u8> needs { std.tasks.Tasks } fai
 
 test "profiles for named colours" {
     provide { std.tasks.PoolTasks } {
+        for code in [1u32, 6, 13, 14, 15] { assert Tone.from_code(code) == Tone.Srgb }
         assert SRGB.profile(.Srgb).is_empty() && Tone.Srgb.gray_profile().is_empty()
         assert Primaries { red: [0.64, 0.0], ..SRGB }.profile(.Srgb).is_empty()
         assert Profile.parse(DISPLAY_P3.profile(.Srgb))?.colorants(DISPLAY_P3.profile(.Srgb))?.distance(DISPLAY_P3.to_xyz()?) < 0.0001
@@ -374,5 +375,17 @@ test "pictures of high dynamic range keep their middle tones and their highlight
                 last = v
             }
         }
+    }
+}
+
+test "a gray profile with the sRGB curve still refuses colours" {
+    provide { std.tasks.PoolTasks } {
+        let gray = lay_out("GRAY", [("wtpt", numbers("XYZ ", D50)), ("kTRC", Tone.Srgb.element())])
+        assert is_srgb(gray)
+        let t = Transform.new(gray)?
+        let colour = pix.Raster { w: 1, h: 1, layout: .Rgba, data: [1u8, 2, 3, 255] }
+        assert (try t.apply(mut colour)).err() == .Some(pix.Error.Unsupported)
+        let grey = pix.Raster { w: 1, h: 1, layout: .Gray, data: [77u8] }
+        assert (try t.apply(mut grey)).err() == .None && grey.data == [77u8]
     }
 }
