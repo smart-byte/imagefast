@@ -1,4 +1,4 @@
-/// Distance plane codes of VP8L (WebP lossless specification, section 4.2.2).
+/// Distance plane codes of VP8L (WebP lossless specification, section 5.2.2).
 namespace pix.webp
 
 priv const WEBP_DIST_X: [i32; 120] = [

@@ -81,7 +81,7 @@ test "sequence header of a reduced still picture" {
 }
 
 test "sequence header of a 10-bit 4:2:0 stream from an AVIF av1C box" {
-    // The configOBUs of Chimera-AV1-10bit-480x270.avif (libavif conformance set, BSD-2-Clause).
+    // The configOBUs of Chimera-AV1-10bit-480x270.avif, from testFiles/Netflix/avis of https://github.com/AOMediaCodec/av1-avif.
     let seq = Sequence.parse(pack("0000000000000000000000000000010001000111011111100001101011111111111111001110000001100000"))?
     assert seq.profile == 0
     assert !seq.still_picture

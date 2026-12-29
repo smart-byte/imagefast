@@ -23,7 +23,7 @@ priv fn render_passes(source: Source, plan: Plan, k: u64, mut out: [u8]) -> bool
     let stride = (w + k - 1) / k * ch
     let some = STRIP_BYTES / (w * ch * k) + 1
     std.tasks.par_for_chunks_mut(mut out, some * stride) { i, mut chunk =>
-        // One row of the picture, and those of its pixels that are in the first five and the first three passes.
+        // The rows that become one, and of a single row the pixels in the first five and in the first three passes.
         let lines = Vec.zeroed_u8(if k > 1 { std.num.min(k, rows) * w * ch + 16 } else { 0 })
         let half = Vec.zeroed_u8((w + 1) / 2 * ch)
         let quarter = Vec.zeroed_u8((w + 3) / 4 * ch)

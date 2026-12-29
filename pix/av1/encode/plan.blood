@@ -31,7 +31,7 @@ priv const CALM: f32 = 8.0
 
 /// Index of the first square of each level, from 1 for 64x64 to 4 for 8x8.
 priv const LEVEL_START: [u64; 5] = [0, 0, 1, 5, 21]
-/// Block and largest transform of each level.
+/// Block size of each level.
 priv const SQUARES: [u8; 5] = [0, 3, 7, 12, 17]
 
 /// A block at a position in the frame, with the largest transforms.

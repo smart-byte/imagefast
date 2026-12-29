@@ -4,7 +4,7 @@
 /// bottom left, top right, bottom right. Each place in the tile continues the same place of the tile before.
 namespace pix.raw.misc
 
-/// Sizes of the strips, one number each after a count.
+/// Where the strips start in the file, one number each after a count.
 priv const TAG_STRIP_OFFSETS: u16 = 0x44
 /// Left and top of a strip, 16 bits each.
 priv const TAG_STRIP_CORNERS: u16 = 0x45

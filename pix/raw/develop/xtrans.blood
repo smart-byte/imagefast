@@ -106,7 +106,7 @@ priv fn xtrans_band<T: Output>(s: pix.raw.sensor.Sensor, j: Job, f: Finish, y0: 
     let w = j.w
     let row_len = T.stride(w)
     let rows = out.len / row_len
-    // Two spare columns before the first of the tables', and after the last.
+    // `SPARE` columns before the first of the tables', and as many after the last.
     let n = (w + 2 * XTRANS_MARGIN + TURN - 1) / TURN * TURN
     let stride = n + 16
     let r = XTransRings {

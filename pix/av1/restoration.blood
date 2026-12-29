@@ -53,7 +53,7 @@ pub fn RestorationUnit.packed(u: RestorationUnit) -> u64 {
     2 | std.bytes.load_u32_le([0, u.set, u.weights[0].to_u8(), u.weights[1].to_u8()], 0).to_u64()
 }
 
-/// Filters the rows of a stripe of `plane` that start with row `y` and end before row `end`. `before` holds the samples
+/// Filters the rows of a stripe of a plane that start with row `y` and end before row `end`. `before` holds the samples
 /// without the directional filter, two rows more above and below. `out` has the samples of `from` already.
 pub fn Patch.stripe(mut patch: Patch, mut out: Plane, from: Plane, before: Plane, g: UnitGrid, units: [std.sync.Atomic<u64>], ss_y: u64, y: u64, end: u64) {
     let row = std.num.min((y + (8 >> ss_y)) >> g.log2, g.rows - 1)

@@ -136,7 +136,7 @@ priv fn hand_over(bytes: [u8], mut out: [u8]) -> i64 {
 /// most 64 bytes longer than the RAW file. `info` has the sizes of the upright pictures; the JPEG itself says how to turn it.
 pub fn camera_jpeg(bytes: [u8], long_edge: u32, mut out: [u8], mut info: [u32]) -> i64 {
     if info.len() < INFO_WORDS { return BUFFER_TOO_SMALL.to_i64() }
-    // 0 asks for the largest, which is what no edge can reach.
+    // 0 asks for the largest, and so does an edge that no JPEG reaches.
     let edge = if long_edge == 0 { 4294967295 } else { long_edge }
     let .Some(file) = pix.raw.camera_jpeg(bytes, edge) else { return UNSUPPORTED.to_i64() }
     let (.Ok(jpeg), .Ok(source)) = (try pix.jpeg.probe(file), try pix.raw.probe(bytes)) else { return MALFORMED.to_i64() }

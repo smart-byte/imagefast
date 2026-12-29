@@ -54,7 +54,7 @@ priv fn render(h: Header, bytes: [u8], k: u64) -> pix.Raster needs { std.tasks.T
     let stride = r.out_w() * ch
     let out = Vec.filled<u8>(stride * r.out_h(), 0)
     let broken = std.sync.Atomic.new<u64>(0)
-    // Rows of the full picture in one task.
+    // Rows of the result in one task, about 64 KB of the full picture.
     let height = std.num.max(65536 / (h.w * ch) + 1, k) / k
     std.tasks.par_for_chunks_mut(mut out, stride * height) { i, mut part =>
         let lines = Lines.new(h, paint, rows.line)

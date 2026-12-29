@@ -67,7 +67,7 @@ priv struct Tables {
     lit_bits: u64,
     /// Whether the tables are those of the fixed codes.
     fixed: bool,
-    /// Code lengths, literals first; the last run may write 137 bytes too many.
+    /// Code lengths, literals first; the last run may write 143 bytes too many.
     lens: [u8; 464],
     sorted: [u16; 288],
 }
@@ -90,7 +90,7 @@ priv struct Pairs {
     min_len: u64,
 }
 
-/// The symbols of a code in order of code length, then value, and the number of codes per length.
+/// The number of codes per length, the longest length, and whether the code is complete.
 priv struct Census { counts: [u64; 16], longest: u64, complete: bool }
 
 /// Counts and sorts `lens`. Fails for a code that is over-subscribed.

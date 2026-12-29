@@ -341,8 +341,8 @@ priv fn refine16(source: [[simd<i16, 8>; 16]; 2], b: Borders, seg: Segment, tabl
     code_luma16(source, [luma_neighbours(b, 0), luma_neighbours(b, 1)], mode, seg, tables, coded, true, mut t)
 }
 
-/// Least number of AC levels a chroma mode other than DC should have, and what it costs extra otherwise: smooth areas
-/// look better with DC prediction.
+/// A chroma mode other than DC should leave more AC levels than this, or it costs extra: smooth areas look better with
+/// DC prediction.
 priv const FLAT_CHROMA: i16 = 2
 priv const FLAT_PENALTY: i64 = 140
 

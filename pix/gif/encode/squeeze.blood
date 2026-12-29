@@ -23,9 +23,9 @@ priv struct Lane { string: u32, next: u64 }
 /// The bits written so far, of which the last `fill` do not make a byte yet.
 priv struct Bits { bytes: Vec<u8>, at: u64, held: u64, fill: u64 }
 
-/// Compresses the parts of a frame that are `band` pixels long, all but the last. The first part starts with a clear
-/// code; every part closes with one, but the last with the end code. Two parts at a time go through the kernel, since
-/// each step waits only for the one before it in the same part.
+/// Compresses one or two parts of a frame, each `band` pixels long unless it is the frame's last. The first part of a
+/// frame starts with a clear code; every part closes with one, but the last with the end code. Two parts go through the
+/// kernel at the same time, since each step waits only for the one before it in the same part.
 priv fn squeeze(pixels: [u8], min_code: u64, starts: bool, ends: bool, band: u64) -> Pair {
     let cut = std.num.min(band, pixels.len())
     let (first, second) = (pixels[0..cut], pixels[cut..pixels.len()])
@@ -37,7 +37,7 @@ priv fn squeeze(pixels: [u8], min_code: u64, starts: bool, ends: bool, band: u64
     // On the heap, because the threads of a host program may have little stack.
     let slots: std.Box<[u32; 16384]> = std.Box.new([EMPTY; 16384])
     let more: Vec<std.Box<[u32; 16384]>> = if second.is_empty() { [] } else { [std.Box.new([EMPTY; 16384])] }
-    // The code written before string `n` was new stands at place `n`.
+    // Place `n` holds the code that is written when string `n` is added.
     let codes: std.Box<[[u16; 4096]; 2]> = std.Box.new([[0; 4096]; 2])
     let (s, c) = (slots.view_of_mut(), codes.view_of_mut())
     let i: u64 = 1

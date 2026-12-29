@@ -1,7 +1,7 @@
 /// Decodes HEVC still pictures: a coded item with its decoder configuration, or an access unit in Annex B form.
 namespace pix.hevc
 
-/// One plane of 16-bit samples, `stride` apart from row to row.
+/// One plane of 16-bit samples, its rows one directly after the other.
 pub struct Plane16 {
     pub w: u32,
     pub h: u32,
@@ -110,7 +110,7 @@ priv fn deep_of(move f: Finished) -> Deep {
     }
 }
 
-/// BT.601 for codes that are no plain matrix; a container that states them has to tell better.
+/// BT.601 for every other code; a container may state a matrix that fits better.
 priv fn matrix_of(c: Colour) -> pix.Matrix {
     match c.matrix {
         0 => .Identity,
@@ -279,7 +279,6 @@ pub fn decode_tiles(items: [Item], across: u32, width: u32, height: u32, options
         if shrink > 0 {
             let (_, _, tw, th) = visible(d.setup.sps, 0)
             let i = boards.len()
-            // The part of the picture that is left for this tile.
             let unfiltered = true
             for g in d.segments { unfiltered = unfiltered && g.h.qp <= ROUGH_QP }
             d.aim = Aim { shrink, unfiltered, most_w: w.saturating_sub(i % cols * tw), most_h: h.saturating_sub(i / cols * th) }
@@ -299,7 +298,7 @@ priv fn open_item(i: Item, options: pix.Options) -> Draft fails { pix.Error } {
     Draft.read(units_of_item(i.hvcc, i.data)?, pix.Options { max_pixels: limit, ..options }, Aim {}, true)?
 }
 
-/// The largest power of two up to `most` by which tiles can shrink, as a power of two up to 3. Every sample of the result
+/// By what power of two tiles can shrink, as its exponent: at most 3, and by no more than `most`. Every sample of the result
 /// must come from a single tile.
 priv fn shrink_of(s: Setup, tiles: u64, most: u64) -> u64 {
     if s.sps.crop_left != 0 || s.sps.crop_top != 0 { return 0 }

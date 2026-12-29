@@ -173,7 +173,7 @@ priv fn team_run(mut out: [u16], at: u64, stride: u64, len: u64, predictor: u8)
     }
 }
 
-/// Whole MCUs from `at` on, and the samples behind them when called with the rest. Returns how many were made.
+/// Makes the `len` samples from `at` on, also those of an incomplete last MCU, and returns `len`.
 @inline(always)
 @overflow(wrap)
 priv fn predict_run(mut out: [u16], at: u64, stride: u64, len: u64, values: u64, predictor: u8) -> u64

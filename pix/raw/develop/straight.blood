@@ -4,7 +4,7 @@
 /// onto green before (`Source.join`). No tile needs much memory, and the areas overlap by little.
 namespace pix.raw.develop
 
-/// Pixels per side of a tile. Its rows are as many as `ROWS` photosites have.
+/// Width of a tile in pixels, its height in photosites, and the fewest rows that it has.
 priv const TILE: u64 = 512
 priv const ROWS: u64 = 256
 priv const ROWS_LEAST: u64 = 32

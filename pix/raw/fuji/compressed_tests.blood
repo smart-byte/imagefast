@@ -123,7 +123,7 @@ priv fn PlainCoder.strip(picture: [u16], bits: u32, steps: [u8], mosaic: pix.raw
     let d = PlainCoder { out: [], at: 0, bits, near: 0, states: Vec.filled(24 * 41, (0i64, 0i64)), lines: Vec.filled(18 * WIDE, 0i64) }
     for t in 0u64..4 { for i in 0u64..6 * 41 { d.states[t * 246 + i] = fresh(bits, std.num.max(t.to_i64() - 1, 0)) } }
     let seen: Vec<u16> = []
-    // Two lines of each pass, and which even places modulo four of each are not coded in X-Trans files.
+    // Two lines of each pass, and whether the even places 0 and 2 modulo four of each are coded in X-Trans files.
     let passes: [(u64, [bool; 2], u64, [bool; 2]); 6] = [
         (2, [false, false], 7, [true, true]), (8, [true, true], 15, [false, false]),
         (3, [false, true], 9, [false, false]), (10, [true, true], 16, [true, false]),

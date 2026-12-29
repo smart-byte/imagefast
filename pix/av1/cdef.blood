@@ -239,7 +239,7 @@ priv fn Kernel.row(k: Kernel, from: [i16], at: u64) -> simd<i16, 8> {
             high = std.simd.i16x8.max(high, std.simd.i16x8.max(inside(a, centre), inside(b, centre)))
         }
     }
-    // Rounds halves towards zero.
+    // Rounds halves away from zero.
     let sign = (sum - std.simd.i16x8.splat(8)) >> std.simd.i16x8.splat(15)
     let v = centre + ((sum + sign) >> std.simd.i16x8.splat(4))
     std.simd.i16x8.min(std.simd.i16x8.max(v, low), high)

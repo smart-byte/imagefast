@@ -1,4 +1,5 @@
 /// The loops for trees with one simple property and the joining of halved channels must give what the plain ways give.
+/// cjxl 0.13 wrote the files, from computed pictures.
 namespace pix.jxl
 
 /// Decodes the channels of a file of one section three times: twice side by side, and with the slowest loop. Returns what

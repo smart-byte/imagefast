@@ -1,7 +1,7 @@
 /// From a stream to finished pictures.
 namespace pix.av1
 
-/// Which steps after reconstruction run. Leaving some out is only good for comparing with other decoders.
+/// Which steps after reconstruction run. Small versions of a picture do without some of them.
 @derive(Copy, Eq, Show)
 pub struct Stages {
     pub deblock: bool = true,

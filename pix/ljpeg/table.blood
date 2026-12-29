@@ -39,7 +39,7 @@ priv struct Tables {
     wide: bool,
 }
 
-/// The loops that decode: one table for all samples, few or many bits a sample; two tables in turn, three in
+/// The loops that decode: one table for all samples, many or few bits a sample; two tables in turn, three in
 /// turn; any order.
 @derive(Copy)
 priv enum Kind { Single, Dense, Pair, Three, Mixed }

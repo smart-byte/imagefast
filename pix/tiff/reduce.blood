@@ -1,7 +1,7 @@
 /// Smaller pictures: each pixel is the mean of a square of `k` by `k`, weighted by alpha if there is one.
 namespace pix.tiff
 
-/// More would overflow the sums, and no thumbnail gains from it.
+/// No thumbnail gains from more. The sums have room for 257 rows.
 priv const MAX_REDUCTION: u64 = 64
 
 /// Sums over the rows of one row of squares, for every column of the full picture.

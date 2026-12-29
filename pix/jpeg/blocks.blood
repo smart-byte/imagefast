@@ -1,5 +1,5 @@
 /// Coefficients in memory: for progressive files, whose scans each add a little to every block, for arithmetic coding,
-/// and for scans too small for the tables of [[Machine]].
+/// for 12 bits, and for scans too small for the tables of [[Machine]].
 namespace pix.jpeg
 
 /// Blocks of a component: whole MCUs, `wide` blocks per row.

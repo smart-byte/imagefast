@@ -1,4 +1,4 @@
-/// One benchmark run. A decode that fails prints w 0; an encode that fails prints an empty output.
+/// One benchmark run. A decode that fails ends the program; an encode that fails prints an empty output.
 namespace pix.png.bench
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, pix.harness.Error } {

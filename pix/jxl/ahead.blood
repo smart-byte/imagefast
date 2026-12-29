@@ -2,8 +2,8 @@
 /// is read, so that a loop has little left to do between two samples. The weighted predictor follows libjxl's context_predict.h (BSD-3).
 namespace pix.jxl
 
-/// What the rows above say about a sample. Directions are as seen from it, and the error to the west is the only part
-/// of the weighted predictor that is still missing here.
+/// What the rows above say about a sample. Directions are as seen from it. What the weighted predictor needs from the west,
+/// the sample and its errors, is still missing here.
 @derive(Copy)
 priv struct Ahead {
     /// The four guesses without the sample to the west, and the sums of errors that will be taken from them.
@@ -29,7 +29,7 @@ priv const NOTHING_AHEAD: Ahead = Ahead { base: [0; 4], pull: [0; 4], misses: [0
 @inline(always) @overflow(wrap)
 priv fn size_of(v: i32) -> i32 { if v < 0 { 0 - v } else { v } }
 
-/// Samples and errors below these limits never make the predictor's sums leave 32 bits, or those of `Mark.misses` 24.
+/// Samples and errors below these limits never make the predictor's sums leave 32 bits, or those of `Ahead.misses` 24.
 priv const TAME_VALUE: u32 = 1 << 19
 priv const TAME_ERROR: u32 = 1 << 22
 

@@ -9,7 +9,7 @@ priv const PART_BLOCKS: u64 = 256
 /// The symbols of a part.
 priv struct Coarse { pub low: Vec<u16> = [], pub layout: Vec<u16> = [], pub blocks: u64 = 0 }
 
-/// The numbers that streams have in the tree, and which contexts the samples of each have.
+/// The first context of the samples of each kind.
 @derive(Copy)
 priv struct Contexts { pub alpha: u64, pub low: u64, pub tints: u64, pub shapes: u64, pub fineness: u64, pub sharpness: u64 }
 

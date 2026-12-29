@@ -81,9 +81,9 @@ priv fn movie(b: [u8], first_only: bool) -> Movie fails { pix.Error } {
         let tag = b[at]
         if tag == 0x21 && at + 2 < b.len() {
             if b[at + 1] == 0xf9 && b[at + 2] >= 4 && at + 7 <= b.len() { control = control_at(b, at + 3) }
-            // Plain text is drawn like a picture, so it takes the control of the frame before.
+            // Plain text is drawn like a picture, so it uses up the control in front of it.
             if b[at + 1] == 0x01 { control = Control {} }
-            // One without data is no profile.
+            // A profile extension without data is no profile.
             if b[at + 1] == 0xff && b[at + 2] == 11 && at + 14 < b.len() && icc_at == 0 && b[at + 14] != 0 && b[at + 3..at + 14] == b"ICCRGBG1012" {
                 icc_at = at + 14
             }

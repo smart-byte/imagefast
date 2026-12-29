@@ -11,7 +11,7 @@ pub struct Canvas {
 
 pub fn Canvas.new(reduction: u64) -> Canvas { Canvas { planes: [], reduction, sub: (1, 1) } }
 
-/// Whether `pix.jpeg` gives what the page needs. It knows gray and three colours with 8 bits.
+/// Whether `pix.jpeg` gives what the page needs: for old-style pages, and for gray and three colours with 8 bits.
 pub fn Page.is_common_jpeg(p: view Page) -> bool {
     if p.compression == OLD_JPEG { return true }
     if p.compression != JPEG || p.bits != 8 || p.planar { return false }

@@ -57,7 +57,7 @@ priv fn load(data: [u8], pos: u64) -> u64 { std.bytes.load_u64_be(data, pos >> 3
 /// Codes that a lane reads per load at most. If their numbers fit into the index, the bits of one load are enough.
 priv const TURN: u64 = 4
 
-/// Up to `TURN` codes of one block, whose place in `out` is `block`. A turn ends early with the block, and with a code whose
+/// Up to `TURN` codes of one block, whose numbers go to `block`. A turn ends early with the block, and with a code whose
 /// number does not fit into the index.
 @inline(always) @overflow(wrap)
 priv fn turn(c: Codes, data: [u8], mut pos: u64, mut at: u64, mut block: [u16], mut ends: [u32]) requires block.len == BLOCK {

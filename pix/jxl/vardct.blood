@@ -17,7 +17,7 @@ priv struct Setup {
     alone: bool,
 }
 
-/// The data at 1/8 of the size, and what the bits after it are for, see `Setup`.
+/// The data at 1/8 of the size. For `tiles`, `pieces` and `rest` see `Setup`.
 priv struct Lowest { coarse: Coarse, scales: Scales, tiles: Vec<(u64, Tile)>, pieces: Vec<Vec<Piece>>, rest: u64 }
 
 /// Reads the data at 1/8 of the size. `low` holds the image of that size if another frame has brought it.

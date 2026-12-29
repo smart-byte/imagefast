@@ -1,5 +1,5 @@
-/// Small files of the formats that need no encoder: directories with the tags that the readers use, and noise for
-/// samples, which every decoder has to read in the same way.
+/// Small files for the tests: directories with the tags that the readers use, and samples that are noise, which every
+/// decoder has to read in the same way, or coded here.
 namespace pix.raw.misc
 
 /// A field: tag, type and numbers. Text is a list of bytes.
@@ -68,7 +68,7 @@ priv fn words(tag: u16, s: str) -> Field {
     Field { tag, kind: 2, of }
 }
 
-/// A file with `data` as the samples, the directory of the sensor, whose offset of the data comes first, and `first`,
+/// A file with `data` as the samples, the directory of the sensor, which gets their place and length, and `first`,
 /// which gets a link to it.
 priv fn framed(big_endian: bool, data: [u8], move sensor: Vec<Field>, move first: Vec<Field>) -> Vec<u8> { framed_at(8, big_endian, data, sensor, first) }
 
@@ -349,7 +349,7 @@ priv fn hasselblad_file() -> (Vec<u8>, Vec<u16>) {
 /// Kodak's curve in `dcr_file`.
 priv fn dcr_level(v: u64) -> u64 { v * 7 / 2 }
 
-/// Kodak: 24 rows of 300 samples, which take two segments each, and what they are. One segment holds plain samples.
+/// Kodak: 24 rows of 300 samples, which take two segments each, and what they are. One row holds plain samples.
 priv fn dcr_file() -> (Vec<u8>, Vec<u16>) {
     let (w, h) = (300u64, 24u64)
     let d = Dice { state: 77 }
@@ -457,7 +457,7 @@ priv fn erf_file() -> Vec<u8> {
     s.push(field(273, 4, [at]))
     s.push(field(279, 4, [data.len()]))
     let sub = file.directory(s)
-    // The note counts its offsets from the start of the file, so it is written like a directory and copied.
+    // The note counts its offsets from the start of the file.
     let gains = file.out.len()
     for i in 0..256u64 { file.out.push(if i == 48 || i == 50 { 1 } else { 0 }) }
     let black = file.out.len()

@@ -1,4 +1,4 @@
-/// The prefix codes of VP8L (WebP lossless specification, section 3.7.2) as two-level lookup tables, all in one
+/// The prefix codes of VP8L (WebP lossless specification, section 6.2.1) as two-level lookup tables, all in one
 /// vector.
 namespace pix.webp
 

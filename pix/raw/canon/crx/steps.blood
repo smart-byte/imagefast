@@ -5,6 +5,7 @@ namespace pix.raw.canon
 /// Six steps double the size of what is dropped; 64 stands for 1.
 priv const SIXTHS: [i32; 6] = [40, 45, 51, 57, 64, 72]
 
+/// The step of the number 127.
 priv const LARGEST_STEP: i32 = 0x16_8000
 
 /// The number of step 1, from which the first one of a picture is predicted.

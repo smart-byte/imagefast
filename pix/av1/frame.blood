@@ -52,7 +52,7 @@ priv fn coded_size(tx: u64) -> (u64, u64) {
     (std.num.min(w, 32), std.num.min(h, 32))
 }
 
-/// Positions are `column * height + row`. Tall blocks run up each diagonal, wide ones down, square ones alternate.
+/// Positions are `column * height + row`. Tall blocks run down each diagonal, wide ones up, square ones alternate.
 priv fn Frame.fill_scans(mut f: Frame) {
     let scans = f.scans.view_of_mut()
     let n: u64 = 0

@@ -1,4 +1,4 @@
-/// Black level and white balance.
+/// The black level.
 namespace pix.raw.crw
 
 /// The dark photosites of a sensor size, as dcraw's table has them: columns `from` to `to` at the left, columns from

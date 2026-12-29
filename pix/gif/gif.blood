@@ -1,4 +1,4 @@
-/// GIF entry points: the header, the first frame, and every frame with its delay. Pixels come as RGBA.
+/// GIF entry points: the header and the first frame. Pixels come as RGBA.
 namespace pix.gif
 
 /// Screen size, and whether the first frame leaves any of the screen transparent.

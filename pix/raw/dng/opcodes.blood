@@ -17,7 +17,7 @@ priv const OPCODES_MAX: u64 = 64
 /// How often the second list may go over the picture. Real files have an opcode for each colour, or a few.
 priv const ROUNDS_MAX: u64 = 8
 
-/// Which samples an opcode of the second list touches.
+/// Which samples an opcode touches.
 @derive(Copy)
 pub struct Region { top: u64, left: u64, bottom: u64, right: u64, plane: u64, planes: u64, row_step: u64, col_step: u64 }
 

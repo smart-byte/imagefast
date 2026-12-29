@@ -217,7 +217,7 @@ test "neither tiny reduced frames nor a tiny screen let a small file cost any am
         assert (try frames(gif_of(1, 1, sheets), options)).err() == .Some(pix.Error.TooLarge { w: 1, h: 1 })
         sheets.truncate(16)
         assert frames(gif_of(1, 1, sheets), options)?.len() == 16
-        // Work is counted in whole units of the limit: 17 screens of 19 pixels are 323, above 20 times 16.
+        // 17 screens of 19 pixels are 323, above 16 times 20 and below 16 times 21.
         let row: Vec<Drawing> = []
         for x in 0..17u64 { row.push(Drawing { x, y: 0, w: 1, h: 1, interlace: false, disposal: .Keep, transparent: NO_INDEX, pixels: [1] }) }
         let wide = gif_of(19, 1, row)

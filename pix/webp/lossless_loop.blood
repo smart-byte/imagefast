@@ -92,7 +92,7 @@ priv fn cache_pixels(px: [u32], from: u64, to: u64, bits: u32, mut cache: [u32])
     }
 }
 
-/// Decodes the symbol whose first-level entry is `e` in the general way. The caller has made sure that
+/// Decodes the symbol whose first-level entry is `first` in the general way. The caller has made sure that
 /// `LOOP_SLACK` bytes can be read.
 @inline(never) @overflow(wrap)
 priv fn any_symbol(s: LStream, g: LGroup, src: [u8], mut px: [u32], mut cache: [u32], c: LCursor, first: u32) -> LCursor {

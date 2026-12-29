@@ -1,7 +1,7 @@
 /// Hasselblad: 3FR files from the camera and FFF files from its import program.
 namespace pix.raw.misc
 
-/// What a row starts from. This model adds its black level.
+/// What a row starts from. The model with frames `HASSELBLAD_ODD_WIDTH` wide adds its black level.
 priv const HASSELBLAD_START: u16 = 0x8000
 priv const HASSELBLAD_ODD_WIDTH: u64 = 9044
 priv const HASSELBLAD_ODD_BLACK: u16 = 256

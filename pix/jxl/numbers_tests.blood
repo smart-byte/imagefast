@@ -16,7 +16,7 @@ test "lossless samples come as they are stored" {
     provide { std.tasks.PoolTasks } {
         assert holds_numbers(TEN_BITS, 1.0, 24, 10, 3) { x, y, c => ten_at(x, y, c) }?
         assert holds_numbers(SIXTEEN_BITS, 1.0, 24, 10, 1) { x, y, _c => ((x * 2700 + y * 311) & 65535).to_u16() }?
-        // In four sections.
+        // In several sections.
         assert holds_numbers(GROUPS, 1.0, 300, 140, 3) { x, y, c => wide_at(x, y, c).to_u16() }?
     }
 }

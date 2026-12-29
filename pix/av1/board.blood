@@ -2,7 +2,7 @@
 /// bands leave for each other.
 namespace pix.av1
 
-/// Which stages the frame goes through after its edges are filtered.
+/// Which stages the frame goes through after its blocks are rebuilt.
 @derive(Copy)
 priv struct Uses {
     deblock: bool,

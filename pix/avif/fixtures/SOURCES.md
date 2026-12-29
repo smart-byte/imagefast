@@ -11,4 +11,5 @@ All from the libavif test data, https://github.com/AOMediaCodec/libavif/tree/mai
 | `sequence.avif` | `colors-animated-12bpc-keyframes-0-2-3.avif` | made to use its tracks: `pitm` renamed to `free`, a `tref` box of kind `prem` added to the colour track; 12 bit, 4:2:2 |
 | `alpha_two_ipma.avif` | made from `alpha_noispe.avif` | the same, with a second `ipma` box of two-byte links (empty) after the first, `iloc` offsets moved by its 16 bytes |
 
-The hashes in `avif_tests.blood` are those of the planes that libavif 1.4.2 and dav1d give for these files, with 8 bits per sample.
+The hashes in `avif_tests.blood` are those of the planes that libavif 1.4.2 with dav1d 1.5.1 gives for these files, with
+8 bits per sample. libavif refuses `turned.avif`: its planes come from dav1d 1.6.0.

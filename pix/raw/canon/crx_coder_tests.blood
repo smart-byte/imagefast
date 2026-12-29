@@ -1,5 +1,4 @@
-/// A plain CR3 writer for the tests: one number and one bit at a time, straight from the description of the
-/// format, and the plain way back from coefficients to samples.
+/// A plain coder of CR3 bands for the tests: one number and one bit at a time.
 namespace pix.raw.canon
 
 /// Writes the bits of one band, the parameter and the run state being those a reader would have.

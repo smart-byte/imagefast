@@ -44,7 +44,7 @@ priv fn spread(peak: simd<i16, 8>, small: simd<i16, 8>, large: simd<i16, 8>) -> 
     if most > 1 { 510 * std.num.clamp(highest >> 3, 1, 31) / most } else { 0 }
 }
 
-/// Ease of some blocks predicted by their mean or by continuing slopes, whichever fits worse.
+/// Spread of some blocks predicted by their mean or by continuing slopes, whichever fits worse.
 @inline(always) @overflow(wrap)
 priv fn hardest(source: [[simd<i16, 8>; 16]; 2], near: [Neighbours; 2], parts: u64) -> i32 {
     let best: i32 = 0
@@ -56,7 +56,7 @@ priv fn hardest(source: [[simd<i16, 8>; 16]; 2], near: [Neighbours; 2], parts: u
     best
 }
 
-/// Mixed ease of one macroblock in 0..=255, and that of its chroma.
+/// Mixed ease of one macroblock in 0..=255, and the spread of its chroma.
 @inline(never) @overflow(wrap)
 priv fn ease_of(edge: [u8], band: [u8], across: u64, x: u64, has_top: bool) -> (u8, i32) {
     let (luma, chroma) = load_macroblock(band, across, x)

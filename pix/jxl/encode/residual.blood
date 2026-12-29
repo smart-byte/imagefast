@@ -10,7 +10,7 @@ priv const GROUP: u64 = 256
 @derive(Copy)
 priv struct Area { pub x: u64, pub y: u64, pub w: u64, pub h: u64 }
 
-/// What lies beyond the ends of a row: west of it the sample to the north, east of the last one above its neighbour.
+/// What lies beyond the ends of a row: to the west, in both rows, the first sample above; to the north-east the last one above.
 @inline(always) @overflow(wrap)
 priv fn note_ends(mut above: [i16], mut here: [i16], n: u64) {
     here[0] = above[1]

@@ -93,7 +93,7 @@ priv fn read_many(t: view Table, data: [u8], size: u64, from: u64, bits: u64, un
     all
 }
 
-/// The bit after `count` further symbols of piece `p`, which started at bit `from`.
+/// The bit behind the `count` symbols that start at bit `from`.
 @overflow(wrap)
 priv fn bit_after(at: view [u32; 16384], data: [u8], from: u64, count: u64) -> u64 {
     let pos = from

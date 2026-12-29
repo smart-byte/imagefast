@@ -57,7 +57,7 @@ priv const WORTH_A_PLAN: u64 = 3000
 priv fn way_of(t: Tree, reach: Reach, samples: u64, repeats: bool) -> Way {
     let first = reach.leaves[0]
     let one = reach.leaves.len() == 1
-    // Copies refer to the samples before, so a channel that is not read cannot be skipped.
+    // Later copies can refer to these samples, so where there are copies even a channel without bits has to be read.
     if one && t.codes.copies.is_none() && first.predictor == PREDICT_ZERO && constant_of(t.codes, first.cluster.to_u64()) is .Some(v) {
         return .Constant(sample(v, first, 0))
     }

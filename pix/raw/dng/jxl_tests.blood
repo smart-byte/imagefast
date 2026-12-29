@@ -1,4 +1,4 @@
-/// Blocks in JPEG XL. The codestreams were made with libjxl 0.13 from formulas; there is no encoder here.
+/// Blocks in JPEG XL. The codestreams were made with libjxl 0.13 from formulas.
 namespace pix.raw.dng
 
 /// A mosaic whose four colours lie 150 apart.

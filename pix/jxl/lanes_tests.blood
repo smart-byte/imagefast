@@ -1,4 +1,4 @@
-/// Two tiles side by side must give what each gives alone.
+/// Two tiles side by side must give what each gives alone. cjxl 0.13 wrote the first three files.
 namespace pix.jxl
 
 /// The picture that the files below hold.

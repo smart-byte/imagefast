@@ -138,7 +138,7 @@ priv fn column_starts(columns: [u16], h: u64) -> Vec<u16> {
 
 /// Writes `count` rows from row `from`, an even number, on.
 ///
-/// Kernel: squares of 8 by 8 samples, 16 columns and rows at a time.
+/// Kernel: squares of 8 by 8 samples, 8 columns and 32 rows at a time.
 /// Reference: `turn_one`.
 /// Test: "columns become rows".
 @overflow(wrap)

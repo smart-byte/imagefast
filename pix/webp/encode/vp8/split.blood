@@ -6,7 +6,7 @@ priv struct Luma4 {
     /// In writing order.
     pub levels: [[i16; 16]; 16],
     pub filled: u32,
-    /// The macroblock with its borders, 32 bytes per row; its first sample is at 33. The last rows are not used.
+    /// The macroblock, 32 bytes per row; its first sample is at 33. The last rows are not used.
     pub pixels: [u8; 1024],
 }
 

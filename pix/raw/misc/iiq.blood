@@ -20,7 +20,7 @@ priv const TAG_IIQ_KEY: u32 = 0x112
 priv const TAG_IIQ_ROWS: u32 = 0x21c
 priv const TAG_IIQ_BLACK: u32 = 0x21d
 
-/// Shortest possible group of eight samples, in bits: a header bit for each half and five bits for each sample.
+/// Fewest bits that a sample takes in any of the formats.
 priv const IIQ_LEAST_BITS: u64 = 3
 
 /// The tag list. `file` counts its offsets from `IIQ_BASE`.

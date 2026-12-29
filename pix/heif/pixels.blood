@@ -106,7 +106,7 @@ priv fn with_alpha(move pixels: pix.Pixels, move alpha: pix.Plane) -> pix.Pixels
     }
 }
 
-/// One plane of a grid: `at(i)` lends tile i's rows and their stride, `tw` by `th` bytes of each are used.
+/// One plane of a grid: `tiles[i]` has tile i's rows and their stride, `tw` by `th` bytes of each are used.
 priv fn paved(tiles: [([u8], u64)], cols: u64, tw: u64, th: u64, w: u64, h: u64) -> Vec<u8> needs { std.tasks.Tasks } {
     let out = Vec.filled<u8>(w * h, 0)
     std.tasks.par_for_chunks_mut<u8>(mut out.view_of_mut(), w * BAND) { band, mut rows =>

@@ -58,7 +58,6 @@ priv fn decrypt(data: [u8], key: u32) -> Vec<u8> {
 /// Levels of the decrypted directory. Its offsets count from the start of the file, where it stood at `from`.
 priv fn inner_levels(plain: [u8], from: u64) -> Levels {
     if plain.len() < 2 { return Levels {} }
-    // Behind a header of its own, with the offsets moved, it reads like any other directory.
     let t = pix.ifd.Tiff { data: plain, big_endian: false, magic: 42, first: 0 }
     let count = std.num.min((t.u16_at(0) ?? 0).to_u64(), (plain.len() - 2) / 12)
     let l = Levels {}

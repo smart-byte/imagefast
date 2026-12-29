@@ -89,7 +89,7 @@ priv fn open_still(i: Item) -> Option<CodedFrame> fails { pix.Error } {
     let h = frame.frame.header
     let pixels = pix.Options { max_pixels: i.max_pixels }.admit(h.upscaled_width.to_u32(), h.height.to_u32())?
     if pixels > i.budget { fail .Unsupported }
-    // The headers of further frames count on what this one leaves, so its data tells whether there are any.
+    // A single frame: its data ends here, or what follows is no frame.
     if h.show_frame && !frame.frame.has_refs && at == i.data.len() { return .Some(move frame) }
     if h.show_frame && !frame.frame.has_refs && r.next(i.data, mut at)? is .None { return .Some(move frame) }
     .None
@@ -120,7 +120,7 @@ priv fn Look.fits(k: Look, count: u64, l: Layout) -> bool {
     k.w & k.ss_x == 0 && k.h & k.ss_y == 0 && l.cols * k.w >= l.w && count / l.cols * k.h >= l.h
 }
 
-/// The largest power of two up to the reduction by which all `count` tiles can shrink, as a power of two up to 3. Every sample
+/// The largest power of two up to the reduction by which all `count` tiles can shrink, as its logarithm, at most 3. Every sample
 /// of the result must come from a single tile.
 priv fn shrink_of(tiles: [CodedFrame], count: u64, l: Layout) -> u64 {
     let (tw, th) = tiles[0].frame.plane_size(0)

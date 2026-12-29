@@ -115,7 +115,7 @@ pub fn Lane.refill(mut l: Lane, src: [u8]) {
 @inline(always) @overflow(wrap)
 priv fn Lane.look(l: Lane, steps: [u64]) -> u64 { steps[((l.state & 7) << 11) | (l.bits >> 53)] }
 
-/// Bytes that must follow the current one of a lane, for sixteen steps of any kind.
+/// Bytes that must follow the current one of a lane, more than the twelve steps between two checks can use.
 priv const AHEAD: u64 = 96
 
 priv const COEFS: u64 = 16384

@@ -54,7 +54,7 @@ priv fn split_stream(src: [u8]) -> Option<Stream> {
     .Some(Stream { head: src[2..at], frame: frame - 2, data: src[at..end] })
 }
 
-/// Units of a frame along both sides, and the size of a unit in pixels.
+/// Width and height of a unit of the frame in pixels.
 priv fn unit_size(head: [u8], frame: u64) -> (u64, u64) {
     let (h, v): (u64, u64) = (1, 1)
     let n = head[frame + 9].to_u64()

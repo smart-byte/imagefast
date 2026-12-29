@@ -89,7 +89,7 @@ test "a profile beyond 4 MB asks for a decoder of level 10" {
         for (size, large) in [(4194304u64, false), (4194305, true)] {
             let r = pix.Raster { w: 1, h: 1, layout: .Gray, data: [9] }
             let file = encode(.Packed(r), Options { lossless: true, icc: Vec.from_fn(size) { i => i.to_u8() } })?
-            // The version of the file format, then the level.
+            // The signature of the container, then the level.
             assert (file.len() > 41 && file[4..12].to_vec() == b"JXL \r\n\x87\n" && file[36..41].to_vec() == b"jxll\n") == large
             assert pix.jxl.probe(file)?.w == 1
         }

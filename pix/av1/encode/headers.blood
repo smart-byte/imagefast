@@ -95,7 +95,8 @@ priv fn tiles_of(w: u64, h: u64) -> pix.av1.Tiles {
 }
 
 /// Strengths of the filters after reconstruction, from the quantiser step alone. The formulas are the ones that libaom uses
-/// for key frames when it does not search. Fine quantisers leave the edges of the picture sharp.
+/// for key frames when it does not search, but the level of the edge filter is 0.7 times as high. Fine quantisers leave the
+/// edges of the picture sharp.
 priv fn deblocking(step: i64, qidx: u64, mono: bool) -> pix.av1.LoopFilter {
     let level = std.num.clamp((step * 12294 - 164030) >> 18, 0, 63).to_u64()
     let chroma = if mono { 0 } else { level }

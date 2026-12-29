@@ -6,7 +6,7 @@ priv fn random(mut state: u64, n: u64) -> u64 {
     (state >> 33) % n
 }
 
-/// Writes or reads the same mixture of symbols, most of them small.
+/// A random value below `n`, mostly 0.
 priv fn value(mut state: u64, n: u64) -> u64 { if random(mut state, 4) == 0 { random(mut state, n) } else { 0 } }
 
 test "the decoder reads back every kind of symbol" {

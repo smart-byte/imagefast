@@ -231,7 +231,7 @@ fn planes_cut(bytes: [u8], side: u64, width: u64, batch: u64) -> Vec<pix.Plane> 
 
 test "nonsense gives the same picture wherever it is cut" {
     provide { std.tasks.PoolTasks } {
-        // Codes of one or two bits for runs of sixteen zeros, so that a single lookup can leave the block several times over.
+        // A code of one bit for runs of sixteen zeros, so that a single lookup can leave the block several times over.
         let (dc, ac) = (Codebook { present: true }, Codebook { present: true })
         dc.counts[1] = 1
         dc.counts[2] = 1

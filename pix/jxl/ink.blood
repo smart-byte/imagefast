@@ -16,7 +16,7 @@ priv fn from_inks(mut r: pix.Raster, profile: [u8]) needs { std.tasks.Tasks } fa
     }
 }
 
-/// Tables from inks to colours, relative to paper and as somebody saw fit, and the one back.
+/// Tables from inks to colours, relative colorimetric and perceptual, and the perceptual one back.
 priv const TAG_A2B1: u32 = 0x41324231
 priv const TAG_A2B0: u32 = 0x41324230
 priv const TAG_B2A0: u32 = 0x42324130

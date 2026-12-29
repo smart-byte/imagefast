@@ -1,5 +1,5 @@
 /// Canon CR2 and CR3. A CR2 is a TIFF file whose last directory holds the sensor samples as a lossless JPEG,
-/// cut into vertical slices. Black level, white balance, picture area and model come from the maker notes.
+/// cut into vertical slices. White balance, picture area and model come from the maker notes.
 namespace pix.raw.canon
 
 priv const TAG_COMPRESSION: u16 = 259

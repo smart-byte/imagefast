@@ -46,7 +46,7 @@ test "thin lines keep their colours in a picture larger than a sample" {
                 data[at + 2] = (255 - x / 4).to_u8()
             }
         }
-        // Lines that turn white cost about 80.
+        // Lines that turn white cost about 93.
         assert loss_of(data, w, Options {})? < 0.1
     }
 }

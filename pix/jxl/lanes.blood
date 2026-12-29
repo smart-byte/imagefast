@@ -105,7 +105,7 @@ priv fn Strip.is_tame(s: Strip, j: Channel) -> bool {
     !j.plan.weighted || is_tame(s.row.samples[0..w], s.row.memory.errors[1..w + 1])
 }
 
-/// Reads the rows from `y` on in the way that works for all numbers.
+/// Reads the rows from `from` on in the way that works for all numbers.
 priv fn Strip.finish_slowly(mut s: Strip, j: Channel, mut source: Source, from: u64, mut out: [i32]) {
     let w = s.ahead.len()
     for y in from..out.len() / w {
@@ -182,7 +182,7 @@ priv fn find_leaf(t: Track, a: Ahead, l: Lane, worst: i32, gradient: i32) -> u64
 @derive(Copy)
 priv struct Glance { guess: i32, guesses: [i32; 4], worst: i32, gradient: i32, leaf_at: u64, leaf: u64, v: u32 }
 
-/// First step: mixes the four guesses. The flags are constants at every call; `kind` and `weighted` are those of the plan.
+/// First step: mixes the four guesses. The flags are constants at every call; `weighted` is that of the plan.
 /// A lane that is alone waits for its own results, so it is calculated with single numbers there: that is the shortest
 /// way from one sample to the next. WebAssembly prefers it for two as well, as going to vectors and back takes long.
 @inline(always) @overflow(wrap)
@@ -246,8 +246,8 @@ priv fn shares_at_once(top: [u32; 4], misses: simd<u32, 4>) -> simd<u32, 4> {
     (weights << std.simd.u32x4.splat(zeros)) >> std.simd.u32x4.splat(27)
 }
 
-/// The weights of the guesses, given the sums of their errors nearby, which are below 1 << 24: four times what `weigh`
-/// does. Halving a sum until six bits are left takes the exponent of a float, and the quotient that is looked up there
+/// The weights of the guesses, given the sums of their errors nearby, which are below 1 << 24: what `weigh` gives, four at
+/// once. Halving a sum until six bits are left takes the exponent of a float, and the quotient that is looked up there
 /// comes out of a division, cut to an integer, for all 64 divisors.
 @inline(always) @overflow(wrap)
 priv fn weights_of(top: simd<u32, 4>, misses: simd<u32, 4>) -> simd<u32, 4> {

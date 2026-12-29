@@ -50,7 +50,7 @@ priv fn rw2_format(d: pix.ifd.Directory, w: u64) -> Rw2Format fails { pix.Error 
         // The oldest files give bits that their samples do not have.
         (0 | 1, _) => (.Packed(fitted(.Little(4), w)?), 0, 4095),
         (2, _) => (.Packed(fitted(.Low12Filled, w)?), 0, 4095),
-        // The packets of format 4 add 15 to every sample, as do those of format 6, whose reader takes it off again.
+        // The packets of formats 3 and 4 add 15 to every sample, as do those of format 6, whose reader takes it off again.
         (3 | 4, 12) => (.Packets(.Predicted12, number == 4), 15, 4095),
         (5, 14) => (.Packets(.Plain14, true), 0, 16383),
         (5, 12) => (.Packets(.Plain12, true), 0, 4095),

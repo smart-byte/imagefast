@@ -22,7 +22,7 @@ priv struct Table {
     pub values: Vec<f64>,
 }
 
-/// More dimensions than any table has, and more bytes, pairs and letters than any camera writes.
+/// The most dimensions that a table has, and more bytes, pairs and letters than any camera writes.
 priv const MOST_DIMS: u64 = 3
 priv const MOST_BYTES: u64 = 1 << 24
 priv const MOST_PAIRS: u64 = 1024

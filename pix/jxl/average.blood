@@ -1,7 +1,7 @@
 /// Reduction by whole factors: squares of pixels become one pixel.
 namespace pix.jxl
 
-/// Makes a picture smaller by `k` in both directions.
+/// Makes a picture smaller by `factor` in both directions, but at most by `pix.resize.MOST_REDUCTION`.
 priv fn reduce(move r: pix.Raster, factor: u64) -> pix.Raster needs { std.tasks.Tasks } {
     let k = std.num.min(factor, pix.resize.MOST_REDUCTION)
     if k <= 1 { return r }

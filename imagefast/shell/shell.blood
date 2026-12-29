@@ -13,8 +13,8 @@ priv const USAGE: str = "usage:
 The name of OUT says the format: .jpg, .webp, .avif, .jxl, .png, .gif, .bmp, .qoi, .pnm or .tga. Without --width or
 --height the picture keeps its size; --height alone fits it to that height. --quality is for the first four,
 --lossless for .webp and .jxl, --level for PNG: 1 is fastest, 9 smallest. RAW files are developed from the sensor.
-With --camera-jpeg the JPEG that the camera left in them is taken instead if it is large enough, which is many times
-faster."
+With --camera-jpeg the JPEG that the camera left in them is taken instead if it is large enough, which is two to five
+times faster."
 
 @derive(Eq, Show)
 priv enum Problem { Usage, Read(str), Write(str), Image { path: str, error: pix.Error }, NoHeic(str) }

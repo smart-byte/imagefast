@@ -35,7 +35,7 @@ priv struct Segment {
     pub penalty4: i64,
 }
 
-/// How a segment differs from the average, from the analysis pass: `ease` in -127..=127 grows with how well it hides
+/// How a segment differs from the average, from the analysis pass: `ease` in -127..=127 grows the worse it hides
 /// errors, `flatness` in 0..=255 weakens the loop filter.
 @derive(Copy, Eq, Show)
 priv struct Trait { pub ease: i32, pub flatness: i32 }

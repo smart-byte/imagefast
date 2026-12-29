@@ -1,4 +1,4 @@
-// Kernel: decode_marks is decode_fast for 16-bit symbols; resolve_marks turns them into bytes, 16 at a time.
+// Kernel: decode_marks is decode_fast for 16-bit symbols; resolve_marks turns them into bytes, 128 at a time.
 // Reference: pix/flate/fast.blood#decode_fast
 // Test: pix/flate/parallel_tests.blood#a stream cut into pieces decodes to the same bytes
 

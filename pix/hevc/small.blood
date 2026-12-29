@@ -166,7 +166,7 @@ priv fn turn_columns(q: Quad, shift: i32, sine: bool) -> Quad {
     let (a, b, c, d) = (q.rows[0], q.rows[1], q.rows[2], q.rows[3])
     let half = std.simd.i32x4.splat(1 << (shift - 1))
     let out = if sine {
-        // The products of the sum of the first two weights are shared.
+        // The last weight, 84, is the sum of the first two, 29 and 55.
         let (s0, s1, s2) = (a + c, c + d, a - d)
         let mid = b * std.simd.i32x4.splat(74)
         [

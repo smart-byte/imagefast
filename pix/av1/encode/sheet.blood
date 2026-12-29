@@ -78,7 +78,7 @@ pub fn Worker.look_up(mut w: Worker, t: Sheet, x: u64, y: u64, failed: std.sync.
     let ready = std.num.min(x + 2, t.across)
     if t.done.reached(y - 1) < ready { let _ = t.done.wait(y - 1, ready, failed, never) }
     let line = t.line.view_of()
-    // The first superblock takes its own samples, the others those of the one to the right.
+    // Only the first superblock takes its own samples: the others got them with the one to the left.
     for k in (if x == 0 { 0u64 } else { 1 })..ready - x {
         let word = (x + k) * LINE
         for p in 0..w.rebuilt.len() {

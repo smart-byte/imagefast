@@ -37,7 +37,7 @@ priv fn repeats() -> [[u8; 16]; 16] {
 @inline(always) @overflow(wrap)
 priv fn refill_step(left: u64) -> u64 { ((left & 63) ^ 63) >> 3 }
 
-/// The base of an entry plus its extra bits, taken from the bits before the code was dropped.
+/// The extra bits of an entry, taken from the bits before the code was dropped.
 @inline(always) @overflow(wrap)
 priv fn extra_of(entry: u64, bits: u64) -> u64 { (bits & ((1 << (entry & 63)) - 1)) >> ((entry >> 8) & 31) }
 

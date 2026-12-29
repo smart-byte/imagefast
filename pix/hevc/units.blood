@@ -1,4 +1,4 @@
-/// Transform trees and units (H.265 sections 7.3.8.8 to 7.3.8.12), and building their samples.
+/// Transform trees and units (H.265 sections 7.3.8.8 to 7.3.8.12), and the jobs that their samples are built from.
 namespace pix.hevc
 
 /// Which chroma blocks of a transform unit have coefficients: two bits per plane. Bit 0 is the block of the first plane,

@@ -80,7 +80,7 @@ test "any indices come back through the decoder, in stretches of any length" (se
                 if second is .Some(s) { stretches.push(move s) }
                 want.append_move(move pixels)
             }
-            // A gray picture of one row, in rows of any length the format allows.
+            // A gray picture in rows of 1000 pixels, since a single row could be longer than the format allows.
             let w = std.num.min(want.len(), 1000)
             let h = want.len() / w
             want.truncate(w * h)

@@ -84,7 +84,7 @@ priv fn write_icc(mut b: Bits, icc: [u8]) {
     push_number(mut data, icc.len())
     let commands: Vec<u8> = []
     if icc.len() > ICC_HEADER {
-        // No list of tags; then as many bytes as follow.
+        // No list of tags; then the command to copy as many bytes as follow.
         commands.append_copy([0, 1])
         push_number(mut commands, icc.len() - ICC_HEADER)
     }

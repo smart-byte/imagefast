@@ -69,7 +69,7 @@ priv fn width(kind: u16) -> u64 {
 
 priv fn Tiff.big(t: Tiff) -> bool { t.magic == 43 }
 
-/// More entries than there are tags. BigTIFF could claim as many as fit into the file, and every search would read them all.
+/// As many entries as there are tags. BigTIFF could claim as many as fit into the file, and every search would read them all.
 priv const ENTRIES_MAX: u64 = 65536
 
 /// The directory at `at`, `.None` when it does not fit into the file.

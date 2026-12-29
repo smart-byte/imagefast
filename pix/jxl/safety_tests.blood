@@ -1,4 +1,5 @@
-/// Pictures at a fraction of the size against means of the whole ones, and files that are cut short or damaged.
+/// Pictures at a fraction of the size against means of the whole ones, and files that are cut short or damaged. All files
+/// here hold computed pictures.
 namespace pix.jxl
 
 priv fn pixels_of(file: [u8], options: pix.Options) -> pix.Raster needs { std.tasks.Tasks } fails { pix.Error } {
@@ -481,7 +482,7 @@ const MANY_PALETTES: [u8; 339] = [0, 0, 0, 12, 74, 88, 76, 32, 13, 10, 135, 10, 
 
 test "a lossy picture is read at a small size whatever depth it had, a lossless one only if averages of its samples are its colours" {
     provide { std.tasks.PoolTasks } {
-        // One that is decoded whole is reduced to a sixth.
+        // Decoded whole, it would be reduced to a sixth.
         assert pixels_of(FLOAT_COLUMNS, pix.Options { long_edge: 8 })?.w == 12
         let p = pixels_of(TWO_VALUES, pix.Options { long_edge: 4 })?
         assert p.w == 4 && p.data[0] >= 127 && p.data[0] <= 129

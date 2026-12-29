@@ -116,7 +116,7 @@ priv fn bayer_band<T: Output>(samples: [u16], j: Job, f: Finish, y0: u64, mut ou
     let tc = Vec.filled<i16>(stride, 0)
     let tg = Vec.filled<i16>(stride, 0)
     let light = Light.new(if f.tones.is_some() { w } else { 0 })
-    // Ring row t holds crop row y0 + t - BAYER_MARGIN. Every stage runs as soon as the rows below it
+    // Ring row t holds crop row y0 + k - BAYER_MARGIN. Every stage runs as soon as the rows below it
     // are there; row numbers start high enough for `t - 7`.
     let base: u64 = 2 * RING
     for k in 0..rows + 2 * BAYER_MARGIN {

@@ -75,7 +75,7 @@ priv fn turned(file: Vec<u8>) -> Vec<u8> {
 
 test "maps of both forms and all number formats read back" {
     provide { std.tasks.PoolTasks } {
-        // 0.5, 1.5 and 2.5 in each format.
+        // 0.5, 1.5 and 2.5 in each format, but 0.9 in the middle for bytes.
         let formats: [(Option<u32>, [u32; 3]); 5] = [
             (.None, [0x3F00_0000, 0x3FC0_0000, 0x4020_0000]), (.Some(3), [0x3F00_0000, 0x3FC0_0000, 0x4020_0000]),
             (.Some(2), [0x3800, 0x3E00, 0x4100]), (.Some(0), [0, 51, 255]), (.Some(1), [0, 32768, 65535]),

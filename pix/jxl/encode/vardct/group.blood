@@ -7,7 +7,7 @@ priv const GROUP_BLOCKS: u64 = 32
 priv const TILE_BLOCKS: u64 = 8
 priv const TILE: u64 = 64
 
-/// Samples of pixels that begin at `x` and `y` of the picture.
+/// The samples of `w` by `h` pixels, `step` bytes each, in rows that are `stride` bytes apart.
 @derive(Copy)
 priv struct View { pub data: [u8], pub stride: u64, pub step: u64, pub w: u64, pub h: u64 }
 

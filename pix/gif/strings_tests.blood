@@ -21,7 +21,7 @@ priv fn put_bits(mut b: Bits, code: u64, width: u64) {
     }
 }
 
-/// Codes of the width that a decoder expects after `known` strings.
+/// Width of the code that a decoder expects after `known` strings.
 priv fn width_at(known: u64, min_code: u64) -> u64 {
     if known == 0 { return min_code + 1 }
     let width: u64 = min_code + 1

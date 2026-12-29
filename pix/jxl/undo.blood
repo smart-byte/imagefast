@@ -161,7 +161,7 @@ priv fn join_many(before: simd<i32, 4>, a: simd<i32, 4>, after: simd<i32, 4>, co
     (first, first - d)
 }
 
-/// Four columns from `x` on of four rows, the first of which begins at `at`.
+/// The four columns of a square of 4 by 4 samples that begins at `at`, with rows `stride` apart.
 @inline(always) @overflow(wrap)
 priv fn columns4(data: [i32], at: u64, stride: u64) -> [simd<i32, 4>; 4] {
     turned(

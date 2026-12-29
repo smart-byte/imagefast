@@ -12,7 +12,7 @@ priv const TAG_DCS_BALANCE: u16 = 2120
 priv const TAG_DCS_LINEAR: u16 = 2317
 priv const TAG_KDC_SETTING: u16 = 64013
 priv const TAG_KDC_SIZE: u16 = 64019
-/// Where the samples are, in the directory of the sensor: the second and seventh number behind the fourth one.
+/// Where the samples are, in the directory of the sensor: the sum of its fifth and its thirteenth number.
 priv const TAG_KDC_PLACE: u16 = 64772
 priv const TAG_KDC_TILE: u16 = 64777
 /// The value of a full photosite counted from the black level, which is the negative of the field before it.

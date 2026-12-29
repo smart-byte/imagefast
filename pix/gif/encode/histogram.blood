@@ -27,7 +27,7 @@ priv fn cube_of(color: u32) -> u64 { (((color >> 3) & 0x1f) | ((color >> 6) & 0x
 /// Pixels of a drawing that are counted, about: the sum of a channel has to fit 32 bits.
 priv const ALL: u64 = 16_000_000
 
-/// Every how many pixels of a row are taken; all rows are, so that no line is passed over. Samples stand for a photo.
+/// The step between counted pixels of a row; all rows count, so that no line is passed over. Samples stand for a photo.
 /// In a drawing they would miss small pictures and thin lines, whose colours then have no entry in the palette, so there
 /// every pixel counts, unless the picture is very large.
 priv fn stride_of(s: Source) -> u64 {

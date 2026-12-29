@@ -1,4 +1,4 @@
-/// VP8L image streams (WebP lossless specification, sections 3.7 and 5): the codes of an image, and decoding its
+/// VP8L image streams (WebP lossless specification, sections 5 and 6): the codes of an image, and decoding its
 /// pixels piece by piece.
 namespace pix.webp
 
@@ -187,7 +187,7 @@ priv fn slide(img: LImage, mut s: LState, mut px: [u32], step: u64) {
     s.cursor.at = REACH
 }
 
-/// Decodes until at least the first `stop` pixels of the image are there; a match may go further. `px` has room
+/// Decodes until at least the first `until` pixels of the image are there; a match may go further. `px` has room
 /// for all pixels, or as `window_len` says when `slide` runs before every piece. False when the stream is damaged
 /// or ends early.
 @overflow(wrap)
@@ -249,7 +249,7 @@ priv fn decode_until(img: LImage, data: [u8], mut s: LState, mut px: [u32], unti
             s.cursor.pos = 0
         }
     }
-    // More bits were taken than there are if this is negative.
+    // False if more bits were taken than there are.
     s.base + s.cursor.pos <= data.len() + (s.cursor.nbits >> 3)
 }
 

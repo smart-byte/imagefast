@@ -249,7 +249,7 @@ priv fn closed(front: Front, settings: [u8]) -> Vec<u8> {
     w.out
 }
 
-/// A picture with a slope, a texture and, from `edge` on, a step. `black` in the shielded rows.
+/// A picture with a slope, a texture and a step in the middle. `black` in the shielded rows and from column `shown_w` on.
 priv fn scene(w: u64, h: u64, shown_w: u64, scale: u64, light: u64, black: u16) -> Layer {
     let of: Vec<u16> = []
     for y in 0..h {

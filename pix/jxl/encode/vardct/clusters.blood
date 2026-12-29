@@ -14,7 +14,7 @@ priv fn weight_of_counts(n: simd<f32, 8>) -> simd<f32, 8> {
     let t: [u8; 32] = [0; 32]
     std.simd.f32x8.store(n, mut t, 0)
     let bits = std.simd.i32x8.load(t, 0)
-    // The significand, from 1 to 2, and what is left are the exponent.
+    // The significand, from 1 to 2. What is left is the exponent.
     let low = bits & std.simd.i32x8.splat(0x7FFFFF)
     std.simd.i32x8.store(low + std.simd.i32x8.splat(0x3F800000), mut t, 0)
     let m = std.simd.f32x8.load(t, 0)

@@ -172,7 +172,7 @@ priv fn PlainJpeg.read_scan(mut j: PlainJpeg, body: [u8]) fails { pix.Error } {
     }
 }
 
-/// Entropy coded data without its stuffing. `ended` counts the bits that were made up behind the end.
+/// Entropy coded data without its stuffing. The highest `count` bits of `window` come next.
 @derive(Copy)
 priv struct JpegBits { src: [u8], at: u64, window: u64, count: u64 }
 

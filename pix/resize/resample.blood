@@ -149,7 +149,7 @@ pub fn Room.of(job: Job) -> Room {
 /// Bytes in a source row as RGBA, whole vectors.
 pub fn Job.wide(job: Job) -> u64 { (job.sw + 3) / 4 * 16 }
 
-/// The rows that rows `first` up to `end` of the source are made of, `level` halvings after its start.
+/// The rows after `level` halvings of the source that its fully halved rows `first` up to `end` are made of.
 pub fn Job.reach(job: Job, first: u64, end: u64, level: u64) -> (u64, u64) {
     let (a, b) = (first, std.num.min(end, halved(job.sh, job.times)))
     let at = job.times

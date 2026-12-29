@@ -53,7 +53,7 @@ pub fn find(data: [u8], from: u64, to: u64, kind: u32) -> Option<Section> {
     .None
 }
 
-/// The first box of a chain of nested kinds, which starts in `s`.
+/// The innermost box of a chain of nested kinds that starts in `s`, each box the first of its kind.
 pub fn inside(data: [u8], s: Section, names: [[u8; 4]]) -> Option<Section> {
     let at = s
     for name in names { at = find(data, at.from, at.to, code(name))? }

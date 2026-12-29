@@ -184,6 +184,7 @@ priv fn mixed_pairs(largest: i32, luma: [i32], blue: [i32], greens: [i32], red: 
     let b = std.simd.i32x8.load_slice(blue, at)
     let r = std.simd.i32x8.load_slice(red, at)
     let d = std.simd.i32x8.load_slice(greens, at)
+    // Chroma has the weights of BT.2020 times 1024, with 168.5 cut to 168.
     let g = y - b * std.simd.i32x8.splat(168) - r * std.simd.i32x8.splat(585)
     // Twice the mean green, rounded away from 0.
     let size = ((std.simd.i32x8.max(g, zero - g) + half) >> std.simd.i32x8.splat(9)) & std.simd.i32x8.splat(~1)

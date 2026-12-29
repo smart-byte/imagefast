@@ -10,6 +10,7 @@
 ///     PROGRAM LIB samples FILE OUT           writes the samples as little-endian 16-bit numbers
 ///     PROGRAM LIB sniff FILE...              names the files that are RAW
 ///     PROGRAM LIB camera FILE...             names the cameras
+///     PROGRAM LIB light FILE...              what the metering finds in the files
 ///     PROGRAM LIB cut FILE FROM TO           decodes the file cut at each of these lengths
 ///     PROGRAM LIB fuzz|tags FILE COUNT [FIRST]     decodes damaged copies; `--want 1 --camera-jpeg` goes to the previews
 namespace pix.raw.bench

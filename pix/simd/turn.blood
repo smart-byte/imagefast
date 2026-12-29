@@ -31,7 +31,7 @@ pub fn store_turned(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>, d: simd<f
     for i in 0..4 { std.simd.f32x4.store_slice(high[i], mut out, at + (4 + i) * stride) }
 }
 
-/// Interleaves the lanes of two vectors, those of the lower quarters first.
+/// Interleaves the lanes of two vectors, those of the lower halves first.
 @inline(always)
 priv fn zip_floats(a: simd<f32, 8>, b: simd<f32, 8>) -> (simd<f64, 4>, simd<f64, 4>) {
     let (x, y) = (a.to_array(), b.to_array())

@@ -167,8 +167,8 @@ priv fn find_at(bytes: [u8], pattern: [u8; 8]) -> u64 {
 test "a balance list is read to the end of its bytes, however the field declares them" {
     provide { std.tasks.PoolTasks } {
         let shorts = reduced_file(2)
-        // The list starts with four records of 1,170. Move the green 1,170 of a later record to short 124, where only
-        // a field of 280 bytes reaches it.
+        // The list starts with a record of 1,170 in every colour. Clear it and put 1,170 into the green of a later one,
+                // at short 124, which only a field of 280 bytes reaches.
         let at = find_at(shorts, [0x92, 0x04, 0x92, 0x04, 0x92, 0x04, 0x92, 0x04])
         for j in 68..72u64 { shorts[at + (j - 68) * 2] = 0; shorts[at + (j - 68) * 2 + 1] = 0 }
         for (j, v) in [(123u64, 1000u16), (124, 1170), (126, 1000)] {

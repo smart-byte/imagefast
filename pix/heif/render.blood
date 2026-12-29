@@ -5,7 +5,7 @@ namespace pix.heif
 pub struct Coded {
     pub w: u32,
     pub h: u32,
-    /// What the file says about its colours, or the picture that shows it as it is.
+    /// What the file says about its colours, or about those of the derived picture that shows it unchanged.
     pub nclx: Option<Nclx> = .None,
     pub config: Config,
     pub record: Vec<u8>,
@@ -177,7 +177,7 @@ priv fn stored(file: [u8], p: Picture, options: pix.Options, decode: ([Coded], M
         // Only its luma counts, so that its stream may name any matrix.
         let alpha = luma_of(painted(file, p.alpha[0], options) { parts, m, options =>
             let plain: Vec<Coded> = [Coded { nclx: .Some(Nclx { primaries: 1, transfer: 13, matrix: 6, full_range: true }), ..c.clone() } for c in parts]
-            // Nor does the matrix of a colour description that the file gives it.
+            // Without chroma, the matrix of a colour description in the file does not count either.
             let done = decode(plain, m, options)?
             for i in 0..done.len() {
                 done[i].cb.data = []

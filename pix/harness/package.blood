@@ -1,4 +1,4 @@
-/// The command line of every benchmark program, equal to the one of the reference tools.
+/// The command line of every benchmark program. The reference tools share it except for `fuzz` and `tags`.
 Package {
     name: "pix.harness"
     caps: [.Fs, .Stdio, .Scheduler]

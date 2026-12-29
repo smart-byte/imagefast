@@ -16,7 +16,7 @@ pub struct Estimates {
     start: [[u8; 16]; 4],
 }
 
-/// The largest level of each group that `more` tells apart, and the extra cost of the next two groups in 1/16 bit.
+/// The largest level of the last group that `more` tells apart, and the extra cost of the next two groups in 1/16 bit.
 priv const LAST_TOLD: i16 = 34
 priv const GROUP_5: i16 = 24
 priv const GROUP_6: i16 = 96

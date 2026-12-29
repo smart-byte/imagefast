@@ -1,4 +1,4 @@
-/// The command line of every benchmark program, equal to the one of the reference tools:
+/// The command line of every benchmark program. The reference tools share it except for `fuzz` and `tags`:
 ///
 ///     PROGRAM LIB decode FILE [--want N]
 ///     PROGRAM LIB encode FORMAT IN.rgba W H [--quality Q]
@@ -86,7 +86,7 @@ pub fn run(job: Job, lib: str, f: () -> Output from {} fails E)
     let hw = std.perf.HwCounters.open()
     defer std.perf.HwCounters.close(move hw)
     let begin = std.perf.now_ns()
-    // The clock ticks every 42 ns, so the budget is taken from the whole loop and not from a sum of short runs.
+    // On Apple silicon the clock ticks every 42 ns, so the budget is taken from the whole loop and not from a sum of short runs.
     while std.perf.now_ns() - begin < job.budget_ms * 1_000_000 || times.len() < 5 {
         let counters = hw.read()
         let start = std.perf.now_ns()

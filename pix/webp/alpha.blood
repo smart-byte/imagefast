@@ -1,5 +1,5 @@
 /// The ALPH chunk: an alpha plane stored raw or as a headerless VP8L stream, with an optional
-/// prediction filter (WebP container specification, section 5.2.3).
+/// prediction filter (WebP container specification, "Alpha").
 namespace pix.webp
 
 /// Undoes the prediction filter in place: 1 horizontal, 2 vertical, 3 gradient. Row 0 always

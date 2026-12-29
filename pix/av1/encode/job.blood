@@ -21,7 +21,7 @@ pub struct Job {
     mode_bits: [f32; 16],
 }
 
-/// Entries of `Frame.scan_at` for all transforms.
+/// As many entries as `Frame.scans` has, and eight more for wide loads.
 priv const POSITIONS: u64 = 8200
 
 pub fn Job.new(source: Source, move f: pix.av1.Frame) -> Job {

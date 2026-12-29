@@ -72,8 +72,8 @@ priv fn swap_three(src: [u8], mut out: [u8]) {
     }
 }
 
-/// Appends what `part` makes of the units 0 to `count`, `each` at a time and many times at once. A part gets its first
-/// unit and the one behind its last, so the result does not depend on the number of threads.
+/// Appends what `packer` makes of the units 0 to `count`, in parts of `each` units side by side. It gets the first unit of
+/// a part and the one behind its last, so the result does not depend on the number of threads.
 pub fn append_parts<P: Packer + std.Shareable>(packer: P, count: u64, each: u64, mut out: Vec<u8>) needs { std.tasks.Tasks } {
     let parts = std.tasks.par_map_dynamic<u64, Vec<u8>>([i for i in 0..(count + each - 1) / each], 1) { i =>
         packer.pack(i * each, std.num.min(count, (i + 1) * each))

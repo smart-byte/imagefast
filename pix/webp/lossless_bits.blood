@@ -1,5 +1,5 @@
 /// The LSB-first bit reader of VP8L for headers and code lengths; the pixel loops keep the same state in
-/// registers (WebP lossless specification, section 3).
+/// registers (WebP lossless specification, section 1).
 namespace pix.webp
 
 /// `buf` holds the next bits from its lowest bit up. `nbits` of them are counted; the ones above are either zero

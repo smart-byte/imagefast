@@ -1,4 +1,5 @@
-/// The loop for the channels that describe blocks must give what the general one gives.
+/// The loop for the channels that describe blocks must give what the general one gives. cjxl 0.13 wrote the file, from a
+/// computed picture.
 namespace pix.jxl
 
 /// Decodes these channels of a file of several groups both ways and returns how many have a tree for `Steps`.

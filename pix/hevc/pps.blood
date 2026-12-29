@@ -80,7 +80,7 @@ priv fn read_pps(mut b: Bits) -> Pps fails { pix.Error } {
     let tiled = b.flag()?
     p.wavefront = b.flag()?
     if tiled {
-        // Level 6.2 allows 20 by 22 tiles; the picture's size limits them further.
+        // Levels are not enforced: no picture has more than 4096 tree blocks across or down.
         let cols = b.ue(4095)?
         let rows = b.ue(4095)?
         if b.flag()? {

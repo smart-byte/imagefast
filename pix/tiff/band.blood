@@ -42,7 +42,7 @@ pub fn Page.band_size(p: view Page, planes: u64) -> u64 {
 /// Tiles have all their rows even where the picture ends.
 pub fn Page.block_size(p: view Page, band: u64) -> u64 { p.block_bytes(if p.tiled { p.block_h } else { p.band_rows(band) }) }
 
-/// Decompresses the blocks of a band into `room`. Returns the band, and whether any block of it could be used.
+/// Decompresses the blocks of a band into `room`. Returns whether any block of it could be used.
 pub fn Codec.load(mut c: Codec, p: view Page, data: [u8], planes: [u64], band: u64, mut room: Vec<u8>) -> bool {
     let size = p.block_size(band)
     let slots = p.across * (if p.planar { planes.len() } else { 1 })

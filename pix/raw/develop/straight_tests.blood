@@ -206,7 +206,7 @@ test "the kernel agrees with the plain formula" {
     let right: f64 = 990.0
     let bottom = (rows - 1).to_f64()
     for round in 0..40u64 {
-        // From flat to half a row per column, up and down, and over the edges.
+        // From flat to a quarter of a row per column, up and down, and over the edges.
         let steep = (next(mut seed) % (1 + round * 13000)).to_i32() - (round * 6500).to_i32()
         let from = (next(mut seed) % 2_000_000).to_i32() - 300_000
         let levels: Vec<i32> = Vec.from_fn(65) { i => from + steep * (i % 8).to_i32().wrapping_sub(4).abs() + (next(mut seed) % 9000).to_i32() }

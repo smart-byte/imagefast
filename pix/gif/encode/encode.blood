@@ -3,7 +3,8 @@
 namespace pix.gif.encode
 
 /// `colors` is the largest number of palette entries, 2 to 256. Each frame stays for `delay_cs` centiseconds, and
-/// `loops` is how often an animation runs, 0 meaning forever. `dither` spreads the error of each pixel to those around it.
+/// `loops` is how often an animation repeats after its first run, 0 meaning forever. `dither` spreads the error of each pixel
+/// to those around it.
 @derive(Copy)
 pub struct Options {
     pub colors: u32 = 256,
@@ -12,7 +13,7 @@ pub struct Options {
     pub loops: u32 = 0,
 }
 
-/// Pixels whose codes start with an empty table, about. The parts of a frame are compressed side by side.
+/// About how many pixels a stretch has. Each starts with an empty table, so that they can be compressed side by side.
 priv const STRETCH: u64 = 131_072
 
 /// Encodes one picture. Pixels of less than half opacity become transparent, all others opaque.
@@ -29,7 +30,7 @@ priv fn check(r: pix.Raster, options: Options) fails { pix.Error } {
     if r.w > 65535 || r.h > 65535 { fail .TooLarge { w: r.w, h: r.h } }
 }
 
-/// The screen, and for an animation how often it runs.
+/// The screen, and for an animation how often it repeats.
 priv fn head(r: pix.Raster, frames: u64, options: Options) -> Vec<u8> {
     let out: Vec<u8> = []
     out.push_bytes(b"GIF89a")

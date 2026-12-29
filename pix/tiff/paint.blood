@@ -18,7 +18,7 @@ pub struct Paint {
 
 /// Room for one row at each step. Every core has its own.
 priv struct Lines {
-    /// All samples of a row, blocks at their full width.
+    /// All samples of a row.
     samples: Vec<u8> = [],
     codes: Vec<u16> = [],
     /// Only the wanted samples, one behind the other for each pixel.
@@ -97,7 +97,7 @@ pub fn Paint.plain(paint: view Paint, p: view Page) -> bool {
     }
 }
 
-/// Row `y` of the blocks in `band`, from `data`, to pixels in `out`.
+/// Row `y` of the blocks in `band` to pixels in `out`.
 pub fn Paint.row(paint: view Paint, p: view Page, band: Band, y: u64, mut lines: Lines, mut out: [u8]) needs { std.tasks.Tasks } {
     if p.space == .Palette {
         paint.mapped(p, band, y, mut lines, mut out)

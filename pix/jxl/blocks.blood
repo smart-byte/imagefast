@@ -70,7 +70,7 @@ priv struct Site {
 @derive(Copy)
 priv struct Spot { x: u64, y: u64, at: u64, id: u8 }
 
-/// How many coefficients the blocks of a group have in a pass, per 8x8 samples: 32 rows of 32 for each plane.
+/// Blocks of 8x8 samples in a plane of a group: 32 rows of 32.
 priv const GRID: u64 = 1024
 
 /// Begins a group. The memory of `old` is used again.

@@ -38,7 +38,7 @@ priv fn root_of(sample: u16, black: u16, scale: f32) -> i16 {
     std.num.min((light.to_f32() * scale).sqrt().to_i32(), ROOT_ONE.to_i32()).to_i16()
 }
 
-/// Splits a mosaic row into roots of its even and its odd columns. `raw` may end inside the last sixteen.
+/// Splits a mosaic row into roots of its even and its odd columns.
 @inline(never) @overflow(wrap)
 priv fn split_row(raw: [u16], black: [u16; 2], scale: [f32; 2], mut even: [i16], mut odd: [i16]) requires even.len * 2 >= raw.len + 16 && odd.len == even.len {
     let (b0, b1) = (black[0], black[1])

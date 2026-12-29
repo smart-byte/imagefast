@@ -112,7 +112,7 @@ priv fn splits(n: u64, levels: u64, before: bool, after: bool) -> [Split; 3] {
 @derive(Copy)
 priv struct Heads { data: [u8], at: u64, end: u64 }
 
-/// A header's place, its mark without `LATER`, and whether it had that.
+/// The place of the next header, which must have this mark, alone or with `LATER` added.
 priv fn next_head(mut s: Heads, mark: u16) -> u64 fails { pix.Error } {
     if s.at + 12 > s.end { fail .Malformed }
     let at = s.at

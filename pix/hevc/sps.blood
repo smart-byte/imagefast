@@ -165,7 +165,7 @@ priv fn read_sps(mut b: Bits) -> Sps fails { pix.Error } {
     if b.flag()? { s.colour = read_usability(mut b, sub_layers)? }
     if b.flag()? {
         let has_range = b.flag()?
-        // Multilayer, 3D and screen content extensions do not apply to base layer pictures in these files.
+        // The multilayer and 3D extensions do not concern the base layer.
         let others = b.take(7)?
         if has_range { s.range = read_range_tools(mut b)? }
         // Bit 4 is the screen content extension, which changes block decoding.

@@ -77,7 +77,7 @@ priv fn predicted_rows(mut a: Coder, src_a: [u8], above_a: [i32], mut out_a: [i3
 priv fn row_rest(mut spot: Spot, src: [u8], above: [i32], mut out: [i32]) requires src.len >= 8 && out.len > 1 && above.len == out.len {
     let s = spot
     while s.at + 2 < out.len() {
-        // A refill serves two samples, as `short_golomb` takes half of it at most.
+        // A refill serves two samples, as `quick_golomb` takes half of it at most.
         fill(mut s.c.bits, src)
         next_sample(true, mut s, src, above, mut out)
         if s.at + 1 < out.len() { next_sample(true, mut s, src, above, mut out) }

@@ -33,7 +33,7 @@ priv const FIRST_SHIFT: [u8; 32] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ]
 
-/// Work space. `coefs` is all zero between transforms. `rows` holds eight rows while they are transformed, `blocks` the
+/// Work space. `coefs` is all zero between transforms. `*_rows` hold eight rows while they are transformed, `*_blocks` the
 /// columns in groups of eight. It lives on the heap, because the threads of a host program may have little stack.
 pub struct Residue {
     coefs: [i32; 1024],

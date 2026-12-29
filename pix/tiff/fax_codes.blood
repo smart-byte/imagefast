@@ -35,7 +35,7 @@ priv const LONG_CODES: [(u8, u8); 13] = [
 /// The longest code has 13 bits.
 priv const FAX_BITS: u64 = 13
 
-/// What the next 13 bits begin with, as `run << 4 | length`, or 0 if with no code. Runs of 64 and more are followed by a code
+/// What the next 13 bits begin with, as `run << 4 | length`, or 0 for no code. Runs of 64 and more are followed by a code
 /// for the rest of the run. On the heap, because the threads of a host program may have little stack.
 pub struct FaxTables {
     pub white: Box<[u16; 8192]>,

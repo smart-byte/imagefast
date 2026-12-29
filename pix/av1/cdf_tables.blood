@@ -1,4 +1,4 @@
-// Generated from dav1d (BSD-2-Clause) by a table dump. Do not edit.
+// The tables of dav1d 1.6.0 (BSD-2-Clause), laid out for this decoder.
 
 /// Default probabilities of every symbol, in one buffer that each tile copies and adapts.
 ///

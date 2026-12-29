@@ -49,9 +49,9 @@ pub fn Depth.to_bytes(d: Depth, src: [u8], n: u64, mut out: [u8]) requires src.l
             let _ = std.slice.copy_bytes(mut out[0..n], src[0..n])
         },
         16 => words(src, n, d.big_endian, flip >> 16, mut out),
-        // A byte more would change the result only where it lies within a millionth of a border.
         24 => for i in 0..n { out[i] = from_word(d.whole(src, i).to_u32() << 8 ^ flip, 24) },
         32 => for i in 0..n { out[i] = from_word(d.whole(src, i).to_u32() ^ flip, 32) },
+        // The lower half would change the result only where it lies within a millionth of a border.
         64 => for i in 0..n { out[i] = from_word((d.whole(src, i) >> 32).to_u32() ^ flip, 32) },
         1 => d.single_bits(src, n, mut out),
         _ => {

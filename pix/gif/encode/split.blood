@@ -1,5 +1,5 @@
-/// Fits a palette to a histogram. Boxes of bins are cut in two, always the one and there where the squared error falls
-/// most; then colours move to the middle of the pixels nearest to them, a few times.
+/// Fits a palette to a histogram. Boxes of bins are cut in two, always the box and at the place where the squared error
+/// falls most; then colours move to the middle of the pixels nearest to them, a few times.
 namespace pix.gif.encode
 
 /// Bins `from` up to and without `to`, and the best place to cut them: those with less than `at` on the axis go to one

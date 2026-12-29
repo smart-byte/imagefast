@@ -1,5 +1,6 @@
 /// Canon CR3: ISO boxes with a track for each picture. TIFF directories hold what the camera noted, the
-/// maker notes with the white balance stand in the samples of a track of their own.
+/// maker notes with the white balance stand in the samples of a track of their own. The boxes and headers follow
+/// Laurent Clévy's description of the format, https://github.com/lclevy/canon_cr3.
 namespace pix.raw.canon
 
 /// The identifier of the box that holds the camera's own boxes, and of the one with the preview.

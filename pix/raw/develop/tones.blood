@@ -57,8 +57,8 @@ priv fn map_of(s: pix.raw.sensor.Sensor) -> Option<view pix.raw.sensor.ToneMap> 
     .None
 }
 
-/// Applies the map to the light of a row from column `x` on, in which `one` stands for a full green photosite. The result
-/// has the light that the map asks for, 1 being white.
+/// Applies the map to the light of a row from column `x` on, in which `one` stands for a full green photosite, and in the
+/// result for white.
 pub fn Tones.apply(t: Tones, one: f32, x: u64, y: u64, mut l: Light) {
     let map = t.map
     if map.weights[3] == 0.0 && map.weights[4] == 0.0 { map_row(t, false, one, x, y, mut l) } else { map_row(t, true, one, x, y, mut l) }

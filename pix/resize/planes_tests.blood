@@ -18,9 +18,9 @@ test "planes that have their size already are handed on" {
         assert untouched(same.y, yuv.y) && untouched(same.cb, yuv.cb) && untouched(same.cr, yuv.cr)
         let (.Some(a), .Some(b)) = (move same.alpha, move yuv.alpha) else { assert false }
         assert untouched(a, b)
-        // Luma at half its size and chroma not subsampled any more, as a decoder may give them.
-        let half = pix.Yuv { w: 80, h: 60, y: noise_plane(80, 60, 80, 1), cb: noise_plane(40, 30, 48, 2), cr: noise_plane(40, 30, 48, 3) }
-        let .Planar(full) = into_size(.Planar(half.clone()), 80, 61, .Lanczos3) else { assert false }
+        // One more row: every plane is made anew, and chroma is rounded up.
+        let short = pix.Yuv { w: 80, h: 60, y: noise_plane(80, 60, 80, 1), cb: noise_plane(40, 30, 48, 2), cr: noise_plane(40, 30, 48, 3) }
+        let .Planar(full) = into_size(.Planar(short.clone()), 80, 61, .Lanczos3) else { assert false }
         assert full.y.h == 61 && full.y.stride == 80 && (full.cb.w, full.cb.h) == (40u32, 31u32)
         let .Packed(raster) = into_size(.Packed(pix.Raster { w: 3, h: 1, layout: .Rgb, data: [1u8, 2, 3, 4, 5, 6, 7, 8, 9] }), 3, 1, .Box) else { assert false }
         assert raster.data == [1u8, 2, 3, 4, 5, 6, 7, 8, 9]

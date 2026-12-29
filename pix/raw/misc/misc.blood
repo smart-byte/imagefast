@@ -1,7 +1,7 @@
 /// Entry points for the files of the smaller makers.
 namespace pix.raw.misc
 
-/// A format with its test and its reader.
+/// The format of a file, with the directory or list of tags that told it.
 @derive(Copy)
 priv enum Kind {
     Minolta,

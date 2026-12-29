@@ -102,7 +102,7 @@ priv fn packets_in_lanes(data: [u8], p: Packet, c: view PacketCuts, split: bool,
     n
 }
 
-/// Turns the numbers of format 4 into samples. A number of 0 repeats the sample before it in its colour.
+/// Turns the numbers of formats 3 and 4 into samples. A number of 0 repeats the sample before it in its colour.
 @inline(always) @overflow(wrap)
 priv fn predict_kept(mut v: [simd<i16, 8>; 16]) {
     let (one, fifteen) = (std.simd.i16x8.splat(1), std.simd.i16x8.splat(15))

@@ -7,7 +7,7 @@ priv struct Head {
     h: u32,
     /// The magic's digit: 1 to 6, or 7 for PAM.
     kind: u8,
-    /// Channels per sample: 1 gray, 2 gray and alpha, 3 RGB, 4 RGBA.
+    /// Samples per pixel: 1 gray, 2 gray and alpha, 3 RGB, 4 RGBA.
     depth: u8,
     maxval: u32,
     /// Where the raster starts.
@@ -34,7 +34,7 @@ priv fn skip_blank(b: [u8], at: u64) -> u64 {
     i
 }
 
-/// A run of non-blank bytes starting at `at`, as `(start, end)`.
+/// The first word from `at` on, behind blanks and comments, as `(start, end)`.
 priv fn word(b: [u8], at: u64) -> (u64, u64) fails { pix.Error } {
     let s = skip_blank(b, at)
     let e = s

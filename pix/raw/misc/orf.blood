@@ -12,7 +12,7 @@ priv const TAG_ORF_BLACK_DEEP: u16 = 0x606
 priv const TAG_ORF_BITS: u16 = 0x611
 /// Left, top, width and height of the picture.
 priv const TAG_ORF_CROP: u16 = 0x612
-/// The same as the two above in the notes of the first cameras.
+/// Black levels and the gain of red in the notes of the first cameras; that of blue has the next tag.
 priv const TAG_NOTE_BLACK: u16 = 0x1012
 priv const TAG_NOTE_RED: u16 = 0x1017
 /// The directory of the maker note with place and length of the preview.

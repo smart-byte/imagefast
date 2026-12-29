@@ -387,7 +387,7 @@ test "opcodes repair bad pixels and curve the samples" {
         tags.push(byte_tag(51008, list))
         assert read(dng_file(6, 6, .None, move tags, [le16(flat)]))?.samples == Vec.filled<u16>(36, 1000)
 
-        // x * x on every second photosite of the first two rows.
+        // x * x on every second photosite of the first row.
         let curve: Vec<u8> = [0, 0, 0, 1]
         let parameters = area_of(0, 0, 2, 6, 2)
         parameters.push_u32_be(2)
@@ -576,7 +576,7 @@ test "sub-tiles are refused, since their samples come out in the wrong places" {
 
 priv fn signature_tag(id: u32, last: u8) -> Tag { byte_tag(id, [116, 101, 115, 116, 95, last, 0]) }
 
-/// A CameraCalibration1 that moves red into green.
+/// A CameraCalibration1 that mixes green into red.
 priv fn calibration_tag() -> Tag { real_tag(50723, [7500, 2500, 0, 0, 10000, 0, 0, 0, 10000]) }
 
 test "camera calibration is used only when the two signatures agree" {

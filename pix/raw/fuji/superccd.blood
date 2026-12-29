@@ -135,7 +135,7 @@ priv fn green_at_colors(light: [f32], mut green: [f32], pitch: u64, height: u64)
     }
 }
 
-/// Green at the points without a photosite, from the two of the four neighbours that agree better.
+/// Green at the points without a photosite, mostly from the two of the four neighbours that agree better.
 priv fn green_between(mut green: [f32], pitch: u64, height: u64) {
     for y in 3..height - 3 {
         let x = 3 + y % 2

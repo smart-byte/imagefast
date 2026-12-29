@@ -1,4 +1,4 @@
-/// The VP8L chunk: its 5-byte header (WebP lossless specification, section 3.4) and the picture behind it.
+/// The VP8L chunk: its 5-byte header (WebP lossless specification, section 3) and the picture behind it.
 namespace pix.webp
 
 /// The header fields of a VP8L chunk.

@@ -1,4 +1,4 @@
-/// Transforms and intra predictors against results of dav1d's C code at 10 bit.
+/// Transforms and intra predictors against results of the C code of dav1d 1.6.0 at 10 bit.
 namespace pix.av1
 
 /// What ten coefficients add to a 4x4 block of 512, by transform type.

@@ -349,7 +349,7 @@ test "fax: a row is white behind a wrong code" {
     assert out == [0b0001_1110, 0, 0b0001_1000, 0]
 }
 
-/// 40 by 30 RGB pixels, LZW in strips of `rows` rows.
+/// 40 by 30 RGB pixels in strips of `rows` rows.
 fn picture(rows: u64, compression: u64) -> Maker {
     let m = page_of(40, 30, 8, 3, 2, compression, rows)
     let data = noise(3600, 9)

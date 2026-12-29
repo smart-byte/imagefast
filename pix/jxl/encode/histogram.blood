@@ -129,7 +129,7 @@ pub fn Shares.write(s: Shares, mut b: Bits) {
 
 priv fn put_width(mut b: Bits, width: u64) { b.put(WIDTHS[width][1].to_u64(), WIDTHS[width][0].to_u64()) }
 
-/// How many tokens from `i` on have the same share. Those next to the rest may not be part of a longer run.
+/// How many tokens from `i` on have the same share. `rest` is never part of a longer run.
 priv fn Shares.run_at(s: Shares, i: u64, end: u64) -> u64 {
     let k = i + 1
     while k < end && k != s.rest && i != s.rest && s.of[k] == s.of[i] { k += 1 }

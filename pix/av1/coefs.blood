@@ -13,7 +13,7 @@ priv const HORIZONTAL: u64 = 1
 priv const VERTICAL: u64 = 2
 priv const REPEAT: u64 = 0x0101010101010101
 
-/// Entries of a neighbour line for a transform of `4 << log2` pixels, as bytes. At 64 pixels both halves are combined.
+/// Entries of a neighbour line for a transform of `4 << log2` pixels, as bytes. Only 64 pixels fill the second word.
 @inline(always) @overflow(wrap)
 pub fn Tile.line(t: Tile, at: u64, log2: u64) -> (u64, u64) {
     let i = at & 32767
@@ -85,7 +85,7 @@ priv fn Tile.transform_kind(mut t: Tile, f: Frame, data: [u8], b: Block, plane: 
 /// Intra mode whose transform types a filter set uses.
 priv const FILTER_MODE: [u8; 8] = [0, 1, 2, 6, 0, 0, 0, 0]
 
-/// Reads one transform and appends it to the output. `above` and `left` are its entries in `CTX_COEF`.
+/// Reads one transform and appends it to the output. Its entries in `CTX_COEF` begin at `above_at` and `left_at`.
 @overflow(wrap)
 pub fn Tile.residual(mut t: Tile, f: Frame, data: [u8], b: Block, plane: u64, tx: u64, above_at: u64, left_at: u64, luma_kind: u8) -> Residual {
     let dim = (tx & 31) * 8
