@@ -3,7 +3,7 @@
   "projectTitle": "imagefast",
   "description": "Thumbnails, conversions and dimensions for images, camera RAW included. The npm package works in browsers on a worker pool; the library written in Blood serves C, Swift, Python, the shell and WebAssembly.",
   "excludeFolders": ["pix", "imagefast", "bench", "js/src", "js/bench", "js/site", "js/wasm"],
-  "excludeFiles": ["CHANGELOG.md", "CONTRIBUTING.md", "DESIGN.md", "PATENTS.md", "SECURITY.md", "THIRD_PARTY_NOTICES.md"],
+  "excludeFiles": ["AGENTS.md", "CHANGELOG.md", "CONTRIBUTING.md", "DESIGN.md", "PATENTS.md", "SECURITY.md", "THIRD_PARTY_NOTICES.md"],
   "rules": [
     "Two products with different APIs: the npm package for browsers (js/README.md) and the library for native programs, C, the shell and WebAssembly (README.md). Do not mix them.",
     "npm package: Create one createImageFast() instance per app and reuse it. Create it in browser-only code, after mount when rendering on the server.",

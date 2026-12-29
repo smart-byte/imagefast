@@ -5,8 +5,11 @@ js/bench/results/*.tmp
 site-dist
 .wrangler
 video
+.private
+.claude
+design-explorations
 
-# What the commands in README.md write
+# What the commands in README.md and bench/README.md write
 /imagefast-cli
 /imagefast-bench
 /imagefast.h
