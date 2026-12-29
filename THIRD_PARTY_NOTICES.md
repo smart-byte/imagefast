@@ -403,8 +403,9 @@ BSD-style License
 
 ## Standard library of Blood
 
-Every build contains parts of it. The library itself took the constants of its logarithms from FDLIBM, by way of musl, and its
-remainder and fused multiply-add for WebAssembly from musl.
+Every build contains parts of it. The library itself took the constants of its logarithms from FDLIBM, by way of musl, its arc
+tangent and the table for the cosine of large numbers from FDLIBM too, and its remainder and fused multiply-add for WebAssembly
+from musl.
 
 ```
 MIT License
@@ -437,4 +438,13 @@ Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
 Developed at SunPro, a Sun Microsystems, Inc. business.
 Permission to use, copy, modify, and distribute this software
 is freely granted, provided that this notice is preserved.
+```
+
+```
+Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+
+Developed at SunSoft, a Sun Microsystems, Inc. business.
+Permission to use, copy, modify, and distribute this
+software is freely granted, provided that this notice
+is preserved.
 ```

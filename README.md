@@ -40,7 +40,7 @@ provide { std.tasks.PoolTasks } {
 ```
 
 `probe` nearly always gets by with the first 64 KB of a file, so it can run while the rest is still arriving. TIFF and RAW
-files have to be complete.
+files have to be complete, and so do WebP and PNG files that carry their orientation behind the image data.
 
 Everything fails with a `pix.Error`: `Malformed` for a broken file, `Unsupported` for one that the library does not read, and
 `TooLarge` for more than `max_pixels` or for sides that the format to write has no room for.
@@ -89,8 +89,9 @@ const { file, width, height } = await images.transcode(bytes, { width: 1024, typ
 const { data } = await images.thumbnail(bytes, { width: 256, height: 256, cover: true }); // RGBA, also in the small modules
 ```
 
-For RAW files, `cameraJpeg(bytes, 1600)` gives the JPEG that the camera left in the file, untouched, and `cameraName(bytes)`
-the camera. If that was set to Adobe RGB, browsers show the JPEG a little dull; `thumbnail` converts it.
+For RAW files, `cameraJpeg(bytes, 1600)` gives the JPEG that the camera left in the file, its picture untouched and its
+orientation set right, and `cameraName(bytes)` the camera. If that was set to Adobe RGB, browsers show the JPEG a little
+dull; `thumbnail` converts it.
 
 `transcode` writes `image/jpeg`, `image/webp`, `image/webp;lossless`, `image/avif`, `image/jxl`, `image/jxl;lossless`,
 `image/png`, `image/png;fast`, `image/gif`, `image/bmp`, `image/qoi`, `image/x-portable-anymap` and `image/x-tga`. Errors
@@ -167,9 +168,9 @@ Apple M3 Max: [bench/RESULTS.md](bench/RESULTS.md) has all jobs, [bench/README.m
 | 24 MP JPEG to 512 px WebP | ImageIO + libwebp | 49.4 ms | 3.70 ms | 13x | 3.1x |
 
 16 of 54 jobs run at least ten times as fast as with the best other library. Most of that comes from using every core
-for one image, where most libraries use one. On one core the lead is mostly 1.1 to 3 times, and 3 to 11 times for RAW and for
-writing lossy WebP; in seven jobs, reading AVIF among them, another library needs fewer cycles. A server that keeps every
-core busy with a file of its own gains that much and no more.
+for one image, where most libraries use one. On one core the lead is mostly 1.1 to 3 times, and 3 to 10 times for
+developing RAW files and for writing lossy WebP; in seven jobs, reading AVIF among them, another library needs fewer cycles.
+A server that keeps every core busy with a file of its own gains that much and no more.
 
 Not every row is a clear win. Reading ordinary WebP photos, JPEG XL and AVIF is less than twice as fast, and libjxl at effort 1
 writes lossless JPEG XL 1.7 times as fast as this library, in files that are 18 % larger. ImageIO reads large JPEG files with
@@ -184,21 +185,21 @@ WebAssembly runs on one thread. Against what the npm package ships today, in Nod
 
 | File | Today | These modules | Faster | Resized to 1024 px | To load, gzip: today / new |
 |---|--:|--:|--:|--:|--:|
-| HEIC, 12 MP in 48 tiles | 594 ms | 257 ms | 2.3x | 217 ms | 697 KB / 231 KB |
-| HEIC, 1280x720 | 33 ms | 13 ms | 2.6x | 15 ms | 697 KB / 231 KB |
-| TIFF, 12 MP LZW | 446 ms | 99 ms | 4.5x | 114 ms | 19 KB / 344 KB |
-| TIFF, 1080p Deflate | 97 ms | 16 ms | 6.1x | 24 ms | 19 KB / 344 KB |
-| PSD, 1080p | 28 ms | 6 ms | 4.9x | 13 ms | 3 KB / 192 KB |
-| RAW, CR2, half size | 598 ms | 97 ms | 6.2x | 86 ms | 398 KB / 958 KB |
-| RAW, NEF, half size | 222 ms | 35 ms | 6.3x | 33 ms | 398 KB / 958 KB |
-| RAW, ARW, half size | 112 ms | 33 ms | 3.3x | 30 ms | 398 KB / 958 KB |
+| HEIC, 12 MP in 48 tiles | 594 ms | 257 ms | 2.3x | 217 ms | 698 KB / 246 KB |
+| HEIC, 1280x720 | 33 ms | 13 ms | 2.6x | 15 ms | 698 KB / 246 KB |
+| TIFF, 12 MP LZW | 446 ms | 99 ms | 4.5x | 114 ms | 30 KB / 357 KB |
+| TIFF, 1080p Deflate | 97 ms | 16 ms | 6.1x | 24 ms | 30 KB / 357 KB |
+| PSD, 1080p | 28 ms | 6 ms | 4.9x | 13 ms | 1 KB / 198 KB |
+| RAW, CR2, half size | 598 ms | 97 ms | 6.2x | 86 ms | 400 KB / 976 KB |
+| RAW, NEF, half size | 222 ms | 35 ms | 6.3x | 33 ms | 400 KB / 976 KB |
+| RAW, ARW, half size | 112 ms | 33 ms | 3.3x | 30 ms | 400 KB / 976 KB |
 
 ## Size
 
-The library for C is one file of 5.6 MB for Apple silicon after `strip -x`, or 2.9 MB with gzip. HEIC adds 0.3 MB. It
+The library for C is one file of 5.4 MB for Apple silicon after `strip -x`, or 2.8 MB with gzip. HEIC adds 0.3 MB. It
 needs nothing but the system's C library. Seventeen libraries that are usual for the same formats, trimmed to this job and
-linked into one file, take 7.5 MB against 5.9 MB for this library, both with HEIC. Compiled for size, with `--opt s`, it is
-5.7 MB against 4.3 MB ([bench/README.md](bench/README.md#size)). The full WebAssembly module is 5.3 MB, or 2.0 MB with gzip.
+linked into one file, take 7.5 MB against 5.6 MB for this library, both with HEIC. Compiled for size, with `--opt s`, it is
+5.7 MB against 4.0 MB ([bench/README.md](bench/README.md#size)). The full WebAssembly module is 5.2 MB, or 2.0 MB with gzip.
 
 ## Limits
 
@@ -210,8 +211,12 @@ linked into one file, take 7.5 MB against 5.9 MB for this library, both with HEI
 - RAW files that are not developed give the JPEG inside, which can be small: Nikon's High Efficiency files, compressed files
   of the Sony A7 V, Hasselblad multi-shot files, and files of the Nikon E5700 and the Sony F828.
 - Not read: video frames in HEIC, PSD files without a merged picture (they give the small preview inside), and TIFF with
-  LogLuv, ThunderScan or LZMA.
+  LogLuv, ThunderScan, LZMA, or arithmetic-coded JPEG in several strips or tiles.
+- JPEG files whose height comes from a DNL marker (zero lines in the frame header) are refused.
 - Not written: HEIC, TIFF, PSD, RAW.
+- Time and memory depend on the size that a file claims for its picture, not on the size of the file. A few hundred bytes of
+  JPEG XL or arithmetic-coded JPEG can take minutes at the limit of 268 million pixels. For files from strangers set a lower
+  `max_pixels`, or call `probe` first.
 
 ## Test
 
