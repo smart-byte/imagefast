@@ -1,0 +1,14 @@
+/// Times the HEIC decoder against the reference tools and writes pictures for comparison.
+Package {
+    name: "pix.heic.bench"
+    entry: "pix.heic.bench.main"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.color", caps: [.Scheduler] }
+        Dep { name: "pix.heic", caps: [.Scheduler] }
+        Dep { name: "pix.icc", caps: [.Scheduler] }
+        Dep { name: "pix.resize", caps: [.Scheduler] }
+        Dep { name: "pix.harness", caps: [.Fs, .Stdio, .Scheduler] }
+    ]
+}

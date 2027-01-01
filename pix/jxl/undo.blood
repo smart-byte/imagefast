@@ -1,0 +1,360 @@
+/// Undoing the transforms of modular images. Follows libjxl's modular/transform (BSD-3).
+namespace pix.jxl
+
+/// Undoes all transforms, last one first, and leaves the image's own channels.
+pub fn Modular.restore(mut m: Modular) fails { pix.Error } {
+    while (try m.steps.pop()).ok() is .Some(step) {
+        match step {
+            .Colors { from, kind } => mix_colors(mut m, from, kind),
+            .Palette { from, count, colors: _, deltas, predictor } => expand_palette(mut m, from, count, deltas, predictor)?,
+            .Squeeze(list) => {
+                for i in 0..list.len() { join_halves(mut m, list[list.len() - 1 - i])? }
+            }
+        }
+    }
+}
+
+/// Undoes a reversible colour transform: `kind % 7` says how the planes depend on each other, `kind / 7`
+/// how they are ordered.
+priv fn mix_colors(mut m: Modular, from: u64, kind: u64) {
+    let a = std.mem.take(mut m.planes[from].data)
+    let b = std.mem.take(mut m.planes[from + 1].data)
+    let c = std.mem.take(mut m.planes[from + 2].data)
+    unmix(mut a[0..], mut b[0..], mut c[0..], kind % 7)
+    let order = kind / 7
+    m.planes[from + order % 3].data = move a
+    m.planes[from + (order + 1 + order / 3) % 3].data = move b
+    m.planes[from + (order + 2 - order / 3) % 3].data = move c
+}
+
+/// The arithmetic of the colour transforms; the planes trade contents with their order unchanged.
+@overflow(wrap)
+priv fn unmix(mut a: [i32], mut b: [i32], mut c: [i32], kind: u64) {
+    let n = a.len()
+    if b.len() != n || c.len() != n { return }
+    if kind == 6 {
+        for i in 0..n {
+            let t = a[i] - (c[i] >> 1)
+            let g = c[i] + t
+            let blue = t - (b[i] >> 1)
+            a[i] = blue + b[i]
+            b[i] = g
+            c[i] = blue
+        }
+        return
+    }
+    if kind & 1 != 0 { for i in 0..n { c[i] += a[i] } }
+    if kind >> 1 == 1 { for i in 0..n { b[i] += a[i] } }
+    if kind >> 1 == 2 { for i in 0..n { b[i] += (a[i] + c[i]) >> 1 } }
+}
+
+/// Undoes one split into averages and differences.
+priv fn join_halves(mut m: Modular, s: Halving) fails { pix.Error } {
+    let end = s.from + s.count
+    let extra = if s.follow { end } else { m.planes.len() - s.count }
+    if end > extra || extra + s.count > m.planes.len() { fail .Malformed }
+    if s.from < m.metas { m.metas -= s.count }
+    for i in 0..s.count {
+        let low = std.mem.replace(mut m.planes[s.from + i], Plane { w: 0, h: 0 })
+        let high = std.mem.replace(mut m.planes[extra + i], Plane { w: 0, h: 0 })
+        m.planes[s.from + i] = if stays_split(if s.horizontal { low.shift_x } else { low.shift_y }, m.level) { move low }
+        else if s.horizontal { join_columns(low, high)? } else { join_rows(low, high)? }
+    }
+    splice(mut m, extra, s.count, [])
+}
+
+/// The difference to expect between two samples with average `a`, given the sample before and the average
+/// after them. Zero unless the three are in order.
+@inline(always) @overflow(wrap)
+priv fn tendency(before: i64, a: i64, after: i64) -> i64 {
+    if before >= a && a >= after {
+        let d = (4 * before - 3 * after - a + 6) / 12
+        if d - (d & 1) > 2 * (before - a) { d = 2 * (before - a) + 1 }
+        if d + (d & 1) > 2 * (a - after) { d = 2 * (a - after) }
+        d
+    } else if before <= a && a <= after {
+        let d = (4 * before - 3 * after - a - 6) / 12
+        if d + (d & 1) < 2 * (before - a) { d = 2 * (before - a) - 1 }
+        if d - (d & 1) < 2 * (a - after) { d = 2 * (a - after) }
+        d
+    } else {
+        0
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn join_pair(before: i32, a: i32, after: i32, coded: i32) -> (i32, i32) {
+    let d = coded.to_i64() + tendency(before.to_i64(), a.to_i64(), after.to_i64())
+    let first = a.to_i64() + half(d)
+    (first.to_i32(), (first - d).to_i32())
+}
+
+/// Whether the samples were decoded.
+@inline(always)
+priv fn Plane.filled(p: Plane) -> bool { p.data.len() == p.w * p.h }
+
+priv fn join_columns(low: Plane, high: Plane) -> Plane fails { pix.Error } {
+    let w = low.w + high.w
+    if low.h != high.h || low.w != (w + 1) / 2 { fail .Malformed }
+    let shift_x = if low.shift_x > 0 { low.shift_x - 1 } else { low.shift_x }
+    let out = Plane { w, h: low.h, shift_x, shift_y: low.shift_y }
+    if !low.filled() || !high.filled() { return out }
+    out.data = Vec.filled(w * low.h, 0)
+    let y: u64 = 0
+    if high.w > 0 && is_small(low.data.view_of()) && is_small(high.data.view_of()) {
+        while y + 8 <= low.h {
+            join_eight(low.data[y * low.w..(y + 8) * low.w], high.data[y * high.w..(y + 8) * high.w], mut out.data[y * w..(y + 8) * w])
+            y += 8
+        }
+    }
+    for y in y..low.h {
+        join_row(low.data[y * low.w..(y + 1) * low.w], high.data[y * high.w..(y + 1) * high.w], mut out.data[y * w..(y + 1) * w])
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn join_row(low: [i32], high: [i32], mut out: [i32]) {
+    join_from(low, high, 0, if low.len() > 0 { low[0] } else { 0 }, mut out)
+}
+
+/// Joins a row from sample `from` on, before which stands `start`.
+@inline(always) @overflow(wrap)
+priv fn join_from(low: [i32], high: [i32], from: u64, start: i32, mut out: [i32]) {
+    let before = start
+    for x in from..high.len() {
+        let a = low[x]
+        let after = if x + 1 < low.len() { low[x + 1] } else { a }
+        let (p, q) = join_pair(before, a, after, high[x])
+        out[2 * x] = p
+        out[2 * x + 1] = q
+        before = q
+    }
+    if low.len() > high.len() { out[2 * high.len()] = low[high.len()] }
+}
+
+/// Whether `join_many` is exact for these and what follows from them.
+@overflow(wrap)
+priv fn is_small(data: [i32]) -> bool {
+    let all: u32 = 0
+    for v in data { all = all | (v ^ (v >> 31)).to_u32() }
+    all < (1 << 20)
+}
+
+/// `join_pair` for small numbers. The quotient is exact, as it is less than 1 << 20.
+@inline(always) @overflow(wrap)
+priv fn join_many(before: simd<i32, 4>, a: simd<i32, 4>, after: simd<i32, 4>, coded: simd<i32, 4>) -> (simd<i32, 4>, simd<i32, 4>) {
+    let (zero, one) = (std.simd.i32x4.splat(0), std.simd.i32x4.splat(1))
+    let (left, right) = (before - a, a - after)
+    // Rising sequences are treated as falling ones with all signs changed.
+    let sign = std.simd.i32x4.select((before < a) | ((left == zero) & (right < zero)), zero - one, zero)
+    let (l, r) = ((left ^ sign) - sign, (right ^ sign) - sign)
+    let n = std.simd.i32x4.to_f32(l * std.simd.i32x4.splat(4) + r * std.simd.i32x4.splat(3) + std.simd.i32x4.splat(6)) / std.simd.f32x4.splat(12.0)
+    let q = n.to_array()
+    let d = std.simd.i32x4.from_array([q[0].to_i32(), q[1].to_i32(), q[2].to_i32(), q[3].to_i32()])
+    let (l2, r2) = (l + l, r + r)
+    d = std.simd.i32x4.select(d - (d & one) > l2, l2 + one, d)
+    d = std.simd.i32x4.select(d + (d & one) > r2, r2, d)
+    d = std.simd.i32x4.select((l >= zero) & (r >= zero), d, zero)
+    d = coded + ((d ^ sign) - sign)
+    let first = a + ((d - (d >> std.simd.i32x4.splat(31))) >> one)
+    (first, first - d)
+}
+
+/// The four columns of a square of 4 by 4 samples that begins at `at`, with rows `stride` apart.
+@inline(always) @overflow(wrap)
+priv fn columns4(data: [i32], at: u64, stride: u64) -> [simd<i32, 4>; 4] {
+    turned(
+        std.simd.i32x4.load_slice(data, at), std.simd.i32x4.load_slice(data, at + stride), std.simd.i32x4.load_slice(data, at + 2 * stride),
+        std.simd.i32x4.load_slice(data, at + 3 * stride),
+    )
+}
+
+/// The first samples of four rows.
+@inline(always) @overflow(wrap)
+priv fn column1(data: [i32], at: u64, stride: u64) -> simd<i32, 4> {
+    std.simd.i32x4.from_array([data[at], data[at + stride], data[at + 2 * stride], data[at + 3 * stride]])
+}
+
+/// Eight rows at once, for `is_small` numbers. Each step waits for the one before, so two sets of four take turns.
+@overflow(wrap)
+priv fn join_eight(low: [i32], high: [i32], mut out: [i32]) {
+    let (lw, hw, w) = (low.len() / 8, high.len() / 8, out.len() / 8)
+    let (last, last2) = (column1(low, 0, lw), column1(low, 4 * lw, lw))
+    let x: u64 = 0
+    while x + 5 <= lw && x + 4 <= hw {
+        let (a, a2) = (columns4(low, x, lw), columns4(low, x + 4 * lw, lw))
+        let (d, d2) = (columns4(high, x, hw), columns4(high, x + 4 * hw, hw))
+        let (next, next2) = (column1(low, x + 4, lw), column1(low, x + 4 * lw + 4, lw))
+        let (p0, q0) = join_many(last, a[0], a[1], d[0])
+        let (r0, s0) = join_many(last2, a2[0], a2[1], d2[0])
+        let (p1, q1) = join_many(q0, a[1], a[2], d[1])
+        let (r1, s1) = join_many(s0, a2[1], a2[2], d2[1])
+        let (p2, q2) = join_many(q1, a[2], a[3], d[2])
+        let (r2, s2) = join_many(s1, a2[2], a2[3], d2[2])
+        let (p3, q3) = join_many(q2, a[3], next, d[3])
+        let (r3, s3) = join_many(s2, a2[3], next2, d2[3])
+        last = q3
+        last2 = s3
+        store_columns4(turned(p0, q0, p1, q1), mut out, 2 * x, w)
+        store_columns4(turned(p2, q2, p3, q3), mut out, 2 * x + 4, w)
+        store_columns4(turned(r0, s0, r1, s1), mut out, 2 * x + 4 * w, w)
+        store_columns4(turned(r2, s2, r3, s3), mut out, 2 * x + 4 * w + 4, w)
+        x += 4
+    }
+    let before = [last.to_array(), last2.to_array()]
+    for y in 0..8 { join_from(low[y * lw..(y + 1) * lw], high[y * hw..(y + 1) * hw], x, before[y / 4][y & 3], mut out[y * w..(y + 1) * w]) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn store_columns4(rows: [simd<i32, 4>; 4], mut out: [i32], at: u64, stride: u64) {
+    for y in 0..4 { std.simd.i32x4.store_slice(rows[y], mut out, at + y * stride) }
+}
+
+priv fn join_rows(low: Plane, high: Plane) -> Plane fails { pix.Error } {
+    let h = low.h + high.h
+    let w = low.w
+    if low.w != high.w || low.h != (h + 1) / 2 { fail .Malformed }
+    let shift_y = if low.shift_y > 0 { low.shift_y - 1 } else { low.shift_y }
+    let out = Plane { w, h, shift_x: low.shift_x, shift_y }
+    if !low.filled() || !high.filled() { return out }
+    out.data = Vec.filled(w * h, 0)
+    let before: Vec<i32> = if h > 0 { low.data[0..w].to_vec() } else { [] }
+    for y in 0..high.h {
+        let next = if y + 1 < low.h { y + 1 } else { y }
+        join_lines(
+            low.data[y * w..(y + 1) * w], low.data[next * w..(next + 1) * w], high.data[y * w..(y + 1) * w], mut before[0..],
+            mut out.data[2 * y * w..(2 * y + 2) * w],
+        )
+    }
+    if low.h > high.h { std.slice.copy_from(mut out.data[(h - 1) * w..h * w], low.data[(low.h - 1) * w..low.h * w]) }
+    out
+}
+
+/// Two rows at once; `before` is the row above them and becomes the second one.
+@overflow(wrap)
+priv fn join_lines(low: [i32], after: [i32], high: [i32], mut before: [i32], mut out: [i32]) {
+    let w = low.len()
+    let from: u64 = 0
+    if is_small(low) && is_small(after) && is_small(high) && is_small(before) {
+        while from + 4 <= w {
+            let (p, q) = join_many(
+                std.simd.i32x4.load_slice(before, from), std.simd.i32x4.load_slice(low, from), std.simd.i32x4.load_slice(after, from),
+                std.simd.i32x4.load_slice(high, from),
+            )
+            std.simd.i32x4.store_slice(p, mut out, from)
+            std.simd.i32x4.store_slice(q, mut out, w + from)
+            std.simd.i32x4.store_slice(q, mut before, from)
+            from += 4
+        }
+    }
+    for x in from..w {
+        let (p, q) = join_pair(before[x], low[x], after[x], high[x])
+        out[x] = p
+        out[w + x] = q
+        before[x] = q
+    }
+}
+
+/// Replaces the index channel after the palette, which is the first channel, by `count` channels.
+priv fn expand_palette(mut m: Modular, from: u64, count: u64, deltas: u64, predictor: u32) fails { pix.Error } {
+    if m.metas == 0 || from + 1 >= m.planes.len() { fail .Malformed }
+    let palette = std.mem.replace(mut m.planes[0], Plane { w: 0, h: 0 })
+    remove_plane(mut m, 0)
+    m.metas = if from >= m.metas - 1 { m.metas - 1 } else { m.metas + count - 2 }
+    let index = std.mem.replace(mut m.planes[from], Plane { w: 0, h: 0 })
+    let bits = std.num.min(m.bits, 24)
+    let channels: Vec<Plane> = Vec.with_capacity(count)
+    for c in 0..count {
+        let out = Plane { w: index.w, h: index.h, shift_x: index.shift_x, shift_y: index.shift_y }
+        if index.w > 0 && index.h > 0 {
+            let list = Colors { entries: palette.data[c * palette.w..(c + 1) * palette.w], c, bits, clamp: count == 1 && deltas == 0 && predictor == PREDICT_ZERO }
+            out.data = if deltas == 0 && predictor == PREDICT_ZERO { list.plain(index.data.view_of()) }
+            else { list.predicted(index, deltas, predictor, m.weights) }
+        }
+        channels.push(move out)
+    }
+    splice(mut m, from, 1, move channels)
+}
+
+/// One channel of a palette. Indices outside of it stand for colours that the format defines.
+@derive(Copy)
+priv struct Colors { entries: [i32], c: u64, bits: u64, clamp: bool }
+
+@inline(always)
+priv fn Colors.at(p: Colors, index: i32) -> i32 {
+    if index >= 0 && index.to_u64() < p.entries.len() { p.entries[index.to_u64()] } else { p.implied(index) }
+}
+
+@overflow(wrap)
+priv fn Colors.implied(p: Colors, index: i32) -> i32 {
+    let n = p.entries.len()
+    if p.clamp && n > 0 { return p.entries[if index < 0 { 0 } else { n - 1 }] }
+    if p.c >= 3 { return 0 }
+    if index < 0 {
+        let i = (-(index.to_i64() + 1)).to_u64() % 143
+        let d = DELTAS[(i + 1) >> 1][p.c].to_i32()
+        let signed = if i & 1 == 1 { d } else { -d }
+        return if p.bits > 8 { signed << (p.bits - 8).to_i32() } else { signed }
+    }
+    let i = index.to_u64() - n
+    let top = (1u64 << p.bits) - 1
+    if i < 64 {
+        let level = (i >> (2 * p.c)) % 4
+        return ((level * top) / 4 + (1u64 << (if p.bits > 3 { p.bits - 3 } else { 0 }))).to_i32()
+    }
+    let level = (i - 64) / [1u64, 5, 25][p.c] % 5
+    ((level * top) / 4).to_i32()
+}
+
+priv fn Colors.plain(p: Colors, index: [i32]) -> Vec<i32> {
+    let out: Vec<i32> = Vec.filled(index.len(), 0)
+    for i in 0..index.len() { out[i] = p.at(index[i]) }
+    out
+}
+
+/// Entries below `deltas` are added to a prediction from the samples already restored.
+@overflow(wrap)
+priv fn Colors.predicted(p: Colors, index: Plane, deltas: u64, predictor: u32, k: Weights) -> Vec<i32> {
+    let w = index.w
+    let out: Vec<i32> = Vec.filled(index.data.len(), 0)
+    let weighted = predictor == PREDICT_WEIGHTED
+    let mixer = Mixer.new(k)
+    let (now, before) = (Memory.new(w), Memory.new(w))
+    for y in 0..index.h {
+        let state = Weigher.start(before.misses.view_of())
+        for x in 0..w {
+            let around = neighbours(out.view_of(), w, x, y)
+            if weighted {
+                state.predict(mixer, x, x + 1 == w, before.errors.view_of(), before.misses.view_of(), around.n, around.w, around.ne, around.nw, around.nn)
+            }
+            let i = index.data[y * w + x]
+            let v = p.at(i).to_i64()
+            if i.to_i64() < deltas.to_i64() { v += guess_from(predictor, around, (state.guess + 3) >> 3) }
+            let done = v.to_i32()
+            out[y * w + x] = done
+            if weighted { state.learn(done.to_i64(), x, mut now.errors[0..w + 2], mut now.misses[0..w + 2]) }
+        }
+        if weighted {
+            now.close()
+            std.mem.swap(mut now, mut before)
+        }
+    }
+    out
+}
+
+/// Differences that negative palette indices stand for, with either sign.
+priv const DELTAS: [[i16; 3]; 72] = [
+    [0, 0, 0], [4, 4, 4], [11, 0, 0], [0, 0, -13], [0, -12, 0], [-10, -10, -10],
+    [-18, -18, -18], [-27, -27, -27], [-18, -18, 0], [0, 0, -32], [-32, 0, 0], [-37, -37, -37],
+    [0, -32, -32], [24, 24, 45], [50, 50, 50], [-45, -24, -24], [-24, -45, -45], [0, -24, -24],
+    [-34, -34, 0], [-24, 0, -24], [-45, -45, -24], [64, 64, 64], [-32, 0, -32], [0, -32, 0],
+    [-32, 0, 32], [-24, -45, -24], [45, 24, 45], [24, -24, -45], [-45, -24, 24], [80, 80, 80],
+    [64, 0, 0], [0, 0, -64], [0, -64, -64], [-24, -24, 45], [96, 96, 96], [64, 64, 0],
+    [45, -24, -24], [34, -34, 0], [112, 112, 112], [24, -45, -45], [45, 45, -24], [0, -32, 32],
+    [24, -24, 45], [0, 96, 96], [45, -24, 24], [24, -45, -24], [-24, -45, 24], [0, -64, 0],
+    [96, 0, 0], [128, 128, 128], [64, 0, 64], [144, 144, 144], [96, 96, 0], [-36, -36, 36],
+    [45, -24, -45], [45, -45, -24], [0, 0, -96], [0, 128, 128], [0, 96, 0], [45, 24, -45],
+    [-128, 0, 0], [24, -45, 24], [-45, 24, -45], [64, 0, -64], [64, -64, -64], [96, 0, 96],
+    [45, -45, 24], [24, 45, -45], [64, 64, -64], [128, 128, 0], [0, 0, -128], [-24, 45, -45],
+]

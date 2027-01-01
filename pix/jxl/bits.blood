@@ -1,0 +1,170 @@
+/// Reads of the codestream's bit fields: least significant bit first, with the coded integer shapes
+/// of the JPEG XL specification (U32, U64, F16, Enum and names).
+namespace pix.jxl
+
+/// A read position in `data`. `buf` holds the next `cnt` bits; `pos` counts the bytes loaded into it.
+/// Past the end of the data the reader supplies zeros, and `overrun` tells.
+@derive(Copy)
+pub struct Bits {
+    pub data: [u8],
+    pub pos: u64 = 0,
+    pub buf: u64 = 0,
+    pub cnt: u64 = 0,
+}
+
+/// One way a U32 field can be coded: a constant, or `n` raw bits plus `offset`.
+@derive(Copy)
+priv enum U32Dist {
+    Const(u64),
+    Bits { n: u64, offset: u64 },
+}
+
+/// Tops the window up to at least 56 bits. A whole word is loaded while one is left; the bits above
+/// `cnt` are then the stream's own, so the next load ORs in equal values.
+@inline(always) @overflow(wrap)
+pub fn Bits.refill(mut r: Bits) {
+    if r.pos + 8 <= r.data.len() {
+        r.buf = r.buf | (std.bytes.load_u64_le(r.data, r.pos) << r.cnt)
+        r.pos += (63 - r.cnt) >> 3
+        r.cnt = r.cnt | 56
+    } else if r.cnt < 56 {
+        // The copy lets loops keep their reader in registers.
+        let slow = r
+        refill_end(mut slow)
+        r.buf = slow.buf
+        r.pos = slow.pos
+        r.cnt = slow.cnt
+    }
+}
+
+@inline(never) @overflow(wrap)
+priv fn refill_end(mut r: Bits) {
+    r.buf = r.buf & ((1u64 << r.cnt) - 1)
+    while r.cnt <= 55 {
+        if r.pos < r.data.len() { r.buf = r.buf | (r.data[r.pos].to_u64() << r.cnt) }
+        r.pos += 1
+        r.cnt += 8
+    }
+}
+
+/// Drops `n` bits of the window, `n <= cnt`.
+@inline(always) @overflow(wrap)
+pub fn Bits.drop(mut r: Bits, n: u64) {
+    r.buf = r.buf >> n
+    r.cnt -= n
+}
+
+/// Takes `n` bits, `n <= 56`, reading zeros past the end.
+@inline(always) @overflow(wrap)
+pub fn Bits.bits(mut r: Bits, n: u64) -> u64 {
+    if r.cnt < n { r.refill() }
+    let v = r.buf & ((1u64 << n) - 1)
+    r.drop(n)
+    v
+}
+
+/// Bits read so far.
+@overflow(wrap)
+pub fn Bits.at(r: Bits) -> u64 { r.pos * 8 - r.cnt }
+
+pub fn Bits.overrun(r: Bits) -> bool { r.at() > r.data.len() * 8 }
+
+/// Reads `n` bits, `n <= 56`. Running past the end of the data is `Malformed`.
+pub fn Bits.take(mut r: Bits, n: u64) -> u64 fails { pix.Error } {
+    let v = r.bits(n)
+    if r.overrun() { fail .Malformed }
+    v
+}
+
+pub fn Bits.flag(mut r: Bits) -> bool fails { pix.Error } { r.take(1)? == 1 }
+
+/// Skips `n` bits, which may be any count.
+pub fn Bits.skip(mut r: Bits, n: u64) fails { pix.Error } {
+    let at = r.at()
+    if r.overrun() || n > r.data.len() * 8 - at { fail .Malformed }
+    r.pos = (at + n) / 8
+    r.buf = 0
+    r.cnt = 0
+    let _ = r.bits((at + n) % 8)
+}
+
+/// Moves to the next byte boundary; the bits skipped must be zero.
+pub fn Bits.align(mut r: Bits) fails { pix.Error } {
+    if r.take((8 - r.at() % 8) % 8)? != 0 { fail .Malformed }
+}
+
+pub fn Bits.dist(mut r: Bits, d: U32Dist) -> u64 fails { pix.Error } {
+    match d {
+        .Const(v) => v,
+        .Bits { n, offset } => r.take(n)? + offset,
+    }
+}
+
+/// A U32 field: a two-bit selector picks one of four distributions.
+pub fn Bits.u32(mut r: Bits, d0: U32Dist, d1: U32Dist, d2: U32Dist, d3: U32Dist) -> u64 fails { pix.Error } {
+    let sel = r.take(2)?
+    let d = match sel {
+        0 => d0,
+        1 => d1,
+        2 => d2,
+        _ => d3,
+    }
+    r.dist(d)?
+}
+
+/// A U64 field: a selector chooses between 0, a 4-bit, an 8-bit or a chain of 8-bit groups.
+pub fn Bits.u64(mut r: Bits) -> u64 fails { pix.Error } {
+    let sel = r.take(2)?
+    if sel == 0 { return 0 }
+    if sel == 1 { return r.take(4)? + 1 }
+    if sel == 2 { return r.take(8)? + 17 }
+    let v = r.take(12)?
+    let shift: u64 = 12
+    while r.flag()? {
+        if shift == 60 {
+            v = v | (r.take(4)? << shift)
+            break
+        }
+        v = v | (r.take(8)? << shift)
+        shift += 8
+    }
+    v
+}
+
+/// A half float. Infinities and NaN are not allowed.
+pub fn Bits.f16(mut r: Bits) -> f32 fails { pix.Error } {
+    let v = r.take(16)?
+    let exponent = (v >> 10) & 31
+    let mantissa = (v & 1023).to_f32()
+    if exponent == 31 { fail .Malformed }
+    let x: f32 = if exponent == 0 { mantissa / 16777216.0 } else {
+        let scale = (1u64 << exponent).to_f32() / 32768.0
+        (1.0 + mantissa / 1024.0) * scale
+    }
+    if v >> 15 == 1 { -x } else { x }
+}
+
+/// An enum field; the values 0 and 1 are short.
+pub fn Bits.enum_value(mut r: Bits) -> u64 fails { pix.Error } {
+    r.u32(.Const(0), .Const(1), .Bits { n: 4, offset: 2 }, .Bits { n: 6, offset: 18 })?
+}
+
+/// Moves past a string field: a length, then one byte per character.
+pub fn Bits.skip_name(mut r: Bits) fails { pix.Error } {
+    let len = r.u32(.Const(0), .Bits { n: 4, offset: 0 }, .Bits { n: 5, offset: 16 }, .Bits { n: 10, offset: 48 })?
+    r.skip(len * 8)?
+}
+
+/// Moves past an extensions field: a mask of the extensions present, then the bit length of each.
+pub fn Bits.skip_extensions(mut r: Bits) fails { pix.Error } {
+    let mask = r.u64()?
+    let total: u64 = 0
+    for i in 0..64 {
+        if (mask >> i) & 1 == 1 {
+            let n = r.u64()?
+            if n > r.data.len() * 8 { fail .Malformed }
+            total += n
+        }
+    }
+    r.skip(total)?
+}

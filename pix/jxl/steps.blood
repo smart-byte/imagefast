@@ -1,0 +1,82 @@
+/// The loop for channels whose tree looks at the row, the sample above and the one to the west, and whose leaves take the
+/// samples as they are or as the difference to the west. The channels that describe the blocks of a lossy frame are like
+/// this in nearly all files.
+namespace pix.jxl
+
+/// The limits that the samples above and the numbers of rows are compared with, and for samples from -512 to 511 the class
+/// that the former make.
+priv struct Steps {
+    classes: [u8; 1024],
+    above: Vec<i32>,
+    rows: Vec<i32>,
+}
+
+priv const MOST_CLASSES: u64 = 4
+/// The tables are made anew for some rows, so the tree must be small.
+priv const MOST_NODES: u64 = 64
+
+/// Checks whether the tree is of that kind, and whether making the tables is worth it for so many samples.
+priv fn row_steps(codes: Codes, reach: Reach, samples: u64) -> Option<Steps> {
+    if codes.prefix || codes.copies.is_some() || reach.nodes.len() > MOST_NODES { return .None }
+    for l in reach.leaves { if (l.predictor != PREDICT_ZERO && l.predictor != PREDICT_WEST) || l.offset != 0 || l.scale != 1 { return .None } }
+    let s = Steps { classes: [0; 1024], above: [], rows: [] }
+    for n in reach.nodes {
+        if n.property == LEAF { continue }
+        if n.property == PROPERTY_ROW {
+            if !s.rows.contains(n.value) { s.rows.push(n.value) }
+            continue
+        }
+        if (n.property != PROPERTY_ABOVE && n.property != PROPERTY_BESIDE) || n.value < -512 || n.value > 510 { return .None }
+        if n.property == PROPERTY_ABOVE && !s.above.contains(n.value) { s.above.push(n.value) }
+    }
+    if s.above.len() >= MOST_CLASSES || (s.above.len() + 1) * (s.rows.len() + 1) * 1024 > 4 * samples { return .None }
+    s.above.sort()
+    for i in 0..1024 { for t in s.above { if i.to_i32() - 512 > t { s.classes[i] += 1 } } }
+    .Some(s)
+}
+
+/// Fills in what a loop needs to know of the leaves for row `y`, by the class of the sample above and by the one to the
+/// west: see `leaf_word`, with bit 57 set if the difference is coded.
+priv fn Steps.leaves_for(s: Steps, codes: Codes, reach: Reach, y: u64, mut words: [[u64; 1024]]) {
+    for k in 0..words.len() {
+        // Any value of the class will do.
+        let north = if k == 0 { -512 } else { s.above[k - 1] + 1 }
+        for i in 0..1024 {
+            let n = reach.nodes[0]
+            while n.property != LEAF {
+                let v = if n.property == PROPERTY_ROW { y.to_i32() } else if n.property == PROPERTY_ABOVE { north } else { i.to_i32() - 512 }
+                n = reach.nodes[n.at.to_u64() + (if v > n.value { 0 } else { 1 })]
+            }
+            let leaf = reach.leaves[n.at.to_u64()]
+            words[k][i] = leaf_word(root_of(view_codes(codes), false, leaf.cluster.to_u64()), leaf) | (if leaf.predictor == PREDICT_WEST { 1u64 << 57 } else { 0 })
+        }
+    }
+}
+
+/// Decodes a channel.
+priv fn decode_steps(codes: Codes, reach: Reach, plan: Steps, mut s: Source, w: u64, mut out: [i32]) {
+    let words: Vec<[u64; 1024]> = Vec.filled(plan.above.len() + 1, [0; 1024])
+    let above: Vec<i32> = Vec.filled(w, 0)
+    for y in 0..out.len() / w {
+        if y == 0 || plan.rows.contains(y.to_i32() - 1) { plan.leaves_for(codes, reach, y, mut words[0..]) }
+        if y > 0 { std.slice.copy_from(mut above[0..], out[(y - 1) * w..y * w]) }
+        steps_row(codes, plan.classes, words.view_of(), mut s, above.view_of(), mut out[y * w..(y + 1) * w], y == 0)
+    }
+}
+
+/// In the first row the sample to the west counts for the one above.
+@inline(never) @overflow(wrap)
+priv fn steps_row(codes: Codes, classes: [u8; 1024], words: [[u64; 1024]], mut s: Source, above: [i32], mut out: [i32], first: bool) {
+    let c = view_codes(codes)
+    let north = above[0..out.len()]
+    let t = Trail.new(s, if first { 0 } else { north[0] })
+    for x in 0..out.len() {
+        let n = if first { t.west } else { north[x] }
+        let leaf = words[classes[near_rank(n)].to_u64()][near_rank(t.west)]
+        let v = read_by(c, t.data, mut t.at, mut t.state, leaf, false)
+        t.west = unpack_signed(v) + (if leaf & (1 << 57) != 0 { t.west } else { 0 })
+        out[x] = t.west
+    }
+    let (pos, buf, cnt) = position_at(t.data, t.at)
+    s.keep_position(pos, buf, cnt, t.state)
+}

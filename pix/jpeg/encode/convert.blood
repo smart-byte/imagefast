@@ -1,0 +1,273 @@
+// Kernel: RGBA to YCbCr with udot on byte pairs of the 16-bit weights; chroma averaged as libjpeg averages it.
+// Reference: pix/jpeg/encode/convert_tests.blood#reference_ycc
+// Test: pix/jpeg/encode/convert_tests.blood#the colour kernels equal libjpeg's formulas for every chroma layout
+namespace pix.jpeg.encode
+
+/// Four pixels weighted by `hi * 256 + lo`: every 32-bit lane has the result, divided by 65536, above its low byte.
+@inline(always) @overflow(wrap)
+priv fn weigh_luma(px: simd<u8, 16>, half: u32) -> simd<u32, 4> {
+    let low = std.simd.u8x16.udot(std.simd.u32x4.splat(half), px, std.simd.u8x16.from_array([
+        139, 70, 47, 0, 139, 70, 47, 0, 139, 70, 47, 0, 139, 70, 47, 0,
+    ]))
+    std.simd.u8x16.udot(low >> std.simd.u32x4.splat(8), px, std.simd.u8x16.from_array([
+        76, 150, 29, 0, 76, 150, 29, 0, 76, 150, 29, 0, 76, 150, 29, 0,
+    ]))
+}
+
+/// The same for 128 minus a chroma value: these weights fit signed bytes and add up to zero, so samples less 128 give
+/// the same sum.
+@inline(always) @overflow(wrap)
+priv fn weigh_chroma(px: simd<i8, 16>, lo: [i8; 4], hi: [i8; 4], half: u32) -> simd<i32, 4> {
+    let low = std.simd.i8x16.sdot(std.simd.i32x4.splat(half.to_i32()), px, repeat4(lo))
+    std.simd.i8x16.sdot(low >> std.simd.i32x4.splat(8), px, repeat4(hi))
+}
+
+@inline(always)
+priv fn repeat4(w: [i8; 4]) -> simd<i8, 16> {
+    std.simd.i8x16.from_array([
+        w[0], w[1], w[2], w[3], w[0], w[1], w[2], w[3], w[0], w[1], w[2], w[3], w[0], w[1], w[2], w[3],
+    ])
+}
+
+/// Eight sums of `weigh_chroma` without their low bytes. The fourth byte repeats the sign that the third one has.
+@inline(always)
+priv fn chroma_lanes(a: simd<i32, 4>, b: simd<i32, 4>) -> simd<i16, 8> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.i32x4.store(a, mut t, 0)
+    std.simd.i32x4.store(b, mut t, 16)
+    let x = std.simd.u8x32.load(t, 0).to_array()
+    let odd: [u8; 16] = [0; 16]
+    std.simd.u8x16.store(std.simd.u8x16.from_array([
+        x[1], x[3], x[5], x[7], x[9], x[11], x[13], x[15], x[17], x[19], x[21], x[23], x[25], x[27], x[29], x[31],
+    ]), mut odd, 0)
+    std.simd.i16x8.load(odd, 0)
+}
+
+/// Keeps the low byte of each lane.
+@inline(always)
+priv fn pack(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<u8, 16> {
+    let (x, y) = (a.to_array(), b.to_array())
+    std.simd.u8x16.from_array([
+        x[0].to_u8(), x[1].to_u8(), x[2].to_u8(), x[3].to_u8(), x[4].to_u8(), x[5].to_u8(), x[6].to_u8(), x[7].to_u8(),
+        y[0].to_u8(), y[1].to_u8(), y[2].to_u8(), y[3].to_u8(), y[4].to_u8(), y[5].to_u8(), y[6].to_u8(), y[7].to_u8(),
+    ])
+}
+
+/// Sums of neighbouring lanes, those of `a` first.
+@inline(always) @overflow(wrap)
+priv fn pair_sums(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 8> {
+    let (x, y) = (a.to_array(), b.to_array())
+    std.simd.i16x8.from_array([x[0], x[2], x[4], x[6], y[0], y[2], y[4], y[6]])
+        + std.simd.i16x8.from_array([x[1], x[3], x[5], x[7], y[1], y[3], y[5], y[7]])
+}
+
+/// Sixteen RGBA pixels, four in each vector.
+@derive(Copy)
+priv struct Pixels16 { px: [simd<u8, 16>; 4] }
+
+@inline(always)
+priv fn load_pixels(row: [u8], at: u64) -> Pixels16 {
+    let v = std.simd.u8x64.load(row, at).to_array()
+    let t: [u8; 64] = [0; 64]
+    std.simd.u8x64.store(std.simd.u8x64.from_array(v), mut t, 0)
+    Pixels16 { px: [
+        std.simd.u8x16.load(t, 0), std.simd.u8x16.load(t, 16), std.simd.u8x16.load(t, 32), std.simd.u8x16.load(t, 48),
+    ] }
+}
+
+/// The alpha bytes that all sixteen pixels have in common, in the top byte of each lane.
+@inline(always)
+priv fn common(p: Pixels16) -> simd<u8, 16> { p.px[0] & p.px[1] & p.px[2] & p.px[3] }
+
+@inline(always)
+priv fn is_opaque(common: simd<u8, 16>) -> bool {
+    let t: [u8; 16] = [0; 16]
+    std.simd.u8x16.store(common, mut t, 0)
+    (std.bytes.load_u64_le(t, 0) & std.bytes.load_u64_le(t, 8)) & 0xFF00_0000_FF00_0000 == 0xFF00_0000_FF00_0000
+}
+
+/// The low halves of eight 32-bit lanes. They stay below 65536.
+@inline(always)
+priv fn low_halves(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<i16, 8> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.u32x4.store(a, mut t, 0)
+    std.simd.u32x4.store(b, mut t, 16)
+    let x = std.simd.i16x16.load(t, 0).to_array()
+    std.simd.i16x8.from_array([x[0], x[2], x[4], x[6], x[8], x[10], x[12], x[14]])
+}
+
+/// The high byte of each lane.
+@inline(always)
+priv fn pack_high(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<u8, 16> {
+    let (x, y) = (a.to_array(), b.to_array())
+    std.simd.u8x16.from_array([
+        high(x[0]), high(x[1]), high(x[2]), high(x[3]), high(x[4]), high(x[5]), high(x[6]), high(x[7]),
+        high(y[0]), high(y[1]), high(y[2]), high(y[3]), high(y[4]), high(y[5]), high(y[6]), high(y[7]),
+    ])
+}
+
+@inline(always)
+priv fn high(x: i16) -> u8 { (x.to_u16() >> 8).to_u8() }
+
+@inline(always)
+priv fn luma16(p: Pixels16, half: u32) -> simd<u8, 16> {
+    pack_high(
+        low_halves(weigh_luma(p.px[0], half), weigh_luma(p.px[1], half)),
+        low_halves(weigh_luma(p.px[2], half), weigh_luma(p.px[3], half)),
+    )
+}
+
+/// 128 minus the chroma values of sixteen pixels in 16-bit lanes.
+@derive(Copy)
+priv struct Chroma16 { cb: [simd<i16, 8>; 2], cr: [simd<i16, 8>; 2] }
+
+@inline(always)
+priv fn chroma16(p: Pixels16, half: u32) -> Chroma16 {
+    let s = [signed(p.px[0]), signed(p.px[1]), signed(p.px[2]), signed(p.px[3])]
+    Chroma16 {
+        cb: [
+            chroma_lanes(weigh_cb(s[0], half), weigh_cb(s[1], half)), chroma_lanes(weigh_cb(s[2], half), weigh_cb(s[3], half)),
+        ],
+        cr: [
+            chroma_lanes(weigh_cr(s[0], half), weigh_cr(s[1], half)), chroma_lanes(weigh_cr(s[2], half), weigh_cr(s[3], half)),
+        ],
+    }
+}
+
+@inline(always)
+priv fn weigh_cb(px: simd<i8, 16>, half: u32) -> simd<i32, 4> { weigh_chroma(px, [51, -51, 0, 0], [43, 85, -128, 0], half) }
+
+@inline(always)
+priv fn weigh_cr(px: simd<i8, 16>, half: u32) -> simd<i32, 4> { weigh_chroma(px, [0, 47, -47, 0], [-128, 107, 21, 0], half) }
+
+/// Samples less 128.
+@inline(always)
+priv fn signed(px: simd<u8, 16>) -> simd<i8, 16> { pix.simd.signed(px ^ std.simd.u8x16.splat(128)) }
+
+/// `(bias - sums) >> shift`, with one bias for even and one for odd lanes.
+@inline(always) @overflow(wrap)
+priv fn average(sums: simd<i16, 8>, even: i16, odd: i16, shift: i16) -> simd<i16, 8> {
+    (std.simd.i16x8.from_array([even, odd, even, odd, even, odd, even, odd]) - sums) >> std.simd.i16x8.splat(shift)
+}
+
+/// Two pixel rows of `n * 16` pixels to two luma rows, `stride` bytes apart, and one row of each chroma plane. Every
+/// chroma row gets `n * 8` samples and needs room for 8 more. Returns false if a pixel is not opaque.
+@inline(never) @overflow(wrap)
+priv fn convert_420(top: [u8], bottom: [u8], mut y: [u8], stride: u64, mut cb: [u8], mut cr: [u8], n: u64) -> bool {
+    // LLVM would build a constant anew for every sum; copying a register is free.
+    let half = 32768u32.black_box()
+    let alpha = std.simd.u8x16.splat(255)
+    for i in 0..n {
+        let a = load_pixels(top, i * 64)
+        let b = load_pixels(bottom, i * 64)
+        alpha = alpha & common(a) & common(b)
+        std.simd.u8x16.store(luma16(a, half), mut y, i * 16)
+        std.simd.u8x16.store(luma16(b, half), mut y, stride + i * 16)
+        let (p, q) = (chroma16(a, half), chroma16(b, half))
+        let u = average(pair_sums(p.cb[0] + q.cb[0], p.cb[1] + q.cb[1]), 513, 514, 2)
+        let v = average(pair_sums(p.cr[0] + q.cr[0], p.cr[1] + q.cr[1]), 513, 514, 2)
+        std.simd.u8x16.store(pack(u, u), mut cb, i * 8)
+        std.simd.u8x16.store(pack(v, v), mut cr, i * 8)
+    }
+    is_opaque(alpha)
+}
+
+/// One pixel row to luma and two chroma rows of half its width. Room and result as for `convert_420`.
+@inline(never) @overflow(wrap)
+priv fn convert_422(row: [u8], mut y: [u8], mut cb: [u8], mut cr: [u8], n: u64) -> bool {
+    let half = 32768u32.black_box()
+    let alpha = std.simd.u8x16.splat(255)
+    for i in 0..n {
+        let a = load_pixels(row, i * 64)
+        alpha = alpha & common(a)
+        std.simd.u8x16.store(luma16(a, half), mut y, i * 16)
+        let p = chroma16(a, half)
+        let u = average(pair_sums(p.cb[0], p.cb[1]), 256, 257, 1)
+        let v = average(pair_sums(p.cr[0], p.cr[1]), 256, 257, 1)
+        std.simd.u8x16.store(pack(u, u), mut cb, i * 8)
+        std.simd.u8x16.store(pack(v, v), mut cr, i * 8)
+    }
+    is_opaque(alpha)
+}
+
+/// One pixel row to one row of each plane.
+@inline(never) @overflow(wrap)
+priv fn convert_444(row: [u8], mut y: [u8], mut cb: [u8], mut cr: [u8], n: u64) -> bool {
+    let half = 32768u32.black_box()
+    let alpha = std.simd.u8x16.splat(255)
+    let centre = std.simd.i16x8.splat(128)
+    for i in 0..n {
+        let a = load_pixels(row, i * 64)
+        alpha = alpha & common(a)
+        std.simd.u8x16.store(luma16(a, half), mut y, i * 16)
+        let p = chroma16(a, half)
+        std.simd.u8x16.store(pack(centre - p.cb[0], centre - p.cb[1]), mut cb, i * 16)
+        std.simd.u8x16.store(pack(centre - p.cr[0], centre - p.cr[1]), mut cr, i * 16)
+    }
+    is_opaque(alpha)
+}
+
+/// One pixel row to luma alone.
+@inline(never)
+priv fn convert_luma(row: [u8], mut y: [u8], n: u64) -> bool {
+    let half = 32768u32.black_box()
+    let alpha = std.simd.u8x16.splat(255)
+    for i in 0..n {
+        let a = load_pixels(row, i * 64)
+        alpha = alpha & common(a)
+        std.simd.u8x16.store(luma16(a, half), mut y, i * 16)
+    }
+    is_opaque(alpha)
+}
+
+/// Copies `out.len / 4` pixels of 2, 3 or 4 channels to opaque RGBA, over white where they are transparent. Pixels past
+/// the end of `row` repeat its last one.
+priv fn opaque_pixels(row: [u8], channels: u64, mut out: [u8]) {
+    let have = std.num.min(row.len() / channels, out.len() / 4)
+    if channels == 3 {
+        let done: u64 = 0
+        while done + 6 <= have {
+            let x = std.simd.u8x16.load(row, done * 3).to_array()
+            std.simd.u8x16.store(std.simd.u8x16.from_array([
+                x[0], x[1], x[2], 255, x[3], x[4], x[5], 255, x[6], x[7], x[8], 255, x[9], x[10], x[11], 255,
+            ]), mut out, done * 4)
+            done += 4
+        }
+        for i in done..have {
+            for c in 0..3 { out[4 * i + c] = row[3 * i + c] }
+            out[4 * i + 3] = 255
+        }
+    } else {
+        if channels == 4 {
+            std.slice.copy_bytes(mut out[..have * 4], row[..have * 4])
+        } else {
+            for i in 0..have {
+                for c in 0..3 { out[4 * i + c] = row[2 * i] }
+                out[4 * i + 3] = row[2 * i + 1]
+            }
+        }
+        for i in 0..have / 4 { std.simd.u8x16.store(over_white(std.simd.u8x16.load(out, 16 * i)), mut out, 16 * i) }
+        let tail = [255u8; 16]
+        let from = have / 4 * 16
+        for i in from..have * 4 { tail[i - from] = out[i] }
+        std.simd.u8x16.store(over_white(std.simd.u8x16.load(tail, 0)), mut tail, 0)
+        for i in from..have * 4 { out[i] = tail[i - from] }
+    }
+    for i in have * 4..out.len() { out[i] = out[i - 4] }
+}
+
+/// `(v * a + 255 * (255 - a) + 127) / 255` for the colour samples of four pixels, and an alpha of 255.
+@inline(always) @overflow(wrap)
+priv fn over_white(px: simd<u8, 16>) -> simd<u8, 16> {
+    let x = px.to_array()
+    let alpha = std.simd.u8x16.from_array([
+        x[3], x[3], x[3], x[3], x[7], x[7], x[7], x[7], x[11], x[11], x[11], x[11], x[15], x[15], x[15], x[15],
+    ])
+    let (v, a) = (std.simd.i16x16.widen_u8(px), std.simd.i16x16.widen_u8(alpha))
+    let low = std.simd.i16x16.splat(255)
+    let eight = std.simd.i16x16.splat(8)
+    // Unsigned 16-bit sums: the masks undo the sign that the shifts copy down.
+    let t = v * a + (low - a) * low + std.simd.i16x16.splat(127)
+    let q = ((t + std.simd.i16x16.splat(1) + ((t >> eight) & low)) >> eight) & low
+    pix.simd.narrow_u8(q) | std.simd.u8x16.from_array([0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255])
+}

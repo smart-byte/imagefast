@@ -1,0 +1,148 @@
+namespace pix.jxl.encode
+
+/// Samples of one of five kinds: noise, one value, a checkerboard, both ends of the range by chance, and something smooth.
+priv fn fill(n: u64, w: u64, kind: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let seed: u64 = 7 + n
+    for i in 0..n {
+        seed = (seed * 1103515245 + 12345) & 0x7FFF_FFFF
+        out.push(match kind {
+            0 => (seed >> 16).to_u8(),
+            1 => 93,
+            2 => if (i % w + i / w) % 2 == 0 { 255 } else { 0 },
+            3 => if seed & 65536 == 0 { 255 } else { 0 },
+            _ => (100 + i % w / 5 + i / w / 3 + (seed >> 29)).to_u8(),
+        })
+    }
+    out
+}
+
+/// Whether a file has the pixels of a raster, as RGBA.
+priv fn comes_back(bytes: [u8], raster: pix.Raster) -> bool needs { std.tasks.Tasks } fails { pix.Error } {
+    let image = pix.jxl.decode(bytes, pix.Options {})?
+    image.full_w == raster.w && image.full_h == raster.h && pix.color.into_rgba(move image.pixels).data == pix.color.into_rgba(.Packed(raster.clone())).data
+}
+
+test "every pixel comes back, whatever the layout, the size and the content" {
+    provide { std.tasks.PoolTasks } {
+        for (w, h) in [(1u32, 1u32), (1, 90), (90, 1), (17, 9), (256, 2), (257, 3), (3, 258), (300, 270)] {
+            for layout in [pix.Layout.Gray, .GrayAlpha, .Rgb, .Rgba] {
+                for kind in 0..5u64 {
+                    let r = pix.Raster { w, h, layout, data: [] }
+                    r.data = fill(r.stride() * h.to_u64(), r.stride(), kind)
+                    assert comes_back(encode(.Packed(r.clone()), Options { lossless: true })?, r)?
+                }
+            }
+        }
+    }
+}
+
+test "the bytes do not depend on the number of threads" {
+    let r = pix.Raster { w: 700, h: 530, layout: .Rgb, data: fill(700 * 530 * 3, 2100, 4) }
+    let one = provide { std.tasks.Tasks.Deterministic } { encode(.Packed(r.clone()), Options { lossless: true })? }
+    let all = provide { std.tasks.PoolTasks } { encode(.Packed(r.clone()), Options { lossless: true })? }
+    assert one == all
+}
+
+test "an opaque alpha channel is left out" {
+    provide { std.tasks.PoolTasks } {
+        let rgb = fill(40 * 30 * 3, 120, 0)
+        let rgba: Vec<u8> = []
+        for i in 0..rgb.len() {
+            rgba.push(rgb[i])
+            if i % 3 == 2 { rgba.push(255) }
+        }
+        let plain = encode(.Packed(pix.Raster { w: 40, h: 30, layout: .Rgb, data: move rgb }), Options { lossless: true })?
+        assert encode(.Packed(pix.Raster { w: 40, h: 30, layout: .Rgba, data: move rgba }), Options { lossless: true })? == plain
+        assert !pix.jxl.probe(plain)?.has_alpha
+    }
+}
+
+test "orientation and profile come back" {
+    provide { std.tasks.PoolTasks } {
+        let profile = fill(700, 9, 4)
+        for (i, c) in [(16u64, 82u8), (17, 71), (18, 66), (19, 32), (36, 97), (37, 99), (38, 115), (39, 112), (40, 83), (41, 85)] { profile[i] = c }
+        for turn in 1..9u64 {
+            let orientation = pix.Orientation.from_exif(turn)
+            let r = pix.Raster { w: 5, h: 4, layout: .Rgb, data: fill(60, 15, 0) }
+            let image = pix.jxl.decode(encode(.Packed(r.clone()), Options { lossless: true, orientation, icc: profile.clone() })?, pix.Options {})?
+            assert image.orientation == orientation && image.icc == profile
+            let plain = pix.jxl.decode(encode(.Packed(r), Options { lossless: true, orientation })?, pix.Options {})?
+            assert plain.orientation == orientation && plain.icc.is_empty()
+        }
+    }
+}
+
+test "a profile whose bytes are nearly all alike comes back" {
+    provide { std.tasks.PoolTasks } {
+        for value in [0u8, 1, 77] {
+            let icc: Vec<u8> = Vec.filled(140000, value)
+            for i in 135000..icc.len() { icc[i] = (i * i).to_u8() }
+            let r = pix.Raster { w: 1, h: 1, layout: .Gray, data: [9] }
+            assert pix.jxl.decode(encode(.Packed(r), Options { lossless: true, icc: icc.clone() })?, pix.Options {})?.icc == icc
+        }
+    }
+}
+
+test "a profile beyond 4 MB asks for a decoder of level 10" {
+    provide { std.tasks.PoolTasks } {
+        for (size, large) in [(4194304u64, false), (4194305, true)] {
+            let r = pix.Raster { w: 1, h: 1, layout: .Gray, data: [9] }
+            let file = encode(.Packed(r), Options { lossless: true, icc: Vec.from_fn(size) { i => i.to_u8() } })?
+            // The signature of the container, then the level.
+            assert (file.len() > 41 && file[4..12].to_vec() == b"JXL \r\n\x87\n" && file[36..41].to_vec() == b"jxll\n") == large
+            assert pix.jxl.probe(file)?.w == 1
+        }
+    }
+}
+
+priv fn plane(w: u32, h: u32, stride: u64, kind: u64) -> pix.Plane { pix.Plane { w, h, stride, data: fill(stride * h.to_u64(), stride, kind) } }
+
+test "planes are coded as the pixels they stand for" {
+    provide { std.tasks.PoolTasks } {
+        for (w, h) in [(1u32, 1u32), (1, 70), (70, 1), (17, 9), (33, 21), (260, 5)] {
+            // Chroma at full size, at half the width and at half of both.
+            for (cw, ch) in [(w, h), ((w + 1) / 2, h), ((w + 1) / 2, (h + 1) / 2)] {
+                for with_alpha in [false, true] {
+                    let (cb, cr) = (plane(cw, ch, cw.to_u64() + 4, 4), plane(cw, ch, cw.to_u64(), 3))
+                    let alpha: Option<pix.Plane> = if with_alpha { .Some(plane(w, h, w.to_u64() + 17, 0)) } else { .None }
+                    let yuv = pix.Yuv { w, h, y: plane(w, h, w.to_u64() + 7, 0), cb: move cb, cr: move cr, alpha: move alpha }
+                    let raster = pix.color.yuv_to_rgba(yuv)
+                    assert comes_back(encode(.Planar(move yuv), Options { lossless: true })?, raster)?
+                }
+            }
+        }
+    }
+}
+
+test "pixels that do not fill their size fail, and so do sides beyond the format" {
+    provide { std.tasks.PoolTasks } {
+        let short = plane(4, 4, 4, 1)
+        short.data.truncate(15)
+        let bad = [
+            pix.Pixels.Packed(pix.Raster { w: 4, h: 4, layout: .Gray, data: Vec.filled<u8>(15, 0) }),
+            .Packed(pix.Raster { w: 0, h: 4, layout: .Rgb, data: [] }),
+            .Planar(pix.Yuv { w: 4, h: 4, y: short.clone(), cb: plane(4, 4, 4, 1), cr: plane(4, 4, 4, 1) }),
+            .Planar(pix.Yuv { w: 4, h: 4, y: plane(4, 4, 4, 1), cb: plane(4, 4, 4, 1), cr: short.clone() }),
+            .Planar(pix.Yuv { w: 4, h: 4, y: plane(4, 4, 4, 1), cb: plane(0, 0, 0, 1), cr: plane(4, 4, 4, 1) }),
+            .Planar(pix.Yuv { w: 4, h: 4, y: plane(4, 4, 4, 1), cb: plane(4, 4, 4, 1), cr: plane(4, 4, 4, 1), alpha: .Some(plane(4, 3, 4, 1)) }),
+            .Planar(pix.Yuv { w: 4, h: 4, y: pix.Plane { w: 4, h: 4, stride: 1 << 63, data: Vec.filled<u8>(16, 0) }, cb: plane(4, 4, 4, 1), cr: plane(4, 4, 4, 1) }),
+        ]
+        for pixels in bad { for lossless in [false, true] { assert (try encode(pixels, Options { lossless })).err() == .Some(pix.Error.Malformed) } }
+        let side: u32 = 0xFFFF_FFFF
+        let wide = pix.Raster { w: side, h: side, layout: .Rgba, data: [] }
+        assert (try encode(.Packed(wide), Options { lossless: true })).err() == .Some(pix.Error.TooLarge { w: side, h: side })
+        // One group more than a frame has room for.
+        let strip = pix.Raster { w: 14912513, h: 1, layout: .Gray, data: [] }
+        assert (try encode(.Packed(strip), Options {})).err() == .Some(pix.Error.TooLarge { w: 14912513, h: 1 })
+    }
+}
+
+test "a profile that the pixels do not fit is left out, as the pixels are then taken for sRGB" {
+    provide { std.tasks.PoolTasks } {
+        let r = pix.Raster { w: 8, h: 8, layout: .Gray, data: fill(64, 8, 4) }
+        let plain = encode(.Packed(r.clone()), Options { quality: 80 })?
+        let unfit = encode(.Packed(r), Options { quality: 80, icc: fill(700, 9, 4) })?
+        assert plain == unfit
+    }
+}

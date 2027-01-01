@@ -1,0 +1,292 @@
+/// Codes the planned blocks: chooses among the modes that are left with what decoders will have around the block, and leaves
+/// everything that is to be written in the script.
+namespace pix.av1.encode
+
+/// Codes square number `n` of a level as planned.
+pub fn Worker.square(mut w: Worker, j: Job, level: u64, n: u64, x: u64, y: u64, edges: u8) {
+    let half = 16u64 >> level
+    let slot = LEVEL_START[level] + n
+    let divided = w.plan.view_of()[0].divided[slot]
+    w.script.divided.push(divided)
+    if !divided {
+        w.block(j, slot, block_at(j.f, x, y, SQUARES[level], edges))
+        return
+    }
+    let quarters = quarter_edges(edges)
+    for q in 0..4u64 {
+        let (qx, qy) = (x + (q & 1) * half, y + (q >> 1) * half)
+        if qx < j.f.cols && qy < j.f.rows { w.square(j, level + 1, n * 4 + q, qx, qy, quarters[q]) }
+    }
+}
+
+priv fn Worker.block(mut w: Worker, j: Job, slot: u64, move b: pix.av1.Block) {
+    let (first, second, depth) = {
+        let p = w.plan.view_of()
+        (p[0].first[slot], p[0].second[slot], p[0].depth[slot])
+    }
+    b.near_smooth = w.around.near_smooth(b)
+    for _ in 0..depth { b.tx = pix.av1.TX_DIM[b.tx.to_u64() * 8 + 6] }
+    let before = w.somes
+    let luma = w.choose_luma(j, first, second, mut b)
+    w.code_plane(j, b, 0, if depth == 0 { luma } else { .None })
+    if b.has_chroma {
+        let chroma = w.choose_chroma(j, mut b)
+        w.code_plane(j, b, 1, .Some(chroma))
+        w.code_plane(j, b, 2, .Some(chroma + 4))
+    }
+    b.skip = w.somes == before
+    w.around.remember(b)
+    w.script.blocks.push(b)
+}
+
+/// Compares the two best modes again, now with the edges of the rebuilt picture. Returns which of the `tries` has the prediction.
+priv fn Worker.choose_luma(mut w: Worker, j: Job, first: Choice, second: Choice, mut b: pix.av1.Block) -> Option<u64> {
+    b.y_mode = first.mode
+    b.y_angle = first.angle
+    if second.cost > first.cost * 1.2 { return .None }
+    let best = std.f32.INFINITY
+    let slot: u64 = 0
+    let units = pix.av1.BLOCK_DIM[b.size.to_u64() * 4].to_u64()
+    let (a, d) = w.place(j, b, 0, 0, 0, units, units)
+    let edges = w.edges.view_of_mut()
+    let tries = w.tries.view_of_mut()
+    edges[0].load(w.rebuilt[0], a, 8, (true, true), (true, true))
+    let corner = edges[0].p[pix.av1.CORNER]
+    let ac = w.plan.view_of()[0].steps.ac[0].to_f32()
+    let row = w.around.mode_row(b)
+    for i in 0..2u64 {
+        let c = if i == 0 { first } else { second }
+        predict(mut edges[0], mut tries[0][i], a, d, c.mode, c.angle, corner)
+        let cost = hadamard_sum(w.cut.view_of()[0][0], start_in_square(a), tries[0][i], units * 4) * DETAIL / ac
+        cost += j.prices.view_of()[0].symbol(j.start.view_of()[0], row, 12, c.mode.to_u64())
+        if has_angle(c.mode) { cost += j.prices.view_of()[0].angle(j.start.view_of()[0], c.mode, c.angle) }
+        if cost < best {
+            best = cost
+            slot = i
+            b.y_mode = c.mode
+            b.y_angle = c.angle
+        }
+    }
+    .Some(slot)
+}
+
+/// Samples of a square block or transform in `Worker.tries`.
+@inline(always)
+priv fn area_of(units: u64) -> pix.av1.Area { pix.av1.Area { w: units * 4, h: units * 4, first: 0, stride: 64, depth: 8 } }
+
+/// Predicts a square from edges that are loaded for every mode. `corner` is what the corner was then: some modes change it.
+@inline(always)
+priv fn predict(mut e: pix.av1.Edges, mut out: [i16; 4104], a: pix.av1.Place, d: pix.av1.Directions, mode: u8, angle: i8, corner: i16) {
+    let (predictor, degrees) = pix.av1.predictor_of(mode, angle, a)
+    e.p[pix.av1.CORNER] = corner
+    if predictor == .FromBoth && a.w > 2 { e.smooth_corner() }
+    e.predict(mut out, area_of(a.w), predictor, degrees, d)
+}
+
+/// Where a transform starts in the square of its superblock.
+@inline(always) @overflow(wrap)
+priv fn start_in_square(a: pix.av1.Place) -> u64 {
+    let in_plane: u64 = if a.plane == 0 { 15 } else { 7 }
+    (a.y & in_plane) * 4 * 64 + (a.x & in_plane) * 4
+}
+
+/// Finds the chroma mode of a block whose luma is rebuilt. Returns which of the `tries` has the first plane's prediction; that of
+/// the second plane is four further.
+priv fn Worker.choose_chroma(mut w: Worker, j: Job, mut b: pix.av1.Block) -> u64 {
+    let tx = b.uv_tx.to_u64()
+    let units = pix.av1.TX_DIM[tx * 8].to_u64()
+    let side = units * 4
+    let from_luma = w.weigh_luma(j, mut b)
+    let costs = [0.0f32; 3]
+    let modes = [pix.av1.DC_PRED, b.y_mode, pix.av1.CFL_PRED]
+    let (large, ac) = (pix.av1.BLOCK_DIM[b.size.to_u64() * 4].to_u64() > 8, w.plan.view_of()[0].steps.ac[1].to_f32())
+    let (row, top) = uv_row(b.y_mode, large)
+    for plane in 1..3u64 {
+        let (a, d) = w.place(j, b, plane, 0, 0, units, units)
+        let edges = w.edges.view_of_mut()
+        let tries = w.tries.view_of_mut()
+        edges[0].load(w.rebuilt[plane], a, 8, (true, true), (true, true))
+        let corner = edges[0].p[pix.av1.CORNER]
+        for k in 0..3u64 {
+            if k == 1 && b.y_mode == pix.av1.DC_PRED || k == 2 && !from_luma {
+                costs[k] = std.f32.INFINITY
+                continue
+            }
+            let slot = (plane * 4 - 4 + k) & 7
+            let weight = if plane == 1 { b.cfl_u } else { b.cfl_v }
+            if k == 2 && weight != 0 {
+                let (predictor, _) = pix.av1.predictor_of(pix.av1.DC_PRED, 0, a)
+                let mean = edges[0].mean(area_of(units), predictor)
+                pix.av1.add_detail(mut tries[0][slot], area_of(units), mean, w.detail.view_of()[0], weight.to_i32())
+            } else {
+                predict(mut edges[0], mut tries[0][slot], a, d, if k == 2 { pix.av1.DC_PRED } else { modes[k] }, if k == 1 { b.y_angle } else { 0 }, corner)
+            }
+            costs[k] += hadamard_sum(w.cut.view_of()[0][plane], start_in_square(a), tries[0][slot], side) * DETAIL / ac
+        }
+    }
+    let (best, slot) = (std.f32.INFINITY, 0u64)
+    for k in 0..3u64 {
+        let cost = costs[k] + j.prices.view_of()[0].symbol(j.start.view_of()[0], row, top, modes[k].to_u64() & 15)
+        if k == 2 { cost += 5.0 }
+        if k == 1 && has_angle(b.y_mode) { cost += j.prices.view_of()[0].angle(j.start.view_of()[0], b.y_mode, b.y_angle) }
+        if cost < best {
+            best = cost
+            slot = k
+            b.uv_mode = modes[k]
+            b.uv_angle = if k == 1 { b.y_angle } else { 0 }
+        }
+    }
+    slot
+}
+
+/// Finds by how much the detail of the luma block, which goes to `detail`, fits that of the chroma planes. Returns false if it does
+/// not at all, or if the block is too large.
+@overflow(wrap)
+priv fn Worker.weigh_luma(mut w: Worker, j: Job, mut b: pix.av1.Block) -> bool {
+    let e = b.extent(j.f, 1, 1)
+    if e.w > 4 { return false }
+    let (a, _) = w.place(j, b, 1, 0, 0, e.w, e.h)
+    let side = e.w * 4
+    let tx = pix.av1.TX_DIM[b.tx.to_u64() * 8].to_u64()
+    // Luma is known up to the end of the last transform that starts inside the picture.
+    let known_x = std.num.min(((e.in_w * 2 - 1) / tx + 1) * tx * 2, side)
+    let known_y = std.num.min(((e.in_h * 2 - 1) / tx + 1) * tx * 2, side)
+    let detail = w.detail.view_of_mut()
+    pix.av1.luma_detail(w.rebuilt[0], w.rebuilt[0].at(a.x * 8, a.y * 8), side, side, known_x, known_y, 1, 1, mut detail[0])
+    let weights: [i8; 2] = [0; 2]
+    for p in 1..3u64 {
+        weights[p - 1] = fitting_weight(w.cut.view_of()[0][p], start_in_square(a), detail[0], side)
+    }
+    b.cfl_u = weights[0]
+    b.cfl_v = weights[1]
+    weights[0] != 0 || weights[1] != 0
+}
+
+/// The weight in eighths with which `detail` comes closest to the chroma samples from `at` on.
+@inline(never) @overflow(wrap)
+priv fn fitting_weight(chroma: [i16; 4104], at: u64, detail: [i16; 1032], side: u64) -> i8 {
+    let (sum, squares) = (std.simd.i32x4.splat(0), std.simd.i32x4.splat(0))
+    let middle = std.simd.i16x8.splat(chroma[at & 4095])
+    let some = lanes_of(side)
+    for y in 0..side {
+        let x: u64 = 0
+        while x < side {
+            let d = std.simd.i16x8.load_slice(detail, (y * side + x) & 1023) & some
+            // Half the detail, so that the sum of 256 squares fits.
+            squares = squares + std.simd.i16x8.madd(d >> 1, d >> 1)
+            sum = sum + std.simd.i16x8.madd(d, std.simd.i16x8.load_slice(chroma, in_square(at, x, y)) - middle)
+            x += 8
+        }
+    }
+    let total = std.simd.i32x4.reduce_add(squares).to_f32()
+    if total == 0.0 { return 0 }
+    // The detail is in eighths and the weight too, so one is 64.
+    std.num.clamp((std.simd.i32x4.reduce_add(sum).to_f32() * 16.0 / total).round(), -16.0, 16.0).to_i8()
+}
+
+/// Where a transform lies in the planes of the tile, which start at its corner.
+@inline(always) @overflow(wrap)
+pub fn Worker.place(w: Worker, j: Job, b: pix.av1.Block, plane: u64, x: u64, y: u64, tw: u64, th: u64) -> (pix.av1.Place, pix.av1.Directions) {
+    let ss: u64 = if plane == 0 { 0 } else { 1 }
+    let (a, d) = b.place(j.f, w.area, plane, b.extent(j.f, ss, ss), x, y, tw, th)
+    a.x -= a.x0
+    a.y -= a.y0
+    a.x1 -= a.x0
+    a.y1 -= a.y0
+    a.x0 = 0
+    a.y0 = 0
+    (a, d)
+}
+
+/// Codes one plane of a block, whose prediction is in the `tries` if it is made already.
+priv fn Worker.code_plane(mut w: Worker, j: Job, b: pix.av1.Block, plane: u64, ready: Option<u64>) {
+    let ss: u64 = if plane == 0 { 0 } else { 1 }
+    let tx = (if plane == 0 { b.tx } else { b.uv_tx }).to_u64()
+    let units = pix.av1.TX_DIM[tx * 8].to_u64()
+    let e = b.extent(j.f, ss, ss)
+    let y: u64 = 0
+    while y < e.in_h {
+        let x: u64 = 0
+        while x < e.in_w {
+            let (a, d) = w.place(j, b, plane, x, y, units, units)
+            let slot = ready ?? 0
+            if ready.is_none() { w.predict_luma(b, a, d) }
+            w.transform(j, b, plane, tx, a, slot)
+            x += units
+        }
+        y += units
+    }
+}
+
+/// Predicts a transform of the block, and leaves that in the first of the `tries`.
+priv fn Worker.predict_luma(mut w: Worker, b: pix.av1.Block, a: pix.av1.Place, d: pix.av1.Directions) {
+    let edges = w.edges.view_of_mut()
+    let (predictor, angle) = edges[0].collect(w.rebuilt[0], a, b.y_mode, b.y_angle, 8, d.filter)
+    let tries = w.tries.view_of_mut()
+    edges[0].predict(mut tries[0][0], area_of(a.w), predictor, angle, d)
+}
+
+/// Codes the difference between the source and its prediction, and rebuilds the samples from what is kept of it.
+priv fn Worker.transform(mut w: Worker, j: Job, b: pix.av1.Block, plane: u64, tx: u64, a: pix.av1.Place, slot: u64) {
+    let part: u64 = if plane == 0 { 0 } else { 1 }
+    let steps = w.plan.view_of()[0].steps
+    let shape = shape_of(j.f, tx, plane, 0)
+    let usual = pix.av1.UV_MODE_TX[((if plane == 0 { b.y_mode } else { b.uv_mode }) & 15).to_u64()]
+    let divisor = Divisor { scan: shape.scan, n: 16 << shape.area, part, dc: steps.dc[part].to_f32(), ac: steps.ac[part].to_f32() }
+    let (best, cost, kind) = (Quantised {}, std.f32.INFINITY, 0u8)
+    for k in [usual, 0] {
+        if k != 0 && tx >= 3 { continue }
+        let q = {
+            let bench = w.bench.view_of_mut()
+            let now = w.now.view_of_mut()
+            bench[0].forward(w.cut.view_of()[0][plane], start_in_square(a), w.tries.view_of()[0][slot], tx + 2, k, mut now[0].coefs)
+            now[0].divide(j, divisor)
+        }
+        let c = q.energy
+        if q.count > 0 {
+            let bits = j.prices.view_of()[0].levels(q)
+            if plane == 0 {
+                let (row, top, code) = kind_row(tx, b.y_mode, k)
+                if top > 0 { bits += j.prices.view_of()[0].symbol(j.start.view_of()[0], row, top, code) }
+            }
+            c = q.error + bits * LAMBDA
+            if c >= q.energy {
+                c = q.energy
+                q.count = 0
+            }
+        }
+        if c < cost {
+            cost = c
+            best = q
+            kind = k
+            std.mem.swap(mut w.now, mut w.best)
+        }
+        // Chroma has no choice, and in the smallest transforms the DCT is hardly ever better.
+        if k == 0 || plane > 0 || tx == 0 || q.count == 0 { break }
+    }
+    let at = w.rebuilt[plane].at(a.x * 4, a.y * 4)
+    let stride = w.rebuilt[plane].stride
+    copy_square(w.tries.view_of()[0][slot], mut w.rebuilt[plane].data[at..], stride, a.w * 4)
+    if best.count == 0 { return w.script.counts.push(0) }
+    w.script.counts.push((best.count | best.some << 11 | kind.to_u64() << 22).to_u32())
+    shape.last = best.count - 1
+    let q = w.best.view_of_mut()
+    q[0].tokenise(j, shape)
+    q[0].values(j.f, shape, plane, best.some, steps.dc[part], steps.ac[part])
+    copy_words(mut w.tokens[w.used..w.used + 1024], q[0].tokens, best.count)
+    copy_words(mut w.some[w.somes..w.somes + 1024], q[0].some, best.some)
+    w.used += best.count
+    w.somes += best.some
+    let residue = w.residue.view_of_mut()
+    residue[0].add(pix.av1.Transform.pack(tx, kind.to_u64(), shape.last, best.some), q[0].list[..best.some], mut w.rebuilt[plane].data[at..], stride, 8)
+}
+
+/// Copies `n` words, and up to three more.
+@inline(always) @overflow(wrap)
+priv fn copy_words(mut to: [u32], from: [u32; 1024], n: u64) {
+    let i: u64 = 0
+    while i < n {
+        for k in 0..4u64 { to[i + k] = from[(i + k) & 1023] }
+        i += 4
+    }
+}

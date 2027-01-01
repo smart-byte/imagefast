@@ -1,0 +1,82 @@
+/// The three layers of samples as the file has them: the lowest, which sees red best, the middle one and the top one.
+namespace pix.raw.sigma
+
+/// How the samples are packed.
+@derive(Eq, Copy)
+priv enum Packing {
+    /// Indices into a table of differences: prefix codes, or three indices of 10 bits in a word if rows have a length.
+    Indexed,
+    /// Three streams of predicted samples.
+    Streams,
+    /// The same with a list of sizes, because the top layer may have twice as many rows and columns.
+    Sized,
+}
+
+/// Kinds of plates that hold samples.
+priv const KINDS: [(u32, Packing); 7] = [
+    (0x30005, .Indexed), (0x30006, .Indexed), (0x3001e, .Streams), (0x1001e, .Streams), (0x10023, .Sized), (0x10025, .Sized), (0x10027, .Sized),
+]
+
+@derive(Copy)
+pub struct Shape {
+    /// Size of the lower two layers.
+    pub w: u64,
+    pub h: u64,
+    /// Columns of the top layer that are stored, some of them maybe beyond the picture.
+    pub top_w: u64,
+    pub top_h: u64,
+}
+
+/// Columns and rows of the finished picture.
+pub fn Shape.full(s: Shape) -> (u64, u64) { if s.top_h == s.h { (s.w, s.h) } else { (s.w * 2, s.top_h) } }
+
+/// The samples of a file and how they are packed.
+pub fn File.raw(f: File) -> (Plate, Packing) fails { pix.Error } {
+    for (kind, packing) in KINDS { for p in f.plates { if p.kind == kind { return (p, packing) } } }
+    fail .Unsupported
+}
+
+/// Sizes of the layers. The top one is as large as the others or twice as large.
+pub fn File.shape(f: File, p: Plate, packing: Packing) -> Shape fails { pix.Error } {
+    let s = Shape { w: p.w, h: p.h, top_w: p.w, top_h: p.h }
+    if packing == .Sized {
+        let b = f.bytes[p.from..p.to]
+        let size: [u64; 6] = [0; 6]
+        for i in 0..6u64 { size[i] = u16_at(b, i * 2).to_u64() }
+        s = Shape { w: size[0], h: size[1], top_w: size[4], top_h: size[5] }
+        let times = if s.top_h == s.h { 1u64 } else { 2 }
+        if size[2] != s.w || size[3] != s.h || s.top_h != s.h * times || s.top_w < s.w * times { fail .Malformed }
+    }
+    // The black level comes from the edges, and the rows are predicted from two columns.
+    if s.w < 32 || s.h < 32 { fail .Malformed }
+    pix.raw.sensor.admit(s.top_w, s.top_h)?
+    s
+}
+
+/// The samples, not corrected in any way: the three layers one after the other, or one part with all three at each pixel.
+pub fn File.layers(f: File, p: Plate, packing: Packing, shape: Shape) -> Vec<Vec<u16>> needs { std.tasks.Tasks } fails { pix.Error } {
+    let data = f.bytes[p.from..p.to]
+    if packing == .Indexed { [indexed(data, p)?] } else { streams(data, shape, packing)? }
+}
+
+/// Three streams in one code, one for each layer.
+priv fn streams(b: [u8], s: Shape, packing: Packing) -> Vec<Vec<u16>> needs { std.tasks.Tasks } fails { pix.Error } {
+    let at: u64 = if packing == .Sized { 12 } else { 0 }
+    if b.len() < at + 8 { fail .Malformed }
+    let words = words_of(b[at + 8..])?
+    let sizes = at + 8 + words.len() * 2 + 2 + (if packing == .Sized { 4 } else { 0 })
+    let from = sizes + 12
+    let code: Vec<(u64, pix.raw.stream.Table)> = [(std.u64.MAX, pix.raw.stream.Table.of(words)?)]
+    let out: Vec<Vec<u16>> = []
+    for i in 0..3u64 {
+        let claimed = u32_at(b, sizes + i * 4).to_u64()
+        if from >= b.len() { fail .Malformed }
+        let seed = u16_at(b, at + i * 2).to_u16()
+        let (w, h) = if i == 2 { (s.top_w, s.top_h) } else { (s.w, s.h) }
+        let stream = pix.raw.stream.Stream { data: b[from..], claimed, w, h, chain: .Two, start: [[seed; 4]; 2] }
+        out.push(stream.decode(code)?)
+        // Each stream begins at a multiple of 16 bytes.
+        from += (claimed + 15) / 16 * 16
+    }
+    out
+}

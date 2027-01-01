@@ -1,0 +1,372 @@
+/// Motion vector prediction from neighbours in the frame and from other frames (AV1 section 7.10.2).
+namespace pix.av1
+
+/// Marks a block without motion.
+priv const NO_MV: u32 = 0x80008000
+
+/// `y`, `x` in eighths of a pixel, packed as 16-bit numbers.
+@inline(always)
+priv fn pack_mv(y: i64, x: i64) -> u32 { y.to_u16().to_u32() << 16 | x.to_u16().to_u32() }
+
+@inline(always)
+priv fn mv_y(v: u32) -> i64 { (v >> 16).to_u16().to_i16().to_i64() }
+
+@inline(always)
+priv fn mv_x(v: u32) -> i64 { v.to_u16().to_i16().to_i64() }
+
+/// What a block leaves for the prediction of others.
+@derive(Copy, Eq, Show)
+pub struct Moved {
+    mv: [u32; 2] = [NO_MV, 0],
+    /// References counted from 1; 0 is the frame itself and -1 none.
+    refs: [i8; 2] = [0, -1],
+    size: u8 = 0,
+    global: bool = false,
+    new: bool = false,
+}
+
+/// The blocks of a tile by position in units of four pixels, in whole superblocks.
+@derive(Eq, Show)
+pub struct Motion {
+    cols: u64,
+    at: Vec<Moved>,
+}
+
+/// Motion from another frame that crosses an area of 8x8 pixels: a vector over `span` frames, or none if that is 0.
+@derive(Copy, Eq, Show)
+pub struct Carried {
+    mv: u32 = 0,
+    span: u8 = 0,
+}
+
+pub fn Motion.new(cols: u64, rows: u64) -> Motion { Motion { cols, at: Vec.filled(cols * rows, Moved {}) } }
+
+pub fn Motion.set(mut m: Motion, x: u64, y: u64, v: Moved) {
+    let d = v.size.to_u64() * 4
+    let w = std.num.min(BLOCK_DIM[d].to_u64(), m.cols - x)
+    for row in y..std.num.min(y + BLOCK_DIM[d + 1].to_u64(), m.at.len() / m.cols) {
+        std.slice.fill(mut m.at[row * m.cols + x..row * m.cols + x + w], v)
+    }
+}
+
+/// Candidates by falling weight. A pair of vectors is packed with the first one in the low half.
+pub struct Candidates {
+    mv: [u64; 12] = [0; 12],
+    weight: [u64; 12] = [0; 12],
+    n: u64 = 0,
+    /// Context of the mode symbols.
+    ctx: u64 = 0,
+}
+
+/// Context of the symbol that asks to go on from candidate `i`.
+pub fn Candidates.drop_ctx(c: Candidates, i: u64) -> u64 {
+    if c.weight[i + 1] >= 640 { 0 } else if c.weight[i] >= 640 { 1 } else { 2 }
+}
+
+pub fn Candidates.add(mut c: Candidates, mv: u64, weight: u64) {
+    for i in 0..c.n {
+        if c.mv[i] == mv {
+            c.weight[i] += weight
+            return
+        }
+    }
+    if c.n < 8 {
+        c.mv[c.n] = mv
+        c.weight[c.n] = weight
+        c.n += 1
+    }
+}
+
+priv fn Candidates.sort(mut c: Candidates, from: u64, to: u64) {
+    for i in from + 1..to {
+        let (mv, weight) = (c.mv[i], c.weight[i])
+        let j = i
+        while j > from && weight > c.weight[j - 1] {
+            c.mv[j] = c.mv[j - 1]
+            c.weight[j] = c.weight[j - 1]
+            j -= 1
+        }
+        c.mv[j] = mv
+        c.weight[j] = weight
+    }
+}
+
+/// What is searched for, and what was seen on the way.
+@derive(Copy)
+priv struct Search {
+    refs: [i8; 2],
+    /// Global motion of both references, `NO_MV` unless it is more than a translation.
+    global: [u32; 2],
+    new: bool = false,
+    /// Whether the row above or the column to the left had a match.
+    row: bool = false,
+    col: bool = false,
+}
+
+priv fn Candidates.consider(mut c: Candidates, mut s: Search, b: Moved, weight: u64, vertical: bool, near: bool) {
+    if b.mv[0] == NO_MV { return }
+    let first = if b.global && s.global[0] != NO_MV { s.global[0] } else { b.mv[0] }
+    if s.refs[1] < 0 {
+        for k in 0..2u64 {
+            if b.refs[k] != s.refs[0] { continue }
+            let mv = if k == 0 || b.global && s.global[0] != NO_MV { first } else { b.mv[k] }
+            if vertical { s.col = true } else { s.row = true }
+            if near && b.new { s.new = true }
+            c.add(mv.to_u64(), weight)
+            return
+        }
+    } else if b.refs == s.refs {
+        let second = if b.global && s.global[1] != NO_MV { s.global[1] } else { b.mv[1] }
+        if vertical { s.col = true } else { s.row = true }
+        if near && b.new { s.new = true }
+        c.add(first.to_u64() | second.to_u64() << 32, weight)
+    }
+}
+
+/// A line of neighbours: the row above a block or the column to its left.
+@derive(Copy)
+priv struct Line {
+    /// First neighbour
+    x: u64,
+    y: u64,
+    vertical: bool,
+    /// Length of the block along the line, and of its part inside the tile, up to 64 pixels.
+    size: u64,
+    inside: u64,
+    /// Smallest step
+    step: u64,
+    /// The line touches the block.
+    near: bool,
+}
+
+/// Adds the blocks along `line`. Returns how many further lines the first one covers by itself.
+priv fn Candidates.scan(mut c: Candidates, mut s: Search, m: Motion, line: Line, most: u64) -> u64 {
+    let (along, across): (u64, u64) = if line.vertical { (1, 0) } else { (0, 1) }
+    let b = m.at[line.y * m.cols + line.x]
+    let first = BLOCK_DIM[b.size.to_u64() * 4 + along].to_u64()
+    let len = std.num.max(line.step, std.num.min(line.size, first))
+    if line.size <= first {
+        let depth = BLOCK_DIM[b.size.to_u64() * 4 + across].to_u64()
+        let weight = if line.size == 1 { 2 } else { std.num.max(2, std.num.min(2 * most, depth)) }
+        c.consider(mut s, b, len * weight, line.vertical, line.near)
+        return weight >> 1
+    }
+    let at: u64 = 0
+    while true {
+        if at > 0 {
+            b = if line.vertical { m.at[(line.y + at) * m.cols + line.x] } else { m.at[line.y * m.cols + line.x + at] }
+            len = std.num.max(line.step, BLOCK_DIM[b.size.to_u64() * 4 + along].to_u64())
+        }
+        c.consider(mut s, b, len * 2, line.vertical, line.near)
+        at += len
+        if at >= line.inside { return 1 }
+    }
+    1
+}
+
+/// find_mv_stack(): candidates for a block of `size` at the current position with the references `refs`.
+pub fn Tile.candidates(t: Tile, f: Frame, size: u8, edges: u8, refs: [i8; 2]) -> Candidates {
+    let m = t.out.motion
+    let (x, y) = (t.x - t.out.x0, t.y - t.out.y0)
+    let end = t.out.x1 - t.out.x0
+    let d = size.to_u64() * 4
+    let (w, h) = (BLOCK_DIM[d].to_u64(), BLOCK_DIM[d + 1].to_u64())
+    let in_w = std.num.min(std.num.min(w, 16), end - x)
+    let in_h = std.num.min(std.num.min(h, 16), t.out.y1 - t.y)
+    let c = Candidates {}
+    let global: [u32; 2] = [0; 2]
+    let s = Search { refs, global: [NO_MV; 2] }
+    let temporal = false
+    if f.header.inter is .Some(i) {
+        temporal = i.use_ref_mvs
+        for k in 0..2 {
+            if refs[k] <= 0 { continue }
+            let warp = i.global[(refs[k] - 1).to_u64()]
+            global[k] = global_mv(i, warp, t.x, t.y, w, h)
+            if warp.kind == .RotZoom || warp.kind == .Affine { s.global[k] = global[k] }
+        }
+    }
+
+    let most_rows = std.num.min((y + 1) >> 1, if h > 1 { 3 } else { 2 })
+    let most_cols = std.num.min((x + 1) >> 1, if w > 1 { 3 } else { 2 })
+    let rows: u64 = 0
+    let cols: u64 = 0
+    let step_w: u64 = if w >= 16 { 4 } else { 1 }
+    let step_h: u64 = if h >= 16 { 4 } else { 1 }
+    if y > 0 { rows = c.scan(mut s, m, Line { x, y: y - 1, vertical: false, size: w, inside: in_w, step: step_w, near: true }, most_rows) }
+    if x > 0 { cols = c.scan(mut s, m, Line { x: x - 1, y, vertical: true, size: h, inside: in_h, step: step_h, near: true }, most_cols) }
+    if y > 0 && edges & 1 != 0 && w <= 16 && h <= 16 && x + w < end {
+        c.consider(mut s, m.at[(y - 1) * m.cols + x + w], 4, false, true)
+    }
+    let near_matches = (if s.row { 1u64 } else { 0 }) + (if s.col { 1u64 } else { 0 })
+    let nearest = c.n
+    for i in 0..nearest { c.weight[i] += 640 }
+
+    let far_from_global = temporal
+    if temporal && t.carried.len() > 0 { t.add_carried(f, mut c, refs, w, h, global, mut far_from_global) }
+
+    if x > 0 && y > 0 { c.consider(mut s, m.at[(y - 1) * m.cols + x - 1], 4, false, false) }
+    // Lines further away, in units of eight pixels.
+    for n in 2..4u64 {
+        if y > 0 && n > rows && n <= most_rows {
+            let line = Line { x: x | 1, y: (y + 1 - 2 * n) | 1, vertical: false, size: w, inside: in_w, step: std.num.max(step_w, 2), near: false }
+            rows += c.scan(mut s, m, line, 1 + most_rows - n)
+        }
+        if x > 0 && n > cols && n <= most_cols {
+            let line = Line { x: (x + 1 - 2 * n) | 1, y: y | 1, vertical: true, size: h, inside: in_h, step: std.num.max(step_h, 2), near: false }
+            cols += c.scan(mut s, m, line, 1 + most_cols - n)
+        }
+    }
+    let matches = (if s.row { 1u64 } else { 0 }) + (if s.col { 1u64 } else { 0 })
+    let new: u64 = if s.new { 1 } else { 0 }
+    let (ref_ctx, new_ctx) = match near_matches {
+        0 => (std.num.min(2, matches), std.num.min(matches, 1)),
+        1 => (std.num.min(matches * 3, 4), 3 - new),
+        _ => (5u64, 5 - new),
+    }
+    c.sort(0, nearest)
+    c.sort(nearest, c.n)
+
+    let around = Around { x, y, sides: std.num.min(in_w, in_h) }
+    if refs[1] > 0 {
+        if c.n < 2 { t.extend_pairs(mut c, refs, around, global) }
+        c.ctx = match ref_ctx >> 1 {
+            0 => std.num.min(new_ctx, 1),
+            1 => 1 + std.num.min(new_ctx, 3),
+            _ => std.num.clamp(3 + new_ctx, 4, 7),
+        }
+    } else {
+        if c.n < 2 && refs[0] > 0 { t.extend_singles(mut c, refs[0], around) }
+        c.ctx = ref_ctx << 4 | (if far_from_global { 8 } else { 0 }) | new_ctx
+    }
+    // Vectors may point at most four units over the picture's edges.
+    let (px, py) = (t.x.to_i64(), t.y.to_i64())
+    let low = [-(py + h.to_i64() + 4) * 32, -(px + w.to_i64() + 4) * 32]
+    let high = [(f.rows.to_i64() - py + 4) * 32, (f.cols.to_i64() - px + 4) * 32]
+    for i in 0..c.n {
+        let first = clamped(c.mv[i].to_u32(), low, high).to_u64()
+        c.mv[i] = if refs[1] > 0 { first | clamped((c.mv[i] >> 32).to_u32(), low, high).to_u64() << 32 } else { first }
+    }
+    if refs[1] <= 0 { for i in c.n..2 { c.mv[i] = global[0].to_u64() } }
+    c
+}
+
+priv fn clamped(v: u32, low: [i64; 2], high: [i64; 2]) -> u32 {
+    pack_mv(std.num.clamp(mv_y(v), low[0], high[0]), std.num.clamp(mv_x(v), low[1], high[1]))
+}
+
+@derive(Copy)
+priv struct Around { x: u64, y: u64, sides: u64 }
+
+/// The blocks above and to the left, each once, as far as both sides of the block reach.
+priv fn Tile.neighbours(t: Tile, a: Around) -> Vec<Moved> {
+    let m = t.out.motion
+    let out: Vec<Moved> = []
+    let i: u64 = 0
+    while a.y > 0 && i < a.sides {
+        let b = m.at[(a.y - 1) * m.cols + a.x + i]
+        out.push(b)
+        i += BLOCK_DIM[b.size.to_u64() * 4].to_u64()
+    }
+    i = 0
+    while a.x > 0 && i < a.sides {
+        let b = m.at[(a.y + i) * m.cols + a.x - 1]
+        out.push(b)
+        i += BLOCK_DIM[b.size.to_u64() * 4 + 1].to_u64()
+    }
+    out
+}
+
+/// Turns a vector around if its reference is on the other side of the frame in time.
+priv fn turned(mv: u32, turn: bool) -> u32 { if turn { pack_mv(-mv_y(mv), -mv_x(mv)) } else { mv } }
+
+/// Fills up with vectors to other references.
+priv fn Tile.extend_singles(t: Tile, mut c: Candidates, wanted: i8, a: Around) {
+    let later = t.later
+    for b in t.neighbours(a) {
+        if c.n >= 2 { return }
+        for k in 0..2 {
+            if b.refs[k] <= 0 { break }
+            let mv = turned(b.mv[k], later[wanted.to_u64()] != later[b.refs[k].to_u64()]).to_u64()
+            let known = false
+            for i in 0..c.n { if c.mv[i] == mv { known = true } }
+            if known { continue }
+            c.mv[c.n] = mv
+            c.weight[c.n] = 2
+            c.n += 1
+        }
+    }
+}
+
+/// Fills up to two pairs with vectors that match one reference, then others, then global motion.
+priv fn Tile.extend_pairs(t: Tile, mut c: Candidates, refs: [i8; 2], a: Around, global: [u32; 2]) {
+    let later = t.later
+    // For each half: vectors to the wanted reference, then to others.
+    let same: [[u32; 2]; 2] = [[0; 2]; 2]
+    let other: [[u32; 2]; 2] = [[0; 2]; 2]
+    let n_same: [u64; 2] = [0; 2]
+    let n_other: [u64; 2] = [0; 2]
+    for b in t.neighbours(a) {
+        for k in 0..2 {
+            if b.refs[k] <= 0 { break }
+            for half in 0..2 {
+                if b.refs[k] == refs[half] {
+                    if n_same[half] < 2 {
+                        same[half][n_same[half]] = b.mv[k]
+                        n_same[half] += 1
+                    }
+                } else if n_other[half] < 2 {
+                    other[half][n_other[half]] = turned(b.mv[k], later[refs[half].to_u64()] != later[b.refs[k].to_u64()])
+                    n_other[half] += 1
+                }
+            }
+        }
+    }
+    let pairs: [u64; 2] = [0; 2]
+    for half in 0..2 {
+        let list: [u32; 4] = [global[half]; 4]
+        let n = n_same[half]
+        for i in 0..n { list[i] = same[half][i] }
+        for i in 0..n_other[half] { list[n + i] = other[half][i] }
+        for i in 0..2 { pairs[i] |= list[i].to_u64() << (half * 32) }
+    }
+    if c.n == 0 {
+        c.mv[0] = pairs[0]
+        c.mv[1] = pairs[1]
+        c.weight[0] = 2
+    } else {
+        c.mv[1] = if c.mv[0] == pairs[0] { pairs[1] } else { pairs[0] }
+    }
+    c.weight[1] = 2
+    c.n = 2
+}
+
+/// lower_mv_precision()
+priv fn rounded(i: InterHeader, mv: u32) -> u32 {
+    let (y, x) = (mv_y(mv), mv_x(mv))
+    if i.integer_mv { return pack_mv((y - (y >> 15) + 3) & ~7, (x - (x >> 15) + 3) & ~7) }
+    if !i.high_precision { return pack_mv((y - (y >> 15)) & ~1, (x - (x >> 15)) & ~1) }
+    mv
+}
+
+/// Global motion at the centre of a block, in units of four pixels.
+priv fn global_mv(i: InterHeader, g: Warp, x: u64, y: u64, w: u64, h: u64) -> u32 {
+    if g.kind == .Identity { return 0 }
+    if g.kind == .Translation {
+        let v = pack_mv(g.m[0] >> 13, g.m[1] >> 13)
+        return if i.integer_mv { rounded(i, v) } else { v }
+    }
+    let (px, py) = ((x * 4 + w * 2).to_i64() - 1, (y * 4 + h * 2).to_i64() - 1)
+    let dx = (g.m[2] - 65536) * px + g.m[3] * py + g.m[0]
+    let dy = (g.m[5] - 65536) * py + g.m[4] * px + g.m[1]
+    let coarse: u64 = if i.high_precision { 0 } else { 1 }
+    let v = pack_mv(scaled(dy, 13 + coarse, coarse), scaled(dx, 13 + coarse, coarse))
+    if i.integer_mv { rounded(i, v) } else { v }
+}
+
+/// `v / 2^shift`, rounded away from zero at one half, times `2^back`.
+priv fn scaled(v: i64, shift: u64, back: u64) -> i64 {
+    let half = (1u64 << shift).to_i64() >> 1
+    let a = (((if v < 0 { -v } else { v }) + half) >> shift.to_i64()) * (1u64 << back).to_i64()
+    if v < 0 { -a } else { a }
+}

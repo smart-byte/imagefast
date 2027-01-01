@@ -1,0 +1,215 @@
+/// Canon CR3: ISO boxes with a track for each picture. TIFF directories hold what the camera noted, the
+/// maker notes with the white balance stand in the samples of a track of their own. The boxes and headers follow
+/// Laurent Clévy's description of the format, https://github.com/lclevy/canon_cr3.
+namespace pix.raw.canon
+
+/// The identifier of the box that holds the camera's own boxes, and of the one with the preview.
+priv const CAMERA_BOX: [u8; 16] = b"\x85\xC0\xB6\x87\x82\x0F\x11\xE0\x81\x11\xF4\xCE\x46\x2B\x6A\x48"
+priv const PREVIEW_BOX: [u8; 16] = b"\xEA\xF4\x2B\x5E\x1C\x98\x4B\x88\xB9\xFB\xB7\xDC\x40\x6E\x4D\x16"
+
+/// Size of a sample entry in front of the boxes inside it.
+priv const ENTRY_HEAD: u64 = 82
+
+/// The first sample of a track and what the track says about it.
+@derive(Copy)
+priv struct Track {
+    /// CRAW for pictures, CTMD for notes.
+    kind: u32,
+    /// Its sample description, behind the fixed part.
+    entry: pix.bmff.Section,
+    from: u64,
+    to: u64,
+    /// The file holds all of it.
+    whole: bool,
+}
+
+priv struct Cr3 {
+    /// What CMT1, CMT2 and CMT3 hold: the directories that other files link together.
+    main: Option<pix.ifd.Directory> = .None,
+    exif: Option<pix.ifd.Directory> = .None,
+    notes: Option<pix.ifd.Directory> = .None,
+    tracks: Vec<Track> = [],
+    /// From where to where JPEG pictures go.
+    previews: Vec<(u64, u64)> = [],
+}
+
+priv fn is_cr3(d: [u8]) -> bool { d.len() >= 12 && word(d, 4) == pix.bmff.code(b"ftyp").to_u64() && word(d, 8) == pix.bmff.code(b"crx ").to_u64() }
+
+priv fn has_id(d: [u8], s: pix.bmff.Section, id: [u8; 16]) -> bool { s.kind == pix.bmff.code(b"uuid") && s.to - s.from >= 16 && d[s.from..s.from + 16].eq(id) }
+
+/// Finds the parts of the file. Sections lie inside the bytes, so slices of them do too.
+priv fn open_cr3(d: [u8]) -> Cr3 fails { pix.Error } {
+    let out = Cr3 {}
+    let movie = pix.bmff.find(d, 0, d.len(), pix.bmff.code(b"moov")) ?? { fail .Malformed }
+    let at = movie.from
+    while pix.bmff.read(d, at, movie.to) is .Some(s) {
+        at = s.to
+        if has_id(d, s, CAMERA_BOX) {
+            let own = pix.bmff.Section { from: s.from + 16, ..s }
+            out.main = directory_in(d, own, b"CMT1")
+            out.exif = directory_in(d, own, b"CMT2")
+            out.notes = directory_in(d, own, b"CMT3")
+            if pix.bmff.inside(d, own, [b"THMB"]) is .Some(b) { push_preview(mut out, d, b, 8) }
+        } else if s.kind == pix.bmff.code(b"trak") && out.tracks.len() < 16 {
+            if track_of(d, s) is .Some(t) { out.tracks.push(t) }
+        }
+    }
+    at = movie.to
+    while pix.bmff.read(d, at, d.len()) is .Some(s) {
+        at = s.to
+        if has_id(d, s, PREVIEW_BOX) {
+            if pix.bmff.find(d, s.from + 24, s.to, pix.bmff.code(b"PRVW")) is .Some(b) { push_preview(mut out, d, b, 12) }
+        }
+    }
+    for t in out.tracks {
+        if t.whole && pix.bmff.find(d, t.entry.from, t.entry.to, pix.bmff.code(b"JPEG")).is_some() { out.previews.push((t.from, t.to)) }
+    }
+    out
+}
+
+/// The first directory of a box that holds a TIFF file.
+priv fn directory_in(d: [u8], s: pix.bmff.Section, name: [u8; 4]) -> Option<pix.ifd.Directory> {
+    let b = pix.bmff.inside(d, s, [name])?
+    pix.ifd.Directory.first(d[b.from..b.to])
+}
+
+/// Takes the picture from a box that gives the number of its bytes at `count_at` and holds it from place 16 on. Files with a
+/// wide range of brightness have HEVC there, which is left out.
+priv fn push_preview(mut out: Cr3, d: [u8], b: pix.bmff.Section, count_at: u64) {
+    let from = b.from + 16
+    if b.to < from + 2 || std.bytes.load_u16_be(d, from) != 0xFFD8 { return }
+    out.previews.push((from, from + std.num.min(word(d, b.from + count_at), b.to - from)))
+}
+
+priv fn track_of(d: [u8], track: pix.bmff.Section) -> Option<Track> {
+    let table = pix.bmff.inside(d, track, [b"mdia", b"minf", b"stbl"])?
+    let entries = pix.bmff.find(d, table.from, table.to, pix.bmff.code(b"stsd"))?
+    let entry = pix.bmff.read(d, entries.from + 8, entries.to)?
+    let sizes = pix.bmff.find(d, table.from, table.to, pix.bmff.code(b"stsz"))?
+    if sizes.to - sizes.from < 12 { return .None }
+    let size = word(d, sizes.from + 4)
+    // Pictures taken in a burst follow each other as samples of the same track; this reads the first.
+    if size == 0 && sizes.to - sizes.from >= 16 { size = word(d, sizes.from + 12) }
+    let from = if pix.bmff.find(d, table.from, table.to, pix.bmff.code(b"co64")) is .Some(c) {
+        if c.to - c.from < 16 { return .None }
+        std.bytes.load_u64_be(d, c.from + 8)
+    } else {
+        let c = pix.bmff.find(d, table.from, table.to, pix.bmff.code(b"stco"))?
+        if c.to - c.from < 12 { return .None }
+        word(d, c.from + 8)
+    }
+    // A track that is cut short stays, or a smaller picture would be taken for the main one.
+    let whole = from <= d.len() && size <= d.len() - from
+    from = std.num.min(from, d.len())
+    let t = Track { kind: entry.kind, entry, from, to: from + std.num.min(size, d.len() - from), whole }
+    if entry.kind == pix.bmff.code(b"CRAW") {
+        if entry.to - entry.from < ENTRY_HEAD { return .None }
+        t.entry.from = entry.from + ENTRY_HEAD
+    }
+    .Some(t)
+}
+
+/// From where to where the JPEG pictures of a CR3 file go: thumbnail, preview, and one of full size. None for other files.
+/// Files with a wide range of brightness have none that is a JPEG, or no full-size one.
+pub fn previews(bytes: [u8]) -> Vec<(u64, u64)> {
+    if !is_cr3(bytes) { return [] }
+    if (try open_cr3(bytes)) is .Ok(file) { file.previews } else { [] }
+}
+
+/// The directory that names the camera in a CR3 file, and the one with the EXIF data. `.None` for other files, where a
+/// directory at the start leads to both.
+pub fn directories(bytes: [u8]) -> Option<(pix.ifd.Directory, pix.ifd.Directory)> {
+    if !is_cr3(bytes) { return .None }
+    let .Ok(file) = try open_cr3(bytes) else { return .None }
+    .Some((file.main?, file.exif?))
+}
+
+/// The largest picture of photosites, of equal ones the first; the second belongs to dual-pixel files.
+priv fn main_picture(d: [u8], file: Cr3) -> (CrxFormat, Track) fails { pix.Error } {
+    if file.tracks.is_empty() { fail .Malformed }
+    let best: Option<(CrxFormat, Track)> = .None
+    for t in file.tracks {
+        let .Some(box) = pix.bmff.find(d, t.entry.from, t.entry.to, pix.bmff.code(b"CMP1")) else { continue }
+        let f = crx_format(d[box.from..box.to])?
+        if best is .Some(b) && b.0.w * b.0.h >= f.w * f.h { continue }
+        best = .Some((f, t))
+    }
+    best ?? { fail .Unsupported }
+}
+
+/// Maker notes that the camera wrote with every picture into the track for notes: records of a length and a
+/// type, some of which hold TIFF directories, each with its length and the tag it would have in EXIF.
+priv fn color_notes(d: [u8], file: Cr3) -> Option<(pix.ifd.Tiff, pix.ifd.Entry)> {
+    for t in file.tracks {
+        if t.kind != pix.bmff.code(b"CTMD") { continue }
+        let at = t.from
+        while t.to - at >= 12 {
+            let size = std.bytes.load_u32_le(d, at).to_u64()
+            if size < 12 || size > t.to - at { break }
+            let end = at + size
+            let kind = std.bytes.load_u16_le(d, at + 4)
+            let part = if kind >= 7 && kind <= 9 { at + 12 } else { end }
+            while end - part >= 16 {
+                let n = std.bytes.load_u32_le(d, part).to_u64()
+                if n < 16 || n > end - part { break }
+                if std.bytes.load_u32_le(d, part + 4) == TAG_MAKER_NOTE.to_u32() {
+                    if pix.ifd.Directory.first(d[part + 8..part + n]) is .Some(own) && own.find(NOTE_COLOR) is .Some(e) { return .Some((own.tiff, e)) }
+                }
+                part += n
+            }
+            at = end
+        }
+    }
+    .None
+}
+
+/// Where versions of the field with the colour data keep the as-shot balance and the black levels.
+@derive(Copy)
+priv struct ColorPlaces { balance: u64, black: u64 }
+
+priv fn color_places(version: u16) -> ColorPlaces {
+    match version {
+        32 | 33 => ColorPlaces { balance: 85, black: 343 },
+        34 | 48 => ColorPlaces { balance: 105, black: 363 },
+        _ => if version < 32 { ColorPlaces { balance: 71, black: 329 } } else { ColorPlaces { balance: 105, black: 383 } },
+    }
+}
+
+/// Four levels of red, green, green and blue, all 0 unless they are likely ones.
+priv fn declared_black(t: pix.ifd.Tiff, e: pix.ifd.Entry, at: u64) -> [u16; 4] {
+    let out: [u16; 4] = [0; 4]
+    for i in 0..4u64 { out[i] = (short(t, e, at + i) ?? 0).to_u16() }
+    for v in out { if v < 64 || v > 4096 || v > out[0] + 64 || v + 64 < out[0] { return [0; 4] } }
+    out
+}
+
+/// Reads the sensor samples of a CR3 file.
+priv fn read_cr3(d: [u8]) -> pix.raw.sensor.Sensor needs { std.tasks.Tasks } fails { pix.Error } {
+    let file = open_cr3(d)?
+    let (f, track) = main_picture(d, file)?
+    let notes = read_notes(file.notes)
+    let frame = frame_of(file.main, notes, f.w, f.h)
+    let black: [u16; 4] = [0; 4]
+    if color_notes(d, file) is .Some(found) {
+        let (t, e) = found
+        let places = color_places((short(t, e, 0) ?? 0).to_u16())
+        let at = places.balance
+        notes.gains = gains_of(short(t, e, at), short(t, e, at + 1), short(t, e, at + 3))
+        black = declared_black(t, e, places.black)
+    }
+    let samples = crx_samples(d[track.from..track.to], f)?
+    let mosaic: [u8; 4] = [0; 4]
+    for i in 0..4u64 { mosaic[i] = [0u8, 1, 1, 2][(i ^ f.colors.to_u64()) & 3] }
+    if black[0] == 0 {
+        black = dark_strip(samples, f.w, f.h, frame.crop)
+    } else {
+        let declared = black
+        for i in 0..4u64 { black[i] = declared[(i ^ f.colors.to_u64()) & 3] }
+    }
+    let name = if file.main is .Some(main) { main.text(TAG_MODEL) } else { "" }
+    let camera = pix.raw.matrix.find(name) ?? pix.raw.matrix.typical()
+    pix.raw.sensor.Sensor {
+        w: f.w.to_u32(), h: f.h.to_u32(), samples, mosaic: .Bayer(mosaic), crop: frame.crop, black,
+        white: ((1u32 << (if f.mixed { f.mixed_bits } else { f.bits })) - 1).to_u16(), gains: notes.gains, from_xyz: camera.from_xyz, orientation: frame.orientation,
+    }
+}

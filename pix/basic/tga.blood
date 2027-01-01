@@ -1,0 +1,282 @@
+/// TGA (Truevision): colour-mapped, truecolour and gray images, raw or run-length encoded, from any corner.
+namespace pix.basic.tga
+
+priv struct Head {
+    w: u32,
+    h: u32,
+    runs: bool,
+    top_down: bool,
+    right_to_left: bool,
+    store: pix.basic.Store,
+    at: u64,
+    has_alpha: bool,
+}
+
+/// True for a known image type, a depth that goes with it, and a colour map where one is needed. There is no signature.
+pub fn sniff(bytes: [u8]) -> bool {
+    if bytes.len() < 18 || bytes[1] > 1 || bytes[2] & 0xf4 != 0 { return false }
+    match (bytes[2] & 3, bytes[16]) {
+        (1, 8) => bytes[1] == 1,
+        (3, 8) | (3, 16) | (2, 15) | (2, 16) | (2, 24) | (2, 32) => true,
+        _ => false,
+    }
+}
+
+priv fn head(b: [u8]) -> Head fails { pix.Error } {
+    if !sniff(b) { fail .Malformed }
+    let (w, h) = (pix.basic.le16(b, 12), pix.basic.le16(b, 14))
+    if w == 0 || h == 0 { fail .Malformed }
+    let map_at = 18 + b[0].to_u64()
+    // The header counts the bits for alpha. In pixels of 32 bits they are used even if it says none, as other readers do.
+    let holes = b[17] & 15 != 0
+    let (at, map) = if b[1] == 1 { color_map(b, map_at, holes)? } else { (map_at, pix.basic.Store.Gray) }
+    let store = match (b[2] & 3, b[16]) {
+        (1, _) => move map,
+        (3, 8) => pix.basic.Store.Gray,
+        (3, _) => pix.basic.Store.GrayAlpha,
+        (_, 15) => pix.basic.Store.Half { holes: false },
+        (_, 16) => pix.basic.Store.Half { holes },
+        (_, 24) => pix.basic.Store.Bgr,
+        _ => pix.basic.Store.Bgra,
+    }
+    let has_alpha = match store {
+        .Gray | .Bgr => false,
+        .Index => b[7] == 16 && holes || b[7] == 32,
+        .Half { holes } => holes,
+        _ => true,
+    }
+    Head { w, h, runs: b[2] & 8 != 0, top_down: b[17] & 0x20 != 0, right_to_left: b[17] & 0x10 != 0, store: move store, at, has_alpha }
+}
+
+/// The colours of a map, and where it ends. Indices without a colour get what zeros stand for.
+priv fn color_map(b: [u8], at: u64, holes: bool) -> (u64, pix.basic.Store) fails { pix.Error } {
+    let (first, count) = (pix.basic.le16(b, 3).to_u64(), pix.basic.le16(b, 5).to_u64())
+    let entry = match b[7] {
+        15 => pix.basic.Store.Half { holes: false },
+        16 => pix.basic.Store.Half { holes },
+        24 => pix.basic.Store.Bgr,
+        32 => pix.basic.Store.Bgra,
+        _ => fail .Malformed,
+    }
+    let size = entry.size(1)
+    pix.basic.need(b, at, count * size)?
+    let colors: [u32; 256] = [entry.color([0, 0, 0, 0], 0); 256]
+    for i in 0..count { if first + i < 256 { colors[first + i] = entry.color(b, at + i * size) } }
+    (at + count * size, .Index { bits: 8, colors })
+}
+
+pub fn probe(bytes: [u8]) -> pix.Info fails { pix.Error } {
+    let h = head(bytes)?
+    pix.Info { w: h.w, h: h.h, has_alpha: h.has_alpha }
+}
+
+/// Gray without alpha stays gray, all else becomes RGBA. In run-length encoded data that ends early, the rest is zeros.
+pub fn decode(bytes: [u8], options: pix.Options) -> pix.Image needs { std.tasks.Tasks } fails { pix.Error } {
+    let h = head(bytes)?
+    let layout = if h.store is .Gray { pix.Layout.Gray } else { pix.Layout.Rgba }
+    let p = pix.basic.plan(h.w, h.h, layout, options)?
+    let size = h.store.size(1)
+    // A packet holds up to 128 pixels.
+    pix.basic.need(bytes, h.at, if h.runs { (p.w * p.h + 127) / 128 * (1 + size) } else { p.w * p.h * size })?
+    let start = Spot { at: h.at, left: 0, literal: true }
+    let starts = if h.runs && (p.rows < p.h || p.step > 1) { row_starts(bytes, h.at, size, p.w, p.h) } else { [] }
+    let rows = Rows { bytes, store: h.store, size, runs: h.runs, top_down: h.top_down, right_to_left: h.right_to_left, start, starts: move starts }
+    pix.basic.picture(rows, p, layout)
+}
+
+/// Where decoding goes on: at a packet if no pixels are `left`, else inside one, at its next or only pixel.
+@derive(Copy)
+priv struct Spot { at: u64, left: u64, literal: bool }
+
+/// Looks for the place in the packets where each row starts.
+@inline(never) @overflow(wrap)
+priv fn row_starts(b: [u8], from: u64, size: u64, w: u64, h: u64) -> Vec<Spot> {
+    let starts = Vec.filled<Spot>(h, Spot { at: b.len(), left: 0, literal: true })
+    let (at, x, y) = (from, 0u64, 0u64)
+    while y < h && at < b.len() {
+        // `x` counts from the start of row `y`, which is never behind the packet.
+        if x == 0 { starts[y] = Spot { at, left: 0, literal: true } }
+        let packet = b[at].to_u64()
+        let n = (packet & 127) + 1
+        let literal = packet < 128
+        x += n
+        at += 1 + if literal { n * size } else { size }
+        while x >= w {
+            x -= w
+            y += 1
+            // The rest of the packet belongs to the next row.
+            if x > 0 && y < h { starts[y] = Spot { at: std.num.min(b.len(), at - if literal { x * size } else { size }), left: x, literal } }
+        }
+    }
+    starts
+}
+
+/// The rows of a file. `starts` tells where each encoded one starts, unless all rows are drawn in one go.
+priv struct Rows {
+    bytes: [u8],
+    store: view pix.basic.Store,
+    size: u64,
+    runs: bool,
+    top_down: bool,
+    right_to_left: bool,
+    start: Spot,
+    starts: Vec<Spot>,
+}
+
+impl pix.basic.Painter for Rows {
+    fn paint(d: Rows, p: pix.basic.Plan, first: u64, mut rows: [u8]) {
+        let row = p.w * p.channels
+        let count = rows.len() / row
+        let low = if d.top_down { first } else { p.h - first - count }
+        let spot = if d.starts.is_empty() { d.start } else { d.starts[low] }
+        for i in 0..count {
+            let to = (if d.top_down { i } else { count - 1 - i }) * row
+            if d.runs {
+                spot = d.unpack(p, spot, mut rows[to..to + row])
+            } else {
+                let from = d.start.at + (low + i) * p.w * d.size
+                d.convert(d.bytes[from..from + p.w * d.size], p, mut rows[to..to + row])
+            }
+            if d.right_to_left { turn(mut rows[to..to + row], p.channels) }
+        }
+    }
+}
+
+priv fn Rows.convert(d: Rows, src: [u8], p: pix.basic.Plan, mut out: [u8]) {
+    if p.channels == 4 { d.store.row(src, mut out) } else { let _ = std.slice.copy_bytes(mut out, src) }
+}
+
+/// Decodes one row and returns where the next one starts.
+@overflow(wrap)
+priv fn Rows.unpack(d: Rows, p: pix.basic.Plan, from: Spot, mut out: [u8]) -> Spot {
+    let s = from
+    let x: u64 = 0
+    while x < p.w {
+        if s.left == 0 {
+            if s.at >= d.bytes.len() { return d.end(p, x, mut out) }
+            let packet = d.bytes[s.at].to_u64()
+            s = Spot { at: s.at + 1, left: (packet & 127) + 1, literal: packet < 128 }
+        }
+        let n = std.num.min(s.left, p.w - x)
+        let size = if s.literal { n * d.size } else { d.size }
+        if size > d.bytes.len() - s.at { return d.end(p, x, mut out) }
+        if p.channels == 1 {
+            if s.literal { d.convert(d.bytes[s.at..s.at + n], p, mut out[x..x + n]) } else { std.slice.fill<u8>(mut out[x..x + n], d.bytes[s.at]) }
+        } else if s.literal {
+            d.store.some(d.bytes, s.at, n, mut out, x)
+        } else {
+            pix.basic.repeat(mut out, x, n, d.store.color(d.bytes, s.at))
+        }
+        x += n
+        s.left -= n
+        if s.literal || s.left == 0 { s.at += size }
+    }
+    s
+}
+
+/// Where decoding stops because the data ends. Clears the row from pixel `x` on, as short runs may have written there.
+@cold
+priv fn Rows.end(d: Rows, p: pix.basic.Plan, x: u64, mut out: [u8]) -> Spot {
+    std.slice.fill<u8>(mut out[x * p.channels..], 0)
+    Spot { at: d.bytes.len(), left: 0, literal: true }
+}
+
+/// Reverses the pixels of a row.
+priv fn turn(mut row: [u8], channels: u64) {
+    let n = row.len() / channels
+    for i in 0..n / 2 {
+        for c in 0..channels {
+            let (a, b) = (i * channels + c, (n - 1 - i) * channels + c)
+            let kept = row[a]
+            row[a] = row[b]
+            row[b] = kept
+        }
+    }
+}
+
+/// Encoder settings. `rle` writes run-length packets, and `top_left` puts the first row first.
+@derive(Copy)
+pub struct Options { pub rle: bool = false, pub top_left: bool = false }
+
+/// Writes 8 bits per pixel for gray, 24 for RGB and 32 for layouts with alpha.
+pub fn encode(pixels: pix.Pixels, options: Options) -> Vec<u8> needs { std.tasks.Tasks } fails { pix.Error } {
+    let .Packed(r) = pixels else { fail .Unsupported }
+    if !r.is_whole() { fail .Malformed }
+    if r.w > 65535 || r.h > 65535 { fail .TooLarge { w: r.w, h: r.h } }
+    let size: u64 = match r.layout { .Gray => 1, .Rgb => 3, .Rgba | .GrayAlpha => 4 }
+    let kind: u8 = (if size == 1 { 3 } else { 2 }) + (if options.rle { 8 } else { 0 })
+    let out: Vec<u8> = [0, 0, kind, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    pix.basic.put_le16(mut out, r.w)
+    pix.basic.put_le16(mut out, r.h)
+    out.push_bytes([(size * 8).to_u8(), (if size == 4 { 8u8 } else { 0 }) + (if options.top_left { 32 } else { 0 })])
+    let row = r.w.to_u64() * size
+    if options.rle {
+        pix.basic.append_parts(Packets { r, size, top_left: options.top_left }, r.h.to_u64(), (PART_BYTES / row) + 1, mut out)
+    } else {
+        let end = 18 + row * r.h.to_u64()
+        out.resize_u8(end, 0)
+        pix.basic.store_bgr(r, size, options.top_left, row, mut out.slice_mut(18, end))
+    }
+    out
+}
+
+/// Bytes of the picture whose packets one task writes.
+priv const PART_BYTES: u64 = 262_144
+
+/// The run-length encoded rows of a picture, with `size` bytes per pixel. No packet goes past the end of a row.
+@derive(Copy)
+priv struct Packets { r: view pix.Raster, size: u64, top_left: bool }
+
+impl pix.basic.Packer for Packets {
+    fn pack(d: Packets, first: u64, end: u64) -> Vec<u8> {
+        let n = d.r.w.to_u64()
+        // Every 128 pixels may need a packet of their own, and pixels are written four bytes at a time.
+        let out = Vec.filled<u8>((end - first) * (n * d.size + n / 128 + 1) + 8, 0)
+        let row = Vec.filled<u8>(n * d.size + 8, 0)
+        let to: u64 = 0
+        for y in first..end {
+            pix.basic.bgr_row(d.r, if d.top_left { y } else { d.r.h.to_u64() - 1 - y }, d.size, mut row.slice_mut(0, n * d.size))
+            to = pack_row(row, n, d.size, to, mut out.view_of_mut())
+        }
+        out.truncate(to)
+        out
+    }
+}
+
+/// Writes the packets of a row from byte `at` on and returns where they end. Behind the row there is some room.
+@inline(never) @overflow(wrap)
+priv fn pack_row(row: [u8], n: u64, size: u64, at: u64, mut out: [u8]) -> u64 {
+    let mask = std.u32.MAX >> (32 - 8 * size.to_u32())
+    // The last pixel behind the current one that has to be equal for a run to end a packet of single pixels. Two bytes
+    // do not save what the packet after them costs.
+    let far: u64 = if size == 1 { 2 } else { 1 }
+    let to = at
+    let i: u64 = 0
+    while i < n {
+        let first = i
+        let color = std.bytes.load_u32_le(row, i * size) & mask
+        i += 1
+        while i < n && i - first < 128 && std.bytes.load_u32_le(row, i * size) & mask == color { i += 1 }
+        if i - first > 1 {
+            out[to] = (i - first + 127).to_u8()
+            std.bytes.store_u32_le_slice(mut out, to + 1, color)
+            to += 1 + size
+            continue
+        }
+        // Single pixels, up to the next run.
+        let head = to
+        std.bytes.store_u32_le_slice(mut out, to + 1, color)
+        to += 1 + size
+        while i < n && i - first < 128 {
+            color = std.bytes.load_u32_le(row, i * size) & mask
+            if i + far < n
+                && std.bytes.load_u32_le(row, (i + 1) * size) & mask == color
+                && std.bytes.load_u32_le(row, (i + far) * size) & mask == color { break }
+            std.bytes.store_u32_le_slice(mut out, to, color)
+            to += size
+            i += 1
+        }
+        out[head] = (i - first - 1).to_u8()
+    }
+    to
+}

@@ -1,0 +1,341 @@
+/// From coefficients to samples: decodes the blocks of one group. Follows libjxl's dec_group.cc and
+/// quantizer-inl.h (BSD-3).
+namespace pix.jxl
+
+/// All that groups of a VarDCT frame share.
+priv struct Blocks {
+    pub scales: Scales,
+    pub coarse: Coarse,
+    pub fine: Fine,
+    lifts: Lifts,
+    /// The values that small coded numbers stand for, for each plane.
+    levels: [Vec<f32>; 3],
+    bias: [f32; 3],
+    nudge: f32,
+    /// Factors of the step sizes of the planes.
+    shares: [f32; 3],
+    /// How many times the samples of each plane are halved in both directions.
+    pub cuts: [(u64, u64); 3],
+}
+
+priv const LEVELS: u64 = 1024
+
+priv fn new_blocks(f: Frame, head: Header, move scales: Scales, move coarse: Coarse, move fine: Fine, cuts: [(u64, u64); 3]) -> Blocks {
+    let bias = head.transform.quant_bias
+    let levels: [Vec<f32>; 3] = [[], [], []]
+    for c in 0..3 { for v in 0..LEVELS { levels[c].push(level_of(unpack_signed(v.to_u32()), bias[c], bias[3])) } }
+    Blocks {
+        scales,
+        coarse,
+        fine,
+        lifts: new_lifts(if f.full_planes() { cuts[0].0 } else { 0 }),
+        levels,
+        bias: [bias[0], bias[1], bias[2]],
+        nudge: bias[3],
+        shares: [power_of_4_5(f.x_scale), 1.0, power_of_4_5(f.b_scale)],
+        cuts,
+    }
+}
+
+/// `0.8` to the power of `n - 2`.
+priv fn power_of_4_5(n: u64) -> f32 {
+    let v: f64 = 1.5625
+    for _i in 0..n { v *= 0.8 }
+    v.to_f32()
+}
+
+/// Moves a value towards zero, where the values that were rounded to it lie more densely.
+priv fn level_of(v: i32, bias: f32, nudge: f32) -> f32 {
+    if v == 0 { return 0.0 }
+    if v == 1 { return bias }
+    if v == -1 { return -bias }
+    v.to_f32() - nudge / v.to_f32()
+}
+
+/// The samples of one group: three planes one after the other, rows without gaps.
+priv struct Patchwork { pub w: [u64; 3] = [0; 3], pub h: [u64; 3] = [0; 3], pub planes: [Vec<f32>; 3] = [[], [], []] }
+
+/// A group while it is decoded.
+priv struct Site {
+    spots: Vec<Spot>,
+    out: Patchwork,
+    /// Coefficients of the three planes, all zero between blocks, and how many the largest block has.
+    planes: [Vec<f32>; 3],
+    size: u64,
+    bench: Workbench,
+}
+
+/// A block of a group: its place there in units of 8 samples, the one in vectors with a value for each block of the
+/// frame, and its shape.
+@derive(Copy)
+priv struct Spot { x: u64, y: u64, at: u64, id: u8 }
+
+/// Blocks of 8x8 samples in a plane of a group: 32 rows of 32.
+priv const GRID: u64 = 1024
+
+/// Begins a group. The memory of `old` is used again.
+priv fn open_site(k: Blocks, f: Frame, g: u64, mut old: Patchwork) -> Site {
+    let (bw, bh) = f.blocks()
+    let across = f.groups().0
+    let (x0, y0) = (g % across * 32, g / across * 32)
+    let (w, h) = (std.num.min(32, bw - x0), std.num.min(32, bh - y0))
+    let out = std.mem.replace(mut old, Patchwork {})
+    for c in 0..3 {
+        out.w[c] = (w >> f.subsampling[c].0) * 8 >> k.cuts[c].0
+        out.h[c] = (h >> f.subsampling[c].1) * 8 >> k.cuts[c].1
+        // The blocks write every sample.
+        let n = out.w[c] * out.h[c]
+        if out.planes[c].len() < n { out.planes[c] = Vec.filled(n, 0.0) } else { out.planes[c].truncate(n) }
+    }
+    let spots: Vec<Spot> = Vec.with_capacity(w * h)
+    let area: u64 = 1
+    for y in 0..h {
+        for x in 0..w {
+            let at = (y0 + y) * bw + x0 + x
+            let id = k.coarse.shapes[at]
+            if id & START == 0 { continue }
+            spots.push(Spot { x, y, at, id: id & (START - 1) })
+            area = std.num.max(area, Shape.of(id & (START - 1)).area())
+        }
+    }
+    let n = area * 64
+    Site { spots, out, planes: [Vec.filled(n, 0.0), Vec.filled(n, 0.0), Vec.filled(n, 0.0)], size: n, bench: new_workbench(n) }
+}
+
+/// Decodes group `g`, whatever its passes and codes are like. `readers` holds the section of each pass. Returns where
+/// in them the coefficients end.
+priv fn decode_group(k: Blocks, f: Frame, readers: [Bits], g: u64, mut to: Patchwork) -> Vec<u64> fails { pix.Error } {
+    let site = open_site(k, f, g, mut to)
+    let found: Vec<u64> = Vec.filled(site.size, 0)
+    let ends: Vec<u64> = []
+    let total: u64 = 0
+    for spot in site.spots { total += Shape.of(spot.id).area() * 192 }
+    // The coefficients of all passes are added up before they are used.
+    let sums: Vec<i32> = Vec.filled(total, 0)
+    for p in 0..readers.len() {
+        let r = readers[p]
+        let set = r.take(bit_width(k.fine.sets - 1))?
+        if set >= k.fine.sets { fail .Malformed }
+        let s = Source.open(k.fine.passes[p].codes, r, 0)?
+        let counts: Vec<u8> = Vec.filled(3 * GRID, 0)
+        let before: u64 = 0
+        for spot in site.spots {
+            let shape = Shape.of(spot.id)
+            for c in [1u64, 0, 2] {
+                if !begins_here(f, c, spot) { continue }
+                let n = read_plane(k, f, mut s, p, set, mut counts, mut found[0..], spot, c, shape)?
+                let scan = k.fine.passes[p].scans[shape.table * 3 + c].view_of()
+                for v in found[0..n] {
+                    let at = before + shape.area() * 64 * c + scan[v & 0xFFFFFFFF].at.to_u64()
+                    sums[at] = sums[at].wrapping_add(unpack_signed((v >> 32).to_u32()) << f.passes.shifts[p].to_i32())
+                }
+            }
+            before += shape.area() * 192
+        }
+        s.close()?
+        ends.push(s.bits.at())
+    }
+    draw_sums(k, f, sums, mut found[0..], mut site)
+    to = std.mem.replace(mut site.out, Patchwork {})
+    ends
+}
+
+/// Turns the sums of all passes into samples.
+priv fn draw_sums(k: Blocks, f: Frame, sums: Vec<i32>, mut found: [u64], mut site: Site) {
+    let before: u64 = 0
+    for i in 0..site.spots.len() {
+        let spot = site.spots[i]
+        let shape = Shape.of(spot.id)
+        let size = shape.area() * 64
+        let reach: [u64; 3] = [0; 3]
+        for c in [1u64, 0, 2] {
+            if !begins_here(f, c, spot) { continue }
+            let scan = k.last_scan(shape, c)
+            let own = sums[before + size * c..before + size * (c + 1)]
+            let n: u64 = 0
+            let places = if k.fine.drawn.is_empty() { k.fine.places[shape.table * 3 + c].view_of() } else { [] }
+            if places.len() == size {
+                n = pick_values(own, places, mut found)
+            } else {
+                for i in shape.area()..size {
+                    let v = own[scan[i].at.to_u64()]
+                    if v == 0 { continue }
+                    found[n] = (((v << 1) ^ (v >> 31)).to_u32().to_u64() << 32) | i
+                    n += 1
+                }
+            }
+            place_values(k, f, spot, c, shape, found[0..n], 0, mut site.planes, mut reach)
+        }
+        before += size * 3
+        draw_block(k, f, spot, shape, reach, mut site)
+    }
+}
+
+/// Puts the values other than zero with their places in the scan into `found` and returns how many it is.
+@overflow(wrap)
+priv fn pick_values(own: [i32], places: [u32], mut found: [u64]) -> u64 {
+    if places.len() != own.len() || found.len() < own.len() { return 0 }
+    let n: u64 = 0
+    let from: u64 = 0
+    while from + 8 <= own.len() {
+        let some = std.simd.i32x4.load_slice(own, from) | std.simd.i32x4.load_slice(own, from + 4)
+        let bits = some.to_array()
+        if bits[0] | bits[1] | bits[2] | bits[3] != 0 {
+            for i in from..from + 8 {
+                let v = own[i]
+                found[n] = (((v << 1) ^ (v >> 31)).to_u32().to_u64() << 32) | places[i].to_u64()
+                n += if v == 0 { 0 } else { 1 }
+            }
+        }
+        from += 8
+    }
+    n
+}
+
+/// The scan of the last pass, whose step sizes hold for all.
+priv fn Blocks.last_scan(k: Blocks, shape: Shape, c: u64) -> [Slot] { k.fine.passes[k.fine.passes.len() - 1].scans[shape.table * 3 + c].view_of() }
+
+/// What turns coded values into coefficients.
+@derive(Copy)
+priv struct Leveller { levels: [f32], bias: f32, nudge: f32, scale: u64, factor: f32 }
+
+@inline(always) @overflow(wrap)
+priv fn Leveller.of(l: Leveller, coded: u64, step: f32) -> f32 {
+    let level = if coded < l.levels.len() { l.levels[coded] } else { level_of(unpack_signed(coded.to_u32()), l.bias, l.nudge) }
+    level * step * l.factor
+}
+
+/// Adds the values `found` to a plane and returns all their places in one.
+@overflow(wrap)
+priv fn Leveller.place(l: Leveller, found: [u64], scan: [Slot], mut plane: [f32]) -> u64 {
+    let seen: u64 = 0
+    for v in found {
+        let slot = scan[(v & 0xFFFFFFFF) >> l.scale]
+        let place = slot.at.to_u64()
+        seen = seen | place
+        plane[place] += l.of(v >> 32, slot.step)
+    }
+    seen
+}
+
+/// The same for the plane of Y, which colours the other two.
+@overflow(wrap)
+priv fn Leveller.place_all(l: Leveller, found: [u64], scan: [Slot], tints: [f32; 2], mut x: [f32], mut y: [f32], mut b: [f32]) -> u64 {
+    if x.len() != y.len() || b.len() != y.len() { return 0 }
+    let seen: u64 = 0
+    for v in found {
+        let slot = scan[(v & 0xFFFFFFFF) >> l.scale]
+        let place = slot.at.to_u64()
+        let value = l.of(v >> 32, slot.step)
+        seen = seen | place
+        y[place] += value
+        x[place] += value * tints[0]
+        b[place] += value * tints[1]
+    }
+    seen
+}
+
+/// Turns the values `found` of plane `c` into coefficients. Those of Y also colour the other two planes. `reach` tells
+/// how many columns of the coefficients are in use. The places in `found` are to be shifted by `scale`.
+@overflow(wrap)
+priv fn place_values(k: Blocks, f: Frame, spot: Spot, c: u64, shape: Shape, found: [u64], scale: u64, mut planes: [Vec<f32>; 3], mut reach: [u64; 3]) {
+    if found.len() == 0 { return }
+    let scan = if k.fine.drawn.is_empty() { k.last_scan(shape, c) } else { k.fine.drawn[shape.table * 3 + c].view_of() }
+    let factor = k.scales.step / k.coarse.steps[spot.at].to_f32() * k.shares[c]
+    let tints: [f32; 2] = [0.0; 2]
+    if c == 1 && f.full_planes() {
+        let bw = k.coarse.w
+        let tile = spot.at / bw / 8 * div_up(bw, 8) + spot.at % bw / 8
+        for i in 0..2 { tints[i] = k.coarse.tints[i][tile] }
+    }
+    let size = shape.area() * 64
+    let l = Leveller { levels: k.levels[c].view_of(), bias: k.bias[c], nudge: k.nudge, scale, factor }
+    let seen: u64 = 0
+    if tints[0] == 0.0 && tints[1] == 0.0 {
+        seen = l.place(found, scan, mut planes[c][0..size])
+    } else {
+        let (x, b) = (std.mem.take(mut planes[0]), std.mem.take(mut planes[2]))
+        seen = l.place_all(found, scan, tints, mut x[0..size], mut planes[1][0..size], mut b[0..size])
+        planes[0] = move x
+        planes[2] = move b
+    }
+    let cols = std.num.max(shape.rows, shape.cols) * 8
+    reach[c] = std.num.max(reach[c], (1u64 << bit_width(seen & (cols - 1))))
+    if c == 1 { for i in 0..2 { if tints[i] != 0.0 { reach[2 * i] = reach[1] } } }
+}
+
+/// Transforms the coefficients of a block.
+priv fn draw_block(k: Blocks, f: Frame, spot: Spot, shape: Shape, reach: [u64; 3], mut site: Site) {
+    let bw = k.coarse.w
+    let (fx, fy) = (spot.at % bw, spot.at / bw)
+    for c in 0..3 {
+        if !begins_here(f, c, spot) { continue }
+        let (sx, sy) = f.subsampling[c]
+        let low = k.coarse.low[c][(fy >> sy) * (bw >> sx) + (fx >> sx)..]
+        let stride = site.out.w[c]
+        let cut = k.cuts[c]
+        let to = ((spot.y >> sy) * 8 >> cut.1) * stride + ((spot.x >> sx) * 8 >> cut.0)
+        if cut != NO_SHIFT {
+            put_small_block(
+                shape, spot.id, k.lifts, low, bw >> sx, reach[c], cut, mut site.planes[c][0..shape.area() * 64], mut site.bench,
+                mut site.out.planes[c][to..], stride,
+            )
+            continue
+        }
+        put_block(shape, spot.id, k.lifts, low, bw >> sx, reach[c], mut site.planes[c][0..shape.area() * 64], mut site.bench, mut site.out.planes[c][to..], stride)
+    }
+}
+
+/// Whether plane `c` has a block of its own at a place. Subsampled planes have them only at some.
+@inline(always)
+priv fn begins_here(f: Frame, c: u64, spot: Spot) -> bool {
+    let (sx, sy) = f.subsampling[c]
+    spot.x & ((1 << sx) - 1) == 0 && spot.y & ((1 << sy) - 1) == 0
+}
+
+/// Reads what a pass has of one plane of a block and returns how many values it is.
+priv fn read_plane(
+    k: Blocks, f: Frame, mut s: Source, p: u64, set: u64, mut counts: Vec<u8>, mut found: [u64], spot: Spot, c: u64, shape: Shape,
+) -> u64 fails { pix.Error } {
+    let (x, y) = (spot.x >> f.subsampling[c].0, spot.y >> f.subsampling[c].1)
+    let log = bit_width(shape.area()) - 1
+    let place = c * GRID + y * 32 + x
+    let expected = expected_count(counts.view_of(), place, x, y)
+    let contexts = contexts_of(k.scales.kinds, set, c, shape.order, k.coarse.steps[spot.at].to_u64(), k.coarse.classes[spot.at].to_u64(), expected)
+    let n = read_block(mut s, k.fine.passes[p], contexts, log, mut found)?
+    note_count(mut counts, place, shape, n)
+    n
+}
+
+/// Writes how many values each 8x8 samples of a block have.
+@inline(always) @overflow(wrap)
+priv fn note_count(mut counts: Vec<u8>, at: u64, shape: Shape, n: u64) {
+    let density = ((n + shape.area() - 1) >> (bit_width(shape.area()) - 1)).to_u8()
+    for y in 0..shape.rows { for x in 0..shape.cols { counts[at + y * 32 + x] = density } }
+}
+
+/// The count that the blocks to the left and above suggest.
+@inline(always) @overflow(wrap)
+priv fn expected_count(counts: [u8], at: u64, x: u64, y: u64) -> u64 {
+    if y == 0 { return if x == 0 { 32 } else { counts[at - 1].to_u64() } }
+    let above = counts[at - 32].to_u64()
+    if x == 0 { above } else { (above + counts[at - 1].to_u64() + 1) >> 1 }
+}
+
+/// Adds the lowest frequencies to the coefficients `x`, turns them into samples and clears them. Only the first
+/// `reach` columns of the coefficients are not zero.
+priv fn put_block(shape: Shape, id: u8, lifts: Lifts, low: [f32], low_w: u64, reach: u64, mut x: [f32], mut bench: Workbench, mut out: [f32], stride: u64) {
+    if shape.area() == 1 {
+        if reach == 0 {
+            for y in 0..8 { std.slice.fill(mut out[y * stride..y * stride + 8], low[0]) }
+            return
+        }
+        x[0] = low[0]
+        special_block(shape.method, ((id + 2) & 3).to_u64(), x, mut out, stride)
+    } else {
+        let cols = std.num.max(shape.rows, shape.cols)
+        lift(lifts, low, low_w, shape.rows, shape.cols, mut x, cols * 8)
+        idct_block(x, shape.rows * 8, shape.cols * 8, std.num.max(reach, cols), mut bench, mut out, stride)
+    }
+    std.slice.fill(mut x, 0.0)
+}

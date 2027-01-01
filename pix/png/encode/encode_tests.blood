@@ -1,0 +1,183 @@
+namespace pix.png.encode
+
+priv fn decoded(file: [u8]) -> pix.Raster needs { std.tasks.Tasks } fails { pix.Error } {
+    let image = pix.png.decode(file, pix.Options {})?
+    match image.pixels {
+        .Packed(r) => r,
+        .Planar(_) => fail .Unsupported,
+    }
+}
+
+/// The pixels as r, g, b, a.
+priv fn as_rgba(r: pix.Raster) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let ch = r.layout.channels()
+    for i in 0..r.data.len() / ch {
+        let c = colour_at(r.data, i, ch)
+        for k in 0..4u32 { out.push((c >> (8 * k)).to_u8()) }
+    }
+    out
+}
+
+/// A picture made of `colours` different values of a pixel, or of noise with 0.
+priv fn picture(w: u32, h: u32, layout: pix.Layout, colours: u64, seed: u64) -> pix.Raster {
+    let ch = layout.channels()
+    let pixels = w.to_u64() * h.to_u64()
+    let data = noise(pixels * ch, seed)
+    if colours > 0 {
+        let some = noise(colours * ch, seed + 1)
+        let picks = noise(pixels, seed + 2)
+        for i in 0..pixels {
+            let k = picks[i / 3].to_u64() % colours
+            for c in 0..ch { data[i * ch + c] = some[k * ch + c] }
+        }
+    }
+    pix.Raster { w, h, layout, data: move data }
+}
+
+priv fn check_layouts() needs { std.tasks.Tasks } fails { pix.Error } {
+    let seed: u64 = 1
+    for layout in [pix.Layout.Gray, .GrayAlpha, .Rgb, .Rgba] {
+        for colours in [0u64, 1, 2, 3, 16, 17, 256] {
+            for size in [(1u32, 1u32), (13, 9), (70, 41)] {
+                seed += 1
+                let r = picture(size.0, size.1, layout, colours, seed)
+                let want = as_rgba(r)
+                let pixels = pix.Pixels.Packed(move r)
+                for level in 0..10u8 {
+                    // A third of the levels for each picture, so that every layout meets all of them.
+                    if (level.to_u64() + seed) % 3 != 0 { continue }
+                    let back = decoded(encode(pixels, Options { level, palette: seed % 4 != 0 })?)?
+                    assert back.w == size.0 && back.h == size.1
+                    assert as_rgba(back) == want
+                }
+            }
+        }
+    }
+}
+
+test "pictures of every layout come back unchanged at all levels" {
+    provide { std.tasks.PoolTasks } { check_layouts()? }
+}
+
+/// The colour type and the depth of a file.
+priv fn kind_of(data: Vec<u8>, w: u32, layout: pix.Layout) -> (u8, u8) needs { std.tasks.Tasks } fails { pix.Error } {
+    let h = (data.len() / layout.channels()).to_u32() / w
+    let file = encode(.Packed(pix.Raster { w, h, layout, data: data.clone() }), Options {})?
+    (file[25], file[24])
+}
+
+/// `n` pixels, each the next of `colours`.
+priv fn by_turns(colours: [u8], ch: u64, n: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for i in 0..n * ch { out.push(colours[i % colours.len()]) }
+    out
+}
+
+priv fn check_kinds() needs { std.tasks.Tasks } fails { pix.Error } {
+    assert kind_of(by_turns([0, 0, 0, 255, 255, 255, 255, 255], 4, 1000), 100, .Rgba)? == (0, 1)
+    assert kind_of(by_turns([85, 85, 85, 255, 170, 170, 170, 255], 4, 1000), 100, .Rgba)? == (3, 1)
+    assert kind_of(by_turns([0, 85, 255], 1, 1000), 100, .Gray)? == (0, 2)
+    assert kind_of(by_turns([1, 2, 3, 4, 5, 6], 3, 1000), 100, .Rgb)? == (3, 1)
+    assert kind_of(noise(3000, 1), 100, .Gray)? == (0, 8)
+    assert kind_of(noise(3000, 1), 100, .Rgb)? == (2, 8)
+    assert kind_of(noise(4000, 1), 100, .Rgba)? == (6, 8)
+    assert kind_of(by_turns([1, 2, 3, 0, 4, 5, 6, 255], 4, 1000), 100, .Rgba)? == (3, 1)
+    // A palette would take more room than it saves.
+    assert kind_of(noise(12, 1), 2, .Rgb)? == (2, 8)
+}
+
+test "the file has the smallest colour type that holds the picture" {
+    provide { std.tasks.PoolTasks } { check_kinds()? }
+}
+
+priv fn encoded(r: pix.Raster, level: u8) -> Vec<u8> needs { std.tasks.Tasks } fails { pix.Error } {
+    encode(.Packed(pix.Raster { w: r.w, h: r.h, layout: r.layout, data: r.data.clone() }), Options { level })?
+}
+
+test "the file does not depend on the number of cores" {
+    let r = picture(900, 700, .Rgb, 0, 3)
+    // A flat part and a smooth one beside the noise.
+    for i in 0..600000u64 { r.data[i] = if i < 300000 { 7 } else { (i / 3 % 900 / 4 + i / 2700 & 255).to_u8() } }
+    for level in [1u8, 3, 7] {
+        let (one, many) = (Vec.new<u8>(), Vec.new<u8>())
+        provide { std.tasks.Tasks.Deterministic } { one = encoded(r, level)? }
+        provide { std.tasks.PoolTasks } {
+            many = encoded(r, level)?
+            assert decoded(many)?.data == r.data
+        }
+        assert one == many
+    }
+}
+
+priv fn check_extras() needs { std.tasks.Tasks } fails { pix.Error } {
+    let r = picture(5, 4, .Rgb, 0, 3)
+    let icc = noise(500, 8)
+    // Its own length comes first in a profile.
+    icc[0] = 0
+    icc[1] = 0
+    icc[2] = 1
+    icc[3] = 244
+    for orientation in [pix.Orientation.Up, .FlipX, .Rotate180, .FlipY, .Transpose, .Rotate90, .Transverse, .Rotate270] {
+        let file = encode(.Packed(pix.Raster { w: 5, h: 4, layout: .Rgb, data: r.data.clone() }), Options { orientation, icc: icc.clone() })?
+        let image = pix.png.decode(file, pix.Options {})?
+        assert image.orientation == orientation
+        assert image.icc == icc
+    }
+    assert (try encode(.Packed(pix.Raster { w: 5, h: 4, layout: .Rgb, data: [1, 2, 3] }), Options {})).err() == .Some(pix.Error.Malformed)
+}
+
+test "a picture that is wider than the format allows is an error" {
+    let r = pix.Raster { w: 0x8000_0000, h: 1, layout: .Gray, data: Vec.zeroed_u8(0x8000_0000) }
+    provide { std.tasks.PoolTasks } {
+        assert (try encode(.Packed(move r), Options {})).err() == .Some(pix.Error.TooLarge { w: 0x8000_0000, h: 1 })
+    }
+}
+
+test "orientation and profile are kept, and a raster of the wrong size is an error" {
+    provide { std.tasks.PoolTasks } { check_extras()? }
+}
+
+test "the colour type fits the colour space of the profile" {
+    provide { std.tasks.PoolTasks } {
+        let rgb: Vec<u8> = Vec.filled<u8>(128, 0)
+        rgb[16] = 82; rgb[17] = 71; rgb[18] = 66; rgb[19] = 32
+        let gray: Vec<u8> = Vec.filled<u8>(128, 0)
+        gray[16] = 71; gray[17] = 82; gray[18] = 65; gray[19] = 89
+        let greys: Vec<u8> = []
+        let colours: Vec<u8> = []
+        for i in 0..64u64 {
+            let v = ((i * 37) % 3 * 100).to_u8()
+            greys.push_bytes([v, v, v, 255u8])
+            colours.push_bytes([v, 0, 0, 255u8])
+        }
+        let grey_raster = pix.Raster { w: 8, h: 8, layout: .Rgba, data: greys }
+        let rgb_file = encode(.Packed(grey_raster.clone()), Options { icc: rgb.clone() })?
+        assert rgb_file[25] == 2 || rgb_file[25] == 3
+        let gray_file = encode(.Packed(grey_raster), Options { icc: gray.clone() })?
+        assert gray_file[25] == 0
+        let colour_raster = pix.Raster { w: 8, h: 8, layout: .Rgba, data: colours }
+        assert (try encode(.Packed(colour_raster), Options { icc: gray.clone() })).err() == .Some(pix.Error.Unsupported)
+        // Two grays take one bit, with a gray profile too.
+        let scan = pix.Raster { w: 64, h: 64, layout: .Gray, data: [if i % 7 < 3 { 0u8 } else { 255u8 } for i in 0..4096u64] }
+        let small = encode(.Packed(scan.clone()), Options { icc: gray })?
+        assert small[24] == 1 && small[25] == 0
+        assert decoded(small)?.data == scan.data
+    }
+}
+
+test "gray pixels with an RGB profile come back unchanged" {
+    provide { std.tasks.PoolTasks } {
+        let rgb: Vec<u8> = Vec.filled<u8>(128, 0)
+        rgb[16] = 82; rgb[17] = 71; rgb[18] = 66; rgb[19] = 32
+        for layout in [pix.Layout.Gray, .GrayAlpha] {
+            for palette in [false, true] {
+                let r = picture(70, 41, layout, 0, 5)
+                let want = as_rgba(r)
+                let file = encode(.Packed(move r), Options { icc: rgb.clone(), palette })?
+                assert file[25] == if layout == .Gray { if palette { 3u8 } else { 2u8 } } else { 6u8 }
+                assert as_rgba(decoded(file)?) == want
+            }
+        }
+    }
+}

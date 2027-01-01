@@ -1,0 +1,198 @@
+/// Reads the block structure of a GIF file: the screen, the global table, and each frame with the graphic control in
+/// front of it. The compressed data stays where it is; `gather` joins its sub-blocks later.
+namespace pix.gif
+
+priv const NO_INDEX: u32 = 256
+
+/// `count` RGB triples from `at` on; a count of 0 means that there is no table.
+@derive(Copy)
+priv struct Table { at: u64, count: u64 }
+
+/// One frame as the file stores it.
+priv struct Piece {
+    x: u64,
+    y: u64,
+    w: u64,
+    h: u64,
+    interlace: bool,
+    table: Table,
+    min_code: u64,
+    /// Where the sub-blocks start, and how many bytes they hold together.
+    data_at: u64,
+    data_len: u64,
+    /// All sub-blocks but the last hold 255 bytes.
+    even: bool,
+    disposal: Disposal,
+    /// The index that leaves the screen as it is, or `NO_INDEX`.
+    transparent: u32,
+    delay_ms: u32,
+}
+
+/// What happens to a frame's rectangle before the next frame is drawn.
+@derive(Copy, Eq)
+priv enum Disposal { Keep, Clear, Restore }
+
+/// `icc_at` is where the blocks of the colour profile start, or 0.
+priv struct Movie { w: u32, h: u32, pieces: Vec<Piece>, icc_at: u64 }
+
+/// The settings of a graphic control extension, which hold for the next frame only.
+@derive(Copy)
+priv struct Control { disposal: Disposal = Disposal.Keep, transparent: u32 = NO_INDEX, delay_ms: u32 = 0 }
+
+/// True for a GIF87a or GIF89a signature.
+pub fn sniff(bytes: [u8]) -> bool { bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") }
+
+/// The length of a chain of sub-blocks, the position behind it, and whether it is even. A chain without an end stops
+/// with the file.
+priv fn chain(b: [u8], from: u64) -> (u64, u64, bool) {
+    let len: u64 = 0
+    let even = true
+    let at = from
+    let short = false
+    while at < b.len() {
+        let n = b[at].to_u64()
+        at += 1
+        if n == 0 { return (len, at, even) }
+        if short { even = false }
+        short = n != 255
+        let there = std.num.min(n, b.len() - at)
+        len += there
+        at += there
+    }
+    (len, at, even)
+}
+
+/// The table that a flag byte announces at `at`, and the position behind it.
+priv fn table_at(flags: u8, at: u64) -> (Table, u64) {
+    if flags & 0x80 == 0 { return (Table { at, count: 0 }, at) }
+    let count = 2u64 << (flags & 7).to_u64()
+    (Table { at, count }, at + count * 3)
+}
+
+/// Reads every frame, or only the first with `first_only`. What comes after a damaged block is left out.
+priv fn movie(b: [u8], first_only: bool) -> Movie fails { pix.Error } {
+    if b.len() < 13 || !sniff(b) { fail .Malformed }
+    let (global, start) = table_at(b[10], 13)
+    let at = start
+    let control = Control {}
+    let icc_at: u64 = 0
+    let pieces: Vec<Piece> = []
+    while at < b.len() {
+        let tag = b[at]
+        if tag == 0x21 && at + 2 < b.len() {
+            if b[at + 1] == 0xf9 && b[at + 2] >= 4 && at + 7 <= b.len() { control = control_at(b, at + 3) }
+            // Plain text is drawn like a picture, so it uses up the control in front of it.
+            if b[at + 1] == 0x01 { control = Control {} }
+            // A profile extension without data is no profile.
+            if b[at + 1] == 0xff && b[at + 2] == 11 && at + 14 < b.len() && icc_at == 0 && b[at + 14] != 0 && b[at + 3..at + 14] == b"ICCRGBG1012" {
+                icc_at = at + 14
+            }
+            let (_, next, _) = chain(b, at + 2)
+            at = next
+        } else if tag == 0x2c && at + 11 <= b.len() {
+            let .Some(piece) = piece_at(b, at + 1, global, control) else { break }
+            at = piece.data_at
+            let (data_len, next, even) = chain(b, at)
+            at = next
+            if piece.w > 0 && piece.h > 0 {
+                piece.data_len = data_len
+                piece.even = even
+                pieces.push(move piece)
+                if first_only { break }
+            }
+            control = Control {}
+        } else if tag == 0 {
+            // Some writers leave empty blocks between the frames.
+            at += 1
+        } else {
+            break
+        }
+    }
+    if pieces.is_empty() { fail .Malformed }
+    let first = pieces[0]
+    let (w, h) = (std.bytes.load_u16_le(b, 6).to_u32(), std.bytes.load_u16_le(b, 8).to_u32())
+    Movie {
+        w: if w == 0 { (first.x + first.w).to_u32() } else { w },
+        h: if h == 0 { (first.y + first.h).to_u32() } else { h },
+        pieces: move pieces,
+        icc_at,
+    }
+}
+
+/// The data of a chain of sub-blocks, joined: the profile of an application extension.
+priv fn sub_blocks(b: [u8], from: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at = from
+    while at < b.len() {
+        let n = b[at].to_u64()
+        if n == 0 { break }
+        let end = std.num.min(at + 1 + n, b.len())
+        out.push_bytes(b[at + 1..end])
+        at = end
+    }
+    out
+}
+
+priv fn control_at(b: [u8], at: u64) -> Control {
+    Control {
+        disposal: match (b[at] >> 2) & 7 { 2 => .Clear, 3 => .Restore, _ => .Keep },
+        transparent: if b[at] & 1 != 0 { b[at + 3].to_u32() } else { NO_INDEX },
+        delay_ms: std.bytes.load_u16_le(b, at + 1).to_u32() * 10,
+    }
+}
+
+/// The frame whose image descriptor is at `at`, still without the length of its data.
+priv fn piece_at(b: [u8], at: u64, global: Table, control: Control) -> Option<Piece> {
+    let flags = b[at + 8]
+    let (local, next) = table_at(flags, at + 9)
+    if next >= b.len() || b[next] < 1 || b[next] > 8 { return .None }
+    .Some(Piece {
+        x: std.bytes.load_u16_le(b, at).to_u64(),
+        y: std.bytes.load_u16_le(b, at + 2).to_u64(),
+        w: std.bytes.load_u16_le(b, at + 4).to_u64(),
+        h: std.bytes.load_u16_le(b, at + 6).to_u64(),
+        interlace: flags & 0x40 != 0,
+        table: if local.count > 0 { local } else { global },
+        min_code: b[next].to_u64(),
+        data_at: next + 1,
+        data_len: 0,
+        even: true,
+        disposal: control.disposal,
+        transparent: control.transparent,
+        delay_ms: control.delay_ms,
+    })
+}
+
+/// Bytes that may be read behind the codes.
+priv const CODE_PAD: u64 = 16
+/// Sub-blocks that one task copies.
+priv const BLOCKS_PER_TASK: u64 = 2048
+
+/// The bytes of all sub-blocks in a row, with `CODE_PAD` zeros behind them.
+priv fn gather(b: [u8], p: Piece) -> Vec<u8> needs { std.tasks.Tasks } {
+    let out = Vec.filled<u8>(p.data_len + CODE_PAD, 0)
+    if p.even {
+        let len = p.data_len
+        std.tasks.par_for_chunks_mut<u8>(mut out.view_of_mut(), 255 * BLOCKS_PER_TASK) { task, mut part =>
+            let first = task * BLOCKS_PER_TASK
+            let end = std.num.min(part.len(), std.num.max(len, first * 255) - first * 255)
+            let done: u64 = 0
+            while done < end {
+                let n = std.num.min(255, end - done)
+                let from = p.data_at + (first + done / 255) * 256 + 1
+                std.slice.copy_bytes(mut part[done..done + n], b[from..from + n])
+                done += n
+            }
+        }
+        return out
+    }
+    let at = p.data_at
+    let done: u64 = 0
+    while done < p.data_len {
+        let n = std.num.min(b[at].to_u64(), p.data_len - done)
+        std.slice.copy_bytes(mut out[done..done + n], b[at + 1..at + 1 + n])
+        done += n
+        at += 1 + n
+    }
+    out
+}

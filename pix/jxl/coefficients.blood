@@ -1,0 +1,191 @@
+/// The coefficients of a VarDCT frame: their codes and scan orders, and the loop that reads those of a block.
+/// Follows libjxl's coeff_order.cc, ac_context.h and dec_group.cc (BSD-3).
+namespace pix.jxl
+
+/// Where the next coefficient of a scan goes, and its step size relative to the block's.
+@derive(Copy)
+priv struct Slot { pub at: u32, pub step: f32 }
+
+/// The codes and scans of one pass.
+priv struct PassCodes {
+    pub codes: Codes,
+    /// Cluster of every context, with some room behind the last.
+    pub map: Vec<u8>,
+    /// For each kind of block in each set where the entries of its contexts begin, see `root_of`.
+    pub roots: Vec<[u16; 512]>,
+    /// For each table of weights and plane; empty for tables that no block uses.
+    pub scans: Vec<Vec<Slot>>,
+}
+
+pub struct Fine {
+    pub sets: u64,
+    pub passes: Vec<PassCodes>,
+    /// Whether the first pass holds only the higher bits of the values.
+    pub shifted: bool,
+    /// Where the coefficients go if the blocks are drawn smaller; empty if they are not.
+    pub drawn: Vec<Vec<Slot>> = [],
+    /// For frames with several passes where in the scans of the last one the coefficients are, in their own order.
+    pub places: Vec<Vec<u32>> = [],
+}
+
+priv const COUNT_CONTEXTS: u64 = 37
+priv const VALUE_CONTEXTS: u64 = 458
+/// Damaged files can reach a few contexts behind the last.
+priv const SPARE_CONTEXTS: u64 = 16
+
+/// Twice the context by how many coefficients were passed, per 8x8 block.
+priv const PASSED: [u16; 64] = [
+    0, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28,
+    30, 30, 32, 32, 34, 34, 36, 36, 38, 38, 40, 40, 42, 42, 44, 44,
+    46, 46, 46, 46, 48, 48, 48, 48, 50, 50, 50, 50, 52, 52, 52, 52,
+    54, 54, 54, 54, 56, 56, 56, 56, 58, 58, 58, 58, 60, 60, 60, 60,
+]
+/// The same by how many values other than zero are still to come.
+priv const STILL_TO_COME: [u16; 64] = [
+    0, 0, 62, 124, 124, 186, 186, 186, 186, 246, 246, 246, 246, 304, 304, 304,
+    304, 304, 304, 304, 304, 360, 360, 360, 360, 360, 360, 360, 360, 360, 360, 360,
+    360, 412, 412, 412, 412, 412, 412, 412, 412, 412, 412, 412, 412, 412, 412, 412,
+    412, 412, 412, 412, 412, 412, 412, 412, 412, 412, 412, 412, 412, 412, 412, 412,
+]
+
+/// Most rows of context tables that the passes of a frame may hold: one for each histogram set, kind of block and pass.
+priv const MAX_CONTEXT_ROWS: u64 = 1 << 16
+
+priv fn context_rows_fit(sets: u64, kinds: u64, passes: u64) -> bool { sets * kinds * passes <= MAX_CONTEXT_ROWS }
+
+/// Reads the global section of the coefficients. `used` tells which tables of weights blocks refer to.
+priv fn read_fine(mut r: Bits, f: Frame, k: BlockKinds, spread: Spread, used: [bool; 17]) -> Fine fails { pix.Error } {
+    let (dw, dh) = f.dc_groups()
+    let recipes = read_recipes(mut r, spread, 1 + 3 * dw * dh)?
+    let (gw, gh) = f.groups()
+    let sets = 1 + r.take(bit_width(gw * gh - 1))?
+    if !context_rows_fit(sets, k.count, f.passes.count) { fail .Unsupported }
+    let steps: Vec<Vec<f32>> = []
+    for t in 0..QUANT_TABLES { steps.push(if used[t] { steps_of(recipes[t], t)? } else { [] }) }
+    let passes: Vec<PassCodes> = []
+    for _p in 0..f.passes.count {
+        let orders = read_orders(mut r, used)?
+        let scans: Vec<Vec<Slot>> = []
+        for t in 0..QUANT_TABLES {
+            for c in 0..3 {
+                let scan: Vec<Slot> = []
+                if used[t] {
+                    let size = steps[t].len() / 3
+                    for at in orders[TABLE_ORDERS[t] * 3 + c] { scan.push(Slot { at, step: steps[t][c * size + at.to_u64()] }) }
+                }
+                scans.push(move scan)
+            }
+        }
+        let codes = read_codes(mut r, sets * k.count * (COUNT_CONTEXTS + VALUE_CONTEXTS))?
+        let map = codes.map.clone()
+        for _i in 0..SPARE_CONTEXTS { map.push(0) }
+        passes.push(PassCodes { roots: roots_of(codes, map, sets, k.count), codes, map, scans })
+    }
+    let fine = Fine { sets, passes, shifted: f.passes.shifts[0] != 0 }
+    if fine.passes.len() > 1 || fine.shifted {
+        for scan in fine.passes[fine.passes.len() - 1].scans {
+            let places: Vec<u32> = Vec.filled(scan.len(), 0)
+            for i in 0..scan.len() { places[scan[i].at.to_u64()] = i.to_u32() }
+            fine.places.push(move places)
+        }
+    } else {
+        fine.places = Vec.filled(3 * QUANT_TABLES, [])
+    }
+    fine
+}
+
+priv fn roots_of(codes: Codes, map: Vec<u8>, sets: u64, kinds: u64) -> Vec<[u16; 512]> {
+    let out: Vec<[u16; 512]> = Vec.with_capacity(sets * kinds)
+    for i in 0..sets * kinds {
+        let from = first_value(i / kinds, i % kinds, kinds)
+        let row: [u16; 512] = [0; 512]
+        for x in 0..VALUE_CONTEXTS + SPARE_CONTEXTS { row[x] = root_of(view_codes(codes), codes.prefix, map[from + x].to_u64()).to_u16() }
+        out.push(row)
+    }
+    out
+}
+
+/// The first context for the values of blocks of `kind`.
+@inline(always) @overflow(wrap)
+priv fn first_value(set: u64, kind: u64, kinds: u64) -> u64 { (set * (COUNT_CONTEXTS + VALUE_CONTEXTS) + COUNT_CONTEXTS) * kinds + VALUE_CONTEXTS * kind }
+
+/// The scan orders of a pass: for each kind and plane the positions one after the other.
+priv fn read_orders(mut r: Bits, used: [bool; 17]) -> Vec<Vec<u32>> fails { pix.Error } {
+    let stored = r.u32(.Const(0x5F), .Const(0x13), .Const(0), .Bits { n: 13, offset: 0 })?
+    let needed: [bool; 13] = [false; 13]
+    for t in 0..QUANT_TABLES { if used[t] { needed[TABLE_ORDERS[t]] = true } }
+    let out: Vec<Vec<u32>> = []
+    let codes: Option<Codes> = .None
+    if stored != 0 { codes = .Some(read_codes(mut r, PERMUTATION_CONTEXTS)?) }
+    if codes is .Some(codes) {
+        let s = Source.open(codes, r, 0)?
+        for o in 0..ORDERS {
+            let (rows, cols) = ORDER_SIZES[o]
+            let is_stored = (stored >> o) & 1 == 1
+            let usual = if is_stored || needed[o] { natural_order(rows, cols) } else { [] }
+            for _c in 0..3 {
+                if !is_stored {
+                    out.push(usual.clone())
+                    continue
+                }
+                let order = read_permutation(mut s, codes, rows * cols, usual.len())?
+                for at in mut order { at = usual[at.to_u64()] }
+                out.push(move order)
+            }
+        }
+        s.close()?
+        r.skip(s.bits.at() - r.at())?
+        return out
+    }
+    for o in 0..ORDERS {
+        let (rows, cols) = ORDER_SIZES[o]
+        for _c in 0..3 { out.push(if needed[o] { natural_order(rows, cols) } else { [] }) }
+    }
+    out
+}
+
+/// The context of the value at place `k` if `left` others than zero are still to come. `last` tells if the one before
+/// was such.
+@inline(always) @overflow(wrap)
+priv fn context_at(left: u64, k: u64, log: u64, last: u64) -> u64 {
+    STILL_TO_COME[((left + (1u64 << log) - 1) >> log) & 63].to_u64() + PASSED[(k >> log) & 63].to_u64() + last
+}
+
+/// Which contexts a block uses: the one for the count of its coefficients and the first for their values, whose entries
+/// are found through `row` of `PassCodes.roots`.
+@derive(Copy)
+priv struct Contexts { count: u64, values: u64, row: u64 }
+
+@overflow(wrap)
+priv fn contexts_of(k: BlockKinds, set: u64, plane: u64, order: u64, step: u64, class: u64, expected: u64) -> Contexts {
+    let at = (if plane < 2 { plane ^ 1 } else { 2 }) * ORDERS + order
+    let step_class: u64 = 0
+    for t in k.step_limits { if step > t { step_class += 1 } }
+    let kind = k.map[(at * (k.step_limits.len() + 1) + step_class) * k.low_classes + class].to_u64()
+    let first = set * k.count * (COUNT_CONTEXTS + VALUE_CONTEXTS)
+    let by_count = if expected < 8 { expected } else { 4 + std.num.min(expected, 64) / 2 }
+    Contexts { count: first + by_count * k.count + kind, values: first_value(set, kind, k.count), row: set * k.count + kind }
+}
+
+/// Reads the coefficients of a block of `1 << log` times 64. Each goes to `found` as its coded value (upper
+/// half) and its place in the scan. Returns how many values it is.
+@overflow(wrap)
+priv fn read_block(mut s: Source, p: PassCodes, at: Contexts, log: u64, mut found: [u64]) -> u64 fails { pix.Error } {
+    let area = 1u64 << log
+    let size = area * 64
+    let announced = s.next_of(p.codes, p.map[at.count].to_u64()).to_u64()
+    if announced > size - area { fail .Malformed }
+    let (left, k, n) = (announced, area, 0u64)
+    let last: u64 = if announced > size / 16 { 0 } else { 1 }
+    while left != 0 && k < size {
+        let context = context_at(left, k, log, last)
+        let v = s.next_of(p.codes, p.map[at.values + context].to_u64()).to_u64()
+        found[n] = (v << 32) | k
+        last = if v != 0 { 1 } else { 0 }
+        n += last
+        left -= last
+        k += 1
+    }
+    if left != 0 { fail .Malformed }
+    n
+}

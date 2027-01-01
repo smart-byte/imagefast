@@ -1,0 +1,11 @@
+/// JPEG encoder (ITU-T T.81): baseline, optimised and progressive files, with EXIF orientation, ICC profiles and restart markers.
+Package {
+    name: "pix.jpeg.encode"
+    caps: [.Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.color", caps: [.Scheduler] }
+        Dep { name: "pix.jpeg.tables" }
+        Dep { name: "pix.simd" }
+    ]
+}

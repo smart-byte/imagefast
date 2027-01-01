@@ -1,0 +1,328 @@
+/// A group of 256 by 256 pixels, from its samples to symbols: tiles of 64 by 64 pixels are transformed and rounded one after
+/// the other, and coded when a row of four is there.
+namespace pix.jxl.encode
+
+/// Blocks of 8 by 8 along the sides of a group and of a tile.
+priv const GROUP_BLOCKS: u64 = 32
+priv const TILE_BLOCKS: u64 = 8
+priv const TILE: u64 = 64
+
+/// The samples of `w` by `h` pixels, `step` bytes each, in rows that are `stride` bytes apart.
+@derive(Copy)
+priv struct View { pub data: [u8], pub stride: u64, pub step: u64, pub w: u64, pub h: u64 }
+
+/// What a group is coded as. The vectors after the first two have a value for each block, row by row, or one for each tile.
+priv struct Piece {
+    pub symbols: Vec<u16> = [],
+    pub alpha: Vec<u16> = [],
+    /// The means of the blocks, one channel after the other.
+    pub low: Vec<i16>,
+    /// The shape of the block that begins here, or `COVERED`.
+    pub shapes: Vec<u8>,
+    /// How X and B follow Y.
+    pub tints: [Vec<i8>; 2],
+}
+
+priv const COVERED: u8 = 255
+
+/// Scratch of a worker. The transformed samples of a tile and the levels of a row of tiles lie in squares of 16 by 16
+/// pixels, each with its four blocks one after the other.
+pub struct Desk {
+    planes: [[f32; 4096]; 3],
+    waves: [[f32; 4096]; 3],
+    /// The levels of brightness as numbers, and the means of the blocks of a tile, row by row.
+    drawn: [f32; 4096],
+    means: [[f32; 64]; 3],
+    levels: [[i16; 16384]; 3],
+    /// How many coefficients other than zero the blocks of the row above and those of this one have.
+    above: [[u8; 32]; 3],
+    values: [i16; 256],
+    symbols: [u16; 65536],
+    trial: Trial,
+}
+
+pub fn Desk.new() -> Box<Desk> {
+    Box.new(Desk {
+        planes: [[0.0; 4096]; 3], waves: [[0.0; 4096]; 3], drawn: [0.0; 4096], means: [[0.0; 64]; 3], levels: [[0; 16384]; 3], above: [[0; 32]; 3],
+        values: [0; 256], symbols: [0; 65536],
+        trial: Trial { whole: [0.0; 256], tall: [0.0; 256], wide: [0.0; 256] },
+    })
+}
+
+/// How many rows of blocks and blocks in each there are.
+@derive(Copy)
+priv struct Extent { across: u64, down: u64 }
+
+/// The `cols` by `rows` blocks of a tile, from column `x` and row `y` of its group on. `first` is the first among the group's.
+@derive(Copy)
+priv struct Tile { x: u64, y: u64, cols: u64, rows: u64, first: u64 }
+
+/// Where the block at column `x` and row `y` of a row of tiles is among the levels, in blocks.
+@inline(always) @overflow(wrap)
+priv fn spot_of(x: u64, y: u64, tiles: u64) -> u64 { ((y >> 1) * 4 * tiles + (x >> 1)) * 4 + (y & 1) * 2 + (x & 1) }
+
+/// Codes a group.
+priv fn code_group(v: View, l: Light, s: Steps, scans: Scans, mut desk: Desk, mut counts: [u32]) -> Piece {
+    let gray = v.step < 3
+    let e = Extent { across: ceil_div(v.w, 8), down: ceil_div(v.h, 8) }
+    let area = e.across * e.down
+    let tiles = squares(e.across, e.down, TILE_BLOCKS)
+    let p = Piece { low: Vec.filled(3 * area, 0), shapes: Vec.filled(area, SQUARE_8), tints: [Vec.filled(tiles, 0), Vec.filled(tiles, 0)] }
+    for down in 0..ceil_div(e.down, TILE_BLOCKS) {
+        let y = TILE_BLOCKS * down
+        let rows = std.num.min(TILE_BLOCKS, e.down - y)
+        for across in 0..ceil_div(e.across, TILE_BLOCKS) {
+            let x = TILE_BLOCKS * across
+            let t = Tile { x, y, cols: std.num.min(TILE_BLOCKS, e.across - x), rows, first: y * e.across + x }
+            load_tile(v, l, t, mut desk)
+            code_tile(s, gray, t, e, mut desk, mut p)
+        }
+        for row in y..y + rows {
+            let n = write_row(scans, gray, row, e, p, mut desk)
+            p.symbols.append_copy(desk.symbols[0..n].to_vec())
+        }
+    }
+    count(p.symbols, mut counts)
+    p
+}
+
+/// Converts the pixels of a tile. The last ones fill the blocks at the edges.
+@overflow(wrap)
+priv fn load_tile(v: View, l: Light, t: Tile, mut desk: Desk) {
+    let n = std.num.min(TILE, v.w - 8 * t.x)
+    for row in 0..8 * t.rows {
+        let from = std.num.min(8 * t.y + row, v.h - 1) * v.stride + 8 * t.x * v.step
+        l.convert(v.data[from..from + n * v.step], v.step, mut desk.planes, TILE * row)
+    }
+}
+
+/// Levels are zero below these numbers, for brightness and the colours. Exact rounding would begin at a half.
+priv const LEAST_BRIGHT: f32 = 0.6
+priv const LEAST_COLOR: f32 = 0.64
+
+/// Only a profile with senseless numbers leads further, and differences of larger means would not fit their symbols.
+priv const MOST_MEAN: i32 = 16383
+
+/// Transforms and rounds a tile.
+@overflow(wrap)
+priv fn code_tile(s: Steps, gray: bool, t: Tile, e: Extent, mut desk: Desk, mut p: Piece) {
+    find_shapes(s, t, e, mut desk, mut p)
+    for by in 0..t.rows {
+        for bx in 0..t.cols {
+            let shape = p.shapes[t.first + by * e.across + bx]
+            if shape == COVERED { continue }
+            let ((size, gap), at, to) = (size_of_shape(shape), 64 * spot_of(bx, by, 1), 64 * spot_of(t.x + bx, by, 4))
+            for i in 0..1u64 << size {
+                let (from, into, table) = (at + i * gap, to + i * gap, table_at(size) + 64 * i)
+                find_levels(
+                    desk.waves[1][from..from + 64], s.units[1][table..table + 64], LEAST_BRIGHT, mut desk.drawn[from..from + 64],
+                    mut desk.levels[1][into..into + 64],
+                )
+            }
+            note_means(desk.waves[1][at..at + 32], shape, 8 * by + bx, mut desk.means[1])
+        }
+    }
+    if !gray { for c in [0u64, 2] { code_color(s, c, t, e, mut desk, mut p) } }
+    round_means(s, gray, mut desk.means)
+    for c in 0..3 {
+        for by in 0..t.rows {
+            let to = c * e.down * e.across + t.first + by * e.across
+            for bx in 0..t.cols { p.low[to + bx] = std.num.clamp(desk.means[c][8 * by + bx].to_i32(), -MOST_MEAN, MOST_MEAN).to_i16() }
+        }
+    }
+}
+
+/// Transforms the brightness of a tile and chooses the shapes of its blocks. A block at the edge without neighbours stays small.
+@overflow(wrap)
+priv fn find_shapes(s: Steps, t: Tile, e: Extent, mut desk: Desk, mut p: Piece) {
+    for by in 0..t.rows {
+        for bx in 0..t.cols {
+            let (block, at) = (t.first + by * e.across + bx, 64 * spot_of(bx, by, 1))
+            if (by | 1) >= t.rows || (bx | 1) >= t.cols {
+                dct_square_8(desk.planes[1][512 * by + 8 * bx..], TILE, mut desk.waves[1][at..at + 64])
+                continue
+            }
+            if (by | bx) & 1 != 0 { continue }
+            let shapes = choose_shapes(desk.planes[1][512 * by + 8 * bx..], s, mut desk.waves[1][at..at + 256], mut desk.trial)
+            for i in 0..4 { p.shapes[block + (i >> 1) * e.across + (i & 1)] = shapes[i] }
+        }
+    }
+}
+
+/// Transforms and rounds a colour of a tile, less the part that follows brightness.
+@overflow(wrap)
+priv fn code_color(s: Steps, c: u64, t: Tile, e: Extent, mut desk: Desk, mut p: Piece) {
+    let sums: (f32, f32) = (0.0, 0.0)
+    for by in 0..t.rows {
+        for bx in 0..t.cols {
+            let shape = p.shapes[t.first + by * e.across + bx]
+            if shape == COVERED { continue }
+            let ((size, gap), at) = (size_of_shape(shape), 64 * spot_of(bx, by, 1))
+            transform(shape, desk.planes[c][512 * by + 8 * bx..], mut desk.waves[c][at..])
+            for i in 0..1u64 << size {
+                let (from, table) = (at + i * gap, table_at(size) + 64 * i)
+                follow(desk.waves[1][from..from + 64], desk.waves[c][from..from + 64], s.units[c][table..table + 64], mut sums)
+            }
+            note_means(desk.waves[c][at..at + 32], shape, 8 * by + bx, mut desk.means[c])
+        }
+    }
+    // Blue usually equals brightness.
+    let base = if c == 2 { 1.0f32 } else { 0.0 }
+    let share = std.num.clamp(((sums.0 - base * sums.1) / (sums.1 + 0.01) * TINT_STEPS).round(), -128.0, 127.0)
+    p.tints[c / 2][t.y / TILE_BLOCKS * ceil_div(e.across, TILE_BLOCKS) + t.x / TILE_BLOCKS] = share.to_i8()
+    let tint = base + share / TINT_STEPS
+    for by in 0..t.rows {
+        for bx in 0..t.cols {
+            let shape = p.shapes[t.first + by * e.across + bx]
+            if shape == COVERED { continue }
+            let ((size, gap), at, to) = (size_of_shape(shape), 64 * spot_of(bx, by, 1), 64 * spot_of(t.x + bx, by, 4))
+            for i in 0..1u64 << size {
+                let (from, into, table) = (at + i * gap, to + i * gap, table_at(size) + 64 * i)
+                find_tinted_levels(
+                    desk.waves[c][from..from + 64], s.units[c][table..table + 64], LEAST_COLOR, desk.drawn[from..from + 64],
+                    s.ratios[c][table..table + 64], tint, mut desk.levels[c][into..into + 64],
+                )
+            }
+        }
+    }
+}
+
+/// How finely the share of brightness in a colour is stored.
+priv const TINT_STEPS: f32 = 84.0
+
+/// The lowest wave of 16 samples times this is half the difference between the means of their two halves.
+priv const SLOPE: f32 = 0.9018035
+
+/// The means of the blocks that a shape covers, which it has as its lowest frequencies. They go to place `to` of a tile.
+@inline(always) @overflow(wrap)
+priv fn note_means(v: [f32], shape: u8, to: u64, mut means: [f32; 64]) requires v.len == 32 {
+    if shape == SQUARE_8 {
+        means[to & 63] = v[0] * (1.0 / 64.0)
+    } else if shape == SQUARE_16 {
+        let (mean, right, down, both) = (v[0] * (1.0 / 256.0), v[16] * (SLOPE / 256.0), v[1] * (SLOPE / 256.0), v[17] * (SLOPE * SLOPE / 256.0))
+        means[to & 63] = mean + right + (down + both)
+        means[(to + 1) & 63] = mean - right + (down - both)
+        means[(to + 8) & 63] = mean + right - (down + both)
+        means[(to + 9) & 63] = mean - right - (down - both)
+    } else {
+        let (mean, slope) = (v[0] * (1.0 / 128.0), v[1] * (SLOPE / 128.0))
+        means[to & 63] = mean + slope
+        means[(to + (if shape == WIDE { 1 } else { 8 })) & 63] = mean - slope
+    }
+}
+
+/// Turns the means of a tile into levels. Blue is stored as what brightness does not tell.
+@inline(never) @overflow(wrap)
+priv fn round_means(s: Steps, gray: bool, mut means: [[f32; 64]; 3]) {
+    let r = std.simd.f32x8.splat(ROUNDER)
+    for i in 0..8 {
+        let bright = std.simd.f32x8.load_slice(means[1], 8 * i) * std.simd.f32x8.splat(s.low_units[1]) + r - r
+        std.simd.f32x8.store_slice(bright, mut means[1], 8 * i)
+        if gray { continue }
+        let red = std.simd.f32x8.load_slice(means[0], 8 * i) * std.simd.f32x8.splat(s.low_units[0]) + r - r
+        let told = bright * std.simd.f32x8.splat(s.low_units[2] / s.low_units[1])
+        let blue = std.simd.f32x8.load_slice(means[2], 8 * i) * std.simd.f32x8.splat(s.low_units[2]) - told + r - r
+        std.simd.f32x8.store_slice(red, mut means[0], 8 * i)
+        std.simd.f32x8.store_slice(blue, mut means[2], 8 * i)
+    }
+}
+
+/// Codes a row of blocks of a group. Returns how many symbols that took.
+@overflow(wrap)
+priv fn write_row(scans: Scans, gray: bool, row: u64, e: Extent, p: Piece, mut desk: Desk) -> u64 {
+    let left: [u64; 3] = [0; 3]
+    let n: u64 = 0
+    for x in 0..e.across {
+        let shape = p.shapes[row * e.across + x]
+        if shape == COVERED {
+            for c in 0..3 { left[c] = desk.above[c][x].to_u64() }
+            continue
+        }
+        let (size, gap) = size_of_shape(shape)
+        for c in [1u64, 0, 2] {
+            if gray && c != 1 {
+                note(mut desk.symbols, mut n, 0, scans.counts[kind_of(c, size)][if row + x == 0 { count_context(32) } else { 0 }].to_u64())
+                continue
+            }
+            let up = desk.above[c][x].to_u64()
+            let expected = if x == 0 { if row == 0 { 32 } else { up } } else if row == 0 { left[c] } else { (left[c] + up + 1) / 2 }
+            let at = 64 * spot_of(x, row % TILE_BLOCKS, 4)
+            let kind = kind_of(c, size)
+            let found = write_block(
+                scans, size, gap, kind, desk.levels[c][at..], scans.counts[kind][count_context(expected)].to_u64(), mut desk.values, mut desk.symbols,
+                mut n,
+            )
+            // What the neighbours see is the mean of the blocks that it covers.
+            let each = (found + (1 << size) - 1) >> size
+            left[c] = each
+            desk.above[c][x] = each.to_u8()
+            if shape == WIDE || shape == SQUARE_16 { desk.above[c][x + 1] = each.to_u8() }
+        }
+    }
+    n
+}
+
+/// Which of 64 levels are not zero.
+@inline(always) @overflow(wrap)
+priv fn mask_of_levels(levels: [i16]) -> u64 requires levels.len == 64 {
+    let mask: u64 = 0
+    for i in 0..4 { mask = mask | (std.simd.boolx16.bitmask(std.simd.i16x16.load_slice(levels, 16 * i) != std.simd.i16x16.splat(0)).to_u64() << (16 * i)) }
+    mask
+}
+
+/// Codes the levels of a block with `64 << size` coefficients, whose parts of 64 lie `gap` apart. Returns how many are not zero.
+@overflow(wrap)
+priv fn write_block(scans: Scans, size: u64, gap: u64, kind: u64, levels: [i16], context: u64, mut values: [i16; 256], mut out: [u16; 65536], mut n: u64) -> u64 {
+    let masks: [u64; 4] = [0; 4]
+    let found: u64 = 0
+    for w in 0..1u64 << size {
+        let own = levels[gap * w..gap * w + 64]
+        let mask = mask_of_levels(own)
+        while mask != 0 {
+            let i = mask.trailing_zeros()
+            mask = mask & (mask - 1)
+            let place = scans.place[table_at(size) + 64 * w + i].to_u64()
+            values[place] = own[i]
+            masks[place / 64] = masks[place / 64] | (1u64 << (place % 64))
+            found += 1
+        }
+    }
+    note(mut out, mut n, found, context)
+    let (k, left) = (1u64 << size, found)
+    let after: u64 = if found > (4 << size) { 0 } else { 1 }
+    for w in 0..1u64 << size {
+        while masks[w] != 0 {
+            let place = 64 * w + masks[w].trailing_zeros()
+            masks[w] = masks[w] & (masks[w] - 1)
+            // The contexts after a zero, and those of the next symbol.
+            let row = scans.rows[size][left].to_u64()
+            let first = scans.values[kind][((after << 12) + row + k) & 8191]
+            let run = place - k
+            for i in 0..run / 16 + 1 { std.simd.u16x16.store_slice(std.simd.u16x16.load_slice(scans.values[kind], row + k + 16 * i), mut out, n + 16 * i) }
+            out[n & 65535] = first
+            n += run
+            let v = values[place].to_i64()
+            note(mut out, mut n, ((v << 1) ^ (v >> 63)).to_u64(), (if run == 0 { first } else { scans.values[kind][(row + place) & 8191] }).to_u64())
+            after = 1
+            k = place + 1
+            left -= 1
+        }
+    }
+    found
+}
+
+/// Adds the symbols of a number at the end.
+@inline(always) @overflow(wrap)
+priv fn note(mut out: [u16; 65536], mut n: u64, value: u64, context: u64) {
+    if value < VALUES {
+        out[n & 65535] = ((value << CONTEXT_BITS) | context).to_u16()
+        n += 1
+        return
+    }
+    let more: Vec<u16> = []
+    push_number_in(mut more, value, context)
+    for s in more {
+        out[n & 65535] = s
+        n += 1
+    }
+}

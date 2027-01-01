@@ -1,0 +1,164 @@
+// Kernel: rgb_eight turns eight pixels of YCbCr into camera RGB.
+// Reference: pix/raw/canon/reduced.blood#rgb_of
+// Test: pix/raw/canon/canon_tests.blood#reduced files become RGB with chroma between its samples
+/// CR2: sRAW and mRAW, pictures the camera has already demosaiced and reduced. They hold YCbCr with
+/// chroma at half the width, and for mRAW half the height. This turns them back into camera RGB as dcraw's
+/// `canon_sraw_load_raw` does.
+namespace pix.raw.canon
+
+/// Chroma is stored with this offset.
+priv const CHROMA_ZERO: i32 = 16384
+
+/// How the camera's firmware turned RGB into YCbCr.
+@derive(Copy)
+priv struct Recipe {
+    /// Added to chroma before the matrix.
+    hue: i32,
+    /// Uses the matrix with 14 fractional bits, else the older one with sums.
+    precise: bool,
+    luma_offset: i32,
+    factors: [u32; 3],
+}
+
+priv fn recipe_of(notes: Notes, lumas: u64) -> Recipe {
+    let id = notes.id
+    let newer = id >= 0x8000_0281 || (id == 0x8000_0218 && notes.firmware > 1000006)
+    Recipe {
+        hue: (if newer { (lumas - 1) << 1 } else { lumas << 2 }).to_i32(),
+        precise: id == 0x8000_0218 || id == 0x8000_0250 || id == 0x8000_0261 || id == 0x8000_0281 || id == 0x8000_0287,
+        luma_offset: if id < 0x8000_0218 { 512 } else { 0 },
+        factors: notes.reduced,
+    }
+}
+
+/// The RGB samples of a reduced file.
+priv fn read_reduced(strip: [u8], head: pix.ljpeg.Header, cut: pix.ljpeg.Columns, notes: Notes, w: u64, h: u64) -> Vec<u16>
+    needs { std.tasks.Tasks } fails { pix.Error }
+{
+    let values = head.values()
+    let lumas = head.lumas.to_u64()
+    let tall = lumas / 2
+    let row = head.row()
+    let units_h = head.rows()
+    // Slices count samples; each cuts whole groups of `values`.
+    if cut.width % values != 0 || cut.count > row || cut.count * cut.width > row { fail .Malformed }
+    if row * units_h / 8 > strip.len() || row * units_h / 4 > w * h { fail .Malformed }
+    let units = decode_strip(strip, cut, row, units_h)?
+    let recipe = recipe_of(notes, lumas)
+    let out: Vec<u16> = Vec.filled<u16>(w * h * 3, 0)
+    std.tasks.par_for_chunks_mut<u16>(mut out.view_of_mut(), w * 3 * 2 * 16) { band, mut rows =>
+        let line = Line { y: Vec.filled<i32>(w, 0), cb: Vec.filled<i32>(w, 0), cr: Vec.filled<i32>(w, 0) }
+        for r in 0..rows.len() / (w * 3) {
+            let y = band * 32 + r
+            let above = units.view_of()[y / tall * row..(y / tall + 1) * row]
+            // A row between two that have chroma takes their mean.
+            let below = if y % tall == 1 && y + 1 < h { units.view_of()[(y / tall + 1) * row..(y / tall + 2) * row] } else { above }
+            if values == 4 {
+                split_row(above, below, 4, y % tall, recipe, mut line)
+            } else {
+                split_row(above, below, 6, y % tall, recipe, mut line)
+            }
+            rgb_row(line.y, line.cb, line.cr, recipe, mut rows[r * w * 3..(r + 1) * w * 3])
+        }
+    }
+    out
+}
+
+/// One row with a chroma sample for every luma.
+priv struct Line { y: Vec<i32>, cb: Vec<i32>, cr: Vec<i32> }
+
+/// Takes row `part` out of a row of groups. Chroma is at the even columns; those between take the mean of
+/// their neighbours, the last one repeats its own.
+@inline(always)
+@overflow(wrap)
+priv fn split_row(above: [u16], below: [u16], values: u64, part: u64, recipe: Recipe, mut line: Line)
+    requires above.len == below.len && part * 2 + 4 <= values
+{
+    let pairs = line.y.len() / 2
+    let (y, cb, cr) = (line.y.view_of_mut(), line.cb.view_of_mut(), line.cr.view_of_mut())
+    let last_u: i32 = 0
+    let last_v: i32 = 0
+    for i in 0..pairs {
+        let at = i * values
+        y[2 * i] = (above[at + 2 * part].to_i32() - recipe.luma_offset).to_i16().to_i32()
+        y[2 * i + 1] = (above[at + 2 * part + 1].to_i32() - recipe.luma_offset).to_i16().to_i32()
+        // Equal rows keep their value.
+        let u = (signed(above[at + values - 2]) + signed(below[at + values - 2]) + 1) >> 1
+        let v = (signed(above[at + values - 1]) + signed(below[at + values - 1]) + 1) >> 1
+        cb[2 * i] = u
+        cr[2 * i] = v
+        if i > 0 {
+            cb[2 * i - 1] = (last_u + u + 1) >> 1
+            cr[2 * i - 1] = (last_v + v + 1) >> 1
+        }
+        last_u = u
+        last_v = v
+    }
+    cb[2 * pairs - 1] = last_u
+    cr[2 * pairs - 1] = last_v
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn signed(v: u16) -> i32 { (v.to_i32() - CHROMA_ZERO).to_i16().to_i32() }
+
+@inline(never)
+priv fn rgb_row(y: [i32], cb: [i32], cr: [i32], recipe: Recipe, mut out: [u16])
+    requires cb.len == y.len && cr.len == y.len && out.len == 3 * y.len
+{
+    // Values have 17 bits and factors rarely more than 11, so 32 bits hold their products but for odd files.
+    let small = recipe.factors[0] < 1 << 14 && recipe.factors[1] < 1 << 14 && recipe.factors[2] < 1 << 14
+    let n = if small { y.len() / 8 } else { 0 }
+    for g in 0..n {
+        let i = g * 8
+        rgb_eight(std.simd.i32x8.load_slice(y, i), std.simd.i32x8.load_slice(cb, i), std.simd.i32x8.load_slice(cr, i), recipe, mut out[i * 3..i * 3 + 24])
+    }
+    for i in n * 8..y.len() {
+        let rgb = rgb_of(y[i], cb[i], cr[i], recipe)
+        for k in 0..3u64 { out[i * 3 + k] = rgb[k] }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rgb_eight(y: simd<i32, 8>, u: simd<i32, 8>, v: simd<i32, 8>, r: Recipe, mut out: [u16]) requires out.len == 24 {
+    let red = y + v
+    let green = y + ((u * -778 - (v << 11)) >> 12)
+    let blue = y + u
+    if r.precise {
+        // The camera's sums wrap at 16 bits.
+        let p = (((u << 2) + r.hue) << 16) >> 16
+        let q = (((v << 2) + r.hue) << 16) >> 16
+        red = y + ((p * 50 + q * 22929) >> 14)
+        green = y + ((p * -5640 - q * 11751) >> 14)
+        blue = y + ((p * 29040 - q * 101) >> 14)
+    }
+    let a = ((red * r.factors[0].to_i32()) >> 10).to_array()
+    let b = ((green * r.factors[1].to_i32()) >> 10).to_array()
+    let c = ((blue * r.factors[2].to_i32()) >> 10).to_array()
+    for k in 0..8u64 {
+        out[k * 3] = std.num.clamp(a[k], 0, 65535).to_u16()
+        out[k * 3 + 1] = std.num.clamp(b[k], 0, 65535).to_u16()
+        out[k * 3 + 2] = std.num.clamp(c[k], 0, 65535).to_u16()
+    }
+}
+
+/// The same for one pixel.
+@inline(always)
+@overflow(wrap)
+priv fn rgb_of(y: i32, u: i32, v: i32, r: Recipe) -> [u16; 3] {
+    let rgb: [i32; 3] = if r.precise {
+        let p = ((u << 2) + r.hue).to_i16().to_i32()
+        let q = ((v << 2) + r.hue).to_i16().to_i32()
+        [y + ((50 * p + 22929 * q) >> 14), y + ((-5640 * p - 11751 * q) >> 14), y + ((29040 * p - 101 * q) >> 14)]
+    } else {
+        [y + v, y + ((-778 * u - (v << 11)) >> 12), y + u]
+    }
+    [scaled(rgb[0], r.factors[0]), scaled(rgb[1], r.factors[1]), scaled(rgb[2], r.factors[2])]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn scaled(v: i32, factor: u32) -> u16 {
+    std.num.clamp((v.to_i64() * factor.to_i64()) >> 10, 0, 65535).to_u16()
+}

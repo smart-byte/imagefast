@@ -1,0 +1,161 @@
+// Kernel: red or blue photosites of a row interpolated between those around the places where green has the same light.
+// Reference: pix/raw/develop/join_tests.blood#joined
+// Test: pix/raw/develop/join_tests.blood#photosites are interpolated as the plain formula says
+/// Lays red and blue of a Bayer mosaic onto green, for a lens that drew the colours apart. Red and blue have few photosites
+/// and take their fine detail from green, so their edges have to lie on those of green before the colours are
+/// interpolated. Moved afterwards, that detail would leave its place.
+namespace pix.raw.develop
+
+/// Photosites from one place where the way between two colours is computed to the next.
+priv const CELL: u64 = 64
+/// The furthest that a lens draws the colours apart, in photosites, and what is not worth its time.
+priv const APART_MOST: f64 = 16.0
+priv const APART_LEAST: f64 = 0.02
+
+/// The way from the light of green around a place of the samples to that of another colour.
+pub fn Source.apart(s: Source, color: u64, x: f64, y: f64) -> (f64, f64) {
+    // The place in the straight picture that has its green from here.
+    let (u, v) = (x, y)
+    for _ in 0..4 {
+        let (a, b) = s.light(1, u, v)
+        u += x - a
+        v += y - b
+    }
+    let ((a, b), (c, d)) = (s.light(1, u, v), s.light(color, u, v))
+    (c - a, d - b)
+}
+
+/// Whether the colours lie apart, and by no more than a lens can do. Many files repeat one warp for all three.
+pub fn Source.is_apart(s: Source) -> bool {
+    if s.bend.colors.len() != 3 { return false }
+    let most: f64 = 0.0
+    for k in 0..162u64 {
+        let (dx, dy) = s.apart(k / 81 * 2, (k % 9).to_f64() * 0.125 * s.w.to_f64(), (k / 9 % 9).to_f64() * 0.125 * s.h.to_f64())
+        if !(dx.abs() <= APART_MOST && dy.abs() <= APART_MOST) { return false }
+        most = std.num.max(most, std.num.max(dx.abs(), dy.abs()))
+    }
+    most > APART_LEAST
+}
+
+/// Fills `out` with the samples of an area, those of red and blue interpolated for where green has the same light, and returns
+/// the job for them.
+pub fn Source.join(s: Source, samples: [u16], area: Part, cubic: [[i16; 4]; 128], mut out: Vec<u16>) -> Job {
+    let j = s.job
+    let columns = area.w / CELL + 2
+    let ways: Vec<(f32, f32)> = Vec.with_capacity(2 * columns * (area.h / CELL + 2))
+    for k in 0..2 * columns * (area.h / CELL + 2) {
+        let (dx, dy) = s.apart(k % 2 * 2, (area.x + k / 2 % columns * CELL).to_f64(), (area.y + k / (2 * columns) * CELL).to_f64())
+        // Damaged bends may have wild ways between the places that were looked at.
+        ways.push((held_way(dx), held_way(dy)))
+    }
+    if out.len() < area.w * area.h { out = Vec.filled(area.w * area.h, 0) }
+    for i in 0..area.h {
+        let y = area.y + i
+        let from = (j.y + y) * j.stride + j.x + area.x
+        std.slice.copy_from(mut out[i * area.w..(i + 1) * area.w], samples[from..from + area.w])
+        let (p, blue) = j.chroma(y)
+        let first = (p + area.x) % 2
+        let line: Vec<(f32, f32)> = Vec.from_fn(columns) { c =>
+            let at = (i / CELL * columns + c) * 2 + (if blue { 1 } else { 0 })
+            between_ways(ways[at], ways[at + 2 * columns], i % CELL)
+        }
+        join_row(samples, j, (area.x + first, y), line, cubic, mut out[i * area.w + first..(i + 1) * area.w])
+    }
+    Job { x: 0, y: 0, stride: area.w, ..j.within(area.x, area.y, area.w, area.h) }
+}
+
+priv fn held_way(v: f64) -> f32 { if v.abs() <= APART_MOST { v.to_f32() } else { 0.0 } }
+
+@inline(always)
+priv fn between_ways(a: (f32, f32), b: (f32, f32), steps: u64) -> (f32, f32) {
+    let part = steps.to_f32() / CELL.to_f32()
+    (a.0 + (b.0 - a.0) * part, a.1 + (b.1 - a.1) * part)
+}
+
+/// The photosite at `at`, or the one of the same colour at the edge.
+@inline(always) @overflow(wrap)
+priv fn held(at: i64, size: u64) -> u64 {
+    if at < 0 { return (at & 1).to_u64() }
+    if at < size.to_i64() { return at.to_u64() }
+    size - 1 - ((size.to_i64() - 1 - at) & 1).to_u64()
+}
+
+/// Every second photosite of a row, the first being the one at column and row `place`, interpolated between those of its
+/// colour. Eight at a time go the same way.
+@inline(never) @overflow(wrap)
+priv fn join_row(samples: [u16], j: Job, place: (u64, u64), ways: [(f32, f32)], cubic: [[i16; 4]; 128], mut out: [u16]) {
+    let (x0, y0) = place
+    // What is full stops at the light that fills green, as everywhere before light is mixed.
+    let ceiling = std.simd.i32x8.splat(j.ceiling(y0, x0).to_i32())
+    for i in 0..(out.len() + 15) / 16 {
+        let at = i * 16
+        let (dx, dy) = between_ways(ways[at / CELL], ways[at / CELL + 1], at % CELL + 8)
+        // In steps of 1/128 of the way to the next photosite of the colour.
+        let (across, down) = ((dx * 64.0 + 0.5).floor().to_i32(), (dy * 64.0 + 0.5).floor().to_i32())
+        let left = (x0 + at).to_i64() + 2 * (across >> 7).to_i64() - 2
+        let top = y0.to_i64() + 2 * (down >> 7).to_i64() - 2
+        let lines: [u64; 4] = [0; 4]
+        for k in 0..4u64 { lines[k] = (j.y + held(top + 2 * k.to_i64(), j.h)) * j.stride + j.x }
+        let (wx, wy) = (cubic[(across & 127).to_u64()], cubic[(down & 127).to_u64()])
+        let made = if left >= 0 && left + 32 <= j.w.to_i64() {
+            let from = left.to_u64()
+            let (a, b, c, d) = (lines[0] + from, lines[1] + from, lines[2] + from, lines[3] + from)
+            eight_between([samples[a..a + 32], samples[b..b + 32], samples[c..c + 32], samples[d..d + 32]], ceiling, wx, wy)
+        } else {
+            let near: [[u16; 32]; 4] = [[0; 32]; 4]
+            for k in 0..128u64 { near[k / 32][k % 32] = samples[lines[k / 32] + held(left + (k % 32).to_i64(), j.w)] }
+            eight_between([near[0][0..], near[1][0..], near[2][0..], near[3][0..]], ceiling, wx, wy)
+        }
+        if at + 16 <= out.len() {
+            put_even(made, mut out[at..at + 16])
+        } else {
+            let last: [u16; 16] = [0; 16]
+            put_even(made, mut last)
+            for k in at..out.len() { if (k - at) % 2 == 0 { out[k] = last[k - at] } }
+        }
+    }
+}
+
+/// Eight places between the even columns 2 to 18 of the middle rows.
+@inline(always) @overflow(wrap)
+priv fn eight_between(rows: [[u16]; 4], ceiling: simd<i32, 8>, wx: [i16; 4], wy: [i16; 4]) -> simd<i32, 8>
+    requires rows[0].len == 32 && rows[1].len == 32 && rows[2].len == 32 && rows[3].len == 32
+{
+    let sums: [i32; 16] = [0; 16]
+    let least: [i32; 16] = [0; 16]
+    for part in 0..2u64 {
+        let (a, b) = (even8(rows[0], part, ceiling), even8(rows[1], part, ceiling))
+        let (c, d) = (even8(rows[2], part, ceiling), even8(rows[3], part, ceiling))
+        std.simd.i32x8.store_slice(weighted(a, b, c, d, wy), mut sums, part * 8)
+        std.simd.i32x8.store_slice(std.simd.i32x8.min(b, c), mut least, part * 8)
+    }
+    let v = weighted(
+        std.simd.i32x8.load_slice(sums, 0), std.simd.i32x8.load_slice(sums, 1), std.simd.i32x8.load_slice(sums, 2), std.simd.i32x8.load_slice(sums, 3), wx,
+    )
+    // Beside a bright edge the cubic swings below black, so nothing gets darker than the darkest of the nearest four.
+    let floor = std.simd.i32x8.min(std.simd.i32x8.load_slice(least, 1), std.simd.i32x8.load_slice(least, 2))
+    std.simd.i32x8.min(std.simd.i32x8.max(v, floor), std.simd.i32x8.splat(65535))
+}
+
+@inline(always) @overflow(wrap)
+priv fn even8(row: [u16], part: u64, ceiling: simd<i32, 8>) -> simd<i32, 8> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.u16x16.store(std.simd.u16x16.load_slice(row, part * 16), mut t, 0)
+    std.simd.i32x8.min(std.simd.i32x8.load(t, 0) & std.simd.i32x8.splat(0xffff), ceiling)
+}
+
+@inline(always) @overflow(wrap)
+priv fn weighted(a: simd<i32, 8>, b: simd<i32, 8>, c: simd<i32, 8>, d: simd<i32, 8>, w: [i16; 4]) -> simd<i32, 8> {
+    let first = a * std.simd.i32x8.splat(w[0].to_i32()) + b * std.simd.i32x8.splat(w[1].to_i32())
+    let second = c * std.simd.i32x8.splat(w[2].to_i32()) + d * std.simd.i32x8.splat(w[3].to_i32())
+    (first + second + std.simd.i32x8.splat(8192)) >> std.simd.i32x8.splat(14)
+}
+
+/// Writes the even places and leaves the odd ones.
+@inline(always) @overflow(wrap)
+priv fn put_even(v: simd<i32, 8>, mut out: [u16]) requires out.len == 16 {
+    let t: [u8; 32] = [0; 32]
+    std.simd.u16x16.store(std.simd.u16x16.load_slice(out, 0), mut t, 0)
+    std.simd.i32x8.store((std.simd.i32x8.load(t, 0) & std.simd.i32x8.splat(-65536)) | v, mut t, 0)
+    std.simd.u16x16.store_slice(std.simd.u16x16.load(t, 0), mut out, 0)
+}

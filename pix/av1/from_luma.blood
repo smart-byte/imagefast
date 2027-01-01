@@ -1,0 +1,91 @@
+/// Chroma from luma: the detail of the luma block, scaled, on top of a flat prediction (AV1 section 7.11.5).
+namespace pix.av1
+
+/// Predicts U and V of a block whose luma is complete. A plane with weight 0 is left to the ordinary predictor.
+@overflow(wrap)
+pub fn Rebuild.from_luma(mut r: Rebuild, mut p: Band, f: Frame, t: TileData, b: Block, c: Footprint) {
+    let (w, h) = (c.w * 4, c.h * 4)
+    let tx = b.tx.to_u64() * 8 & 255
+    // Luma is known up to the end of the last transform that starts inside the picture.
+    let known_x = (((c.in_w << f.ss_x) - 1) / TX_DIM[tx].to_u64() + 1) * TX_DIM[tx].to_u64() * 4 >> f.ss_x
+    let known_y = (((c.in_h << f.ss_y) - 1) / TX_DIM[tx + 1].to_u64() + 1) * TX_DIM[tx + 1].to_u64() * 4 >> f.ss_y
+    let detail: [i16; 1032] = [0; 1032]
+    let from = p.planes[0].at((c.x << f.ss_x) * 4, (c.y << f.ss_y) * 4)
+    luma_detail(p.planes[0], from, w, h, std.num.min(known_x, w), std.num.min(known_y, h), f.ss_x, f.ss_y, mut detail)
+    let a = Place {
+        plane: 1,
+        x: c.x,
+        y: c.y,
+        w: c.w,
+        h: c.h,
+        x0: t.x0 >> f.ss_x,
+        y0: t.y0 >> f.ss_y,
+        x1: t.x1 >> f.ss_x,
+        y1: t.y1 >> f.ss_y,
+        top_right: false,
+        bottom_left: false,
+    }
+    let edges = r.edges.view_of_mut()
+    for plane in 1..3u64 {
+        let weight = (if plane == 1 { b.cfl_u } else { b.cfl_v }).to_i32()
+        if weight == 0 { continue }
+        let (predictor, _) = edges[0].collect(p.planes[plane], a, DC_PRED, 0, p.depth, false)
+        let s = Area { w, h, first: p.planes[plane].at(c.x * 4, c.y * 4), stride: p.planes[plane].stride, depth: p.depth }
+        add_detail(mut p.planes[plane].data, s, edges[0].mean(s, predictor), detail, weight)
+    }
+}
+
+/// The luma of a block of `w` by `h` chroma samples in eighths, less its mean. Samples from `in_w` and `in_h` on repeat the last ones.
+@inline(always) @overflow(wrap)
+pub fn luma_detail(luma: Plane, from: u64, w: u64, h: u64, in_w: u64, in_h: u64, ss_x: u64, ss_y: u64, mut detail: [i16; 1032]) {
+    let stride = luma.stride
+    for y in 0..in_h {
+        let row = from + (y << ss_y) * stride
+        let x: u64 = 0
+        while x < in_w {
+            let v = if ss_x == 0 {
+                std.simd.i16x8.load_slice(luma.data, row + x) << std.simd.i16x8.splat(3)
+            } else {
+                let a = std.simd.i16x16.load_slice(luma.data, row + 2 * x)
+                let below = if ss_y == 1 { std.simd.i16x16.load_slice(luma.data, row + stride + 2 * x) } else { a }
+                // Pairs of neighbours, in eighths.
+                pix.simd.narrow_i16(std.simd.i16x16.madd(a + below, std.simd.i16x16.splat(2)))
+            }
+            std.simd.i16x8.store_slice(v, mut detail, y * w + x)
+            x += 8
+        }
+        let last = detail[y * w + in_w - 1]
+        std.slice.fill(mut detail[y * w + in_w..y * w + w], last)
+    }
+    for y in in_h..h { for x in 0..w { detail[y * w + x] = detail[(in_h - 1) * w + x] } }
+    let sum: i64 = 0
+    for v in detail[0..w * h] { sum += v.to_i64() }
+    let n = (w * h).to_i64()
+    let mean = std.simd.i16x8.splat(((sum + n / 2) / n).to_i16())
+    let i: u64 = 0
+    while i < w * h {
+        std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(detail, i) - mean, mut detail, i)
+        i += 8
+    }
+}
+
+/// `base` plus the detail times `weight` in 64ths, rounded away from zero.
+@overflow(wrap)
+pub fn add_detail(mut out: [i16], s: Area, base: i16, detail: [i16; 1032], weight: i32) {
+    let zero = std.simd.i32x8.splat(0)
+    let max = std.simd.i32x8.splat((1i32 << s.depth.to_i32()) - 1)
+    let y: u64 = 0
+    while y < s.h {
+        let x: u64 = 0
+        while x < s.w {
+            let v = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(detail, y * s.w + x)) * std.simd.i32x8.splat(weight)
+            // Halves round away from zero, so negative products start one lower.
+            let sign = v >> std.simd.i32x8.splat(31)
+            let scaled = (v + std.simd.i32x8.splat(32) + sign) >> std.simd.i32x8.splat(6)
+            let sum = std.simd.i32x8.min(std.simd.i32x8.max(scaled + std.simd.i32x8.splat(base.to_i32()), zero), max)
+            std.simd.i16x8.store_slice(pix.simd.narrow_i16(sum), mut out, s.first + y * s.stride + x)
+            x += 8
+        }
+        y += 1
+    }
+}

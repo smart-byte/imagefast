@@ -1,0 +1,298 @@
+/// Blocks predicted from other frames (AV1 section 7.11.3): one or two references, the motion of neighbours, and intra parts.
+namespace pix.av1
+
+/// What is under each unit of 4x4 pixels of the tile, for blocks that borrow the motion of their neighbours.
+@derive(Copy)
+priv struct Owner {
+    /// Index into `TileData.predictions`, or -1.
+    prediction: i32 = -1,
+    size: u8 = 0,
+}
+
+/// What prediction from other frames needs beyond the frame itself.
+pub struct Moving {
+    header: InterHeader = InterHeader {},
+    /// Index of the picture of each reference.
+    refs: [u64; 8] = [0; 8],
+    /// References whose global motion turns or shears.
+    turns: [bool; 7] = [false; 7],
+    owners: Vec<Owner> = [],
+    cols: u64 = 0,
+    /// Unfinished predictions, or one to blend in, and the mask of the block.
+    both: [Vec<i16>; 2] = [[], []],
+    mask: Vec<i16> = [],
+}
+
+/// Weights in 64ths of a neighbour's prediction by distance, starting at the number of samples that overlap.
+priv const FADE_OVER: [i16; 64] = [
+    0, 0, 19, 0, 25, 14, 5, 0, 28, 22, 16, 11, 7, 3, 0, 0, 30, 27, 24, 21, 18, 15, 12, 10, 8, 6, 4, 3, 0, 0, 0, 0,
+    31, 29, 28, 26, 24, 23, 21, 20, 19, 17, 16, 14, 13, 12, 11, 9, 8, 7, 6, 5, 4, 4, 3, 2, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+/// Gets ready to predict the blocks of a tile from the pictures in `slots`.
+pub fn Moving.new(f: Frame, i: InterHeader, slots: Slots<Picture>, t: TileData) -> Moving fails { pix.Error } {
+    let cols = t.x1 - t.x0
+    let m = Moving {
+        header: i.clone(),
+        refs: [0; 8],
+        turns: [false; 7],
+        owners: Vec.filled(cols * (t.y1 - t.y0), Owner {}),
+        cols,
+        both: [Vec.filled(BLEND_STRIDE * 128, 0), Vec.filled(BLEND_STRIDE * 128, 0)],
+        mask: Vec.filled(BLEND_STRIDE * 128, 0),
+    }
+    for r in 0..7 {
+        let at = slots.find(i.slots[r])?
+        let p = slots.held[at]
+        if p.depth != f.seq.color.bit_depth.to_u64() || p.planes.len() != (if f.layout == 0 { 1 } else { 3 }) { fail .Malformed }
+        if p.ss_x != f.ss_x || p.ss_y != f.ss_y { fail .Malformed }
+        m.refs[r] = at
+        let g = i.global[r]
+        m.turns[r] = (g.kind == .RotZoom || g.kind == .Affine) && !i.integer_mv && !i.scaled[r] && g.can_filter()
+    }
+    m
+}
+
+/// Notes the block for those after it. `prediction` is -1 for blocks without motion.
+pub fn Moving.own(mut m: Moving, t: TileData, b: Block, e: Footprint, prediction: i32) {
+    let first = (e.y - t.y0) * m.cols + e.x - t.x0
+    for y in 0..e.in_h { std.slice.fill(mut m.owners[first + y * m.cols..first + y * m.cols + e.in_w], Owner { prediction, size: b.size }) }
+}
+
+/// An area of one plane to predict: its place in samples and its size.
+@derive(Copy)
+priv struct Target { plane: u64, x: u64, y: u64, w: u64, h: u64 }
+
+/// Predicts a target by the plain displacement of `half` of `q`.
+@overflow(wrap)
+priv fn displaced(mut w: Window, reference: Picture, f: Frame, a: Target, q: Prediction, half: u64, finish: bool, mut out: [i16], first: u64, stride: u64) {
+    let from = reference.planes[a.plane]
+    let (ss_x, ss_y) = if a.plane > 0 { (f.ss_x, f.ss_y) } else { (0u64, 0u64) }
+    // In 16ths of a sample.
+    let x = (a.x * 16).to_i64() + q.mv[half][1].to_i64() * (if ss_x == 1 { 1 } else { 2 })
+    let y = (a.y * 16).to_i64() + q.mv[half][0].to_i64() * (if ss_y == 1 { 1 } else { 2 })
+    let b = Fetch { x, y, w: a.w, h: a.h, width: from.width, height: from.height, filter: q.filter, depth: f.seq.color.bit_depth.to_u64(), finish }
+    let luma = reference.planes[0]
+    if luma.width == f.header.width && luma.height == f.header.height {
+        w.fetch(b, from)
+        w.filter(b, mut out, first, stride)
+    } else {
+        let scale_x = scale_of(luma.width, f.header.width)
+        let scale_y = scale_of(luma.height, f.header.height)
+        let step = [(scale_y + 8) >> 4, (scale_x + 8) >> 4]
+        b.resampled(from, scaled_position(y, scale_y), scaled_position(x, scale_x), step, mut out, first, stride)
+    }
+}
+
+/// Size of a reference relative to the frame in 16384ths.
+priv fn scale_of(reference: u64, frame: u64) -> i64 { (((reference << 14) + frame / 2) / frame).to_i64() }
+
+/// From 16ths of a sample in the frame to 1024ths in the reference.
+@overflow(wrap)
+priv fn scaled_position(v: i64, scale: i64) -> i64 {
+    let p = v * scale + (scale - 16384) * 8
+    (if p < 0 { -((128 - p) >> 8) } else { (p + 128) >> 8 }) + 32
+}
+
+/// Predicts one plane of a block.
+pub fn Band.follow(mut p: Band, kept: [Picture], mut m: Moving, mut w: Window, mut edges: Edges, f: Frame, t: TileData, b: Block, q: Prediction, plane: u64) {
+    let (ss_x, ss_y) = if plane > 0 { (f.ss_x, f.ss_y) } else { (0u64, 0u64) }
+    let e = b.extent(f, ss_x, ss_y)
+    let a = Target { plane, x: e.x * 4, y: e.y * 4, w: e.w * 4, h: e.h * 4 }
+    let (first, stride) = (p.planes[plane].at(a.x, a.y), p.planes[plane].stride)
+    if q.join != JOIN_NONE {
+        m.predict_both(kept, mut w, f, b, q, a, mut p.planes[plane].data, first, stride)
+        return
+    }
+    if m.model(q, 0, a) is .Some(g) {
+        w.warp(g, m.warp_fetch(kept, f, b, q, 0, a, true), kept[m.refs[(q.refs[0] & 7).to_u64()]].planes[plane], ss_x, ss_y, mut p.planes[plane].data, first, stride)
+    } else if plane > 0 && m.gather(kept, mut p.planes[plane], mut w, f, t, b, q, a) {
+        return
+    } else {
+        displaced(mut w, kept[m.refs[(q.refs[0] & 7).to_u64()]], f, a, q, 0, true, mut p.planes[plane].data, first, stride)
+        if q.motion == MOTION_OVERLAPPED { m.overlap(kept, mut p.planes[plane], mut w, f, t, b, a) }
+    }
+    if q.intra_mode >= 0 { m.blend_intra(mut p.planes[plane], mut edges, f, t, q, a, e) }
+}
+
+/// The warp that a target follows instead of a plain displacement.
+priv fn Moving.model(m: Moving, q: Prediction, half: u64, a: Target) -> Option<Warp> {
+    if a.w < 8 || a.h < 8 { return .None }
+    if q.motion == MOTION_WARP && q.warp[2] != 0 {
+        let g = Warp { kind: .Affine }
+        for i in 0..6 { g.m[i] = q.warp[i].to_i64() }
+        return .Some(g)
+    }
+    let r = (q.refs[half] & 7).to_u64()
+    if q.mode == (if q.join == JOIN_NONE { MODE_GLOBAL } else { PAIR_GLOBAL }) && m.turns[r] { return .Some(m.header.global[r]) }
+    .None
+}
+
+priv fn Moving.warp_fetch(m: Moving, kept: [Picture], f: Frame, b: Block, q: Prediction, half: u64, a: Target, finish: bool) -> Fetch {
+    let from = kept[m.refs[(q.refs[half] & 7).to_u64()]].planes[a.plane]
+    Fetch {
+        x: b.x.to_i64() * 4,
+        y: b.y.to_i64() * 4,
+        w: a.w,
+        h: a.h,
+        width: from.width,
+        height: from.height,
+        filter: q.filter,
+        depth: f.seq.color.bit_depth.to_u64(),
+        finish,
+    }
+}
+
+/// Joins the predictions from two references.
+priv fn Moving.predict_both(mut m: Moving, kept: [Picture], mut w: Window, f: Frame, b: Block, q: Prediction, a: Target, mut out: [i16], first: u64, stride: u64) {
+    let (ss_x, ss_y) = if a.plane > 0 { (f.ss_x, f.ss_y) } else { (0u64, 0u64) }
+    for half in 0..2 {
+        if m.model(q, half, a) is .Some(g) {
+            let fetch = m.warp_fetch(kept, f, b, q, half, a, false)
+            w.warp(g, fetch, kept[m.refs[(q.refs[half] & 7).to_u64()]].planes[a.plane], ss_x, ss_y, mut m.both[half], 0, BLEND_STRIDE)
+        } else {
+            displaced(mut w, kept[m.refs[(q.refs[half] & 7).to_u64()]], f, a, q, half, false, mut m.both[half], 0, BLEND_STRIDE)
+        }
+    }
+    let depth = f.seq.color.bit_depth.to_u64()
+    if q.join == JOIN_AVERAGE || q.join == JOIN_DISTANCE {
+        let weight = if q.join == JOIN_AVERAGE { 8 } else { m.nearer_weight(f, q) }
+        join(mut out, first, stride, m.both[0], m.both[1], [], weight, a.w, a.h, depth)
+        return
+    }
+    let (over, under) = if q.inverted { (1u64, 0u64) } else { (0u64, 1u64) }
+    if a.plane == 0 {
+        if q.join == JOIN_WEDGE {
+            wedge_mask(mut m.mask, q.wedge.to_u64(), a.w, a.h)
+        } else {
+            difference_mask(mut m.mask, m.both[over], m.both[under], a.w, a.h, depth)
+        }
+    }
+    join(mut out, first, stride, m.both[over], m.both[under], m.mask, 0, a.w, a.h, depth)
+    if a.plane == 0 { shrink_mask(mut m.mask, a.w, a.h, f.ss_x, f.ss_y, q.inverted) }
+}
+
+/// Weight in 16ths of the first reference: the more, the nearer it is in time.
+priv fn Moving.nearer_weight(m: Moving, f: Frame, q: Prediction) -> i32 {
+    let away: [u64; 2] = [0; 2]
+    for half in 0..2 {
+        let d = distance(f.seq.order_hint_bits, m.header.hints[(q.refs[half] & 7).to_u64()], f.header.order_hint)
+        away[half] = std.num.min((if d < 0 { -d } else { d }).to_u64(), 31)
+    }
+    // Two parts are weighed against three, five, then seven.
+    let (d0, d1) = (away[1], away[0])
+    let closer = d0 <= d1
+    let k: u64 = 0
+    while k < 3 {
+        let (c0, c1) = if closer { (3 + 2 * k, 2u64) } else { (2u64, 3 + 2 * k) }
+        if !closer && d0 * c0 < d1 * c1 || closer && d0 * c0 > d1 * c1 { break }
+        k += 1
+    }
+    let weights: [[i32; 2]; 4] = [[9, 7], [11, 5], [12, 4], [13, 3]]
+    weights[k & 3][if closer { 1u64 } else { 0 }]
+}
+
+/// Chroma of a group of blocks too small to have their own: each part follows its own block. Returns false if one of them is intra.
+priv fn Moving.gather(m: Moving, kept: [Picture], mut out: Plane, mut w: Window, f: Frame, t: TileData, b: Block, q: Prediction, a: Target) -> bool {
+    let (luma_w, luma_h) = block_pixels(b.size)
+    let (narrow, low) = (f.ss_x == 1 && luma_w == 4, f.ss_y == 1 && luma_h == 4)
+    if !narrow && !low { return false }
+    let (cols, rows) = (if narrow { 2u64 } else { 1 }, if low { 2u64 } else { 1 })
+    let last = (b.y.to_u64() - t.y0) * m.cols + b.x.to_u64() - t.x0
+    for pass in 0..2 {
+        for row in 0..rows {
+            for col in 0..cols {
+                let own = row + 1 == rows && col + 1 == cols
+                let i = last - (rows - 1 - row) * m.cols - (cols - 1 - col)
+                let found = if own { 0i32 } else { m.owners[i].prediction }
+                if found < 0 { return false }
+                if pass == 0 { continue }
+                let part = if own { q } else { t.predictions[found.to_u64()] }
+                let (pw, ph) = (a.w / cols, a.h / rows)
+                let place = Target { plane: a.plane, x: a.x + col * pw, y: a.y + row * ph, w: pw, h: ph }
+                let (first, stride) = (out.at(place.x, place.y), out.stride)
+                displaced(mut w, kept[m.refs[(part.refs[0] & 7).to_u64()]], f, place, part, 0, true, mut out.data, first, stride)
+            }
+        }
+    }
+    true
+}
+
+/// Blends in what the motion of the neighbours above and to the left predicts, fading with distance.
+priv fn Moving.overlap(mut m: Moving, kept: [Picture], mut out: Plane, mut w: Window, f: Frame, t: TileData, b: Block, a: Target) {
+    let d = b.size.to_u64() * 4 & 127
+    let (cols, rows) = (BLOCK_DIM[d].to_u64(), BLOCK_DIM[d + 1].to_u64())
+    let (x, y) = (b.x.to_u64(), b.y.to_u64())
+    let (unit_w, unit_h) = (a.w / cols, a.h / rows)
+    let here = (y - t.y0) * m.cols + x - t.x0
+    if y > t.y0 && (a.plane == 0 || a.w + a.h >= 16) {
+        let (i, used) = (0u64, 0u64)
+        while i < std.num.min(cols, f.cols - x) && used < std.num.min(BLOCK_DIM[d + 2].to_u64(), 4) {
+            // Pairs of narrow blocks count as one, which moves like its second half.
+            let o = m.owners[here - m.cols + i + 1]
+            let step = std.num.clamp(BLOCK_DIM[o.size.to_u64() * 4 & 127].to_u64(), 2, 16)
+            if o.prediction >= 0 {
+                let other = t.predictions[o.prediction.to_u64()]
+                let high = std.num.min(rows, 16) / 2
+                let place = Target { plane: a.plane, x: a.x + i * unit_w, y: a.y, w: std.num.min(step, cols) * unit_w, h: (high * 3 + 3) / 4 * unit_h }
+                displaced(mut w, kept[m.refs[(other.refs[0] & 7).to_u64()]], f, place, other, 0, true, mut m.both[0], 0, BLEND_STRIDE)
+                let over = high * unit_h
+                for k in 0..over * 3 / 4 { std.slice.fill(mut m.mask[k * BLEND_STRIDE..k * BLEND_STRIDE + place.w], FADE_OVER[over + k & 63]) }
+                let (first, stride) = (out.at(place.x, place.y), out.stride)
+                blend_in(mut out.data, first, stride, m.both[0], m.mask, place.w, over * 3 / 4)
+                used += 1
+            }
+            i += step
+        }
+    }
+    if x > t.x0 {
+        let (i, used) = (0u64, 0u64)
+        while i < std.num.min(rows, f.rows - y) && used < std.num.min(BLOCK_DIM[d + 3].to_u64(), 4) {
+            let o = m.owners[here + (i + 1) * m.cols - 1]
+            let step = std.num.clamp(BLOCK_DIM[(o.size.to_u64() * 4 & 127) + 1].to_u64(), 2, 16)
+            if o.prediction >= 0 {
+                let other = t.predictions[o.prediction.to_u64()]
+                let place = Target { plane: a.plane, x: a.x, y: a.y + i * unit_h, w: std.num.min(cols, 16) / 2 * unit_w, h: std.num.min(step, rows) * unit_h }
+                displaced(mut w, kept[m.refs[(other.refs[0] & 7).to_u64()]], f, place, other, 0, true, mut m.both[0], 0, BLEND_STRIDE)
+                for k in 0..place.h {
+                    for c in 0..place.w * 3 / 4 { m.mask[k * BLEND_STRIDE + c] = FADE_OVER[place.w + c & 63] }
+                }
+                let (first, stride) = (out.at(place.x, place.y), out.stride)
+                blend_in(mut out.data, first, stride, m.both[0], m.mask, place.w * 3 / 4, place.h)
+                used += 1
+            }
+            i += step
+        }
+    }
+}
+
+/// Blends in an intra prediction, along a wedge or fading out from the edge.
+priv fn Moving.blend_intra(mut m: Moving, mut out: Plane, mut edges: Edges, f: Frame, t: TileData, q: Prediction, a: Target, e: Footprint) {
+    let (ss_x, ss_y) = if a.plane > 0 { (f.ss_x, f.ss_y) } else { (0u64, 0u64) }
+    let depth = f.seq.color.bit_depth.to_u64()
+    let mode = if q.intra_mode == 3 { SMOOTH_PRED } else { q.intra_mode.to_u8() }
+    let place = Place {
+        plane: a.plane,
+        x: e.x,
+        y: e.y,
+        w: e.w,
+        h: e.h,
+        x0: t.x0 >> ss_x,
+        y0: t.y0 >> ss_y,
+        x1: t.x1 >> ss_x,
+        y1: t.y1 >> ss_y,
+        top_right: false,
+        bottom_left: false,
+    }
+    let (predictor, angle) = edges.collect(out, place, mode, 0, depth, false)
+    let s = Area { w: a.w, h: a.h, first: 0, stride: BLEND_STRIDE, depth }
+    edges.predict(mut m.both[0], s, predictor, angle, Directions { filter: false, smooth: false, max_w: a.w, max_h: a.h })
+    if !q.has_wedge {
+        fading_mask(mut m.mask, mode, a.w, a.h)
+    } else if a.plane == 0 {
+        wedge_mask(mut m.mask, q.wedge.to_u64(), a.w, a.h)
+    }
+    let (first, stride) = (out.at(a.x, a.y), out.stride)
+    blend_in(mut out.data, first, stride, m.both[0], m.mask, a.w, a.h)
+    if a.plane == 0 && q.has_wedge { shrink_mask(mut m.mask, a.w, a.h, f.ss_x, f.ss_y, false) }
+}

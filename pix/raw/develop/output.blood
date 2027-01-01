@@ -1,0 +1,44 @@
+/// What the methods write.
+namespace pix.raw.develop
+
+/// Bytes for the display, or `i16`: roots of camera colours for a picture that still has to be straightened.
+priv trait Output {
+    /// Values from one row of `w` pixels to the next.
+    fn stride(w: u64) -> u64;
+    /// Writes row `y` of the picture from linear camera colours, which it may change.
+    fn put_light(mut l: Light, f: Finish, y: u64, w: u64, mut out: [Self]);
+    /// Writes row `y` of a full-size Bayer picture, in which the colours are roots, from row `at` of the rings. `l` is scratch
+    /// for a tone map.
+    fn put_rings(r: BayerRings, at: u64, p: u64, swap: bool, f: Finish, y: u64, w: u64, mut l: Light, mut out: [Self]);
+}
+
+impl Output for u8 {
+    fn stride(w: u64) -> u64 { w * 3 }
+    fn put_light(mut l: Light, f: Finish, y: u64, _w: u64, mut out: [u8]) { l.finish(f, 0, y, mut out) }
+    fn put_rings(r: BayerRings, at: u64, p: u64, swap: bool, f: Finish, y: u64, w: u64, mut l: Light, mut out: [u8]) {
+        if f.tones.is_none() { return finish_row(r, at, p, swap, f, w, mut out) }
+        light_pairs(r, at, p, swap, mut l)
+        l.finish(f, 0, y, mut out)
+    }
+}
+
+/// Rows of the three colours, `PLANE` apart, with room for neighbours at both ends: a constant distance spares the bounds
+/// checks when they are read.
+priv const PLANE: u64 = 1024
+priv const LEAD: u64 = 8
+
+impl Output for i16 {
+    fn stride(_w: u64) -> u64 { 3 * PLANE }
+    fn put_light(mut l: Light, f: Finish, _y: u64, w: u64, mut out: [i16]) {
+        let scale = ROOT_ONE * ROOT_ONE / f.one
+        root_plane(l.r.view_of()[..w], scale, mut out[LEAD..LEAD + w])
+        root_plane(l.g.view_of()[..w], scale, mut out[PLANE + LEAD..PLANE + LEAD + w])
+        root_plane(l.b.view_of()[..w], scale, mut out[2 * PLANE + LEAD..2 * PLANE + LEAD + w])
+    }
+    fn put_rings(r: BayerRings, at: u64, p: u64, swap: bool, _f: Finish, _y: u64, w: u64, mut _l: Light, mut out: [i16]) { root_pairs(r, at, p, swap, w, mut out) }
+}
+
+@inline(never) @overflow(wrap)
+priv fn root_plane(light: [f32], scale: f32, mut out: [i16]) requires out.len == light.len {
+    for i in 0..light.len { out[i] = std.num.min(((light[i] * scale).sqrt() + 0.5).to_i32(), ROOT_MAX.to_i32()).to_i16() }
+}

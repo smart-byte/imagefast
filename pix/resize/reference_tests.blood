@@ -1,0 +1,172 @@
+/// A plain scalar resampler, which the tests hold the fast one against.
+namespace pix.resize
+
+/// Weights sum to 1 << 14 per output sample.
+priv const WEIGHT_ONE: i32 = 16384
+
+/// Half-width of a filter's support, in units of the larger of source and output step.
+priv fn support_of(f: Filter) -> f64 {
+    match f {
+        .Box => 0.5,
+        .Bilinear => 1.0,
+        .Bicubic => 2.0,
+        .Lanczos3 => 3.0,
+    }
+}
+
+priv fn lanczos(x: f64) -> f64 {
+    if x < 0.00000001 { return 1.0 }
+    if x >= 3.0 { return 0.0 }
+    let pix = std.f64.PI * x
+    (std.f64.sin(pix) / pix) * (std.f64.sin(pix / 3.0) / (pix / 3.0))
+}
+
+/// Filter value at signed distance `t`, in units of the filter's stretched width, from the centre.
+priv fn kernel_at(f: Filter, t: f64) -> f64 {
+    match f {
+        .Box => if t > -0.5 && t <= 0.5 { 1.0 } else { 0.0 },
+        .Bilinear => if t.abs() < 1.0 { 1.0 - t.abs() } else { 0.0 },
+        .Bicubic => {
+            let a = t.abs()
+            if a < 1.0 { ((1.5 * a - 2.5) * a) * a + 1.0 }
+            else if a < 2.0 { ((-0.5 * a + 2.5) * a - 4.0) * a + 2.0 }
+            else { 0.0 }
+        },
+        .Lanczos3 => lanczos(t.abs()),
+    }
+}
+
+/// Taps for every output position along one axis: `count[o]` weights from source index `first[o]`,
+/// stored at `weight[o * slots ..]`. Each output's weights sum to 16384.
+priv struct Taps {
+    first: Vec<u64>,
+    count: Vec<u64>,
+    slots: u64,
+    weight: Vec<i16>,
+}
+
+/// Builds the taps for a side. Downscaling widens the filter by the step, so every source sample contributes; upscaling
+/// keeps the filter's own width.
+priv fn Taps.build(side: Side, filter: Filter) -> Taps {
+    let Side { src, dst, rate } = side
+    let scale = rate.0.to_f64() / rate.1.to_f64()
+    let stretch = std.f64.max(1.0, scale)
+    let inv_stretch = 1.0 / stretch
+    let support = support_of(filter) * stretch
+    let slots = 2 * support.ceil().to_u64() + 3
+    let first: Vec<u64> = Vec.with_capacity(dst)
+    let count: Vec<u64> = Vec.with_capacity(dst)
+    let weight = Vec.filled<i16>(dst * slots, 0)
+    let ideal = Vec.filled<f64>(slots, 0.0)
+    let last_src = (src - 1).to_f64()
+    for o in 0..dst {
+        let centre = (o.to_f64() + 0.5) * scale - 0.5
+        let lo = std.f64.max(0.0, (centre - support).floor()).to_u64()
+        let hi = std.f64.min(last_src, (centre + support).ceil()).to_u64()
+        let total: f64 = 0.0
+        for j in lo..hi + 1 {
+            let value = kernel_at(filter, (j.to_f64() - centre) * inv_stretch)
+            ideal[j - lo] = value
+            total += value
+        }
+        first.push(lo)
+        count.push(hi + 1 - lo)
+        let base = o * slots
+        if total <= 0.0 {
+            weight[base] = WEIGHT_ONE.to_i16()
+        } else {
+            let residual: f64 = 0.0
+            let sum: i32 = 0
+            for t in 0..hi + 1 - lo {
+                let exact = ideal[t] / total * WEIGHT_ONE.to_f64() + residual
+                let q = if t + 1 == hi + 1 - lo { WEIGHT_ONE - sum } else { exact.round().to_i32() }
+                weight[base + t] = q.to_i16()
+                sum += q
+                residual = exact - q.to_f64()
+            }
+        }
+    }
+    Taps { first, count, slots, weight }
+}
+
+/// Rounds the fixed-point sums of a pixel back to samples. With `weighed`, one whose last channel, alpha, gets too large is
+/// made smaller as a whole.
+@inline
+priv fn settle_pixel(sums: [i32], weighed: bool, mut out: [u8]) {
+    let last = sums.len() - 1
+    let most = if weighed { std.num.max(sums[last], 255 << 14) } else { 255 << 14 }
+    for c in 0..sums.len() { out[c] = std.num.clamp((sums[c].to_f64() * 255.0 / most.to_f64()).round(), 0.0, 255.0).to_u8() }
+}
+
+/// Resamples `src` (rows `stride` bytes apart, `ch` interleaved channels), whose width is `x` and whose height is `y`.
+/// Each output row first blends the source rows it needs into one row, then blends that row across.
+priv fn reference(src: [u8], stride: u64, x: Side, y: Side, ch: u64, filter: Filter, weighed: bool) -> Vec<u8> {
+    let (rows, cols, sw) = (Taps.build(y, filter), Taps.build(x, filter), x.src)
+    let row_len = sw * ch
+    let out_row = x.dst * ch
+    let out = Vec.filled<u8>(out_row * y.dst, 0)
+    let mixed = Vec.filled<u8>(row_len, 0)
+    let acc = Vec.filled<i32>(row_len, 0)
+    for row in 0..y.dst {
+        blend_rows(src, stride, rows, row, mut acc.view_of_mut())
+        for i in 0..sw { settle_pixel(acc[i * ch..(i + 1) * ch], weighed, mut mixed[i * ch..(i + 1) * ch]) }
+        blend_across(mixed.view_of(), ch, cols, weighed, mut out[row * out_row..(row + 1) * out_row])
+    }
+    out
+}
+
+/// Blends the source rows of output row `oy`, one sum per source column.
+@overflow(wrap)
+priv fn blend_rows(src: [u8], stride: u64, rows: Taps, oy: u64, mut acc: [i32]) {
+    let first = rows.first[oy]
+    let len = acc.len()
+    for i in 0..len { acc[i] = 0 }
+    for t in 0..rows.count[oy] {
+        let wt = rows.weight[oy * rows.slots + t].to_i32()
+        let base = (first + t) * stride
+        let line = src[base..base + len]
+        for i in 0..len { acc[i] += line[i].to_i32() * wt }
+    }
+}
+
+/// Blends the `mixed` row across to `out`, one output sample at a time.
+@overflow(wrap)
+priv fn blend_across(mixed: [u8], ch: u64, cols: Taps, weighed: bool, mut out: [u8]) {
+    for ox in 0..cols.first.len() {
+        let sums: [i32; 4] = [0; 4]
+        for c in 0..ch {
+            for t in 0..cols.count[ox] {
+                sums[c] += mixed[(cols.first[ox] + t) * ch + c].to_i32() * cols.weight[ox * cols.slots + t].to_i32()
+            }
+        }
+        settle_pixel(sums[0..ch], weighed, mut out[ox * ch..(ox + 1) * ch])
+    }
+}
+
+/// Multiplies each colour channel of interleaved pixels by their alpha, rounding to nearest.
+/// The last channel is alpha and is copied as it is.
+@overflow(wrap)
+priv fn premultiplied(src: [u8], ch: u64) -> Vec<u8> {
+    let out = Vec.filled<u8>(src.len(), 0)
+    let colour = ch - 1
+    for p in 0..src.len() / ch {
+        let a = src[p * ch + colour].to_u32()
+        for c in 0..colour {
+            out[p * ch + c] = ((src[p * ch + c].to_u32() * a + 127) / 255).to_u8()
+        }
+        out[p * ch + colour] = a.to_u8()
+    }
+    out
+}
+
+/// Undoes `premultiplied` in place. Fully transparent pixels become black.
+@overflow(wrap)
+priv fn unpremultiply(mut data: [u8], ch: u64) {
+    let colour = ch - 1
+    for p in 0..data.len() / ch {
+        let a = data[p * ch + colour].to_u32()
+        for c in 0..colour {
+            data[p * ch + c] = if a == 0 { 0 } else { std.num.min((data[p * ch + c].to_u32() * 255 + a / 2) / a, 255).to_u8() }
+        }
+    }
+}

@@ -1,0 +1,263 @@
+/// Turns the differences of a stream into samples.
+///
+/// In each row, a sample continues the one two before it, or four before it. The first ones of a row continue the
+/// first ones of an earlier row, so a row needs nothing else from the rows above.
+namespace pix.raw.stream
+
+/// How samples follow from differences.
+@derive(Copy)
+pub enum Chain {
+    /// The first two samples of a row continue those two rows above. Values are modulo 65536.
+    Two,
+    /// As `Two`, and the samples are limited to 0..0x3fff.
+    Limited,
+    /// As `Two`, and 65536 values tell which sample each one becomes.
+    Curved([u16]),
+    /// As `Two`, but all rows start from the same two values.
+    Alike,
+    /// The first four samples of a row continue those of the row above. Every step is limited to 0..65535.
+    Four,
+}
+
+/// How many samples at the start of a row continue an earlier row.
+priv fn reach(c: Chain) -> u64 {
+    match c { .Two | .Limited | .Curved(_) => 2, .Four => 4, .Alike => 0 }
+}
+
+/// The next symbol to use.
+@derive(Copy)
+priv struct Place { piece: u64, symbol: u64 }
+
+/// The last values of the chains, the oldest first, and what the next even and odd row start from.
+@derive(Copy)
+priv struct State { last: [u16; 4], rows: [[u16; 4]; 2] }
+
+/// Copies the last two of eight values to all places.
+priv const LAST_PAIR: [u8; 16] = [12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15]
+
+@inline(never)
+priv fn run_of_two(found: [u16], mut last: [u16; 4], mut out: [u16]) requires found.len == out.len { sums_of_two(false, found, mut last, mut out) }
+
+@inline(never)
+priv fn limited_run(found: [u16], mut last: [u16; 4], mut out: [u16]) requires found.len == out.len { sums_of_two(true, found, mut last, mut out) }
+
+/// Kernel: running sums of the differences two apart, limited to 0..0x3fff on their way out if `limit` is set.
+/// Reference: the loop at its end.
+/// Test: "streams give back their samples".
+@inline(always) @overflow(wrap)
+priv fn sums_of_two(limit: bool, found: [u16], mut last: [u16; 4], mut out: [u16]) requires found.len == out.len {
+    let (nothing, zero, top) = (std.simd.u8x16.splat(0), std.simd.i16x8.splat(0), std.simd.i16x8.splat(0x3fff))
+    let copy = std.simd.u8x16.from_array(LAST_PAIR)
+    let (a, b) = (last[0].to_i16(), last[1].to_i16())
+    let carry = std.simd.i16x8.from_array([a, b, a, b, a, b, a, b])
+    let i: u64 = 0
+    while i + 16 <= out.len() {
+        let t: [u8; 32] = [0; 32]
+        std.simd.u16x16.store(std.simd.u16x16.load_slice(found, i), mut t, 0)
+        for half in 0..2u64 {
+            let d = std.simd.i16x8.load(t, half * 16)
+            let pairs = d + pix.simd.words(std.simd.u8x16.alignr(nothing, pix.simd.bytes(d), 12))
+            let sums = pairs + pix.simd.words(std.simd.u8x16.alignr(nothing, pix.simd.bytes(pairs), 8))
+            let v = sums + carry
+            if limit { v = std.simd.i16x8.min(std.simd.i16x8.max(v, zero), top) }
+            std.simd.i16x8.store(v, mut t, half * 16)
+            carry += pix.simd.words(std.simd.u8x16.swizzle(pix.simd.bytes(sums), copy))
+        }
+        std.simd.u16x16.store_slice(std.simd.u16x16.load(t, 0), mut out, i)
+        i += 16
+    }
+    last[0] = std.simd.i16x8.lane(carry, 0).to_u16()
+    last[1] = std.simd.i16x8.lane(carry, 1).to_u16()
+    while i < out.len() {
+        let v = last[0] + found[i]
+        last[0] = last[1]
+        last[1] = v
+        out[i] = if !limit { v } else if v >= 0x8000 { 0 } else { std.num.min(v, 0x3fff) }
+        i += 1
+    }
+}
+
+@inline(never) @overflow(wrap)
+priv fn curved_run(found: [u16], mut last: [u16; 4], curve: [u16], mut out: [u16]) requires found.len == out.len && curve.len == 65536 {
+    let (a, b) = (last[0], last[1])
+    let n = out.len() & ~1
+    let i: u64 = 0
+    while i < n {
+        a += found[i]
+        b += found[i + 1]
+        out[i] = curve[a.to_u64()]
+        out[i + 1] = curve[b.to_u64()]
+        i += 2
+    }
+    last = [a, b, 0, 0]
+    if n < out.len() {
+        let v = a + found[n]
+        last = [b, v, 0, 0]
+        out[n] = curve[v.to_u64()]
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn limited(from: u16, by: i32) -> u16 { std.num.min(std.num.max(from.to_i32() + by, 0), 65535).to_u16() }
+
+/// The limited sums of differences four apart. False if one of them was an escape, whose sum is then wrong.
+@inline(never) @overflow(wrap)
+priv fn run_of_four(found: [u16], mut last: [u16; 4], mut out: [u16]) -> bool requires found.len == out.len {
+    let (a, b, c, d) = (last[0], last[1], last[2], last[3])
+    let n = out.len() / 4 * 4
+    let least: i32 = 0
+    let i: u64 = 0
+    while i < n {
+        let s = [found[i].to_i16().to_i32(), found[i + 1].to_i16().to_i32(), found[i + 2].to_i16().to_i32(), found[i + 3].to_i16().to_i32()]
+        least = std.num.min(std.num.min(std.num.min(least, s[0]), std.num.min(s[1], s[2])), s[3])
+        a = limited(a, s[0])
+        b = limited(b, s[1])
+        c = limited(c, s[2])
+        d = limited(d, s[3])
+        out[i] = a
+        out[i + 1] = b
+        out[i + 2] = c
+        out[i + 3] = d
+        i += 4
+    }
+    let p = [a, b, c, d]
+    while i < out.len() {
+        let by = found[i].to_i16().to_i32()
+        least = std.num.min(least, by)
+        out[i] = limited(p[0], by)
+        p = [p[1], p[2], p[3], out[i]]
+        i += 1
+    }
+    last = p
+    least != -32768
+}
+
+/// The difference of symbol `at` of a piece.
+@overflow(wrap)
+priv fn exact(p: view Piece, at: u64) -> i32 {
+    let v = p.found[at]
+    if v.to_u32() != ESCAPE { return v.to_i16().to_i32() }
+    let (low, high) = (0u64, p.wide.len())
+    while low < high {
+        let mid = (low + high) / 2
+        if p.wide[mid].0 < at { low = mid + 1 } else { high = mid }
+    }
+    if low < p.wide.len() && p.wide[low].0 == at { p.wide[low].1 } else { 0 }
+}
+
+@inline(never)
+priv fn exact_run_of_four(p: view Piece, from: u64, mut last: [u16; 4], mut out: [u16]) {
+    for i in 0..out.len() {
+        out[i] = limited(last[0], exact(p, from + i))
+        last = [last[1], last[2], last[3], out[i]]
+    }
+}
+
+/// Writes the next samples of a row and moves `place` and `last` on.
+priv fn fill(pieces: [Piece], chain: Chain, mut place: Place, mut last: [u16; 4], mut out: [u16]) {
+    let at: u64 = 0
+    while at < out.len() {
+        step_over(pieces, mut place, 0)
+        let p = pieces[place.piece]
+        let n = std.num.min(p.count - place.symbol, out.len() - at)
+        let found = p.found.view_of()[place.symbol..place.symbol + n]
+        match chain {
+            .Two | .Alike => run_of_two(found, mut last, mut out[at..at + n]),
+            .Limited => limited_run(found, mut last, mut out[at..at + n]),
+            .Curved(curve) => curved_run(found, mut last, curve, mut out[at..at + n]),
+            .Four => {
+                let before = last
+                if !run_of_four(found, mut last, mut out[at..at + n]) {
+                    last = before
+                    exact_run_of_four(p, place.symbol, mut last, mut out[at..at + n])
+                }
+            },
+        }
+        at += n
+        place.symbol += n
+    }
+}
+
+/// Moves the start value of column `col` of a row on by the symbol at `at`.
+@overflow(wrap)
+priv fn start_column(pieces: [Piece], chain: Chain, mut start: [u16; 4], col: u64, mut at: Place) {
+    step_over(pieces, mut at, 0)
+    if chain is .Four {
+        start[col] = limited(start[col], exact(pieces[at.piece], at.symbol))
+    } else {
+        start[col] += pieces[at.piece].found[at.symbol]
+    }
+    at.symbol += 1
+}
+
+/// Which start values row `y` uses.
+@inline(always)
+priv fn start_of(c: Chain, y: u64) -> u64 { if reach(c) == 2 { y & 1 } else { 0 } }
+
+/// Continues the image at sample `from` for `out.len()` samples.
+priv fn fill_rows(pieces: [Piece], chain: Chain, w: u64, mut place: Place, mut s: State, from: u64, mut out: [u16]) {
+    let at: u64 = 0
+    while at < out.len() {
+        let (row, col) = (start_of(chain, (from + at) / w), (from + at) % w)
+        if col == 0 { s.last = s.rows[row] }
+        let n = std.num.min(w - col, out.len() - at)
+        let next = place
+        for c in col..std.num.min(col + n, reach(chain)) { start_column(pieces, chain, mut s.rows[row], c, mut next) }
+        fill(pieces, chain, mut place, mut s.last, mut out[at..at + n])
+        at += n
+    }
+}
+
+/// Where a row starts and what its first columns are predicted from.
+@derive(Copy)
+priv struct RowStart { place: Place, last: [u16; 4] }
+
+/// Finds the starts of `rows` rows from row `first` on, moving `place` and the state behind them.
+priv fn row_starts(pieces: [Piece], chain: Chain, w: u64, first: u64, rows: u64, mut place: Place, mut s: State) -> Vec<RowStart> {
+    let out: Vec<RowStart> = Vec.with_capacity(rows)
+    for i in 0..rows {
+        let row = start_of(chain, first + i)
+        out.push(RowStart { place, last: s.rows[row] })
+        let at = place
+        for c in 0..std.num.min(w, reach(chain)) { start_column(pieces, chain, mut s.rows[row], c, mut at) }
+        place.symbol += w
+        step_over(pieces, mut place, 1)
+    }
+    out
+}
+
+/// Moves a place that lies `slack` or more symbols behind its piece into the piece it belongs to.
+@inline(always) @overflow(wrap)
+priv fn step_over(pieces: [Piece], mut place: Place, slack: u64) {
+    while place.symbol >= pieces[place.piece].count + slack {
+        place.symbol = place.symbol - pieces[place.piece].count + pieces[place.piece + 1].skip
+        place.piece += 1
+    }
+}
+
+/// Rows that one task writes.
+priv const BAND: u64 = 16
+
+/// Writes `out.len()` samples from sample `from` of the image on, from the start of `pieces`.
+priv fn write_rows(pieces: [Piece], chain: Chain, w: u64, from: u64, mut s: State, mut out: [u16]) needs { std.tasks.Tasks } {
+    let place = Place { piece: 0, symbol: pieces[0].skip }
+    let n = out.len()
+    let head = std.num.min((w - from % w) % w, n)
+    let rows = (n - head) / w
+    if std.tasks.Tasks.width() == 1 || rows < 2 * BAND {
+        fill_rows(pieces, chain, w, mut place, mut s, from, mut out)
+        return
+    }
+    fill_rows(pieces, chain, w, mut place, mut s, from, mut out[0..head])
+    let first = (from + head) / w
+    let starts = row_starts(pieces, chain, w, first, rows, mut place, mut s)
+    std.tasks.par_for_chunks_mut<u16>(mut out[head..head + rows * w], w * BAND) { band, mut chunk =>
+        for i in 0..chunk.len() / w {
+            let b = starts[band * BAND + i]
+            let (at, last) = (b.place, b.last)
+            fill(pieces, chain, mut at, mut last, mut chunk[i * w..(i + 1) * w])
+        }
+    }
+    let at = head + rows * w
+    fill_rows(pieces, chain, w, mut place, mut s, from + at, mut out[at..n])
+}

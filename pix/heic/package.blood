@@ -1,0 +1,11 @@
+/// HEIC files: the HEIF container with HEVC pictures.
+Package {
+    name: "pix.heic"
+    caps: [.Scheduler]
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.heif", caps: [.Scheduler] }
+        Dep { name: "pix.hevc", caps: [.Scheduler] }
+    ]
+}

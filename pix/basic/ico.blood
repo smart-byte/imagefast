@@ -1,0 +1,119 @@
+/// ICO and CUR icon files. The largest entry counts, and among equals the one with the most colours.
+namespace pix.basic.ico
+
+/// True for the directory of an icon or a cursor. A TGA file without a colour map may share the first four bytes, so
+/// the number of entries has to tell them apart.
+pub fn sniff(bytes: [u8]) -> bool {
+    bytes.len() >= 22 && bytes[0] == 0 && bytes[1] == 0 && (bytes[2] == 1 || bytes[2] == 2) && bytes[3] == 0
+        && (bytes[4] != 0 || bytes[5] != 0)
+}
+
+/// True for data that starts like a PNG file.
+priv fn is_png(payload: [u8]) -> bool { payload.starts_with(b"\x89PNG") }
+
+@derive(Copy)
+priv struct Entry { w: u32, h: u32, at: u64, size: u64 }
+
+/// The bytes of the picture, as far as the file has them.
+priv fn Entry.data(e: Entry, file: [u8]) -> [u8] from { file } {
+    let from = std.num.min(e.at, file.len())
+    file[from..from + std.num.min(e.size, file.len() - from)]
+}
+
+/// Bits per pixel of a PNG from its header: the depth, times the channels of its colour type. Capped to fit the score.
+priv fn png_bits(data: [u8]) -> u32 {
+    if data.len() < 26 { return 32 }
+    let d = data[24].to_u32()
+    std.num.min(match data[25] { 0 => d, 2 => 3 * d, 3 => d, 4 => 2 * d, 6 => 4 * d, _ => 32 }, 63)
+}
+
+/// The best entry, or with `whole` the best one that is not cut off.
+priv fn best(b: [u8], whole: bool) -> Entry fails { pix.Error } {
+    if !sniff(b) { fail .Malformed }
+    let count = pix.basic.le16(b, 4).to_u64()
+    pix.basic.need(b, 6, count * 16)?
+    let pick: Option<Entry> = .None
+    let most: u64 = 0
+    for i in 0..count {
+        let at = 6 + i * 16
+        let (w, h) = ((b[at].to_u32() + 255) % 256 + 1, (b[at + 1].to_u32() + 255) % 256 + 1)
+        let e = Entry { w, h, at: pix.basic.le32(b, at + 12).to_u64(), size: pix.basic.le32(b, at + 8).to_u64() }
+        let data = e.data(b)
+        if e.size < 16 || (whole && data.len() < e.size) { continue }
+        // The directory of a cursor has no depth, so ask the entry itself.
+        let depth = if data.len() < 16 { 0 } else if is_png(data) { png_bits(data) } else { pix.basic.le16(data, 14) % 64 }
+        let score = (w * h * 64 + depth).to_u64() + 1
+        if score > most {
+            most = score
+            pick = .Some(e)
+        }
+    }
+    let .Some(e) = pick else { fail .Malformed }
+    e
+}
+
+/// The bytes of the best entry: a PNG file, or a bitmap without its file header.
+priv fn payload(bytes: [u8]) -> [u8] fails { pix.Error } { best(bytes, true)?.data(bytes) }
+
+/// The PNG file in the best entry, if it is one: `decode` leaves those to a PNG decoder.
+pub fn png_payload(bytes: [u8]) -> Option<[u8]> {
+    match try payload(bytes) {
+        .Ok(p) => if is_png(p) { .Some(p) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+/// The size of the best entry. The beginning of the file is enough. The header of the picture itself counts, if it is there:
+/// the directory cannot say every size, and may be wrong.
+pub fn probe(bytes: [u8]) -> pix.Info fails { pix.Error } {
+    let e = best(bytes, false)?
+    let data = e.data(bytes)
+    if data.len() >= 24 && is_png(data) {
+        // The PNG file itself says its orientation, and the size as well when it is whole enough to tell.
+        match try pix.png.probe(data) {
+            .Ok(info) => return pix.Info { w: info.w, h: info.h, has_alpha: true, orientation: info.orientation },
+            .Err(_) => {},
+        }
+        e.w = std.bytes.load_u32_be(data, 16)
+        e.h = std.bytes.load_u32_be(data, 20)
+    } else if data.len() >= 12 && !is_png(data) {
+        // A bitmap that is stored from the top down has a negative height, and the mask doubles it.
+        let tall = pix.basic.le32(data, 8)
+        e.w = pix.basic.le32(data, 4)
+        e.h = (if tall >> 31 == 1 { 0u32.wrapping_sub(tall) } else { tall }) / 2
+    }
+    if e.w == 0 || e.h == 0 { fail .Malformed }
+    pix.Info { w: e.w, h: e.h, has_alpha: true }
+}
+
+/// Decodes the best entry. A PNG file in it fails `Unsupported`.
+pub fn decode(bytes: [u8], options: pix.Options) -> pix.Image needs { std.tasks.Tasks } fails { pix.Error } {
+    let p = payload(bytes)?
+    if is_png(p) { fail .Unsupported }
+    pix.basic.bmp.decode_icon(p, options)?
+}
+
+/// Encoder settings. `cursor` writes a cursor whose hotspot is at `hot_x`, `hot_y`.
+@derive(Copy)
+pub struct Options { pub cursor: bool = false, pub hot_x: u32 = 0, pub hot_y: u32 = 0 }
+
+/// Writes one entry of 32 bits per pixel with alpha, and a mask of what is fully transparent. Sides are at most 256 pixels.
+pub fn encode(pixels: pix.Pixels, options: Options) -> Vec<u8> needs { std.tasks.Tasks } fails { pix.Error } {
+    let .Packed(r) = pixels else { fail .Unsupported }
+    if !r.is_whole() { fail .Malformed }
+    if r.w > 256 || r.h > 256 { fail .TooLarge { w: r.w, h: r.h } }
+    let body = r.w * r.h * 4
+    let mask = (r.w + 31) / 32 * 4 * r.h
+    let out = Vec.with_capacity<u8>((62 + body + mask).to_u64())
+    let (kind, x, y) = if options.cursor { (2u32, options.hot_x, options.hot_y) } else { (1u32, 1u32, 32u32) }
+    for v in [0u32, kind, 1, (r.w & 255) | ((r.h & 255) << 8), 0, x, y] { pix.basic.put_le16(mut out, v) }
+    for v in [40 + body + mask, 22, 40, r.w, 2 * r.h, 0x20_0001, 0, body + mask, 0, 0, 0, 0] { pix.basic.put_le32(mut out, v) }
+    out.resize_u8(out.len() + (body + mask).to_u64(), 0)
+    pix.basic.store_bgr(r, 4, false, r.w.to_u64() * 4, mut out.slice_mut(62, 62 + body.to_u64()))
+    let (w, h) = (r.w.to_u64(), r.h.to_u64())
+    let (mask_at, line) = (62 + body.to_u64(), (w + 31) / 32 * 4)
+    for y in 0..h {
+        for x in 0..w { if out[62 + (y * w + x) * 4 + 3] == 0 { out[mask_at + y * line + x / 8] |= 0x80u8 >> (x % 8).to_u8() } }
+    }
+    out
+}

@@ -3,584 +3,384 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>imagefast — browser image processing on a worker pool</title>
+    <title>imagefast: one library for 15 image formats</title>
     <meta
       name="description"
-      content="Dimensions, thumbnails and RAW previews in the browser, on a worker pool. Zero dependencies, 11 kB gzipped, opt-in decoders for RAW, HEIC, TIFF and PSD."
+      content="Reads 15 image formats, from camera RAW to JPEG XL, and writes 10. One call for all of them, on all cores, 5.6 MB, no dependencies. Written in Blood."
     />
-    <meta name="theme-color" content="#f8f9f5" />
+    <meta name="theme-color" content="#080504" />
     <link rel="canonical" href="https://imagefast.dev/" />
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://imagefast.dev/" />
-    <meta property="og:title" content="imagefast — Big images. Light work." />
-    <meta
-      property="og:description"
-      content="Dimensions, thumbnails and RAW previews in the browser, on a worker pool. Zero dependencies, opt-in decoders for RAW, HEIC, TIFF and PSD."
-    />
-    <meta property="og:image" content="https://imagefast.dev/og.png" />
+    <meta property="og:title" content="imagefast: 17 libraries. Now one." />
+    <meta property="og:description" content="Reads 15 image formats, from camera RAW to JPEG XL, and writes 10. All in one, fast, portable and small." />
+    <meta property="og:image" content="https://imagefast.dev/og.jpg" />
     <meta property="og:image:width" content="2400" />
     <meta property="og:image:height" content="1260" />
-    <meta
-      property="og:image:alt"
-      content="imagefast: Big images. Light work. 40 photos to thumbnails in 303 ms, against 2,637 ms with img and canvas and 2,923 ms with pica."
-    />
+    <meta property="og:image:alt" content="17 libraries. Now one. IMAGEFAST. All in one, fast, portable, small." />
     <meta name="twitter:card" content="summary_large_image" />
-    <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
+    {{head}}
     <link rel="alternate" type="text/markdown" href="/llms.txt" title="imagefast for AI agents" />
-    <script>
-      // Before first paint: the saved choice, else the system setting.
-      (() => {
-        let saved;
-        try {
-          saved = localStorage.getItem('theme');
-        } catch {}
-        document.documentElement.dataset.theme = saved || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
-      })();
-    </script>
-    <link rel="stylesheet" href="./imagefast.css" />
+    {{scripts}}
   </head>
   <body>
-    <a class="skip-link" href="#main">Skip to content</a>
-    <svg class="icon-defs" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
-      <defs>
-        <symbol id="icon-arrow" viewBox="0 0 24 24">
-          <path d="M5 12h14m-5-5 5 5-5 5" />
-        </symbol>
-        <symbol id="icon-check" viewBox="0 0 24 24">
-          <path d="m5 12 4 4L19 6" />
-        </symbol>
-        <symbol id="icon-image" viewBox="0 0 24 24">
-          <rect x="3" y="3" width="18" height="18" rx="3" />
-          <circle cx="8" cy="8" r="1.5" />
-          <path d="m3 17 5-5 4 4 4-6 5 7" />
-        </symbol>
-        <symbol id="icon-copy" viewBox="0 0 24 24">
-          <rect x="8" y="8" width="12" height="12" rx="2" />
-          <path d="M15 8V4a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h4" />
-        </symbol>
-        <symbol id="icon-download" viewBox="0 0 24 24">
-          <path d="M12 3v13m-5-5 5 5 5-5M4 16v4h16v-4" />
-        </symbol>
-        <symbol id="icon-upload" viewBox="0 0 24 24">
-          <path d="M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5" />
-        </symbol>
-        <symbol id="icon-bolt" viewBox="0 0 24 24">
-          <path d="m13 2-9 12h7l-1 8 10-13h-7z" />
-        </symbol>
-        <symbol id="icon-cpu" viewBox="0 0 24 24">
-          <rect x="6" y="6" width="12" height="12" rx="2" />
-          <rect x="9" y="9" width="6" height="6" rx="1" />
-          <path d="M9 2v4m6-4v4m-6 12v4m6-4v4M2 9h4m-4 6h4m12-6h4m-4 6h4" />
-        </symbol>
-        <symbol id="icon-sun" viewBox="0 0 24 24">
-          <circle cx="12" cy="12" r="4" />
-          <path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4m11.4-11.4 1.4-1.4" />
-        </symbol>
-        <symbol id="icon-moon" viewBox="0 0 24 24">
-          <path d="M20.5 13.5A8.5 8.5 0 1 1 10.5 3.5a7.5 7.5 0 0 0 10 10z" />
-        </symbol>
-        <symbol id="icon-github" viewBox="0 0 24 24">
-          <path
-            d="M9 19c-4.3 1.3-4.3-2.2-6-2.7m12 5v-3.3a2.9 2.9 0 0 0-.8-2.2c2.7-.3 5.6-1.3 5.6-6A4.7 4.7 0 0 0 18.5 6a4.3 4.3 0 0 0-.1-3.2S17.4 2.5 15 4a12 12 0 0 0-6 0C6.6 2.5 5.6 2.8 5.6 2.8A4.3 4.3 0 0 0 5.5 6a4.7 4.7 0 0 0-1.3 3.8c0 4.7 2.9 5.7 5.6 6a2.9 2.9 0 0 0-.8 2.2v3.3"
-          />
-        </symbol>
-      </defs>
-    </svg>
-    <header class="nav">
-      <div class="wrap nav-inner">
-        <a href="#top" class="brand" aria-label="imagefast home"
-          ><span class="brand-mark" aria-hidden="true"
-            ><svg viewBox="0 0 28 28">
-              <rect x="4" y="4" width="20" height="20" rx="3.5" />
-              <path d="m4 19 6-7 4 4 4-6 6 9" />
-              <circle cx="9" cy="9" r="1.4" fill="currentColor" stroke="none" /></svg></span
-          >imagefast<span class="brand-dot">.</span></a
-        >
-        <nav class="nav-links" aria-label="Main navigation">
-          <a href="#demo">Demo</a><a href="#quick-start">Quick start</a><a href="#formats">Formats</a><a href="#benchmark">Benchmark</a><a href="#api">API</a>
-        </nav>
-        <div class="nav-actions">
-          <button type="button" class="button secondary small icon-button" id="theme-toggle" aria-label="Dark theme" aria-pressed="false" title="Switch theme">
-            <svg class="icon icon-moon" aria-hidden="true"><use href="#icon-moon" /></svg
-            ><svg class="icon icon-sun" aria-hidden="true"><use href="#icon-sun" /></svg>
-          </button>
-          <a
-            href="https://github.com/smart-byte/imagefast"
-            class="button secondary small"
-            aria-label="imagefast on GitHub"
-            data-umami-event="outbound"
-            data-umami-event-place="nav"
-            data-umami-event-to="github"
-            ><svg class="icon" aria-hidden="true"><use href="#icon-github" /></svg><span>GitHub</span></a
-          >
-        </div>
-      </div>
-    </header>
+    <a class="skip" href="#main">Skip to content</a>
+    {{header}}
+    <nav class="bar" aria-label="Chapters">
+      <a href="#all-in-one">All in one</a><a href="#fast">Fast</a><a href="#portable">Portable</a><a href="#small">Small</a>
+    </nav>
+
     <main id="main">
-      <section class="hero wrap" id="top" aria-labelledby="hero-title">
-        <h1 id="hero-title">
-          Big images.
-          <span
-            >Light work<svg viewBox="0 0 400 16" preserveAspectRatio="none" aria-hidden="true">
-              <path d="M3 12C95 1 263 1 396 9" /></svg
-            >.</span
-          >
-        </h1>
-        <p class="hero-lead">
-          <span>Dimensions, thumbnails and RAW previews, right in the browser.</span>
-          <span>A worker pool does the decoding, so your page keeps scrolling.</span>
-        </p>
-        <div class="actions">
-          <a href="#quick-start" class="button primary"
-            >Get started<svg class="icon" aria-hidden="true">
-              <use href="#icon-arrow" /></svg></a
-          ><button
-            type="button"
-            class="install"
-            data-copy="npm install imagefast"
-            aria-label="Copy npm install imagefast"
-            data-umami-event="copy"
-            data-umami-event-place="hero"
-            data-umami-event-item="npm install imagefast"
-          >
-            <span aria-hidden="true">$</span><code>npm install imagefast</code><svg class="icon" aria-hidden="true"><use href="#icon-copy" /></svg
-            ><span class="copy-feedback" aria-hidden="true">Copied</span>
-          </button>
+      <section class="hero is-waiting">
+        <div class="hero-glow"></div>
+        <canvas class="hero-wall" aria-hidden="true"></canvas>
+        <canvas class="hero-liquid" aria-hidden="true"></canvas>
+        <canvas class="hero-names" aria-hidden="true"></canvas>
+        <div class="hero-main">
+          <p class="big hero-kick"><span>17 libraries. Now one.</span></p>
+          <h1 class="big hero-name">IMAGEFAST<i></i></h1>
+          <div class="hero-below">
+            <p class="lead hero-lead">
+              Reads 15 image formats, from camera RAW to JPEG XL, and writes 10. One call, no dependencies. Written in
+              <a href="https://blood-lang.org/" target="_blank" rel="noopener" aria-label="Blood, opens in a new window" data-to="blood-lang">Blood</a>, the
+              programming language.
+            </p>
+            <div class="hero-act">
+              <div class="buttons"><a class="go" href="#get">Get the library</a><a class="go is-quiet" href="#all-in-one">Try it on a photo</a></div>
+              <p class="hint">Stable for the web: <a href="/js/">the JavaScript version</a></p>
+            </div>
+          </div>
         </div>
-        <ul class="facts">
-          <li>Zero dependencies</li>
-          <li>11 kB gzipped</li>
-          <li>TypeScript types</li>
-          <li>MIT license</li>
+        <ul class="hero-four">
+          <li>
+            <a href="#all-in-one"><b>All in one</b><span>15 formats in, 10 out</span></a>
+          </li>
+          <li>
+            <a href="#fast"><b>Fast</b><span>Fastest in {{won}} of {{tests}} tests</span></a>
+          </li>
+          <li>
+            <a href="#portable"><b>Portable</b><span>Mac, Linux, browser</span></a>
+          </li>
+          <li>
+            <a href="#small"><b>Small</b><span>5.6 MB, needs nothing else</span></a>
+          </li>
         </ul>
       </section>
 
-      <section class="demo wrap" id="demo" aria-labelledby="demo-title">
-        <div class="section-head">
-          <h2 id="demo-title">Try it on your own photos</h2>
-          <p><span>The demo runs in this tab.</span> <span>Nothing is uploaded.</span></p>
+      <section class="try" id="all-in-one" aria-label="All in one" data-share="{{sampleShare}}">
+        <div class="try-photo"><img src="/sample/leaves.webp" width="1600" height="1200" alt="" loading="lazy" decoding="async" /></div>
+        <div class="try-shade"></div>
+        <div class="try-line"></div>
+        <div class="try-in">
+          <p class="big" data-say="what">One RAW photo</p>
+          <p class="big num" data-say="in">{{sampleIn}}</p>
+          <p class="mono" data-say="about">{{sampleAbout}}</p>
         </div>
-        <div class="workbench" id="workbench" data-mode="single" data-state="loading">
-          <div class="lab-bar">
-            <div class="segmented mode-switch" role="group" aria-label="Processing mode">
-              <button type="button" data-mode="single" aria-pressed="true" class="active">One photo</button
-              ><button type="button" data-mode="batch" aria-pressed="false">Batch of 12</button>
-            </div>
-            <div class="source-actions">
-              <button type="button" class="text-button" id="use-sample" data-umami-event="demo" data-umami-event-action="sample">Use sample</button
-              ><button type="button" class="button secondary small" id="choose-files" data-umami-event="demo" data-umami-event-action="choose">
-                <svg class="icon" aria-hidden="true"><use href="#icon-upload" /></svg>Choose photos</button
-              ><input
-                class="sr-only"
+        <div class="try-main">
+          <h2 class="big">Drop a photo.</h2>
+          <p class="lead">
+            Camera RAW, JPEG XL, PSD, AVIF and ten more. One library opens them all and makes them small, right here. Your photo never leaves this tab.
+          </p>
+          <noscript><p class="hint">This needs JavaScript.</p></noscript>
+          <div class="buttons">
+            <label class="go"
+              >Choose a photo<input
                 type="file"
-                id="file-input"
-                multiple
-                accept="image/*,.cr2,.cr3,.nef,.arw,.dng,.raf,.rw2,.orf,.pef,.srw,.psd,.tif,.tiff,.heic,.heif"
-                aria-label="Choose images to process"
-                tabindex="-1"
-              />
-            </div>
+                accept="image/*,.raw,.cr2,.cr3,.crw,.nef,.nrw,.arw,.srf,.sr2,.dng,.raf,.rw2,.orf,.pef,.srw,.x3f,.3fr,.fff,.iiq,.kdc,.dcr,.mrw,.jxl,.avif,.psd,.tif,.tiff,.qoi,.ppm,.pgm,.pbm,.pam,.tga,.ico,.bmp"
+                data-umami-event="demo"
+                data-umami-event-action="choose"
+            /></label>
+            <button
+              type="button"
+              class="go is-quiet"
+              data-act="sample"
+              data-file="/sample/leaves.crw"
+              data-name="leaves.crw"
+              data-umami-event="demo"
+              data-umami-event-action="sample"
+            >
+              Use this one
+            </button>
+            <a class="go is-quiet" data-act="save" data-umami-event="demo" data-umami-event-action="save" hidden>Save the WebP</a>
           </div>
-          <div class="lab-canvas" id="drop-zone">
-            <div class="image-workflow">
-              <article class="image-card source-card">
-                <div class="card-heading"><span>Original</span><span class="format-tag" id="source-format">JPEG</span></div>
-                <div class="image-frame source-frame">
-                  <img
-                    id="source-image"
-                    src="./assets/alpine-lake.jpg"
-                    width="1536"
-                    height="1024"
-                    decoding="async"
-                    alt="Sample alpine lake photograph, before processing"
-                  />
-                  <div class="source-placeholder" id="source-placeholder" hidden>
-                    <svg class="icon" aria-hidden="true">
-                      <use href="#icon-image" /></svg
-                    ><span id="source-placeholder-label">Preparing preview</span>
-                  </div>
-                  <span class="image-label" id="source-name">alpine-lake.jpg</span><span class="batch-count" id="batch-count" hidden>12 photos</span>
-                </div>
-                <div class="image-info"><span id="source-dimensions">1,536 × 1,024</span><strong id="source-bytes">—</strong></div>
-              </article>
-              <div class="engine" id="engine">
-                <div class="engine-core">
-                  <svg class="icon" aria-hidden="true"><use href="#icon-cpu" /></svg>
-                </div>
-                <div class="worker-slots" id="worker-slots" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
-                <span class="worker-status" id="worker-status">Workers on demand</span>
-                <dl class="processing-steps">
-                  <div>
-                    <dt>Read dimensions</dt>
-                    <dd id="probe-step">—</dd>
-                  </div>
-                  <div>
-                    <dt>Resize &amp; encode</dt>
-                    <dd id="resize-step">—</dd>
-                  </div>
-                </dl>
-                <span class="engine-note" id="engine-note"></span>
-              </div>
-              <article class="image-card result-card">
-                <div class="card-heading"><span>Thumbnail</span><span class="format-tag" id="result-format">WEBP</span></div>
-                <div class="image-frame result-frame">
-                  <div class="output-empty" id="output-empty">
-                    <svg class="icon" aria-hidden="true">
-                      <use href="#icon-image" /></svg
-                    ><span>The result appears here.</span>
-                  </div>
-                  <img id="result-image" alt="Processed preview of the selected image" hidden />
-                  <div class="batch-results" id="batch-results" hidden></div>
-                  <span class="savings-badge" id="savings-badge" hidden
-                    ><svg class="icon" aria-hidden="true">
-                      <use href="#icon-check" /></svg
-                    ><span></span
-                  ></span>
-                </div>
-                <div class="image-info"><span id="result-dimensions">640 px wide</span><strong id="result-bytes">—</strong></div>
-              </article>
-            </div>
-            <div class="lab-canvas-footer"><span id="sample-note">Sample photo, AI-generated.</span><span>Drop photos anywhere in this panel.</span></div>
+        </div>
+        <div class="try-out">
+          <div class="try-scale" style="width: {{sampleSide}}%; height: {{sampleSide}}%"></div>
+          <div class="try-label" style="right: calc({{sampleSide}}% + var(--pad))">
+            <p class="big">One WebP</p>
+            <p class="big num" data-say="out">{{sampleOut}}</p>
+            <p class="mono" data-say="scale">1600 × 1200. In red: {{samplePercent}} % of the file.</p>
           </div>
-          <div class="lab-controls">
-            <div class="setting width-setting">
-              <label for="target-width">Width</label>
-              <select id="target-width">
-                <option value="320">320 px</option>
-                <option value="640" selected>640 px</option>
-                <option value="1024">1024 px</option>
-                <option value="1536">1536 px</option>
-              </select>
-            </div>
-            <div class="setting quality-setting">
-              <label for="quality">Quality <output id="quality-value" for="quality">80%</output></label
-              ><input type="range" id="quality" min="10" max="100" step="5" value="80" />
-            </div>
-            <fieldset class="setting format-setting">
-              <legend>Output</legend>
-              <div class="segmented format-switch" role="group" aria-label="Output format">
-                <button type="button" data-format="image/webp" aria-pressed="true" class="active">WebP</button
-                ><button type="button" data-format="image/jpeg" aria-pressed="false">JPEG</button
-                ><button type="button" data-format="image/png" aria-pressed="false">PNG</button>
-              </div>
-            </fieldset>
-            <div class="lab-actions">
-              <button class="button secondary" type="button" id="download" data-umami-event="demo" data-umami-event-action="download" disabled>
-                <svg class="icon" aria-hidden="true">
-                  <use href="#icon-download" /></svg
-                ><span>Download</span></button
-              ><button class="button primary" type="button" id="process" data-umami-event="demo" data-umami-event-action="run" disabled>
-                <svg class="icon" aria-hidden="true"><use href="#icon-bolt" /></svg><span>Run</span>
-              </button>
-            </div>
+        </div>
+        <div class="try-time">
+          <p class="big num" data-say="time">Your turn.</p>
+          <p class="mono" data-say="how">The first photo loads the library, 2 MB.</p>
+        </div>
+        <p class="unseen" role="status"></p>
+      </section>
+
+      <section class="formats" id="formats">
+        <div class="formats-left">
+          <h2 class="big">15 formats in. 10 out. Always the same call.</h2>
+          <div class="format-names big" aria-label="Formats">{{formatNames}}</div>
+        </div>
+        <div class="formats-right">
+          <div class="format-call" data-label="Called from">
+            <section id="call-shell">
+              <h3>Shell</h3>
+              <pre class="language-shell">
+imagefast convert photo.<mark>cr3</mark> \
+  small.webp --width 1024 --quality 80</pre>
+            </section>
+            <section id="call-blood">
+              <h3>Blood</h3>
+              <pre class="language-blood"><i>// bytes of photo.</i><mark>cr3</mark>
+let picture = <b data-heic="imagefast.heic.thumbnail">imagefast.thumbnail</b>(
+    bytes, imagefast.Box { width: 1024 })?
+let file = imagefast.encode(
+    picture.pixels, .Webp { quality: 80 })?</pre>
+            </section>
+            <section id="call-c">
+              <h3>C</h3>
+              <pre class="language-c"><i>/* bytes of photo.</i><mark>cr3</mark><i> */</i>
+imagefast_transcode(bytes, length,
+    1024, 1024, 0, 1 /* WebP */, 80,
+    out, room, info, 6);</pre>
+            </section>
+            <section id="call-browser">
+              <h3>Browser</h3>
+              <pre class="language-js"><i>// bytes of photo.</i><mark>cr3</mark>
+const { file } = await images.transcode(bytes,
+  { width: 1024, type: 'image/webp',
+    quality: 80 });</pre>
+            </section>
           </div>
-          <div class="lab-console">
-            <span aria-hidden="true">›</span><code id="lab-log">fast.thumbnail(photo, { width: 640, type: 'image/webp' })</code
-            ><span id="lab-timing">Ready</span>
-          </div>
-          <div class="lab-message" id="lab-message" role="status" hidden></div>
-          <noscript><p class="lab-message">The demo needs JavaScript. imagefast runs locally in your browser.</p></noscript>
+          {{formats}}
         </div>
       </section>
 
-      <section class="section wrap" id="quick-start" aria-labelledby="quick-start-title">
-        <div class="section-head">
-          <h2 id="quick-start-title">Quick start</h2>
-          <p><span>Create a pool once.</span> <span>Every call returns a promise and does its work in a worker.</span></p>
-        </div>
-        <div class="split">
-          <div class="code-window">
-            <div class="code-toolbar">
-              <span>thumbnails.ts</span
-              ><button
-                id="copy-code"
-                type="button"
-                aria-label="Copy the example"
-                data-umami-event="copy"
-                data-umami-event-place="demo"
-                data-umami-event-item="example"
-              >
-                <svg class="icon" aria-hidden="true"><use href="#icon-copy" /></svg><span>Copy</span>
-              </button>
-            </div>
-            <pre
-              tabindex="0"
-              class="code"
-              aria-label="TypeScript example"
-            ><code id="code-example"><span class="k">import</span> { createImageFast } <span class="k">from</span> <span class="s">'imagefast'</span>;
-
-<span class="k">const</span> fast = <span class="fn">createImageFast</span>();
-
-<span class="c">// Header only. No pixels are decoded.</span>
-<span class="k">const</span> { width, height } = <span class="k">await</span> fast.<span class="fn">dimensions</span>(file);
-
-<span class="c">// Decoded, resized and encoded in a worker.</span>
-<span class="k">const</span> { blob } = <span class="k">await</span> fast.<span class="fn">thumbnail</span>(file, {
-  width: <span class="n">640</span>,
-  type: <span class="s">'image/webp'</span>,
-});
-
-<span class="c">// Or the same pixels for a canvas, without encoding.</span>
-<span class="k">const</span> { bitmap } = <span class="k">await</span> fast.<span class="fn">bitmap</span>(file, { width: <span class="n">640</span> });</code></pre>
+      <section class="race" id="fast" aria-label="Fast">
+        <div class="race-stage">
+          <div class="race-wall">
+            <canvas data-src="/img/folder.webp" role="img" aria-label="Two walls of the same 120 photos fill up, the right one first"></canvas>
           </div>
-          <ol class="principles">
-            <li>
-              <h3>Dimensions without decoding</h3>
-              <p>
-                <code>dimensions()</code> reads the first 64 KB and parses the header, EXIF orientation included. A 50 MB photo takes well under a millisecond.
-              </p>
-            </li>
-            <li>
-              <h3>Pixels off the main thread</h3>
-              <p>Decoding, orientation, resizing and encoding run in workers that start on demand and exit when idle.</p>
-            </li>
-            <li>
-              <h3>No wasted work</h3>
-              <p>
-                Thumbnails never upscale. Small files that already fit pass through untouched. RAW files use the camera’s embedded preview before a full decode.
-              </p>
-            </li>
-          </ol>
-        </div>
-      </section>
-
-      <section class="section wrap" id="formats" aria-labelledby="formats-title">
-        <div class="section-head">
-          <h2 id="formats-title">Formats</h2>
-          <p><span>JPEG, PNG, WebP, GIF and AVIF work out of the box.</span> <span>Other formats are opt-in plugins, downloaded on first use.</span></p>
-        </div>
-        <div class="format-table">
-          <table>
-            <thead>
-              <tr>
-                <th scope="col">Format</th>
-                <th scope="col">Reads</th>
-                <th scope="col">Decoder</th>
-                <th scope="col" class="size">Download, gzipped</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <th scope="row"><b>Native</b><span>no import</span></th>
-                <td><b>JPEG, PNG, WebP, GIF, AVIF</b><span>Whatever the browser decodes.</span></td>
-                <td>The browser</td>
-                <td class="size">None</td>
-              </tr>
-              <tr>
-                <th scope="row"><b>RAW</b><code>imagefast/raw</code></th>
-                <td><b>CR2, CR3, NEF, ARW, DNG, RAF and more</b><span>1,200+ cameras. Embedded preview first, demosaic as the fallback.</span></td>
-                <td>LibRaw 0.22</td>
-                <td class="size">410 kB</td>
-              </tr>
-              <tr>
-                <th scope="row"><b>HEIC</b><code>imagefast/heic</code></th>
-                <td><b>HEIC and HEIF</b><span>Rotation and mirroring applied. Not fetched where the browser decodes HEIC itself.</span></td>
-                <td>libheif</td>
-                <td class="size">715 kB</td>
-              </tr>
-              <tr>
-                <th scope="row"><b>TIFF</b><code>imagefast/tiff</code></th>
-                <td><b>LZW, PackBits, Deflate and JPEG compression</b><span>16-bit and CMYK images, orientation applied.</span></td>
-                <td>UTIF</td>
-                <td class="size">30 kB</td>
-              </tr>
-              <tr>
-                <th scope="row"><b>PSD</b><code>imagefast/psd</code></th>
-                <td><b>Photoshop’s flattened composite</b><span>RGB, grayscale or CMYK, with transparency.</span></td>
-                <td>Built in</td>
-                <td class="size">1.5 kB</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <pre
-          class="code inline-code"
-          tabindex="0"
-          aria-label="Plugin example"
-        ><code><span class="k">import</span> { raw } <span class="k">from</span> <span class="s">'imagefast/raw'</span>;
-<span class="k">import</span> { heic } <span class="k">from</span> <span class="s">'imagefast/heic'</span>;
-
-<span class="k">const</span> fast = <span class="fn">createImageFast</span>({ plugins: [raw, heic] });</code></pre>
-        <p class="footnote">
-          DNG 1.7 with JPEG XL and Nikon HE/HE* NEF cannot be demosaiced; their embedded previews still work.
-          <a href="https://github.com/smart-byte/imagefast#plugins-opt-in">Plugin details</a>
-        </p>
-      </section>
-
-      <section class="section wrap" id="benchmark" aria-labelledby="benchmark-title">
-        <div class="split benchmark">
-          <div class="section-head">
-            <h2 id="benchmark-title">40 photos in 303 ms</h2>
-            <p><span>40 twelve-megapixel JPEGs, resized to 1024 px.</span> <span>The page never paused longer than 17 ms.</span></p>
-            <a
-              href="https://github.com/smart-byte/imagefast/blob/main/BENCHMARKS.md"
-              class="text-link"
-              data-umami-event="outbound"
-              data-umami-event-place="benchmark"
-              data-umami-event-to="benchmarks"
-              >Method and full results<svg class="icon" aria-hidden="true"><use href="#icon-arrow" /></svg
-            ></a>
+          <div class="race-foot">
+            <div class="race-side">
+              <p class="big race-clock is-others">{{raceOthers}} s</p>
+              <p class="mono">The others: the fastest of {{raceLibraries}} for each file</p>
+            </div>
+            <div class="race-main">
+              <h2 class="big"><span>Same 120 photos.</span> <em>{{raceFactor}}× as fast.</em></h2>
+              <p>Twelve formats, made small. Recorded on an Apple M3 Max, replayed in real time.</p>
+              <div class="buttons">
+                <button type="button" class="go" data-act="again">Run again</button
+                ><a class="go is-quiet" href="https://github.com/smart-byte/imagefast/blob/main/bench/RESULTS.md" data-to="results">All {{tests}} tests</a>
+              </div>
+            </div>
+            <div class="race-side is-ours">
+              <p class="big race-clock is-ours">{{raceOurs}} s</p>
+              <p class="mono">imagefast: one library for all files</p>
+            </div>
           </div>
-          <figure class="chart">
-            <figcaption>Total time for 40 thumbnails, with the longest gap between frames</figcaption>
-            <div class="chart-row ours">
-              <span>imagefast, worker pool</span><b>303 ms</b>
-              <span class="track"><i style="--value: 10.4%"></i></span>
-              <small>17 ms longest frame gap</small>
-            </div>
-            <div class="chart-row">
-              <span><code>&lt;img&gt;</code> and canvas</span><b>2,637 ms</b>
-              <span class="track"><i style="--value: 90.2%"></i></span>
-              <small>124 ms longest frame gap</small>
-            </div>
-            <div class="chart-row">
-              <span>pica</span><b>2,923 ms</b>
-              <span class="track"><i style="--value: 100%"></i></span>
-              <small>228 ms longest frame gap</small>
-            </div>
-            <details class="chart-more">
-              <summary>Four more results</summary>
-              <div class="chart-row">
-                <span>browser-image-compression</span><b>501 ms</b>
-                <span class="track"><i style="--value: 17.1%"></i></span>
-                <small>18 ms longest frame gap</small>
-              </div>
-              <div class="chart-row">
-                <span>imagefast on the main thread</span><b>1,002 ms</b>
-                <span class="track"><i style="--value: 34.3%"></i></span>
-                <small>137 ms longest frame gap</small>
-              </div>
-              <div class="chart-row">
-                <span>blueimp-load-image</span><b>2,585 ms</b>
-                <span class="track"><i style="--value: 88.4%"></i></span>
-                <small>124 ms longest frame gap</small>
-              </div>
-              <div class="chart-row">
-                <span>compressorjs</span><b>2,763 ms</b>
-                <span class="track"><i style="--value: 94.5%"></i></span>
-                <small>119 ms longest frame gap</small>
-              </div>
-            </details>
-            <p class="footnote">
-              Apple M3 Max, Chromium 156, 15 workers, November 2026. Recorded results, not measured live. Each library ran with its defaults, and pica favors
-              resampling quality over speed: see the
-              <a href="https://github.com/smart-byte/imagefast/blob/main/BENCHMARKS.md#caveats">settings and caveats</a> or
-              <a href="https://github.com/smart-byte/imagefast/blob/main/BENCHMARKS.md#reproduce">run it yourself</a>.
-            </p>
-          </figure>
         </div>
-      </section>
-
-      <section class="section wrap" id="api" aria-labelledby="api-title">
-        <div class="section-head">
-          <h2 id="api-title">API</h2>
+        <div class="rules">
           <p>
-            <span>Six methods on one object.</span> <span>Every call takes an <code>AbortSignal</code>.</span>
+            <b>The job</b>Ten photos in each of twelve formats, each made into a JPEG 1024 pixels wide. From RAW files both sides may take the JPEG that the
+            camera left in them. A file of 150 megapixels was left out, because it alone would have taken 30 % of the others’ time.
+          </p>
+          <p>
+            <b>The others</b>For every file the fastest of {{raceLibraries}}, at its best time. The time to choose it is not counted. imagefast made a single
+            pass through all files, {{raceOurs}} s. At its best times, too, it would need 0.70 s. <a href="/race.json">Every file, every time</a>
+          </p>
+          <p>
+            <b>The cores</b>Most of the lead comes from using all cores for one picture. On one core imagefast is ahead in {{wonOnOne}} of {{tests}} tests,
+            mostly by 1.1 to 3 times, and by 3 to 10 times for developing RAW files and for writing lossy WebP. A server that already runs one file on every
+            core gains only that.
+          </p>
+          <p>
+            <b>Where others win</b>Lossless JPEG XL. libjxl writes it 1.7 times as fast, into files that are 18 % larger, and jxl-rs reads it 4 % faster. On one
+            core others are also ahead at writing lossless WebP and PNG at level 6, and at reading AVIF, BMP and QOI.
           </p>
         </div>
-        <dl class="api-list">
-          <div>
-            <dt><code>dimensions(file)</code></dt>
-            <dd>Oriented width and height, the format, and how they were read.</dd>
-          </div>
-          <div>
-            <dt><code>thumbnail(file, options)</code></dt>
-            <dd>A JPEG, WebP or PNG blob that fits or fills a box. Never upscales.</dd>
-          </div>
-          <div>
-            <dt><code>bitmap(file, options)</code></dt>
-            <dd>The same pixels as an <code>ImageBitmap</code> for a canvas. No encode.</dd>
-          </div>
-          <div>
-            <dt><code>decodeRaw(file, options)</code></dt>
-            <dd>A RAW file’s JPEG preview with camera details. Needs the RAW plugin.</dd>
-          </div>
-          <div>
-            <dt><code>stats()</code></dt>
-            <dd>Pool size, live and busy workers, queued jobs.</dd>
-          </div>
-          <div>
-            <dt><code>terminate()</code></dt>
-            <dd>Stops the workers and rejects pending calls.</dd>
-          </div>
-        </dl>
-        <p class="footnote">
-          <code>workers</code> and <code>idleMs</code> size the pool. <a href="https://github.com/smart-byte/imagefast#api">Full reference</a>
-        </p>
       </section>
 
-      <section class="section wrap" id="faq" aria-labelledby="faq-title">
-        <div class="section-head">
-          <h2 id="faq-title">Questions</h2>
+      <section class="portable" id="portable" aria-label="Portable" data-file="/sample/orchid.avif" data-sum="{{orchidSum}}">
+        <div class="windows">
+          <figure class="window">
+            <figcaption class="big">Mac</figcaption>
+            <div class="frame">
+              <p class="mono">Apple silicon</p>
+              <div class="view"><img src="/sample/orchid.webp" width="1024" height="684" alt="A purple orchid" loading="lazy" decoding="async" /></div>
+            </div>
+            <p class="sum">{{orchidStart}}</p>
+          </figure>
+          <figure class="window">
+            <figcaption class="big">Linux</figcaption>
+            <div class="frame">
+              <p class="mono">ARM</p>
+              <div class="view"><img src="/sample/orchid.webp" width="1024" height="684" alt="The same purple orchid" loading="lazy" decoding="async" /></div>
+            </div>
+            <p class="sum">{{orchidStart}}</p>
+          </figure>
+          <figure class="window is-mine">
+            <figcaption class="big">Your browser</figcaption>
+            <div class="frame">
+              <p class="mono">WebAssembly</p>
+              <div class="view">
+                <button type="button" class="go" data-umami-event="demo" data-umami-event-action="portable">Make it here</button>
+              </div>
+            </div>
+            <p class="sum" hidden></p>
+            <p class="mono" role="status">Loads the library, 2 MB, and makes the same file.</p>
+          </figure>
         </div>
-        <div class="faq">
-          <div>
-            <h3>Do images leave the browser?</h3>
-            <p>No. Everything runs locally in Web Workers. There is no upload service; your app decides what happens with the result.</p>
+        <div class="portable-text">
+          <h2 class="big"><span>Same code.</span> <span>Same bytes.</span></h2>
+          <div class="lead">
+            <p>One photo becomes one WebP on a Mac, on Linux and in your browser. Not three similar files, three times the same.</p>
+            <p>Call it from Blood, C, Swift and Python, or from JavaScript as WebAssembly.</p>
           </div>
-          <div>
-            <h3>Which browsers are supported?</h3>
-            <p>Chrome and Edge 94+, Firefox 114+ and Safari 17+. It needs module workers, <code>createImageBitmap</code> and <code>OffscreenCanvas</code>.</p>
-          </div>
-          <div>
-            <h3>Does it work with React, Vue or Svelte?</h3>
-            <p>Yes. It has no framework code and returns promises. Create it in browser code, after mount if you render on the server.</p>
-          </div>
-          <div>
-            <h3>Does it replace server-side processing?</h3>
-            <p>No. It prepares images before upload: previews, thumbnails, local workflows. On the server, use a library such as sharp.</p>
-          </div>
+        </div>
+        <div class="rules">
+          <p><b>The checksum</b>The first ten digits of the file’s SHA-256. All of them: <span class="long">{{orchidSum}}</span></p>
+          <p>
+            <b>Tested</b>On Apple silicon, on Linux for ARM with glibc and with musl, and as WebAssembly. The builds for Intel ran under Rosetta, on macOS and
+            on Linux, but not yet on a real Intel or AMD processor. Windows and iOS are untested.
+          </p>
+          <p>
+            <b>Three exceptions</b>In WebAssembly single samples can differ in developed RAW files, in lossy JPEG XL and in a few AVIF files. Browsers need
+            SIMD: Chrome 91, Firefox 89, Safari 16.4 or later.
+          </p>
         </div>
       </section>
 
-      <section class="pair wrap" aria-labelledby="pair-title">
-        <span class="pipelino-mark" aria-hidden="true"><i></i><i></i><i></i></span>
-        <div>
-          <h2 id="pair-title">Pairs with Pipelino</h2>
-          <p>Inspect, thumbnail, upload: run the whole flow as a staged pipeline with concurrency, batching and live progress.</p>
+      <section class="small" id="small" aria-label="Small">
+        <div class="card">
+          <img src="/img/coast.webp" width="1920" height="1280" alt="A rocky coast with small boats" loading="lazy" decoding="async" />
+          <div class="card-in">
+            <p class="big">One RAW photo</p>
+            <p class="big num">23.1 MB</p>
+          </div>
+          <div class="card-scale" style="width: {{librarySide}}%; height: {{librarySide}}%">
+            <p class="big">All of imagefast</p>
+            <p class="big num">5.6 MB</p>
+          </div>
+          <h2 class="big">No dependencies.</h2>
         </div>
-        <a href="https://pipelino.dev" class="button secondary" data-umami-event="outbound" data-umami-event-place="pair" data-umami-event-to="pipelino"
-          >Meet Pipelino<svg class="icon" aria-hidden="true">
-            <use href="#icon-arrow" /></svg
-        ></a>
+        <div class="rules">
+          <p>
+            <b>5.6 MB</b>That is the library for all 15 formats on Apple silicon, drawn to scale. Without HEIC it is 5.4 MB, or 2.8 MB with gzip. For browsers
+            it is 5.2 MB, 2.0 MB with gzip. It needs nothing but the system’s C library.
+          </p>
+          <p>
+            <b>7.5 MB</b>The 17 usual libraries for these formats, trimmed to this job and linked into one file. They are {{libraries}}.
+            <a href="https://github.com/smart-byte/imagefast/blob/main/bench/README.md#size">How they were weighed</a>
+          </p>
+        </div>
       </section>
 
-      <section class="closing wrap" aria-labelledby="closing-title">
-        <h2 id="closing-title">Add it to your app</h2>
-        <div class="actions">
-          <button
-            type="button"
-            class="install"
-            data-copy="npm install imagefast"
-            aria-label="Copy npm install imagefast"
-            data-umami-event="copy"
-            data-umami-event-place="closing"
-            data-umami-event-item="npm install imagefast"
-          >
-            <span aria-hidden="true">$</span><code>npm install imagefast</code><svg class="icon" aria-hidden="true"><use href="#icon-copy" /></svg
-            ><span class="copy-feedback" aria-hidden="true">Copied</span></button
-          ><a
-            class="button primary"
-            href="https://github.com/smart-byte/imagefast#quick-start"
-            data-umami-event="outbound"
-            data-umami-event-place="closing"
-            data-umami-event-to="docs"
-            >Read the docs<svg class="icon" aria-hidden="true">
-              <use href="#icon-arrow" /></svg
-          ></a>
+      <section class="get" id="get">
+        <div class="get-text">
+          <h2 class="big">Get the library.</h2>
+          <p class="lead">
+            This is an alpha, so names can still change. <a href="https://github.com/smart-byte/imagefast/releases" data-to="releases">Releases</a> have it
+            ready built, for macOS on Apple silicon, for Linux and as WebAssembly.
+          </p>
+          <div class="get-js">
+            <h3 class="word">Stable for the web</h3>
+            <p>
+              The JavaScript version is a package of its own with another API: the browser reads what it can, and plugins add camera RAW, HEIC, TIFF and PSD.
+              Without them it is 13 KB with gzip.
+            </p>
+            <div class="code is-short"><pre class="language-shell">npm install imagefast</pre></div>
+            <p class="hint"><a href="/js/">See the JavaScript version</a></p>
+          </div>
+        </div>
+        <div class="get-how sheet" data-label="How to use it">
+          <section id="get-shell">
+            <h3>Shell</h3>
+            <p>Fetch the program. On Linux it is <code>linux-x64</code> or <code>linux-arm64</code> instead of <code>macos-arm64</code>.</p>
+            <div class="code">
+              <pre class="language-shell">
+curl -L https://github.com/smart-byte/imagefast/releases/latest/download/imagefast-macos-arm64.tar.gz | tar xz
+cd imagefast-macos-arm64</pre>
+            </div>
+            <p>
+              Then the same command takes every format but HEIC, which needs
+              <a href="https://github.com/smart-byte/imagefast#heic-files">a build of your own</a>.
+            </p>
+            <div class="code"><pre class="language-shell">./imagefast convert photo.nef small.webp --width 1024 --quality 80</pre></div>
+          </section>
+          <section id="get-blood">
+            <h3>Blood</h3>
+            <p>Add it to your project. You need <a href="https://github.com/anomalyco/blood" data-to="blood">Blood</a> 0.0.26 and Clang.</p>
+            <div class="code">
+              <pre class="language-shell">
+blood pkg add github:smart-byte/imagefast@v{{version}} --path pix
+blood pkg add github:smart-byte/imagefast@v{{version}} --path imagefast --caps Scheduler</pre>
+            </div>
+            <p>
+              The first has the types and errors. After the second, Blood asks which packages may use threads and prints a <code>Grant</code> line for each. Put
+              them into <code>grants: [...]</code> of your <code>workspace.blood</code> and run it again.
+            </p>
+            <div class="code">
+              <pre class="language-blood">
+provide { std.tasks.PoolTasks } {
+    let picture = imagefast.thumbnail(bytes, imagefast.Box { width: 1024 })?
+    let file = imagefast.encode(picture.pixels, .Webp { quality: 80 })?
+}</pre>
+            </div>
+          </section>
+          <section id="get-c">
+            <h3>C and others</h3>
+            <p>
+              Beside the program for the shell lie the library and its header, for C, Swift, Python and everything else that can call C. On Linux it is
+              <code>libimagefast.so</code>.
+            </p>
+            <div class="code"><pre class="language-shell">cc app.c libimagefast.dylib -Wl,-rpath,"$PWD"</pre></div>
+            <p>The buffers are yours, and any thread may call it.</p>
+            <div class="code">
+              <pre class="language-c">
+int64_t size = imagefast_transcode(bytes, length,
+    1024, 1024, 0 /* flags */, 1 /* WebP */, 80, out, room, info, 6);</pre>
+            </div>
+          </section>
+          <section id="get-browser">
+            <h3>Browser</h3>
+            <p>
+              For most pages the JavaScript version is the right one. This is for pages that want every format in one module. It tells the size of a HEIC file
+              but cannot decode it.
+            </p>
+            <div class="code">
+              <pre class="language-shell">curl -L https://github.com/smart-byte/imagefast/releases/latest/download/imagefast-web.tar.gz | tar xz</pre>
+            </div>
+            <div class="code">
+              <pre class="language-js">
+import { load } from './imagefast-web/loader.js';
+
+const images = await load(fetch('imagefast-web/imagefast.wasm'));
+const { file } = await images.transcode(bytes, { width: 1024, type: 'image/webp', quality: 80 });</pre>
+            </div>
+          </section>
+        </div>
+        <div class="rules">
+          <p>
+            <b>HEIC</b>Its decoder may need a licence for the patents on HEVC, so it is an option: you build <code>imagefast.heic.cabi</code> instead of
+            <code>imagefast.cabi</code>. <a href="https://github.com/smart-byte/imagefast/blob/main/PATENTS.md">Patents</a>
+          </p>
+          <p>
+            <b>Limits</b>Pictures have 8 bits per channel, written files carry no metadata, and of an animation only the first picture counts.
+            <a href="https://github.com/smart-byte/imagefast#limits">All limits</a>
+          </p>
+          <p>
+            <b>Intel</b>Builds for Intel need a processor with AVX2 and FMA.
+            <a href="https://github.com/smart-byte/imagefast#platforms">All platforms</a>
+          </p>
         </div>
       </section>
     </main>
-    <footer class="wrap">
-      <a class="brand" href="#top">imagefast<span class="brand-dot">.</span></a>
-      <nav aria-label="Footer navigation">
-        <a href="https://github.com/smart-byte/imagefast" data-umami-event="outbound" data-umami-event-place="footer" data-umami-event-to="github">GitHub</a
-        ><a href="https://www.npmjs.com/package/imagefast" data-umami-event="outbound" data-umami-event-place="footer" data-umami-event-to="npm">npm</a
-        ><a href="./llms.txt">llms.txt</a><a href="https://github.com/smart-byte/imagefast/blob/main/LICENSE">MIT license</a
-        ><a href="./third-party-licenses.txt">Third-party notices</a><a href="./legal-notice.html">Legal notice</a><a href="./privacy.html">Privacy</a>
-      </nav>
-    </footer>
-    <div id="announcement" class="sr-only" role="status"></div>
-    <script type="module" src="./imagefast-demo.js"></script>
+
+    {{footer}}
+    <div class="veil" hidden><p class="big">Let go.</p></div>
   </body>
 </html>

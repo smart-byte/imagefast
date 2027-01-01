@@ -1,0 +1,189 @@
+// Kernel: run_block decodes at eight places side by side, several codes from each load.
+// Reference: pix/ljpeg/lanes.blood#run_one
+// Test: pix/ljpeg/ljpeg_tests.blood#streams that cores share decode like the samples they were made of
+/// Lossless JPEG: the entropy decoder. It turns bits into sample differences, at eight places at a time.
+namespace pix.ljpeg
+
+priv const LANES: u64 = 8
+/// Zero or following bytes behind the data, so a lane may finish the code that crosses its end.
+priv const TAIL: u64 = 64
+/// Bits that a window has for certain.
+priv const WINDOW_BITS: u32 = 57
+/// The most bits that a code and its extra bits take.
+priv const CODE_BITS: u64 = 32
+/// Samples of a lane that `run_lanes` collects before it stores them: a multiple of `PATTERN` and of every group.
+priv const BLOCK: u64 = 240
+
+/// A run of codes, decoded from its first bit as if an MCU started there.
+@derive(Copy)
+priv struct Lane {
+    /// Bit positions in the unit's data: the first bit, and the first one behind the lane.
+    start: u64,
+    stop: u64,
+    /// Samples decoded, and the bit behind the last of them.
+    count: u64,
+    pos: u64,
+    /// The first of its tables among those made ready in `Tables`.
+    place: u64,
+    /// Where its samples go in the unit's `out`: a place for each bit, as a sample takes one at least.
+    out: u64,
+    /// The lane behind it in the same stream, `NONE` for the last one.
+    next: u64,
+    /// The stream ends in this lane: a code that crosses `stop` is not one.
+    last: bool,
+    /// No code follows.
+    ends: bool,
+}
+
+priv const NONE: u64 = 0xFFFF_FFFF
+
+@inline(always)
+@overflow(wrap)
+priv fn window(d: [u8], p: u64) -> u64 { std.bytes.load_u64_be(d, p >> 3) << (p & 7) }
+
+/// The difference that the bits at the top of `w` spell, for their entry.
+@inline(always)
+@overflow(wrap)
+priv fn difference(w: u64, entry: u32) -> u16 { (w >> ((0 - entry.to_u64()) & 63)).to_u16() + (entry >> 16).to_u16() }
+
+/// The code at bit `p`: the position behind it, `p` itself when there is none, and its difference.
+@inline(always)
+@overflow(wrap)
+priv fn code_at(d: [u8], t: Tables, place: u64, p: u64) -> (u64, u16) {
+    let w = window(d, p)
+    let entry = entry_at(t, place, w)
+    (p + (entry & 0xFF).to_u64(), difference(w, entry))
+}
+
+/// Decodes a lane by itself until `limit` is reached and an MCU is complete, or the lane ends.
+@overflow(wrap)
+priv fn run_one(d: [u8], t: Tables, c: Pattern, limit: u64, mut lane: Lane, mut out: [u16]) {
+    let phase = lane.count % c.unit
+    let p = lane.pos
+    let i = lane.count
+    while p < lane.stop && (p < limit || phase != 0) {
+        let (next, value) = code_at(d, t, lane.place + c.select[phase & 15].to_u64(), p)
+        if next == p || (lane.last && next > lane.stop) { lane.ends = true; break }
+        out[lane.out + i] = value
+        i += 1
+        p = next
+        phase += 1
+        if phase == c.unit { phase = 0 }
+    }
+    lane.count = i
+    lane.pos = p
+    if lane.last && p >= lane.stop { lane.ends = true }
+}
+
+/// Runs all lanes side by side, each at a whole MCU, until one of them is near its end. Returns false when one
+/// has no code within the next group.
+priv fn run_lanes(d: [u8], t: Tables, c: Pattern, mut lanes: [Lane; 8], mut out: [u16]) -> bool {
+    let block: [[u16; 264]; 8] = [[0; 264]; 8]
+    let whole = true
+    while whole {
+        let left = std.u64.MAX
+        for l in lanes { left = std.num.min(left, l.stop.saturating_sub(l.pos)) }
+        let n = std.num.min(left / CODE_BITS, BLOCK)
+        n -= n % c.step
+        if n == 0 { return true }
+        let got = match c.kind {
+            .Single => run_block_1(d, t, c, n, mut lanes, mut block),
+            .Dense => run_block_1_dense(d, t, c, n, mut lanes, mut block),
+            .Pair => run_block_2(d, t, c, n, mut lanes, mut block),
+            .Three => run_block_3(d, t, c, n, mut lanes, mut block),
+            .Mixed => run_block_any(d, t, c, n, mut lanes, mut block),
+        }
+        whole = got == n
+        for k in 0..LANES {
+            let to = lanes[k].out + lanes[k].count
+            std.slice.copy_from(mut out[to..to + got], block[k][0..got])
+            lanes[k].count += got
+        }
+    }
+    false
+}
+
+// Copies of the loop with the choice of tables and the codes per window made in advance.
+
+@inline(never)
+priv fn run_block_1(d: [u8], t: Tables, c: Pattern, n: u64, mut lanes: [Lane; 8], mut block: [[u16; 264]; 8]) -> u64 {
+    run_block(d, t, c, 1, 3, n, mut lanes, mut block)
+}
+
+@inline(never)
+priv fn run_block_1_dense(d: [u8], t: Tables, c: Pattern, n: u64, mut lanes: [Lane; 8], mut block: [[u16; 264]; 8]) -> u64 {
+    run_block(d, t, c, 1, 5, n, mut lanes, mut block)
+}
+
+@inline(never)
+priv fn run_block_2(d: [u8], t: Tables, c: Pattern, n: u64, mut lanes: [Lane; 8], mut block: [[u16; 264]; 8]) -> u64 {
+    run_block(d, t, c, 2, 4, n, mut lanes, mut block)
+}
+
+@inline(never)
+priv fn run_block_3(d: [u8], t: Tables, c: Pattern, n: u64, mut lanes: [Lane; 8], mut block: [[u16; 264]; 8]) -> u64 {
+    run_block(d, t, c, 3, 3, n, mut lanes, mut block)
+}
+
+@inline(never)
+priv fn run_block_any(d: [u8], t: Tables, c: Pattern, n: u64, mut lanes: [Lane; 8], mut block: [[u16; 264]; 8]) -> u64 {
+    run_block(d, t, c, 0, 4, n, mut lanes, mut block)
+}
+
+/// Decodes `n` samples of each lane, a multiple of `group`. Returns how many there were in front of bits that
+/// are no code in one of the lanes; `run_one` finds that lane again and ends it.
+@inline(always)
+@overflow(wrap)
+priv fn run_block(d: [u8], t: Tables, c: Pattern, unit: u64, group: u64, n: u64, mut lanes: [Lane; 8], mut block: [[u16; 264]; 8]) -> u64 {
+    let p = [lanes[0].pos, lanes[1].pos, lanes[2].pos, lanes[3].pos, lanes[4].pos, lanes[5].pos, lanes[6].pos, lanes[7].pos]
+    let place = [lanes[0].place, lanes[1].place, lanes[2].place, lanes[3].place, lanes[4].place, lanes[5].place, lanes[6].place, lanes[7].place]
+    let entries = t.entries.view()
+    let short = t.short.view()
+    let i: u64 = 0
+    while i < n {
+        let w = [0u64; 8]
+        let used = [0u32; 8]
+        for k in 0..LANES { w[k] = window(d, p[k]) }
+        for s in 0..group {
+            let select = if unit == 0 { c.select[((i + s) % PATTERN) & 15].to_u64() } else { s % unit }
+            for k in 0..LANES {
+                let e = if unit == 1 {
+                    entries[place[k] & 7][w[k] >> (64 - FAST_BITS)]
+                } else {
+                    short[(place[k] + select) & 31][w[k] >> (64 - SHORT_BITS)]
+                }
+                block[k][(i & 255) + s] = difference(w[k], e)
+                w[k] = w[k] << (e & 63).to_u64()
+                used[k] += e & 0xFF
+            }
+        }
+        let most: u32 = 0
+        for k in 0..LANES { most = std.num.max(most, used[k]) }
+        if most > WINDOW_BITS {
+            for k in 0..LANES {
+                if used[k] > WINDOW_BITS { used[k] = run_group(d, t, c, i, group, p[k], place[k], mut block[k]) }
+                if used[k] == 0 { most = 0 }
+            }
+            if most == 0 { break }
+        }
+        for k in 0..LANES { p[k] += used[k].to_u64() }
+        i += group
+    }
+    for k in 0..LANES { lanes[k].pos = p[k] }
+    i
+}
+
+/// A lane's part of a group again, code by code, because its codes are more than a window holds or have to be
+/// looked up. Returns their bits, 0 when one is no code.
+@inline(never)
+@overflow(wrap)
+priv fn run_group(d: [u8], t: Tables, c: Pattern, i: u64, group: u64, from: u64, place: u64, mut block: [u16; 264]) -> u32 {
+    let p = from
+    for s in 0..group {
+        let (next, value) = code_at(d, t, place + c.select[((i + s) % PATTERN) & 15].to_u64(), p)
+        if next == p { return 0 }
+        block[(i & 255) + s] = value
+        p = next
+    }
+    (p - from).to_u32()
+}

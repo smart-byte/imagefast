@@ -1,0 +1,171 @@
+/// The frame header of a VP8 key frame (RFC 6386 sections 9 and 19.2): the uncompressed tag, then the
+/// header fields at the start of the first partition.
+namespace pix.webp
+
+/// Everything the macroblock loop needs from the headers.
+priv struct Vp8Frame {
+    width: u32,
+    height: u32,
+    mbw: u64,
+    mbh: u64,
+    /// The byte ranges of the first partition and of the token partitions in the chunk.
+    first: (u64, u64),
+    parts: Vec<(u64, u64)>,
+    segmented: bool,
+    update_map: bool,
+    seg_abs: bool,
+    seg_quant: [i32; 4],
+    seg_filter: [i32; 4],
+    seg_prob: [u64; 3],
+    simple: bool,
+    filter_level: i32,
+    sharpness: i32,
+    lf_delta: bool,
+    ref_delta: [i32; 4],
+    mode_delta: [i32; 4],
+    /// Per segment: y1 dc, y1 ac, y2 dc, y2 ac, uv dc, uv ac.
+    quant: [[i32; 6]; 4],
+    /// See `vp8_token_table` and `vp8_mode_table`.
+    token_prob: [u8; 4096],
+    /// On the heap, because the threads of a host program may have little stack.
+    mode_prob: Box<[u8; 4096]>,
+    skip_on: bool,
+    skip_prob: u64,
+}
+
+priv fn vp8_index(v: i32, top: i32) -> u64 {
+    if v < 0 { 0 } else if v > top { top.to_u64() } else { v.to_u64() }
+}
+
+/// Splits the data after the first partition into the token partitions (RFC 6386 section 9.5).
+/// A partition that runs past the data is cut short, and the last one must start inside the data.
+priv fn vp8_partitions(data: [u8], first_end: u64, count: u64) -> Vec<(u64, u64)> fails { pix.Error } {
+    let start = first_end + 3 * (count - 1)
+    if start > data.len() { fail .Malformed }
+    let parts: Vec<(u64, u64)> = []
+    for p in 0..count - 1 {
+        let want = std.bytes.load_u24_le(data, first_end + 3 * p).to_u64()
+        let end = std.num.min(start + want, data.len())
+        parts.push((start, end))
+        start = end
+    }
+    if start >= data.len() { fail .Malformed }
+    parts.push((start, data.len()))
+    parts
+}
+
+priv fn vp8_quant_table(segmented: bool, seg_abs: bool, seg_quant: [i32; 4], base: i32, dq: [i32; 5]) -> [[i32; 6]; 4] {
+    let quant: [[i32; 6]; 4] = [[0; 6]; 4]
+    for s in 0..4 {
+        let q = if !segmented { base } else if seg_abs { seg_quant[s] } else { base + seg_quant[s] }
+        quant[s][0] = VP8_DEQUANT_DC[vp8_index(q + dq[0], 127)].to_i32()
+        quant[s][1] = VP8_DEQUANT_AC[vp8_index(q, 127)].to_i32()
+        quant[s][2] = VP8_DEQUANT_DC[vp8_index(q + dq[1], 127)].to_i32() * 2
+        let y2ac = (VP8_DEQUANT_AC[vp8_index(q + dq[2], 127)].to_i32() * 101581) >> 16
+        quant[s][3] = std.num.max(y2ac, 8)
+        quant[s][4] = VP8_DEQUANT_DC[vp8_index(q + dq[3], 117)].to_i32()
+        quant[s][5] = VP8_DEQUANT_AC[vp8_index(q + dq[4], 127)].to_i32()
+    }
+    quant
+}
+
+/// Width, height and the length of the first partition, from the uncompressed start of a key frame.
+priv fn vp8_size(data: [u8]) -> (u32, u32, u64) fails { pix.Error } {
+    if data.len() < 10 { fail .Malformed }
+    let tag = data[0].to_u32() | (data[1].to_u32() << 8) | (data[2].to_u32() << 16)
+    let key = tag & 1 == 0
+    let profile = (tag >> 1) & 7
+    let shown = (tag >> 4) & 1
+    let first_len = (tag >> 5).to_u64()
+    if !key || profile > 3 || shown == 0 { fail .Malformed }
+    if data[3] != 0x9d || data[4] != 0x01 || data[5] != 0x2a { fail .Malformed }
+    let width = (data[6].to_u32() | (data[7].to_u32() << 8)) & 0x3fff
+    let height = (data[8].to_u32() | (data[9].to_u32() << 8)) & 0x3fff
+    if width == 0 || height == 0 { fail .Malformed }
+    (width, height, first_len)
+}
+
+/// Parses the headers of a key frame. Returns the frame state and the reader positioned at the first macroblock.
+priv fn vp8_frame(chunk: [u8]) -> (Vp8Frame, BoolReader) fails { pix.Error } {
+    let (width, height, first_len) = vp8_size(chunk)?
+    if first_len > chunk.len() - 10 { fail .Malformed }
+    let data = chunk[10..10 + first_len]
+    let r = bool_reader()
+    bool_uint(mut r, data, 2)
+    let segmented = bool_flag(mut r, data)
+    let update_map = false
+    // Without new segment data libwebp takes the zero indices and strengths as absolute.
+    let seg_abs = true
+    let seg_quant: [i32; 4] = [0; 4]
+    let seg_filter: [i32; 4] = [0; 4]
+    let seg_prob: [u64; 3] = [255; 3]
+    if segmented {
+        update_map = bool_flag(mut r, data)
+        if bool_flag(mut r, data) {
+            seg_abs = bool_flag(mut r, data)
+            for s in 0..4 { seg_quant[s] = bool_optional(mut r, data, 7) }
+            for s in 0..4 { seg_filter[s] = bool_optional(mut r, data, 6) }
+        }
+        if update_map {
+            for s in 0..3 {
+                seg_prob[s] = if bool_flag(mut r, data) { bool_uint(mut r, data, 8).to_u64() } else { 255 }
+            }
+        }
+    }
+    let simple = bool_flag(mut r, data)
+    let filter_level = bool_uint(mut r, data, 6).to_i32()
+    let sharpness = bool_uint(mut r, data, 3).to_i32()
+    let lf_delta = bool_flag(mut r, data)
+    let ref_delta: [i32; 4] = [0; 4]
+    let mode_delta: [i32; 4] = [0; 4]
+    if lf_delta && bool_flag(mut r, data) {
+        for s in 0..4 { if bool_flag(mut r, data) { ref_delta[s] = bool_signed(mut r, data, 6) } }
+        for s in 0..4 { if bool_flag(mut r, data) { mode_delta[s] = bool_signed(mut r, data, 6) } }
+    }
+    let count = 1 << bool_uint(mut r, data, 2)
+    if r.eof { fail .Malformed }
+    let parts = vp8_partitions(chunk, 10 + first_len, count.to_u64())?
+    let base = bool_uint(mut r, data, 7).to_i32()
+    let dq = [
+        bool_optional(mut r, data, 4),
+        bool_optional(mut r, data, 4),
+        bool_optional(mut r, data, 4),
+        bool_optional(mut r, data, 4),
+        bool_optional(mut r, data, 4),
+    ]
+    let token_prob: [u8; 1056] = VP8_DEFAULT_TOKEN_PROB
+    // Whether the probabilities outlive this frame; there is only one.
+    bool_flag(mut r, data)
+    for i in 0..1056 {
+        if bool_bit(mut r, data, VP8_TOKEN_UPDATE[i].to_u64()) { token_prob[i] = bool_uint(mut r, data, 8).to_u8() }
+    }
+    let skip_on = bool_flag(mut r, data)
+    let skip_prob = if skip_on { bool_uint(mut r, data, 8).to_u64() } else { 0 }
+    if r.eof { fail .Malformed }
+    let f = Vp8Frame {
+        width,
+        height,
+        mbw: (width.to_u64() + 15) / 16,
+        mbh: (height.to_u64() + 15) / 16,
+        first: (10, 10 + first_len),
+        parts: move parts,
+        segmented,
+        update_map,
+        seg_abs,
+        seg_quant,
+        seg_filter,
+        seg_prob,
+        simple,
+        filter_level,
+        sharpness,
+        lf_delta,
+        ref_delta,
+        mode_delta,
+        quant: vp8_quant_table(segmented, seg_abs, seg_quant, base, dq),
+        token_prob: vp8_token_table(token_prob),
+        mode_prob: vp8_mode_table(),
+        skip_on,
+        skip_prob,
+    }
+    (move f, r)
+}

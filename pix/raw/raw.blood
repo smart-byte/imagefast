@@ -1,0 +1,111 @@
+/// The entrance to camera RAW files. The maker's package reads the sensor and `pix.raw.develop` makes the picture. The preview
+/// that the camera or a converter left in the file does if the caller allows it, and for files that no package can read.
+namespace pix.raw
+
+/// Whether the bytes are a RAW file. A TIFF file that a program saved from one is not, though it names the same camera.
+pub fn sniff(bytes: [u8]) -> bool { maker_of(bytes).is_some() }
+
+/// Size and orientation of the picture that `decode` gives at full size, from headers alone.
+pub fn probe(bytes: [u8]) -> pix.Info fails { pix.Error } { info_of(maker_of(bytes) ?? { fail .Malformed }, bytes, pix.Options { max_pixels: 1 << 62 })? }
+
+/// The same for a caller with limits. Of a sensor that cannot be read the largest preview is what there is.
+priv fn info_of(maker: Maker, bytes: [u8], options: pix.Options) -> pix.Info fails { pix.Error } {
+    let info = match try frame_of(maker, bytes) {
+        .Ok(f) => {
+            // The frame around the picture takes memory too; no camera has one much larger than its picture.
+            if f.w * f.h / 2 > options.max_pixels { fail .TooLarge { w: f.w.to_u32(), h: f.h.to_u32() } }
+            pix.Info { w: f.crop.w, h: f.crop.h, orientation: f.orientation }
+        },
+        .Err(.Unsupported) => {
+            let p = preview(bytes, 0xffff_ffff) ?? { fail .Unsupported }
+            let (sensor_w, sensor_h, orientation): (u64, u64, pix.Orientation) = if main_directory(bytes) is .Some(d) {
+                (d.number(TAG_WIDTH) ?? 0, d.number(TAG_HEIGHT) ?? 0, d.orientation())
+            } else {
+                (0, 0, pix.Orientation.Up)
+            }
+            let turned_already = turned(p, sensor_w.to_u32(), sensor_h.to_u32(), orientation)
+            pix.Info { w: p.w, h: p.h, orientation: if turned_already { .Up } else { orientation } }
+        },
+        .Err(e) => fail e,
+    }
+    options.admit(info.w, info.h)?
+    info
+}
+
+/// The picture before its orientation is applied: developed from the sensor, in sRGB, or if that cannot be read, the largest
+/// preview. With `options.camera_jpeg` it is a preview at once if one is as large as asked for and has the right shape. One in
+/// other colours than sRGB comes with a profile.
+pub fn decode(bytes: [u8], options: pix.Options) -> pix.Image needs { std.tasks.Tasks } fails { pix.Error } {
+    let maker = maker_of(bytes) ?? { fail .Malformed }
+    let info = info_of(maker, bytes, options)?
+    if options.camera_jpeg {
+        let least = if options.long_edge == 0 { std.num.max(info.w, info.h) } else { options.long_edge }
+        for p in fitting(previews(bytes), info) {
+            if p.edge() >= least && shown(bytes, p, info, options) is .Some(image) { return image }
+        }
+    }
+    let r = developed(maker, bytes, options) catch {
+        pix.Error.Unsupported => {
+            let all = previews(bytes)
+            if all.is_empty() { fail .Unsupported }
+            return shown(bytes, all[all.len() - 1], info, options) ?? { fail .Unsupported }
+        },
+        e => fail e,
+    }
+    pix.Image { pixels: .Packed(move r), full_w: info.w, full_h: info.h, orientation: info.orientation }
+}
+
+/// The picture from the sensor whatever its size, as bright as the camera shows it.
+pub fn decode_sensor(bytes: [u8], options: pix.Options) -> pix.Raster needs { std.tasks.Tasks } fails { pix.Error } {
+    let maker = maker_of(bytes) ?? { fail .Malformed }
+    let _ = info_of(maker, bytes, options)?
+    developed(maker, bytes, options)?
+}
+
+priv fn developed(maker: Maker, bytes: [u8], options: pix.Options) -> pix.Raster needs { std.tasks.Tasks } fails { pix.Error } {
+    let sensor = read_as(maker, bytes)?
+    pix.raw.develop.develop_as(sensor, options, look_of(bytes, sensor, options))?
+}
+
+/// As bright as the camera shows the picture, or as a DNG file asks for. `s` is what the file holds.
+pub fn look_of(bytes: [u8], s: pix.raw.sensor.Sensor, options: pix.Options) -> pix.raw.develop.Look needs { std.tasks.Tasks } {
+    let exposure = pix.raw.dng.baseline_exposure(bytes)
+    if s.has_own_curve() { return pix.raw.develop.Look { exposure, metering: .Fixed } }
+    let all = previews(bytes)
+    if !all.is_empty() && (try stored(bytes, all[0], pix.Options { long_edge: 256, ..options })) is .Ok(small) {
+        // One as large as the picture has no bars; what is black at its sides is the night.
+        let whole = all[0].w == s.crop.w && all[0].h == s.crop.h
+        let luma = if whole { pix.raw.develop.picture_brightness(small.pixels) } else { pix.raw.develop.brightness(small.pixels) }
+        return pix.raw.develop.Look { exposure, metering: .Preview(luma) }
+    }
+    if plain_thumbnail(bytes, options) is .Some(small) {
+        return pix.raw.develop.Look { exposure, metering: .Preview(pix.raw.develop.brightness(.Packed(move small))) }
+    }
+    pix.raw.develop.Look { exposure }
+}
+
+priv fn stored(bytes: [u8], p: Preview, options: pix.Options) -> pix.Image needs { std.tasks.Tasks } fails { pix.Error } {
+    if p.jxl { return pix.jxl.decode(bytes[p.from..p.to], options)? }
+    if bytes[p.from] == 0xff { pix.jpeg.decode(bytes[p.from..p.to], options)? } else { pix.jpeg.decode(jpeg_of(bytes, p), options)? }
+}
+
+/// A preview in place of the developed picture, `.None` if it is broken.
+priv fn shown(bytes: [u8], p: Preview, info: pix.Info, options: pix.Options) -> Option<pix.Image> needs { std.tasks.Tasks } {
+    let .Ok(image) = try stored(bytes, p, options) else { return .None }
+    if !p.jxl && image.icc.is_empty() && is_adobe_rgb(bytes, p) { image.icc = adobe_profile() }
+    image.full_w = info.w
+    image.full_h = info.h
+    image.orientation = info.orientation
+    if turned(p, info.w, info.h, info.orientation) {
+        image.full_w = info.h
+        image.full_h = info.w
+        image.orientation = .Up
+    }
+    .Some(image)
+}
+
+/// Whether the preview at `p` is turned already: its shape is that of the picture after `orientation`, not that of the
+/// sensor of `w` by `h`. A square picture, or one of unknown size, does not tell, and most previews are not.
+priv fn turned(p: Preview, w: u32, h: u32, orientation: pix.Orientation) -> bool {
+    w > 0 && h > 0 && orientation.swaps_axes() && ((w > h && p.w < p.h) || (w < h && p.w > p.h))
+}

@@ -1,0 +1,334 @@
+/// JPEG files to pixels.
+namespace pix.jpeg
+
+/// Reads the headers up to the frame's size, and the orientation that the EXIF data gives. EXIF data may come after the
+/// frame header too, so the headers are read on to the scan as far as the bytes go.
+pub fn probe(bytes: [u8]) -> pix.Info fails { pix.Error } {
+    let h = Headers.start(bytes)?
+    if !h.advance(bytes, true)? { fail .Malformed }
+    let .Some(f) = h.frame else { fail .Malformed }
+    let (w, height) = (f.w, f.h)
+    h.read_to_scan(bytes)?
+    pix.Info { w, h: height, orientation: h.orientation }
+}
+
+pub fn decode(bytes: [u8], options: pix.Options) -> pix.Image needs { std.tasks.Tasks } fails { pix.Error } {
+    let h = Headers.start(bytes)?
+    decode_scans(move h, bytes, false, options)?
+}
+
+/// Decodes a JPEG stream inside a TIFF file and divides its sides by `reduction`: 1, 2, 4 or 8. `tables` is the content of the
+/// JPEGTables field, or empty; `rgb` says that the components are red, green and blue whatever the stream itself says. With
+/// more than `most_scans` scans it is unsupported.
+pub fn decode_with_tables(bytes: [u8], tables: [u8], rgb: bool, most_scans: u64, reduction: u64, max_pixels: u64) -> pix.Image
+    needs { std.tasks.Tasks } fails { pix.Error }
+{
+    let h = Headers.start(bytes)?
+    h.most_scans = most_scans
+    h.reduction = reduction
+    if tables.len() > 0 {
+        let t = Headers.start(tables)?
+        if t.advance(tables, false)? { fail .Malformed }
+        h.quant = t.quant
+        h.quant_present = t.quant_present
+        h.dc = std.mem.take(mut t.dc)
+        h.ac = std.mem.take(mut t.ac)
+    }
+    decode_scans(move h, bytes, rgb, pix.Options { max_pixels })?
+}
+
+/// Coefficients per side that each block keeps so that the longest edge stays at or above `options.long_edge`.
+priv fn side_for(options: pix.Options, w: u32, h: u32) -> u64 {
+    let reduction = options.reduction(w, h)
+    if reduction >= 8 { 1 } else if reduction >= 4 { 2 } else if reduction >= 2 { 4 } else { 8 }
+}
+
+/// Bytes per sample of the planes that are decoded.
+priv fn sample_size(deep: bool, side: u64) -> u64 { if deep && side == 8 { 2 } else { 1 } }
+
+/// Empty planes, one per component. Rows are complete up to the last block row, columns end at the picture's edge.
+priv fn blank_planes(f: Frame, side: u32) -> Vec<pix.Plane> {
+    let (_, down) = f.mcus()
+    [{
+        let w = div_up(f.w * c.h * side, f.max_h * 8)
+        let h = div_up(f.h * c.v * side, f.max_v * 8)
+        let rows = (down * c.v * side).to_u64()
+        let stride = w.to_u64() * sample_size(f.deep, side.to_u64())
+        pix.Plane { w, h, stride, data: Vec.filled<u8>(stride * rows, 0) }
+    } for c in f.comps]
+}
+
+priv fn decode_scans(move h: Headers, bytes: [u8], rgb: bool, options: pix.Options) -> pix.Image
+    needs { std.tasks.Tasks } fails { pix.Error }
+{
+    let (planes, side) = h.decode_planes(bytes, options)?
+    finish(h, bytes, rgb, side, move planes)?
+}
+
+/// The components as they are stored, and how many samples each side of their blocks has.
+pub fn Headers.decode_planes(mut h: Headers, bytes: [u8], options: pix.Options) -> (Vec<pix.Plane>, u64)
+    needs { std.tasks.Tasks } fails { pix.Error }
+{
+    if !h.advance(bytes, false)? { fail .Malformed }
+    let .Some(f) = h.frame else { fail .Malformed }
+    let _ = options.admit(f.w, f.h)?
+    let side = if h.reduction > 0 { 8 / h.reduction } else { side_for(options, f.w, f.h) }
+    let planes = blank_planes(f, side.to_u32())
+    let found = markers(bytes, h.at)
+    // The tables that make the parallel way fast take as long as 100,000 pixels.
+    if f.deep || f.progressive || f.arithmetic || f.w * f.h < 100_000 {
+        h.decode_stored(bytes, found, side, mut planes)?
+    } else {
+        let pool = Pool.new()
+        let result = try h.decode_directly(bytes, found, side, mut planes, pool)
+        Pool.close(move pool)
+        result?
+    }
+    (planes, side)
+}
+
+/// Sequential scans straight to pixels, on all cores.
+pub fn Headers.decode_directly(mut h: Headers, bytes: [u8], found: [u64], side: u64, mut planes: Vec<pix.Plane>, pool: Pool)
+    needs { std.tasks.Tasks } fails { pix.Error }
+{
+    loop {
+        let scan = h.scan(bytes)?
+        let .Some(f) = h.frame else { fail .Malformed }
+        let job = sequential_job(h, f, scan, side)?
+        let (parts, end) = h.spans(bytes, found, job.grid.total(), job.grid.blocks)
+        let row = job.grid.across * job.grid.blocks
+        let pieces = plan(job.coder, bytes, parts, row, std.tasks.Tasks.width(), pool)
+        // Enough for four lanes: that many restart intervals, and a thousand blocks.
+        let batch = div_up(1000, row.to_u32()).to_u64()
+        if parts.len() > 1 && parts[0].count <= row { batch = std.num.max(batch, (parts[0].count * 4 + row - 1) / row) }
+        job.run(bytes, pieces, batch, mut planes, pool)
+        h.at = end
+        if h.is_complete() || !h.advance(bytes, false)? { break }
+    }
+    for comp in 0..planes.len() {
+        if !h.scanned[comp] { std.slice.fill(mut planes[comp].data, 128) }
+    }
+}
+
+/// The data of the scan that begins at `h.at`, and where it ends.
+pub fn Headers.spans(h: view Headers, bytes: [u8], found: [u64], total: u64, blocks: u64) -> (Vec<Span>, u64) {
+    spans(bytes, h.at, found, if h.restart == 0 { total } else { h.restart.to_u64() * blocks }, total)
+}
+
+/// Scans that are kept as coefficients until all are read, or for as long as it takes.
+pub fn Headers.decode_stored(mut h: Headers, bytes: [u8], found: [u64], side: u64, mut planes: Vec<pix.Plane>)
+    needs { std.tasks.Tasks } fails { pix.Error }
+{
+    let passes: Vec<Pass> = []
+    let quant: [Option<[i16; 64]>; 4] = [.None; 4]
+    let .Some(frame) = h.frame else { fail .Malformed }
+    let fields = frame.fields()
+    // Scans without DC values wait for the stages, except in arithmetic coding.
+    let staged = frame.progressive && !frame.arithmetic
+    loop {
+        let scan = h.scan(bytes)?
+        for p in scan.parts {
+            let .Some(f) = h.frame else { fail .Malformed }
+            let q = (f.comps[p.comp.to_u64()].quant & 3).to_u64()
+            // Whatever later segments say, a component keeps the table of its first scan.
+            if quant[p.comp.to_u64() & 3] is .None { quant[p.comp.to_u64() & 3] = .Some(reduced_quant(h.quant[q], side)) }
+        }
+        let pass = h.pass(move scan)?
+        let (_, blocks) = pass.posts(fields)
+        let f = fields[pass.scan.parts[0].comp.to_u64()]
+        let down = if pass.scan.parts.len() == 1 { f.own_high } else { f.high / f.v }
+        let (parts, end) = h.spans(bytes, found, pass.across(fields) * down * blocks, blocks)
+        pass.spans = move parts
+        // The smallest size needs no AC values.
+        if side > 1 || pass.scan.from == 0 { passes.push(move pass) }
+        h.at = end
+        if h.is_complete() || !h.advance(bytes, false)? { break }
+    }
+    // Zeros make a component without a scan gray.
+    let scales: [[i16; 64]; 4] = [[0; 64]; 4]
+    for comp in 0..fields.len() { if quant[comp & 3] is .Some(q) { scales[comp & 3] = q } }
+    let (where, size) = (slots(side), room(side))
+    let dc = [Vec.filled<i16>(f.wide * f.high, 0) for f in fields]
+    let ac: Vec<Slab> = if staged { [] } else { [Slab.new(f, side, 0, f.high) for f in fields] }
+    for p in passes {
+        if p.arithmetic {
+            p.arithmetic_scan(bytes, fields, where, size, mut dc, mut ac)
+        } else if p.scan.from == 0 {
+            p.dc_scan(bytes, fields, where, size, mut dc, mut ac)
+        }
+    }
+    if staged { return run_stages(passes, bytes, fields, dc, scales, side, mut planes) }
+    for comp in 0..fields.len() {
+        let (f, w) = (fields[comp], planes[comp].stride)
+        // Pictures with 8 bits come here only if they are small, or in arithmetic coding, which takes far longer than drawing.
+        let some = if f.deep { 8 } else { f.high }
+        std.tasks.par_for_chunks_mut(mut planes[comp].data, some * side * w) { n, mut out =>
+            ac[comp].draw(n * some, std.num.min(some, f.high - n * some), f, dc[comp], scales[comp & 3], side, mut out, w)
+        }
+    }
+}
+
+/// Collects the tables that a scan needs when it is read one symbol after the other.
+pub fn Headers.pass(h: view Headers, move scan: Scan) -> Pass fails { pix.Error } {
+    if h.frame is .Some(f) && f.arithmetic {
+        return Pass { scan: move scan, spans: [], arithmetic: true, dc_bounds: h.dc_bounds, ac_threshold: h.ac_threshold }
+    }
+    let (dc, ac): (Vec<Symbols>, Vec<Symbols>) = ([], [])
+    for p in scan.parts {
+        let (d, a) = (h.dc[(p.dc & 3).to_u64()], h.ac[(p.ac & 3).to_u64()])
+        if scan.from == 0 && scan.high == 0 {
+            if !d.present { fail .Malformed }
+            dc.push(Symbols.build(d)?)
+        }
+        if scan.to > 0 {
+            if !a.present { fail .Malformed }
+            ac.push(Symbols.build(a)?)
+        }
+    }
+    Pass { scan: move scan, spans: [], dc, ac }
+}
+
+/// Builds the tables that `scan` names.
+@overflow(wrap)
+priv fn sequential_job(h: Headers, f: Frame, scan: Scan, side: u64) -> Job fails { pix.Error } {
+    let (dc, ac) = (Vec.with_capacity<Symbols>(4), Vec.with_capacity<Symbols>(4))
+    for i in 0..4u64 {
+        let (in_dc, in_ac) = (false, false)
+        for p in scan.parts {
+            in_dc = in_dc || p.dc.to_u64() == i
+            in_ac = in_ac || p.ac.to_u64() == i
+        }
+        dc.push(if in_dc { Symbols.build(h.dc[i])? } else { Symbols.empty() })
+        ac.push(if in_ac { Symbols.build(h.ac[i])? } else { Symbols.empty() })
+    }
+    let (decoding, skipping) = (Machine.new(), Machine.new())
+    let quant: [[i16; 64]; 4] = [[0; 64]; 4]
+    let turns: [Turn; 16] = [Turn {}; 16]
+    let count: u64 = 0
+    // Numbers of the machines' tables: in front of a block for each pair of the file's tables, and inside a block.
+    let before: [[Option<u64>; 4]; 4] = [[.None; 4]; 4]
+    let inside: [Option<(u64, u64)>; 4] = [.None; 4]
+    let states: [(u64, u64, u64, u64); 16] = [(0, 0, 0, 0); 16]
+    for part in scan.parts {
+        let comp = part.comp.to_u64()
+        let c = f.comps[comp]
+        let (d, a, q) = (part.dc.to_u64() & 3, part.ac.to_u64() & 3, c.quant.to_u64() & 3)
+        if !h.dc[d].present || !h.ac[a].present { fail .Malformed }
+        let (dc_table, ac_table) = (dc[d].entries.view(), ac[a].entries.view())
+        if inside[a] is .None {
+            inside[a] = .Some((
+                decoding.add { w => decoding_entry(.None, ac_table, w, false) },
+                skipping.add { w => skipping_entry(.None, ac_table, 0, w) },
+            ))
+        }
+        if before[d][a] is .None { before[d][a] = .Some(decoding.add { w => decoding_entry(.Some(dc_table), ac_table, w, false) }) }
+        // Skipping adds up the DC values, so each component has a table of its own there, unless they are noted one by one.
+        // The sums have no room for a fourth.
+        let summing = if side > 1 && comp >= 3 { SLOW } else {
+            let sum = if side == 1 { 0u64 } else { comp }
+            skipping.add { w => skipping_entry(.Some(dc_table), ac_table, sum, w) }
+        }
+        quant[comp & 3] = reduced_quant(h.quant[q], side)
+        let (decoding_ac, skipping_ac) = inside[a] ?? (SLOW, SLOW)
+        let blocks = if scan.parts.len() == 1 { 1 } else { c.h * c.v }
+        for _ in 0..blocks {
+            turns[count & 15] = Turn { comp, dc: d, ac: a }
+            states[count & 15] = (before[d][a] ?? SLOW, decoding_ac, summing, skipping_ac)
+            count += 1
+        }
+    }
+    for turn in 0..count {
+        let next = if turn + 1 == count { 0 } else { turn + 1 }
+        let (_, decoding_ac, _, skipping_ac) = states[turn & 15]
+        let (decoding_dc, _, skipping_dc, _) = states[next & 15]
+        decoding.after[turn & 15] = decoding_ac | turn << 9 | (decoding_dc | next << 9 | AT_DC) << 32
+        skipping.after[turn & 15] = skipping_ac | turn << 9 | (skipping_dc | next << 9 | AT_DC) << 32
+    }
+    Job { coder: Coder { turns, count, dc, ac, decoding, skipping, noting: side == 1 }, grid: Grid.of(f, scan, side), quant }
+}
+
+/// Puts the planes together as the kind of picture that the headers describe.
+priv fn finish(h: Headers, bytes: [u8], rgb: bool, side: u64, move planes: Vec<pix.Plane>) -> pix.Image
+    needs { std.tasks.Tasks } fails { pix.Error }
+{
+    let .Some(f) = h.frame else { fail .Malformed }
+    for p in mut planes { p.data.truncate(p.stride * p.h.to_u64()) }
+    let w = div_up(f.w * side.to_u32(), 8)
+    let ih = div_up(f.h * side.to_u32(), 8)
+    let ids = (f.comps[0].id, if f.comps.len() > 2 { f.comps[1].id } else { 0 }, if f.comps.len() > 2 { f.comps[2].id } else { 0 })
+    let is_rgb = rgb || (!h.jfif && (match h.adobe { .Some(t) => t == 0, .None => ids == ('R', 'G', 'B') }))
+    let mixed_inks = f.comps.len() == 4 && h.adobe == .Some(2)
+    let pixels: pix.Pixels = if sample_size(f.deep, side) == 2 {
+        let raster = deep_raster(f, planes, mixed_inks || (f.comps.len() == 3 && !is_rgb))
+        .Packed(if f.comps.len() == 4 { without_inks(move raster, h.profile(bytes)) } else { raster })
+    } else if f.comps.len() == 1 {
+        let y = planes.remove(0) catch { _ => fail .Malformed }
+        .Packed(pix.Raster { w, h: ih, layout: .Gray, data: move y.data })
+    } else if f.comps.len() == 3 {
+        let c = planes.pop() catch { _ => fail .Malformed }
+        let b = planes.pop() catch { _ => fail .Malformed }
+        let a = planes.pop() catch { _ => fail .Malformed }
+        .Planar(together(w, ih, is_rgb, move a, move b, move c))
+    } else {
+        .Packed(without_inks(inks(w, ih, mixed_inks, move planes)?, h.profile(bytes)))
+    }
+    // A profile for four inks has done its work in `without_inks`.
+    let icc = if f.comps.len() == 4 { [] } else { h.profile(bytes) }
+    pix.Image { pixels, full_w: f.w, full_h: f.h, orientation: h.orientation, icc }
+}
+
+/// Three components as one picture, either luma and chroma or red, green and blue.
+priv fn together(w: u32, h: u32, rgb: bool, move a: pix.Plane, move b: pix.Plane, move c: pix.Plane) -> pix.Yuv {
+    if rgb {
+        pix.Yuv { w, h, y: stretched(move b, w, h), cb: c, cr: a, matrix: .Identity }
+    } else {
+        pix.Yuv { w, h, y: stretched(move a, w, h), cb: b, cr: c }
+    }
+}
+
+/// The plane at the size of the picture. Hardly any file stores its first component at a lower one.
+priv fn stretched(move p: pix.Plane, w: u32, h: u32) -> pix.Plane {
+    if p.w == w && p.h == h { return p }
+    let (pw, ph) = (p.w.to_u64(), p.h.to_u64())
+    let out = Vec.with_capacity<u8>(w.to_u64() * h.to_u64())
+    for y in 0..h.to_u64() {
+        let line = y * ph / h.to_u64() * p.stride
+        for x in 0..w.to_u64() { out.push(p.data[line + x * pw / w.to_u64()]) }
+    }
+    pix.Plane { w, h, stride: w.to_u64(), data: out }
+}
+
+/// Four inks side by side. `mixed` ones are stored as YCbCr, which gives the first three upside down.
+@overflow(wrap)
+priv fn inks(w: u32, h: u32, mixed: bool, move planes: Vec<pix.Plane>) -> pix.Raster needs { std.tasks.Tasks } fails { pix.Error } {
+    let black = planes.pop() catch { _ => fail .Malformed }
+    let c = planes.pop() catch { _ => fail .Malformed }
+    let b = planes.pop() catch { _ => fail .Malformed }
+    let a = planes.pop() catch { _ => fail .Malformed }
+    let out = pix.color.yuv_to_rgba(together(w, h, !mixed, move a, move b, move c))
+    let flip: u8 = if mixed { 255 } else { 0 }
+    std.tasks.par_for_chunks_mut(mut out.data, w.to_u64() * 4) { y, mut line =>
+        let blacks = y * black.h.to_u64() / h.to_u64() * black.stride
+        for x in 0..w.to_u64() {
+            for i in 0..3u64 { line[x * 4 + i] ^= flip }
+            line[x * 4 + 3] = black.data[blacks + x * black.w.to_u64() / w.to_u64()]
+        }
+    }
+    out
+}
+
+/// Red, green and blue from four inks, through the profile if there is a usable one. As usual in JPEG files, 255 stands
+/// for no ink.
+@overflow(wrap)
+priv fn without_inks(move out: pix.Raster, profile: [u8]) -> pix.Raster needs { std.tasks.Tasks } {
+    let row = out.stride()
+    if !profile.is_empty() && (try pix.icc.cmyk_to_srgb(mut out, profile, true)) is .Ok(_) { return out }
+    std.tasks.par_for_chunks_mut(mut out.data, row) { _, mut line =>
+        for x in 0..line.len() / 4 {
+            let k = line[x * 4 + 3].to_u32()
+            for i in 0..3u64 { line[x * 4 + i] = ((line[x * 4 + i].to_u32() * k + 127) / 255).to_u8() }
+            line[x * 4 + 3] = 255
+        }
+    }
+    out
+}

@@ -1,0 +1,122 @@
+/// Motion taken over from other frames (AV1 sections 7.9 and 7.10.2.5).
+namespace pix.av1
+
+/// Motion of an earlier frame that this one follows along its path.
+pub struct Path {
+    /// Frames from the earlier frame to this one; negative for references that are shown later.
+    span: i64,
+    later: bool,
+    /// By area of 8x8 pixels, with the reference instead of a span.
+    from: Vec<Carried>,
+    /// Frames that a vector to each reference of the earlier frame bridges, or 0 if it is of no use.
+    spans: [i64; 8],
+}
+
+/// 16384 / n
+priv const RECIPROCAL: [i64; 32] = [
+    0, 16384, 8192, 5461, 4096, 3276, 2730, 2340, 2048, 1820, 1638, 1489, 1365, 1260, 1170, 1092, 1024, 963, 910, 862, 819, 780,
+    744, 712, 682, 655, 630, 606, 585, 564, 546, 528,
+]
+
+/// get_mv_projection(): the part of `mv`, which bridges `span` frames, that belongs to `part` frames.
+priv fn project(mv: u32, part: i64, span: u64) -> u32 {
+    let factor = part * RECIPROCAL[span & 31]
+    pack_mv(rounded_part(mv_y(mv) * factor), rounded_part(mv_x(mv) * factor))
+}
+
+priv fn rounded_part(p: i64) -> i64 { std.num.clamp((p + 8192 + (p >> 63)) >> 14, -16383, 16383) }
+
+/// motion_field_projection() for the tile: where the motion of other frames crosses its areas of 8x8 pixels.
+@overflow(wrap)
+pub fn Tile.carry(mut t: Tile, f: Frame, paths: [Path]) {
+    if paths.len() == 0 { return }
+    let (x0, y0) = (t.out.x0 / 2, t.out.y0 / 2)
+    let (x1, y1) = (t.out.x1 / 2, t.out.y1 / 2)
+    let width = x1 - x0
+    let stride = f.cols / 2
+    t.carried = Vec.filled(width * (y1 - y0), Carried {})
+    for p in paths {
+        let before = Carried {}
+        let (span, down, right) = (0i64, 0i64, 0i64)
+        for y in y0..y1 {
+            // Vectors stay in their row of 64x64 blocks and move at most one such block sideways.
+            let top = (y / 8 * 8).to_i64()
+            let bottom = std.num.min(top + 8, y1.to_i64())
+            for x in std.u64.saturating_sub(x0, 8)..std.num.min(x1 + 8, stride) {
+                let c = p.from[y * stride + x]
+                if c.span == 0 { continue }
+                // Neighbours mostly belong to the same block.
+                if c.mv != before.mv || c.span != before.span {
+                    before = c
+                    span = p.spans[(c.span & 7).to_u64()]
+                    if span != 0 {
+                        let v = project(c.mv, p.span, span.to_u64())
+                        down = cells(mv_y(v), p.later)
+                        right = cells(mv_x(v), p.later)
+                    }
+                }
+                if span == 0 { continue }
+                let (to_y, to_x) = (y.to_i64() + down, x.to_i64() + right)
+                let block = (x / 8 * 8).to_i64()
+                if to_y < top || to_y >= bottom { continue }
+                if to_x < std.num.max(block - 8, x0.to_i64()) || to_x >= std.num.min(block + 16, x1.to_i64()) { continue }
+                t.carried[(to_y.to_u64() - y0) * width + to_x.to_u64() - x0] = Carried { mv: c.mv, span: span.to_u8() }
+            }
+        }
+    }
+}
+
+/// Whole areas of 8x8 pixels in a distance; it counts backwards from references that are shown earlier.
+priv fn cells(v: i64, later: bool) -> i64 {
+    let n = (if v < 0 { -v } else { v }) >> 6
+    if (v < 0) != later { n } else { -n }
+}
+
+/// temporal_mv_process(): adds the motion that crosses the block, and some next to it.
+pub fn Tile.add_carried(t: Tile, f: Frame, mut c: Candidates, refs: [i8; 2], w: u64, h: u64, global: [u32; 2], mut far_from_global: bool) {
+    let (x0, y0) = (t.out.x0 / 2, t.out.y0 / 2)
+    let (x1, y1) = (t.out.x1 / 2, t.out.y1 / 2)
+    let (x, y) = (t.x / 2, t.y / 2)
+    let (step_x, step_y): (u64, u64) = (if w >= 16 { 2 } else { 1 }, if h >= 16 { 2 } else { 1 })
+    let in_w = std.num.min((std.num.min(std.num.min(w, 16), t.out.x1 - t.x) + 1) / 2, 8)
+    let in_h = std.num.min((std.num.min(std.num.min(h, 16), t.out.y1 - t.y) + 1) / 2, 8)
+    let dy: u64 = 0
+    while dy < in_h {
+        let dx: u64 = 0
+        while dx < in_w {
+            let found = t.add_one(f, mut c, refs, x + dx, y + dy)
+            if dx + dy == 0 && refs[1] <= 0 && found is .Some(mv) {
+                let (a, b) = (mv_y(mv) - mv_y(global[0]), mv_x(mv) - mv_x(global[0]))
+                far_from_global = a >= 16 || a <= -16 || b >= 16 || b <= -16
+            }
+            dx += step_x
+        }
+        dy += step_y
+    }
+    if w < 2 || h < 2 || w >= 16 || h >= 16 { return }
+    // Three areas beyond the bottom and right edges, inside the same 64x64 block.
+    let (right, below) = (x + w / 2, y + h / 2)
+    let has_below = below < std.num.min(y1, y / 8 * 8 + 8)
+    let has_right = right < std.num.min(x1, x / 8 * 8 + 8)
+    if has_below && x > std.num.max(x0, x / 8 * 8) { t.add_one(f, mut c, refs, x - 1, below) }
+    if has_below && has_right { t.add_one(f, mut c, refs, right, below) }
+    if has_right && below - 1 < y1 {
+        let _ = t.add_one(f, mut c, refs, right, below - 1)
+    }
+}
+
+/// Adds the motion that crosses one area, scaled to the references. Returns the first vector.
+priv fn Tile.add_one(t: Tile, f: Frame, mut c: Candidates, refs: [i8; 2], x: u64, y: u64) -> Option<u32> {
+    let width = (t.out.x1 - t.out.x0) / 2
+    let v = t.carried[(y - t.out.y0 / 2) * width + x - t.out.x0 / 2]
+    if v.span == 0 { return .None }
+    let .Some(i) = f.header.inter else { return .None }
+    let first = rounded(i, project(v.mv, t.spans[(refs[0] & 7).to_u64()], v.span.to_u64()))
+    if refs[1] <= 0 {
+        c.add(first.to_u64(), 2)
+    } else {
+        let second = rounded(i, project(v.mv, t.spans[(refs[1] & 7).to_u64()], v.span.to_u64()))
+        c.add(first.to_u64() | second.to_u64() << 32, 2)
+    }
+    .Some(first)
+}

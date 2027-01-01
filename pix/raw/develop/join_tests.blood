@@ -1,0 +1,106 @@
+namespace pix.raw.develop
+
+/// Light at a place of a grey scene, fine stripes on slow waves.
+priv fn detail(x: f64, y: f64) -> f64 {
+    1800.0 + 500.0 * (x * 0.05).sin() + 400.0 * (y * 0.07).sin() + 500.0 * (x * 0.9 + (y * 0.05).sin()).sin() * (y * 0.031).cos()
+}
+
+/// How far red and blue are from green at most, away from the edges.
+priv fn coloured(r: pix.Raster) -> i32 {
+    let most: i32 = 0
+    for y in 16..r.h.to_u64() - 16 {
+        for x in 16..r.w.to_u64() - 16 {
+            let at = (y * r.w.to_u64() + x) * 3
+            let green = r.data[at + 1].to_i32()
+            most = std.num.max(most, std.num.max((r.data[at].to_i32() - green).abs(), (r.data[at + 2].to_i32() - green).abs()))
+        }
+    }
+    most
+}
+
+test "detail is grey again where the lens drew the colours apart" {
+    provide { std.tasks.PoolTasks } {
+        for drawn in [1.0f64, 1.5, -2.25] {
+            let s = flat(300, 200, .Bayer(RGGB), [0; 3])
+            for i in 0..s.samples.len() {
+                let (x, y) = (i % 300, i / 300)
+                let away = drawn * (RGGB[y % 2 * 2 + x % 2].to_f64() - 1.0)
+                s.samples[i] = detail(x.to_f64() - away, y.to_f64()).to_u16()
+            }
+            // Red and blue lie as far to either side everywhere.
+            let far: f64 = 1048576.0
+            let step = drawn / far
+            s.bend = .Some(bent(300, 200, -far, 100.0, [even((1.0 - step).to_f32()), even(1.0), even((1.0 + step).to_f32())]))
+            // Without the bend it is 22, 32 and 44.
+            assert coloured(develop_as(s, pix.Options {}, PLAIN)?) <= 12
+        }
+    }
+}
+
+/// A photosite of `join_row` by the plain formula, in 64-bit numbers.
+priv fn joined(samples: [u16], w: u64, h: u64, ceiling: f64, x: u64, y: u64, dx: f64, dy: f64) -> f64 {
+    let (u, v) = ((dx * 64.0 + 0.5).floor() / 128.0, (dy * 64.0 + 0.5).floor() / 128.0)
+    let columns: [f64; 4] = [0.0; 4]
+    let least: f64 = 65535.0
+    for k in 0..4u64 {
+        let near: [f64; 4] = [0.0; 4]
+        for i in 0..4u64 {
+            // Beyond the edge the last photosite of the colour repeats.
+            let (column, row) = (x.to_i64() + 2 * (u.floor().to_i64() + k.to_i64() - 1), y.to_i64() + 2 * (v.floor().to_i64() + i.to_i64() - 1))
+            while column < 0 { column += 2 }
+            while column >= w.to_i64() { column -= 2 }
+            while row < 0 { row += 2 }
+            while row >= h.to_i64() { row -= 2 }
+            near[i] = std.num.min(samples[row.to_u64() * w + column.to_u64()].to_f64(), ceiling)
+            if (k == 1 || k == 2) && (i == 1 || i == 2) { least = std.num.min(least, near[i]) }
+        }
+        columns[k] = cubic(near, v - v.floor())
+    }
+    std.num.min(std.num.max(cubic(columns, u - u.floor()), least), 65535.0)
+}
+
+test "photosites are interpolated as the plain formula says" {
+    let seed: u64 = 5
+    let (w, h): (u64, u64) = (101, 37)
+    let samples: Vec<u16> = Vec.from_fn(w * h) { _ => (next(mut seed) % 65536).to_u16() }
+    let s = flat(w.to_u32(), h.to_u32(), .Bayer(RGGB), [0; 3])
+    // Blue stays below green's full light.
+    s.gains = [1.0, 1.0, 0.1]
+    s.white = 50000
+    let j = Job.of(s, s.crop)?
+    for _ in 0..300u64 {
+        let ways: Vec<(f32, f32)> = Vec.from_fn(3) { _ => ((next(mut seed) % 3200).to_f32() * 0.01 - 16.0, (next(mut seed) % 3200).to_f32() * 0.01 - 16.0) }
+        let (x0, y0) = (next(mut seed) % 60, next(mut seed) % h)
+        let n = 1 + next(mut seed) % (w - x0)
+        let out = Vec.filled<u16>(n, 7)
+        join_row(samples, j, (x0, y0), ways, cubic_weights(), mut out[0..])
+        for i in 0..n {
+            if i % 2 == 1 { assert out[i] == 7; continue }
+            let middle = i / 16 * 16 + 8
+            let (a, b, part) = (ways[middle / CELL], ways[middle / CELL + 1], (middle % CELL).to_f32() / CELL.to_f32())
+            let want = joined(samples, w, h, j.ceiling(y0, x0).to_f64(), x0 + i, y0, (a.0 + (b.0 - a.0) * part).to_f64(), (a.1 + (b.1 - a.1) * part).to_f64())
+            // The weights have 14 bits.
+            assert (out[i].to_f64() - want).abs() < 24.0
+        }
+    }
+}
+
+test "one warp written three times gives the same as written once" {
+    provide { std.tasks.PoolTasks } {
+        let s = waves(300, 200, 10, .Bayer(RGGB), 0, 0)
+        s.bend = .Some(bent(s.w, s.h, 150.0, 90.0, [even(0.98)]))
+        let once = develop_as(s, pix.Options {}, PLAIN)?
+        s.bend = .Some(bent(s.w, s.h, 150.0, 90.0, [even(0.98), even(0.98), even(0.98)]))
+        assert develop_as(s, pix.Options {}, PLAIN)?.data == once.data
+    }
+}
+
+test "the smallest pictures and frames without a border have their colours joined too" {
+    provide { std.tasks.PoolTasks } {
+        for (w, h) in [(16u32, 16u32), (17, 21), (65, 16), (130, 67)] {
+            let s = flat(w, h, .Bayer(RGGB), [3000, 1500, 700])
+            s.bend = .Some(bent(w, h, 3.0, 9.0, [even(0.97), even(1.0), even(1.04)]))
+            assert shows(develop_as(s, pix.Options {}, PLAIN)?, [3000, 1500, 700])
+        }
+    }
+}

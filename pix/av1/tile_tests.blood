@@ -1,0 +1,269 @@
+/// The streams: `ALPHA` is the picture data of `alpha_noispe.avif` in libavif's test data (BSD-2-Clause),
+/// https://github.com/AOMediaCodec/libavif/tree/main/tests/data. The others were made with aomenc 3.12.1: `PHOTO`, `MOTION`
+/// and `GRAIN` from crops of https://commons.wikimedia.org/wiki/File:Landscape_Eretria_Euboea_Greece.jpg (CC0 1.0), the rest
+/// from computed pictures.
+namespace pix.av1
+
+/// Two pictures of 80x80, 8 bit.
+const ALPHA: str = "12000a061fd9a7cf2d5032b302643b8b7f501fb00fe40410020e010a0000001900008bf51642b9a09669d8204e876c1bb1c72f70670f8714bcd58d21e421d8460752dd3fc595b82e70466d321f4ffbdaf8dd5ef5c499bc4cee5525f64f632de68dd466306725721e80ba79828c8f3c9a64cac0477c3a72068a904330bb0933d3165ec24b639b9e272885174853389d79b361f3ebfbb085678185eda584b409e6040c747a9841f76ba78d7025dc2dc1dafa0311fb490bd4d4c7f44f9172d2b14f557a92dc90650c236fd3938d4871ac243985c001277efc27a8418ceb6bdd13176333bfbc4ef7fa21c3b663f98dd4b755a88369ab55f69eb84571eb38970ba850f5ac61f65a7544cd9ad0ae9a8ea156d97263a254e3a350c05d3089a4f7d8326f774a178e5a6004028c1c7c4a8a0a4d48174c30eb585764f082f226f6c4096e3012000a093fd9a7cf2d010d06d032a405646d8ed0c945febf980ffc041800000000000089e92008208ab0ebe81d2f2f703d6ce4eff8c9986e1f915df910610b5aa88001f81882ef8724c34809b3b850d073857992fa510e001c690dd61afdf990ab0a21610a1aa5ac54b707d006e52622944c304166b7b83e2ed4a5c59a7d13f0974f50d2242ba3753ac46717316ffadeaa4196024d22431c5cafb2ccc2ef16170c933651458440cc6b48996cd8a57a04ff734d0f87da72c88b48e0e03c684dbe542ae53ad0115b36b03529fa2ed17b810ac9088659b1837613da7a3d92d22b0bcfe7527fa04e91fdfb7f2721084e00c75910f080341a25b17374fefb3e7043e27cfbddd9e6381c8b48e5bbd7cb5ab68e68992223d8f301f17fe367b104c2fc431c408132b9deff58c5cd8061393348b6ccd906aa624967210cabd3e481f531f8ec3b3da24117d4c8bab87c6ace310c98c1db946de6f615cdc8917feaaf99f74c72e211ca1b316de80a7cce623c1548ddfa7d3bfc2032ae81b27d4bbce4fdc7df0bc94714c0ac93c9c60e021cd27921f051b96d14a0998bf60dad71d2235c5a4e87f3ae4d8baa7d6df55385297eac942c0a787bd51fe2ace2cbbe954f6567cb3c6865297a6fb12e1030ba247381075cc3972e97babbae6ee60a6c41c7faf19467fe82d0b894d6938f5c2a3a96f53ceb35746ffeacba5edcc53fa7dac3b32329c40d1bbb1d5f116eeee247b5019c463b0d439c05f29f5e08630a158cf520fa6263462ce1f0f2e0e4454d2e083fad25ad06df2a5f9793f22204e21162570c32276a68739ce9233e9d6df634b35c60304ece8e7dee23b89d0dc6ed1c7e066d71005003c9dc1e1807d4fdeec45436796f0b38e841d272e7565b334f4acbbd826ff4ae29d97fdff4b0535da48acdcc47158786be01ac174446a10dec9e5b3cb1a034f2cb8007873560c888a0fa3c0b6bd16e37411451de"
+/// 141x77, 10 bit 4:2:0, with quantiser and filter level changes and a restoration unit.
+const PHOTO: str = "12000a06181da326330132eb0312d01a8040e2c58700d05ec5fc20eca40099b2e3ffe46e42c2acfc28ee83ac061bce914185838b2703ae81cc13e19e531a19a7ae68bc2588b23a974c37c40edbb945f3c6bc94c8e9809ff84e3f0475dabb2a34dcc256889d445efa6ab018832fb12a39b2a8bab384f7abb08b52bde61d049bca5032517bd440b83d73239e9949baf993be0a7d90a343532414bf08dadcbf0385f14b099a73046a05d3b6b4cae9ab8f84c2b365cab1d4b42d4f450e6bb9aed5250297ae1b83bfdcaf45419131151f194063f1041ceb4a25def9100647dbfbeb665b4711da75dee1be6a96e1a81d5a28640737dfbf0a3909fd52dfeec5d52fbae94106c6b307359ea09ce6e5d777d6f3bd9a88317d839c0f1837b6816ce995dcd687e9599713db8880727b42e629202d9dbd0878a1f3874ecfec7e093d879472e7123ab564b1dab061bf4ac594e468c5f0c721b9ac1b72fcfba769d29217b6803d67988ebe7107f6394c9260628cda39a9a1d91acbde53007a239426888ae864cea2e8bf1d876d99c299a8dbd42cb0716c8031e37c1a22f7e6c99e2fe4fc9c6a5273297013784f681baa612e0890d553d12031d69280284400f5ce44d8081835be71a611eca623b4f6a5182c54282b07674b162d5cb6ef64983fa9290d32966470217fe2a4c3faf9482f54e0e79b2e35725aa1722fc0106080"
+/// 200x131, 8 bit 4:4:4, with palettes and intra block copies.
+const SCREEN: str = "12000a06381df1e09904328a204ca002d86e1fa8994beaf32ba7f062c69223c20c31c70fb0cf93facd60adb4aac07695785f8994154f24b20441cd9163725a57066255f799853a1ceb6d9dc830c899be099a87f16ebe39f1dd831400c90972a3908e9ef525fef1c2f0dcd7c383138b85b721be5f04c50896a7c5031a401bca3ed3f0e660382bc7e377889f68da16f9ca40a0173bd7c373bba0a5e232e42ca76642f4db1b45a7e239894778d0fbb02a648a19238dc912573439c8740af42a89bac22726338a38a6e29724b816b80802001b120df0f89c6cfcb42e345a24763739c4467f788c734788fb5eacdc22c622c1ec07c2dc3f6a3139e405a9e9f08fc765f99b63d044032ac7c150e59015aa97157f7dfafb1572566afe0b3833ec29c537cda56d55329da58d6b5a098c592807bc6af4dcdbcc23df48678321dee5897c23647ca48f8f50b86211475d4740d936372dc8a0421a7f6111ac2ed054b08bbc4789977b5f7fcba742c7f8224dbd4ebd2749be58c81063e43d89a243598a1fddf96a319302724f5b7caea0d7c88966a86aa48b022e8f239ee861832847be84e70291037951980a930738cd168201036476cf3c4948213d64c9ebcd736a6ee9e5899cef8b12683c98513faadbeb3a9c93b64cdfb977089fb2deae22bd52d2ec7ef0c70c6f5a998cd7da2fdf9b5a557e0a206ab3fa9cc6cd14358a4aa469ef916e6c6cc12de5646f9dfb399f92655b1be39972aa72ab1b232b1cd5c21e4a13c7bac86f60d8f6941d1481287a4a6c2c11f2095cbeddc06537c6b53dd88939d858d03fbb909cc2b5e7b48fd2325be3ae00d5c826f7dbc824147df18883050d85621f962ba78f4cfe60842d4437d9e8a80e95b610066362301fdd95769a9c1b6ad0ae9540665e3d8fff8ea16de9953e9ed9270503caa01bb5e6aff29c37831e2a623868ea295d3ac07742c73b7972b76c00edcf60818a5e897677d3954388298bf7dc7ff3f22a75372b77aeca85401b52e47f5ddaa2d62b3f3e05ccf8e6c03fdf39e15be5ac6ebd984c015b7ac8db666efbbadbe65f4b8ac49c490443e7c73b99e2cbd549d1772bf6ae654f342a317cda50638e5d7d888f9e0855bcf33f20ac8cf63935d651067534bdf8586b9022046c26c1ef9d500458a83d1a3336c3733a985c4373fee7264d41cbcd8dd9efe71eb1b48a8076d931a290aaf1a836d2ae13218fd7a377355031de5881e2e50acc61a1d76737a3f3ff1c777dc81e33ed6c3e5bb97dd01b72c3e82c69e34f8ec4f065b23dfe46df111a0b3afdd1359dce7b133465cb47a2955795b6ffcd27f8bb9aaec343f34acd8abd14637d87ed5e6b7157602ca62f508e8fd20f42d2e8e34eae96ac1049aab32d76e4e4be2dbefe468cc8ee4d76dc5bd24fced3839d435baf4a133ae1f3d1c8ca6c4c8044a42238e9665a54423e36977c91c035388efc4b6573fe578b37c5ce7f8ed618bff38574df9543d085be152fc794b64e756a62b6e93d0f09957e9f3190931adb50a5ed32a19bd14e21f77edddec3f4a3d1d748307a9a5293aef9ddd8c4111bfad28c4e32831ecbcd9769826d685d65356300af7f9fa4ad2046ed6032f5f11ce110f38465c8386a25a07338cacb97288df80c22baa9939602f6d898007fa2b51ac775c6dc4bc30f4564d3eafa4e52aa2dc71e5e26b03f4966037942e8f059edeeecde5b53295e347c9d44a943f0e4d926e59a79f0ad0471aca163ef14facc872f31a58e1c4b682965383e752be1ee16dec9b870774ad1a34174c9ab42305a1a12f031f815b6802aa06164a9314699cfb389975361a923ac606f28fb675f2cb8b8e01d29eac9775bd46785d5b394b0a157d027bba564ca1f13b2988a8e0318cad542176c319766d7181cb31e867098cd96e6fa012b2a0931453163da51f6f23c93195764137204d95536e201603bff289357ed3ad865be9a23ab464ca438e2a6985d793223fe27857cb2c00e687f07c807a721feaf1569e7ca0a6a1facefb02ac48fd351bf1dcd376c057b152df8ad6c52a7180cfb6946b9a898e4ab69b591c4f92149ee60b9895dd7d67d79d41cd45e110f082cddd2f062a1ad9e4b7df11c5916856edb7745d120d217b1d2d77a60ceaa1e3381ec366eb0d7253b3c8b07037584131f162dad2973b69c6497d0c8f29cd3bf82888c3c5038fe0253789698c301a2aa9545a3e419dc2ff418e8ceb153f757aeadeec056d38039a95bbecdebac2cd6ce53809c2b573597f2e6d5476d8206f7cab59befe20935833b7f5f7d5d1e6b59403fb7aafe6718fea2c7de37f27a8f5166ecc48656e50d35eec45fb80fb4eb5bd7adbaa0fb789ec4b5756bba6a2c18bab9c4110c72a45a3f369e6f05c5bfbc9e055d03d739db787e1ff5f72cfd69f09ecbcb12d9910c551815800d2c795adec79987d0fe4dd2e52858f086cc97b8e92f7178ca24502a547a84d5865a262b6b689bbb6bc9ef29241284347e00eaa26efcaf61ec91485a182b132076dff218b86348e204dc1fed61136f70afc9d35f0d7619f0e328842811b9276baa70132a8930f5525ae2ff3b98648c4beb353a747a08e2616c73ff76a0961fea8ed631d7a8c92d9be1a5f73d43946885278994d51e08bb6e2cc73d4f03d27af5eedf7332a7c84e42cfe36bc591df6bc7b3873078bd791831e238adbeaab5090a5e39c5b9c37da6d4520fb537797fce832976d0025f7bca5e2f891cc73044633be9e729ea4cf04290b8a33fb0541b08872176535930266df6d2e0b59e044fba18208a598580cb4b80571654a06ae0134285f65dcb5cb5202d3ee00db77ab45bc56d3139012abdcb90e9ca95a95e3e1d174eceaac14a786e34e3c4f024509b3fa624faed00ffb3ece3fa113b4a1216f67b48b3b2dcc599ff8f372a3eb7a05ebdb27f9c133e65ddd7207342493f127978cceb6c103bbffee932414adf56559d46eb0f2759283c76f15314e8ee2887e1e2b52def538ae060071d6f537efa750bc2899bbf5e51983edfe037ece08a1b922045101a38a38b8e6ee959fd8832bbfa8962d6b9114b02dcdb323fcdbd65f7432b625ee9a902017ee3a845af686e9b97a49b484bfbb07dbea43f14845b2f9745e97fc72358e4c44bbdd63130ea975365af88f2e33102412c20bd2026ad18469dcf6704e32b89e9973f0e71d4711ddb10997945568a7a75abfd4d5db2a6a259713ed086fd02c8e83605ace8bcf4c75da3604b1c6177925c32042e00a9134e4611764d498ec0b567c30fc7ab43b4d69d974a5901fdee86b27babf62f3e8e140ead8ed1b293687bf3c56c5284d99efe2246f0537ea227e8d932f9c906a3c1aac597cda965ea939e35f6a11e753dc0068e6dc0b553c32e537cd5187c9757f2ee8525e9d864c46f5364f2e35dbebb5d8f3312d4e73af54ac11ef4ae4e779623134d6aecb2843fdfab6954d5d0213dd9d04769b99d7aeb8a40af9ecc61cdb14d5437b7f83c249ceefbf3389b8777ae215f9bf03f2cf39b2165a5c96012e972dd7689736fb63a6514b68e9aeef79c4580af840e9f1a5a4a3ef7761ea1b1183cc1c0c3778ffe2052cd3a1d1696af6a5f5a9d19d48a32038c18ba3c5f04ce49db5b63251dc3d5cf40329dacdb29e37e2145f2d2e324cc3027df49452eae6ca0f0c99b202e08c9c1159536184d7b9896d8b6942dae0a446f2a3f669223e4047e6631fc009d46ecb584388e838ef1806ba45eeaa6ea175820030fdde2515f5b10f440affb96eb58a84ecc628b4923719698bc4612b50d500bc90adfda69deebff0c8c752cdfeeb457d33c0db48fc3d360707952ad1dacdc5ba48d3083c584f1853694fe7d59437c76c1f0aa91179de39fa12b0b17bcc33a7021b9c98b0d5da85a1e482c3edd19eaff4e1307366b624788bb83b089b2bda20ac6f371790e2ec92bf56f5d8472e9132503ef796eeb9d4aef92c82c35118994b7384b8bca07a5c10ef7d5e641de8ea872adf654d388e6562faf09f85114025e5e90274b16104d93cde017e101c966c4d0ead4471364bbbf1e87566fcbdb8bb8579a04746176ac2b2643471e8d7a77a02304d21e308da1b8f14d68a120ce467de6f0a5f28ce7dfe346d30a6355f734b73bdb1353c37135a50c06ad67e12cb409cb766307e22e5190abf5d47795444b3b5593c001d0bbfab30fe2f0ea20df3c7177bd615ec36d2accf75bd2ea9ca2d565bdc74b76f5ec853b1fdf44c8a0a4b4c85ef78c931d4c9eab32bd35d6f1ae748072dbee821130aa55805ddc130d5acc3deb569de8518fe0fef462e9e74ab8516b94ea09857e2771c24ec2d98eb62e65b2346d5dc1bd3adf85860e9400f6f9af33d52856be6ae66887dea0054c132bbe83a47cc8fe2898ec344e1ec98e82688b2852a7df9cab97636e22167ef8ffe26a40bbc4378f91dc376a5be50ed1ad699d944f928b5abecb79bfeea98bbb1699fe72782f813525f59efebeb068c09015ff9f480c6538c0c74dab3eb158acffaff0bb1664457a1c028a3beb1fe98d57d03ace0cde8e0fba4a14a945d13ee0e7f54226644f028a19f0fe3d33fc83ecb66115e22566f5d79ed959ed7e048e58b0cddfff6fe2748166a21f0f9fcbb910320930912b3cedc1926f538164fca4bc9d338c43aa16697252829f65eafed5eb9e138fee361d61336a71d83aba71d1a9c70d49e88c9c5104b3e7c652e7cdb37d0592111f5bdbab555c61c96ca8325a805ac165318ff1bb40a423abfde34cee2c5f02aaf9137932c47a519a19d6b1adccc264d5ddab76006b5dfad9b05f3c3952ee9c3d85c8eb12fe511b734e373b94afe402f6ee1360602cb6add51b60ca3ea9e56648e12bb731d7a3a44ac2d48a31203e0a01d9ca6f65936a2a01ff703765105218a6fe4de9aef542c288ff0f89684f5c7d6f53593f063355c3ee0c4610d6f9924cc24ea23c52a6381feb020c73f46b9d046c9e6adb573bbe7fa0852d45ed4ccb85784a9c4c85e6a7c6f7868bb3d2b9a2be2b44f5586c65d67567ae12677a1e410950305cf3c423bc4408991cca1fbd6df8c2e42adadd988537f0678b9ca087c780ea4cbf7cfae049bad9355612d04a3670580a650b64a885ec053ce406de844080363844b6e58700046b5fdacdfdc2df33ca2a6261b0ab24e7f2d87f21198e417ccc975ecf63cbfd9a96e5f671f883ba8c44898e4be017cd43e564d92baf90e072fd0b08f1e0bf53e4d476cc5d105f1301b8bea82330343f823f3b2d943365dc0f4752e130cf85756ff54dfb4020a0ab8f89ca97eff2987b7ef4016cf01d5efd6084b1bf6a90aaaabbe4d1279ee058150025731239809498dd3cc83efbcf56f3f21e45c58a4a471ac22abd2f3ebcf7082797cebe8f151d11a3d5cb2ae3ad2028e11d0ab9a6b6fae736145055f5a17e9b41564bbd70ad801e0b2a2934d98b11b698c7f1f79d8ad5d9e7919326ac15fcf965c52d02c072d39125d36219eb1e5d3ce0c33f4fc07650d5ef8296f09ee4fedb56b7e7376dfebb21c6e69e5e03b522f8c2e618386fa2a66b2180eaf3c0d3ee65f9906be5fb8e4387e84676caa7866eb386b94d427c34c0d2cd7e942836c6713fd0e83d582bf3a472aaa568cf905e1e5ab3e7f81d05169066bc2b1c20b008c487f5d865a7723dbb49658a956ab9e719cb1fb142e7397700ddb4c5e718fda3d28b69976d38647d86588d4b8af56a45f9f9fcd7d7d1075207804f8974c780b3188eb8f3ecc07f28f382b9ad1bf16e28681a482996fdb5ed711f00eba414f188bef7554daa98296e47f20e7541a7ed09fe0fb0e1dd579a54fc14a89cf2d7032b261e7499bd8462d066a7c3b120"
+
+/// Seven frames of 98x74, 8 bit 4:2:0, with segments, compound and warped prediction.
+const MOTION: str = "12000a0a0000000336192fffcc0232e0031000d207cc01ee00fb007f60200010380838042e00ab8914292cbffbc300c92af75317ad1c20fcca367fbda53ae78b93c88439bd93cf7c249706e88e1d569002752cf0a05ca5de78d17ba71e8b536761507ca8b430000add4485db9f06c602ee247bf68dd2eaaa92717d01ef3fd1720916250e8814ded689fcb3e02b4b86588773dbaf32aa2caada3a04eb633b6f789fa54ae3ce4da963b12e12605b0f2b4e9dec8d98ef54f6785d865bed485c86ec5c8b98239c5db0bf625eae3eba5a50986d3ec9981808bfe596752c6851d4e6e41347e9edfd67117bacd545b83128c1c6708760dcd4965b963e35d981412e76860f13d38bc14ff6474023183ef578ca65852466f1904d6bbc4e6b30d1e6e7c6ddd801aad67108d38ff2f9d6716c5c378b5692bf1adca57d874ed49515b3859bcd5cc405ef4f8639957bcff1afebf0bc51741149abbf984d9c5dcfcdc49bf0d16186129b66578d180013b290576d9add611016e01ebe79aba04449ffc35a5c815a1ba8dab9e4243e495f57aa5d9ecab38ad6fb95fc35cb9870b6b4ce0456bba2f5f94304ec09407a33f267247182f3beb6b402ec60c48de4cfcb9d74ce59696b6b103e5f2d8ec38fcd8e9713450527c5b24d05d34f7d059b6c0be4c47f66a541a389d065d9599e3f443cdaef189433b17b9012003283032005e04000001da30f9803dc01f600fec0400020701070085c0172d744505a605000f9e159394394eb3de75553bf145863d76a0457ed9c1fa6dd196230c2dde4a186ecf87cfb84e73058ae47056f064a73ff33a1d2b0e18e7dc053ac4bf43a7ef49cbe1363ee0470a78cc5dc406fce27372fc61f755a77d4796a6ad4ced62d1fed99ff7c5fd920143ddaf1b1d85704b6e4e7eeb5c96ec920db9ae2c4e61e5b01a99ba52e77c20e9cdac2012844a55de50feef14fcf86d9bd5c89fa0dbc86abf14816bb965674699f5e4db9e5d6e0d0467a44b9571792c286b87410c01aaea4a7ef2a6ce0178f3ec09d024b1cc5b6bae3278191a83e4fffbd8021e8497a99e2c95d6d86c113f60cf900891e3b84a8146e30ae29b1c053334fb0535c056d3e7202ed8b9d0b9bdbf3ff49093147a3a8a498391b81f6501dc2ab1574acb5b4dc24519f4441ed1f7fe8ba16e6966bd12765ae9a28af60d2904b79218776b3b53eb7d39dbd18178cb7f335edae146a29c3839614705cb958903128f897840d036eae686ce0e032bd012802e08000009da5080000000000000001e244185014c07800f971c9fa47e2c6338f4314917af5e1bea9b1a60e73fd5c1d3d8e67fbb3c616f8d2b8560d0d5039c5d33f024ac7a711e82c00643c90f753a674eb0a77c46f5ab2aa13bfab8c4e073aab28bcce08ac26732e0ccd3733e390f274fe31f7c1b3f6094a504cba54803274cb9ed15f386cbe0b338cb5cea4f356361830632f6ed4f5e99c9840a212e6e4b76d4462cee6bb56799fe68027d20002dae9f88c8a1a206471e16c44f2326c3003c200008106d7840000000000000000f4e6a2286c703c00fad4321675bf7451d37bea48106818cd52a16572fbe2c0715849a83b4e8f705d9a3f0adc25d72ed609766d6f31167477d135fc5acf042d0c5d7b65645ea509433fc1b0813dfa1ae99d3e1421358215170b63a012001a01a81200328f0130064409800106d5844511aa8a071c0f00f82b9c2a9061a39d620a5b41aaccee3613417f6df46e4682e58c5891a9bdd9bcbab960b29396e0e7f4cd5e2c25367400b36eb25f7533b17161238d656236041e4c92c781bc97f252824cf7ce8fef57fddc528181370edc5c5cafcc01eefdec63de970913d2912b6022f3b0c6e0be12d5806cdf707ee27318d87d556825181200326e3008081130017b601125c8a028f7bc2e00d17e782e3c8d6a1c6e5379b03226055a84d81fd33bc99e1d76df272fec72542cd0595fc7daf7c6ddf5f08ab27d54ce45d578b120773e99cfe4ee4bc5fd9ad19a8a755944c836930cca552ce94a00200c2455401a492400af4492886bcc12003211300a001620c106d8040000a000002000c3"
+
+/// 141x77, 10 bit 4:2:0, coded 94 wide, with the directional filter, super-resolution and film grain.
+const GRAIN: str = "12000a06181da3263f0332e7012d32008d73c8163e0816c2bc80183fd8040081fe8040081fe81f0903070102fb10fb0ed302cf00ed0cdef96b490af6df1185010101010101010101010101010101010101010101010101ff010101010101010101010101010101010101010101010101fe901810080c0804c08ddbf7e04187c4a33d5dcab88e0646bb98147899f5a30bedbdfb755105df0681a057cfc3af50fa2ed51d64b38f5d714208b9f7f9b1be49f69e24a7870c73dbf13b23656f003a9169667a58337cb8af0f6becb888245ed3034e485d5cfb08db69a4672cd03273cc8d61bd2fe56eeb793ef512baa7318fc5256de620"
+
+/// Three frames of 136x130, 8 bit 4:2:0, in four tiles each, with segments that depend on the frame before.
+const TILES: str = "12000a0b00000003bc3c09b5f20080328a061000d09f80186186201048007102d98a3df5039f8c045a5e237605b082ddef5fad426c6f275e9d0d422a7158d3be18d3a88bb0f5e5eeb4ba9adc554c10bfb6e605ecf19bc120477a7232012791f2b8e883447e5b7a71da7772d36bbd78929fce0c861100049be7a08d471a8e0b4c52c6e35d1ed1d82a0745ee15ff41f1df7efde262eb16b9b251452c1868cac43a50f5ef1418bb83df318d451cf66d4fdb10e7a7393f8424e6db7ba8d8728177211b1be6a450fcad56f97b5a83b4817b99231a26ed3a612a0f8e39f53a6bd6908f8074b3aa726df7074b157a753c0399b9567c5c2aa1a7869cbcf36648b745ddba71b49371237dc720cf2a6386305889a20f922462dd1d41b2ee0e68207c29c0a8f0e62bd13a5407e022cf855baa46eb393d06a481ca74cd95c872038765f7d3a20f7f00aad2d873b8d1ad32e3c79fd9271a6cc9e724bde4ead11c67672504be88bb4a9b9c044c8a8d9738d82ee9050d496477657c42a7a2fdc8e9a30c05d3f665589b5f99eded0245445c832c97ac929e49dd6bfd29bd8b429ebd5f5ccd67444f8595ddb5a3e6c1c6b4d4e321fb9263f329d3c30650c725562fa68cf7da0fbcfbdfb5b8b8c2d93b50a136e61219de66c3f4246d82e8ce216504ab7607192a6c7e117e365edb0b78444f4380007cb6e39a9760dfcbbb657c55f05b6bbc3a981a0d4c6b5f6264ee1247954d2000afd80f17070b6c07b211742e30bd722cfb81f9e98487ac734a2d438a11fe5e5be319d9ff1144cd4241cf0a6c7aefc56fc86bc4e10148cf20b5f3cf15d219894ab115570172c6b030471a370aa9ecd927d74073b78f11dd232794c4172d38be903e749fa9f506432bc7bee3322f808fd6bacd1c970e5a3830880f16e84d6cb660c3f9481b5f284a00f7b3f3c6b0313c3e89e07743bc39ab7c33383b7524c9b865b79304e777358e38c8388832132079c9c209e0732fac91aa73860f53350e5873ca4d3e42a2c86262d1b4baea38d043972262203000f98daeaf06278d4fb9332112801ffb01c1ce1c473bf34ce5da1c57c025fcd84ce66e8c94b99dbbd1e3b7aabfdb6a7918800e5a38f94f62c12c8990120032b20130038080fdf806d059878077803b0000000000000596596141a250000067cdf29de20fb97d532c9dbc149129d43d12ca6d1d696e2222427e378831155b2cdd9025651bcd05df79115c2d231a1bb62e7763775e0885b40c3cc13ab2ad4a0f2fd15b94463f208c099a1e8bac09f2e4e9ad15123d82c3ae83b3a410bd89e440b3ceaae557131dac17f6326a2d977aaf92eb3cb43e0d045f2a0fe4961b38de48b70ef7bdfb58d34bc0db33240b9bcb4a50046558120032c401300401057df806d05b868077a03b0000000000000618618141a25000007ec8baf9ed441ca143bb4bdd440487334d9060aed690e2a94d080fa4d9995c762bbb1ee256bf7f155cbb0e4280ce1214170e0c92302b3698d270203a312d1f23463acf3440b4b9db9a3b19cd5fbbe62dd84e5c2d95525c491ca8a0c45fbd55690ea20ebf3784ce72df7925c8360ced5782dc279adbf3357c66c83ebdef6c830e16f8485f6010e95c692db2dfb1b12796baaab240bf56c0500bf6e18432cd31c3116dfd330e0acf"
+
+/// 16x16, 8 bit 4:2:0.
+const TINY: str = "12000a06180cffd90080321c1780000040000207a1962042afd221fe449ba910ee00799921dfb1c0"
+
+/// Super-resolution. 17x2 in 8 bit, whose stretched samples overshoot the range; and 7x4, too narrow to be coded narrower.
+const OVERSHOOT: str = "12000a05381021f410321f29dc1dd0000404f0f0c3c5fe15912a57d010bcf60580b1c4471a481985be2f"
+const NARROW: str = "12000a05580876e010321c358000a28a2ac0ed92dcf5fa20da2af0dd887f59197daa0211e04bc8"
+
+fn unhex(s: str) -> Vec<u8> { [nibble(s.byte(i * 2)) * 16 + nibble(s.byte(i * 2 + 1)) for i in 0..s.len() / 2] }
+
+priv fn nibble(c: u8) -> u8 { if c >= 97 { c - 87 } else { c - 48 } }
+
+priv fn parse_stream(data: [u8]) -> Vec<TileData> fails { pix.Error } {
+    let r = Reader {}
+    let out: Vec<TileData> = []
+    let h = History {}
+    for step in r.read(data)? {
+        match step {
+            .Decode { frame } => { for t in h.parse(frame, data)? { out.push(t.clone()) } }
+            .Show { slot, is_key } => h.show(slot, is_key)?,
+        }
+    }
+    out
+}
+
+/// Position-dependent sums of what tiles hold: positions, sizes and modes of the blocks; predictions; transforms; coefficients;
+/// the colours and their indices. The expected values stand for what dav1d 1.6.0 reads from the same streams.
+priv fn digest(tiles: [TileData]) -> [u32; 4] {
+    let h: [u32; 4] = [0; 4]
+    for t in tiles { add_tile(mut h, t) }
+    h
+}
+
+priv fn add_tile(mut h: [u32; 4], t: TileData) {
+    for b in t.blocks {
+        for v in [b.x.to_u32(), b.y.to_u32(), b.size.to_u32(), b.y_mode.to_u32(), b.uv_mode.to_u32(), b.y_angle.to_u32(), b.mv_x.to_u32(), b.mv_y.to_u32(), b.delta_lf[0].to_u32()] {
+            h[0] = h[0].wrapping_mul(31).wrapping_add(v)
+        }
+    }
+    for p in t.predictions {
+        for v in [p.refs[0].to_u32(), p.refs[1].to_u32(), p.mode.to_u32(), p.join.to_u32(), p.mv[0][0].to_u32(), p.mv[0][1].to_u32(), p.mv[1][0].to_u32(), p.mv[1][1].to_u32(), p.motion.to_u32(), p.warp[2].to_u32()] {
+            h[0] = h[0].wrapping_mul(31).wrapping_add(v)
+        }
+    }
+    for x in t.transforms { h[1] = h[1].wrapping_mul(31).wrapping_add(x.bits) }
+    for x in t.coefs { h[2] = h[2].wrapping_mul(31).wrapping_add(x.to_u32()) }
+    for x in t.palettes { h[3] = h[3].wrapping_mul(31).wrapping_add(x.to_u32()) }
+    for x in t.indices { h[3] = h[3].wrapping_mul(31).wrapping_add(x.to_u32()) }
+}
+
+test "the header of a shown key frame" {
+    let (_, rest) = Obu.next(unhex(ALPHA))?
+    let (seq_obu, rest2) = Obu.next(rest)?
+    let seq = Sequence.parse(seq_obu.payload)?
+    let (frame, _) = Obu.next(rest2)?
+    assert frame.kind == .Frame
+    let h = FrameHeader.parse(mut Bits { data: frame.payload, pos: 0 }, seq, frame, Slots {})?
+    assert h.frame_type == .Key && h.show_frame
+    assert h.width == 80 && h.height == 80 && h.cols() == 20
+    assert h.tiles.cols == 1 && h.tiles.rows == 1
+}
+
+test "tiles hold what dav1d reads from them" {
+    for (hex, blocks, expected) in [
+        (ALPHA, 162u64, [3875237728u32, 1057636423, 4073696357, 0]),
+        (PHOTO, 68, [1147150107, 1606569720, 391951042, 0]),
+        (MOTION, 439, [1547890781, 2940740246, 3256049764, 0]),
+        (SCREEN, 241, [1054562934, 3886151609, 1410635826, 427062361]),
+    ] {
+        let tiles = parse_stream(unhex(hex))?
+        let count: u64 = 0
+        for t in tiles { count += t.blocks.len() }
+        assert (count, digest(tiles)) == (blocks, expected)
+    }
+}
+
+priv fn parses(f: Frame, data: [u8]) -> bool {
+    let h = History {}
+    try {
+        Tile.parse(f, h.inputs(f)?, data, 0)?
+        true
+    } catch { pix.Error.Malformed | pix.Error.Unsupported | pix.Error.TooLarge { .. } => false }
+}
+
+test "a tile that lost or gained bytes is malformed" {
+    let data = unhex(PHOTO)
+    let r = Reader {}
+    let steps = r.read(data)?
+    let .Decode { frame } = steps[0] else { fail pix.Error.Malformed }
+    let bytes = frame.tile(data, 0).to_vec()
+    assert parses(frame.frame, bytes)
+    bytes.push(0)
+    assert parses(frame.frame, bytes)
+    bytes.push(1)
+    assert !parses(frame.frame, bytes)
+    bytes.truncate(bytes.len() - 12)
+    assert !parses(frame.frame, bytes)
+    assert !parses(frame.frame, [])
+}
+
+test "segments without a map of their own come from the frame before, at the same place" {
+    let data = unhex(TILES)
+    let r = Reader {}
+    let steps = r.read(data)?
+    let .Decode { frame } = steps[2] else { fail pix.Error.Malformed }
+    let f = frame.frame
+    // The data still has a map, which now counts as the symbols after it: any will do.
+    f.header.seg.update_map = false
+    let start = Inputs {
+        cdfs: Cdfs.new(0).view_of()[0].to_bytes(),
+        segments: [(1 + (i % f.cols / 4 + i / f.cols / 4 * 2) % 7).to_u8() for i in 0..f.cols * f.rows],
+    }
+    let seen: [u64; 8] = [0; 8]
+    for i in 0..4u64 {
+        let made = Tile.new(f, start, frame.tile(data, i), i)?
+        let t = made.view_of_mut()
+        let _ = try t[0].row(f, frame.tile(data, i))
+        let blocks = std.mem.take(mut t[0].out.blocks)
+        for b in blocks {
+            let (w, h) = block_pixels(b.size)
+            let least: u8 = 7
+            for y in b.y.to_u64()..std.num.min(b.y.to_u64() + h / 4, f.rows) {
+                for x in b.x.to_u64()..std.num.min(b.x.to_u64() + w / 4, f.cols) { least = std.num.min(least, start.segments[y * f.cols + x]) }
+            }
+            assert b.segment == least
+            seen[least.to_u64()] += 1
+        }
+    }
+    assert seen[1] > 0 && seen[2] + seen[3] + seen[4] > 0
+}
+
+/// Decodes a stream and sums up the samples of all planes.
+priv fn decoded(hex: str, stages: Stages) -> u32 needs { std.tasks.Tasks } fails { pix.Error } {
+    let d = Decoder { stages }
+    let sum: u32 = 0
+    for p in d.decode(unhex(hex))? {
+        for plane in p.planes {
+            for y in 0..plane.height {
+                for v in plane.data[y * plane.stride..y * plane.stride + plane.width] { sum = sum.wrapping_mul(31).wrapping_add(v.to_u32()) }
+            }
+        }
+    }
+    sum
+}
+
+test "pictures equal those of dav1d, without and with all filters" {
+    provide { std.tasks.PoolTasks } {
+        let bare = Stages { deblock: false, cdef: false, restoration: false, grain: false }
+        for (hex, before, after) in [
+            (ALPHA, 3046584705u32, 4158242095u32),
+            (PHOTO, 3364894818, 3543166778),
+            (SCREEN, 1753998973, 1753998973),
+            (MOTION, 4270313436, 1669629689),
+            (GRAIN, 1996946204, 2926654608),
+            (TILES, 1558215440, 1924449907),
+        ] {
+            assert decoded(hex, bare)? == before
+            assert decoded(hex, Stages {})? == after
+        }
+    }
+}
+
+test "super-resolution keeps the range of the samples and leaves narrow frames alone" {
+    provide { std.tasks.PoolTasks } {
+        assert decoded(OVERSHOOT, Stages {})? == 2076736175
+        assert decoded(NARROW, Stages {})? == 2881306679
+    }
+}
+
+test "a frame above the limit is refused" {
+    provide { std.tasks.PoolTasks } {
+        let d = Decoder { options: pix.Options { max_pixels: 6399 } }
+        assert (try d.decode(unhex(ALPHA))).err() == .Some(pix.Error.TooLarge { w: 80, h: 80 })
+    }
+}
+
+test "the last picture alone equals the last of all, and frames must be paid for" {
+    provide { std.tasks.PoolTasks } {
+        let data = unhex(MOTION)
+        let every = Decoder {}
+        let all = every.decode(data)?
+        assert all.len() > 1
+        let still = Decoder {}
+        let .Some(last) = still.decode_last(data)? else { fail pix.Error.Malformed }
+        assert last.planes == all[all.len() - 1].planes
+        assert all[0].planes != last.planes
+        // Small frames cost a superblock each.
+        let poor = Decoder { budget: (all.len() - 1) * 128 * 128 }
+        assert (try poor.decode_last(data)).err() == .Some(pix.Error.Unsupported)
+    }
+}
+
+test "a repeated frame header is skipped, and a second frame before the tiles is refused" {
+    provide { std.tasks.PoolTasks } {
+        let data = unhex(ALPHA)
+        let rest = data[..]
+        while true {
+            let (obu, after) = Obu.next(rest)?
+            if obu.kind == .Frame { break }
+            rest = after
+        }
+        let start = data.len() - rest.len()
+        let (frame, _) = Obu.next(rest)?
+        // A frame header unit, made of the first bytes of the frame.
+        let header: Vec<u8> = [0x1a, 40]
+        header.push_bytes(frame.payload[0..40])
+        let open = data[0..start].to_vec()
+        open.push_bytes(header)
+        open.push_bytes(header)
+        let repeated = Decoder {}
+        assert repeated.decode(open)?.len() == 0
+        open.push_bytes(data[start..])
+        let second = Decoder {}
+        assert (try second.decode(open)).err() == .Some(pix.Error.Malformed)
+    }
+}
+
+/// xorshift64*
+@overflow(wrap)
+priv fn random(mut state: u64, n: u64) -> u64 {
+    state ^= state >> 12
+    state ^= state << 25
+    state ^= state >> 27
+    ((state * 0x2545f4914f6cdd1d) >> 32) % n
+}
+
+/// Decodes copies of a stream with a few random bytes or a random length.
+priv fn damage(hex: str) needs { std.tasks.Tasks } {
+    let state: u64 = 0x9e3779b97f4a7c15
+    let data = unhex(hex)
+    for round in 0..150u64 {
+        let copy = data.clone()
+        for _ in 0..1 + random(mut state, 3) {
+            let at = random(mut state, if round % 2 == 0 { 48 } else { copy.len() })
+            copy[at] = random(mut state, 256).to_u8()
+        }
+        if round % 3 == 0 { copy.truncate(random(mut state, copy.len())) }
+        let d = Decoder {}
+        let shown = d.decode(copy) catch { pix.Error.Malformed | pix.Error.Unsupported | pix.Error.TooLarge => [] }
+        assert shown.len() <= copy.len()
+    }
+}
+
+test "damaged stills end in a result or an error" {
+    provide { std.tasks.PoolTasks } { for hex in [ALPHA, PHOTO, SCREEN, GRAIN] { damage(hex) } }
+}
+
+test "damaged motion ends in a result or an error" { provide { std.tasks.PoolTasks } { damage(MOTION) } }

@@ -1,0 +1,206 @@
+/// Decodes a VP8 key frame into planes, whole or reduced.
+namespace pix.webp
+
+/// Rows that one macroblock row completes.
+priv struct Vp8Band { y: Vec<u8> = [], cb: Vec<u8> = [], cr: Vec<u8> = [] }
+
+/// The first picture row that macroblock row `row` completes and the one after its last, for macroblocks of
+/// `size` samples. The loop filter of the next row still changes the last three.
+priv fn vp8_span(row: u64, mbh: u64, size: u64, deblock: bool) -> (u64, u64) {
+    let back: u64 = if deblock { 3 } else { 0 }
+    (if row > 0 { row * size - back } else { 0 }, if row + 1 < mbh { (row + 1) * size - back } else { mbh * size })
+}
+
+/// Runs one row from the bitstream to samples; see `vp8_pixel_row` for what goes where.
+priv fn vp8_row(f: Vp8Frame, chunk: [u8], job: Vp8Job, row: u64, mut y: [u8], mut cb: [u8], mut cr: [u8]) {
+    if vp8_parse_row(f, chunk, job, row) is .Some(s) {
+        vp8_pixel_row(f, job, row, s, mut y, mut cb, mut cr)
+        vp8_return_scratch(job, move s)
+    }
+}
+
+/// Whether a picture reduced by `k` would show that the loop filter was left out: only strong filters move the
+/// mean of a group noticeably, and the larger the group, the less.
+priv fn vp8_needs_filter(f: Vp8Frame, k: u64) -> bool {
+    let strongest: i32 = 0
+    for seg in 0..4 { strongest = std.num.max(strongest, std.num.max(vp8_level(f, seg, false), vp8_level(f, seg, true))) }
+    k == 1 || strongest.to_u64() > 12 * k
+}
+
+/// Smaller pictures stay on one core: waking others and waiting for them would take longer than they save.
+priv const SERIAL_PIXELS: u64 = 1 << 17
+
+/// How many of `most` workers suit a picture of this size.
+priv fn vp8_workers(w: u64, h: u64, most: u64) -> u64 { if w * h < SERIAL_PIXELS { 1 } else { most } }
+
+/// Decodes one VP8 key frame into 8-bit planes, reduced by a whole number `factor`, with one worker or several, which
+/// take another path. Without a reduction the planes have room for whole macroblocks.
+priv fn vp8_decode(chunk: [u8], factor: u64, most: u64) -> pix.Yuv needs { std.tasks.Tasks } fails { pix.Error } {
+    let (f, reader) = vp8_frame(chunk)?
+    let workers = std.num.min(most, f.mbh)
+    let k = std.num.min(factor, MAX_REDUCTION)
+    let job = vp8_job(f, reader, workers, vp8_needs_filter(f, k))
+    let yuv = if k > 1 { vp8_reduced(f, chunk, job, k, workers) } else { vp8_whole(f, chunk, job, workers) }
+    if vp8_close(move job) { fail .Malformed }
+    yuv
+}
+
+priv fn vp8_whole(f: Vp8Frame, chunk: [u8], job: Vp8Job, workers: u64) -> pix.Yuv needs { std.tasks.Tasks } {
+    let ys = f.mbw * 16
+    let cs = f.mbw * 8
+    let mbh = f.mbh
+    let y = Vec.zeroed_u8(ys * mbh * 16)
+    let cb = Vec.zeroed_u8(cs * mbh * 8)
+    let cr = Vec.zeroed_u8(cs * mbh * 8)
+    if workers == 1 {
+        for row in 0..mbh {
+            let (from, to) = vp8_span(row, mbh, 16, true)
+            let (cfrom, cto) = vp8_span(row, mbh, 8, true)
+            vp8_row(f, chunk, job, row, mut y[from * ys..to * ys], mut cb[cfrom * cs..cto * cs], mut cr[cfrom * cs..cto * cs])
+        }
+    } else {
+        vp8_rows_parallel(f, chunk, job, mut y.view_of_mut(), mut cb.view_of_mut(), mut cr.view_of_mut())
+    }
+    let (w, h) = ((f.width + 1) / 2, (f.height + 1) / 2)
+    pix.Yuv {
+        w: f.width,
+        h: f.height,
+        y: pix.Plane { w: f.width, h: f.height, stride: ys, data: move y },
+        cb: pix.Plane { w, h, stride: cs, data: move cb },
+        cr: pix.Plane { w, h, stride: cs, data: move cr },
+        full_range: false,
+    }
+}
+
+/// Decodes `row` with its chroma going to buffers of its own, which are left in `bands`.
+priv fn vp8_band_row(f: Vp8Frame, chunk: [u8], job: Vp8Job, row: u64, mut y: [u8], bands: [std.sync.Mutex<Vp8Band>]) {
+    let (from, to) = vp8_span(row, f.mbh, 8, true)
+    let len = (to - from) * f.mbw * 8
+    let band = Vp8Band { cb: Vec.zeroed_u8(len), cr: Vec.zeroed_u8(len) }
+    vp8_row(f, chunk, job, row, mut y, mut band.cb.view_of_mut(), mut band.cr.view_of_mut())
+    bands[row].with { mut b => b = move band }
+}
+
+/// Workers write luma straight into its plane, in bands of 16 rows that start 3 rows above a macroblock row.
+/// Only one plane can be split among them, so chroma goes to a buffer for each row and is copied at the end.
+priv fn vp8_rows_parallel(f: Vp8Frame, chunk: [u8], job: Vp8Job, mut y: [u8], mut cb: [u8], mut cr: [u8]) needs { std.tasks.Tasks } {
+    let ys = f.mbw * 16
+    let last = f.mbh - 1
+    let bands: Vec<std.sync.Mutex<Vp8Band>> = Vec.with_capacity(f.mbh)
+    for _ in 0..f.mbh { bands.push(std.sync.Mutex.new(Vp8Band {})) }
+    vp8_band_row(f, chunk, job, 0, mut y[0..13 * ys], bands)
+    std.tasks.par_for_chunks_mut<u8>(mut y[13 * ys..], 16 * ys) { i, mut out =>
+        if i == last { vp8_last_luma(f, job, mut out) } else { vp8_band_row(f, chunk, job, i + 1, mut out, bands) }
+    }
+    let chroma: Vec<Vp8Band> = []
+    for b in move bands { chroma.push(std.sync.Mutex.into_inner(move b)) }
+    if job.failed.load(.Relaxed) != 0 { return }
+    std.tasks.par_for_chunks_mut<u8>(mut cb, 8 * f.mbw * 8) { i, mut out => vp8_copy_chroma(f, chroma, false, i, mut out) }
+    std.tasks.par_for_chunks_mut<u8>(mut cr, 8 * f.mbw * 8) { i, mut out => vp8_copy_chroma(f, chroma, true, i, mut out) }
+}
+
+/// The last three luma rows of the picture, from what the last macroblock row left for a row below it.
+priv fn vp8_last_luma(f: Vp8Frame, job: Vp8Job, mut out: [u8]) {
+    vp8_wait(job.pixel_track, f.mbh - 1, f.mbw + 1)
+    let words = f.mbw * VP8_EDGE_WORDS
+    let e = job.edges.view_of()[(f.mbh - 1) % job.slots * words..][0..words]
+    for x in 0..f.mbw {
+        for i in 0..3 {
+            for k in 0..2 {
+                std.bytes.store_u64_le_slice(mut out, i * f.mbw * 16 + x * 16 + k * 8, e[x * VP8_EDGE_WORDS + 2 + i * 2 + k].load(.Relaxed))
+            }
+        }
+    }
+}
+
+/// Gathers the eight chroma rows of macroblock row `row`.
+priv fn vp8_copy_chroma(f: Vp8Frame, bands: [Vp8Band], red: bool, row: u64, mut out: [u8]) {
+    let cs = f.mbw * 8
+    for i in 0..8 {
+        let at = row * 8 + i
+        let from = std.num.min((at + 3) / 8, f.mbh - 1)
+        let (start, _) = vp8_span(from, f.mbh, 8, true)
+        let src = (at - start) * cs
+        let band = bands[from]
+        std.slice.copy_bytes(mut out[i * cs..(i + 1) * cs], if red { band.cr[src..src + cs] } else { band.cb[src..src + cs] })
+    }
+}
+
+/// How a frame shrinks: luma by `k`, chroma, which has half its size already, by half as much.
+@derive(Copy)
+priv struct Vp8Shrink { luma: Reduction, chroma: Reduction }
+
+/// Decodes with every sample averaged into its group. Rows hand unfinished groups on through `carries`.
+priv fn vp8_reduced(f: Vp8Frame, chunk: [u8], job: Vp8Job, k: u64, workers: u64) -> pix.Yuv needs { std.tasks.Tasks } {
+    let (w, h) = (f.width.to_u64(), f.height.to_u64())
+    let r = Vp8Shrink {
+        luma: Reduction { w, h, k },
+        chroma: Reduction { w: (w + 1) / 2, h: (h + 1) / 2, k: std.num.max(k / 2, 1) },
+    }
+    let carries: Vec<std.sync.Mutex<Vec<u16>>> = Vec.with_capacity(f.mbh)
+    for _ in 0..f.mbh { carries.push(std.sync.Mutex.new([])) }
+    let track = vp8_track(f.mbh, 1)
+    let rows = [row for row in 0..f.mbh]
+    let bands: Vec<Vp8Band> = if workers == 1 { [vp8_reduced_row(f, chunk, job, row, r, carries, track) for row in rows] } else {
+        std.tasks.par_map_dynamic(rows, 1) { row => vp8_reduced_row(f, chunk, job, row, r, carries, track) }
+    }
+    for c in move carries { std.sync.Mutex.into_inner(move c) }
+    vp8_untrack(move track)
+    let (dw, dh) = reduced_size(r.luma)
+    let (cw, ch) = reduced_size(r.chroma)
+    let (y, cb, cr) = (Vec.zeroed_u8(dw * dh), Vec.zeroed_u8(cw * ch), Vec.zeroed_u8(cw * ch))
+    let (at, cat) = (0u64, 0u64)
+    for b in bands {
+        std.slice.copy_bytes(mut y[at..at + b.y.len()], b.y)
+        std.slice.copy_bytes(mut cb[cat..cat + b.cb.len()], b.cb)
+        std.slice.copy_bytes(mut cr[cat..cat + b.cr.len()], b.cr)
+        at += b.y.len()
+        cat += b.cb.len()
+    }
+    pix.Yuv {
+        w: dw.to_u32(),
+        h: dh.to_u32(),
+        y: pix.Plane { w: dw.to_u32(), h: dh.to_u32(), stride: dw, data: move y },
+        cb: pix.Plane { w: cw.to_u32(), h: ch.to_u32(), stride: cw, data: move cb },
+        cr: pix.Plane { w: cw.to_u32(), h: ch.to_u32(), stride: cw, data: move cr },
+        full_range: false,
+    }
+}
+
+/// One macroblock row of `vp8_reduced`.
+priv fn vp8_reduced_row(f: Vp8Frame, chunk: [u8], job: Vp8Job, row: u64, r: Vp8Shrink, carries: [std.sync.Mutex<Vec<u16>>], track: Vp8Track) -> Vp8Band {
+    let out = Vp8Band {}
+    if vp8_parse_row(f, chunk, job, row) is .Some(parsed) {
+        let s = move parsed
+        let ys = f.mbw * 16
+        let cs = f.mbw * 8
+        let (from, to) = vp8_span(row, f.mbh, 16, job.deblock)
+        let (cfrom, cto) = vp8_span(row, f.mbh, 8, job.deblock)
+        let (y, cb, cr) = (std.mem.take(mut s.y), std.mem.take(mut s.cb), std.mem.take(mut s.cr))
+        if y.is_empty() { y = Vec.zeroed_u8(19 * ys); cb = Vec.zeroed_u8(11 * cs); cr = Vec.zeroed_u8(11 * cs) }
+        let (rows, crows) = (to - from, cto - cfrom)
+        vp8_pixel_row(f, job, row, s, mut y[0..rows * ys], mut cb[0..crows * cs], mut cr[0..crows * cs])
+        // Nothing is carried where groups end with the macroblock row.
+        let carried = from % r.luma.k != 0 || cfrom % r.chroma.k != 0
+        if carried { vp8_wait(track, row - 1, 1) }
+        let sums = if carried { carries[row - 1].with { mut c => std.mem.take(mut c) } } else { [] }
+        let (w, cw) = (r.luma.w, r.chroma.w)
+        if sums.is_empty() { sums = Vec.filled(w + 2 * cw, 0) }
+        let (dw, _) = reduced_size(r.luma)
+        let (dcw, _) = reduced_size(r.chroma)
+        let len = (rows_done(r.luma, to) - rows_done(r.luma, from)) * dw
+        let clen = (rows_done(r.chroma, cto) - rows_done(r.chroma, cfrom)) * dcw
+        out = Vp8Band { y: Vec.zeroed_u8(len), cb: Vec.zeroed_u8(clen), cr: Vec.zeroed_u8(clen) }
+        reduce_strip(r.luma, y, ys, from, rows, mut sums[0..w], mut out.y[..])
+        reduce_strip(r.chroma, cb, cs, cfrom, crows, mut sums[w..w + cw], mut out.cb[..])
+        reduce_strip(r.chroma, cr, cs, cfrom, crows, mut sums[w + cw..], mut out.cr[..])
+        if to % r.luma.k != 0 || cto % r.chroma.k != 0 { carries[row].with { mut c => c = move sums } }
+        s.y = move y
+        s.cb = move cb
+        s.cr = move cr
+        vp8_return_scratch(job, move s)
+    }
+    // Damaged rows are announced too, or the next one would wait for ever.
+    vp8_publish(track, row, 1)
+    out
+}

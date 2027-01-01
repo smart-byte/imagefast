@@ -1,0 +1,92 @@
+/// Sigma X3F: every camera with a Foveon sensor, SD9 to SD15, DP1 to DP2x, the Merrill and the Quattro series.
+///
+/// Such a sensor has no colour filters. It sees each colour of light at another depth, so there are three samples at every
+/// photosite, one above the other. `read` gives them as `Mosaic.Full`, already without the shading of the lens and with
+/// the mean of the neighbours where a photosite does not measure, on a scale that is the same for all three.
+///
+/// The top layer of the Quattro series has four photosites on one of the others. Those are raised to its size.
+namespace pix.raw.sigma
+
+/// Size, picture and orientation of what `read` gives, from headers alone.
+pub fn probe(bytes: [u8]) -> pix.raw.sensor.Frame fails { pix.Error } {
+    let f = File.open(bytes)?
+    let (p, packing) = f.raw()?
+    f.scene(f.shape(p, packing)?, f.settings()?)?.frame
+}
+
+/// What the headers say of the picture.
+priv struct Scene {
+    frame: pix.raw.sensor.Frame,
+    /// The name of the white balance.
+    balance: str,
+    /// The value of each layer at which it is full.
+    full: [f64; 3],
+    colors: Colors,
+}
+
+/// Fails with `Unsupported` if the settings do not say how to develop the samples.
+priv fn File.scene(f: File, shape: Shape, s: Settings) -> Scene fails { pix.Error } {
+    let (w, h) = shape.full()
+    let balance = s.balance(f.balance())
+    let full = s.full() ?? { fail .Unsupported }
+    let colors = s.colors(balance) ?? { fail .Unsupported }
+    Scene { frame: pix.raw.sensor.Frame { w, h, crop: s.picture(f.ratio(), w, h), orientation: f.orientation() }, balance, full, colors }
+}
+
+/// Reads a file for development.
+pub fn read(bytes: [u8]) -> pix.raw.sensor.Sensor needs { std.tasks.Tasks } fails { pix.Error } {
+    let f = File.open(bytes)?
+    let (p, packing) = f.raw()?
+    let shape = f.shape(p, packing)?
+    let (s, parts) = all { f.settings()?, f.layers(p, packing, shape)? }
+    let scene = f.scene(shape, s)?
+    let (frame, full, gains) = (scene.frame, scene.full, scene.colors.gains)
+    let large = shape.top_h != shape.h
+    let step: u64 = if packing == .Indexed { 3 } else { 1 }
+    let blacks = std.tasks.par_map_dynamic<u64, f64>([0, 1, 2], 1) { c =>
+        let (w, h) = if c == 2 { (shape.top_w, shape.top_h) } else { (shape.w, shape.h) }
+        s.black(if step == 3 { parts[0][c..] } else { parts[c][..] }, step, w, h, full[c]) ?? 0.0
+    }
+    let scale = Scale { black: [0.0; 3], times: [0.0; 3] }
+    for c in 0..3u64 {
+        if !(full[c] > blacks[c] + 1.0) { fail .Malformed }
+        scale.black[c] = blacks[c].to_f32()
+        scale.times[c] = (1.0 / (full[c] - blacks[c])).to_f32()
+    }
+    let list = s.repairs(shape.w, shape.h, false)
+    if step == 3 {
+        for c in 0..3u64 { repair(mut parts[0][c..], 3, shape.w, list) }
+    } else {
+        std.tasks.par_for_chunks_mut<Vec<u16>>(mut parts, 1) { c, mut part =>
+            if c == 2 && large {
+                repair(mut part[0], 1, shape.top_w, s.repairs(shape.w * 2, shape.top_h, true))
+            } else {
+                repair(mut part[0], 1, if c == 2 { shape.top_w } else { shape.w }, list)
+            }
+        }
+    }
+    let samples = if large {
+        let noise: [f32; 2] = [0.0; 2]
+        for c in 0..2u64 {
+            noise[c] = noise_of(parts, c, shape, scale)
+            parts[c] = calmed(parts, c, shape, scale, noise[c], gains[2] / gains[c])
+        }
+        raised(parts, shape, scale, noise, gains)
+    } else {
+        // The Quattro cameras have taken off the shading before they stored the samples.
+        let shading: Vec<Grid> = if packing == .Sized { [] } else { f.shading(s, scene.balance) }
+        merged(parts, shape, scale, shading, gains)
+    }
+    pix.raw.sensor.Sensor {
+        w: frame.w.to_u32(),
+        h: frame.h.to_u32(),
+        samples,
+        mosaic: .Full,
+        crop: frame.crop,
+        black: [BLACK; 4],
+        white: WHITE,
+        gains,
+        from_xyz: scene.colors.from_xyz,
+        orientation: frame.orientation,
+    }
+}

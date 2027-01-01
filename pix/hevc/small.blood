@@ -1,0 +1,189 @@
+/// Blocks of 4x4 samples, by far the most frequent ones: prediction, transform and sum without a detour through memory.
+namespace pix.hevc
+
+/// The corner in the line of references of a 4x4 block: the left side runs down from it, the top side up.
+priv const PIVOT: u64 = 8
+
+/// Four rows of four samples.
+@derive(Copy)
+priv struct Quad {
+    rows: [simd<i32, 4>; 4],
+}
+
+@inline(always)
+priv fn Quad.of(v: simd<i32, 4>) -> Quad { Quad { rows: [v; 4] } }
+
+@inline(always)
+priv fn Quad.turned(q: Quad) -> Quad {
+    // In two steps of two sources each, which are single instructions.
+    let (p0, p1) = braid(q.rows[0], q.rows[2])
+    let (q0, q1) = braid(q.rows[1], q.rows[3])
+    let (a, b) = braid(p0, q0)
+    let (c, d) = braid(p1, q1)
+    Quad { rows: [a, b, c, d] }
+}
+
+/// The first and the last halves of two vectors with their lanes in turns.
+@inline(always)
+priv fn braid(a: simd<i32, 4>, b: simd<i32, 4>) -> (simd<i32, 4>, simd<i32, 4>) {
+    let (x, y) = (a.to_array(), b.to_array())
+    (std.simd.i32x4.from_array([x[0], y[0], x[1], y[1]]), std.simd.i32x4.from_array([x[2], y[2], x[3], y[3]]))
+}
+
+/// Predicts the block at `at` and adds the residual of `coefs`. `edges` allows corrections of the first row and column.
+@inline(never) @overflow(wrap)
+priv fn build4(mut plane: [i16], at: u64, stride: u64, j: Job, edges: Edges, coefs: [i32], depth: u64) {
+    let line = gather4(plane, at, stride, j, depth)
+    let q = match j.mode {
+        0 => planar4(line),
+        1 => average4(line, edges.mean),
+        _ => angular4(line, j.mode.to_u64(), edges.sides, depth),
+    }
+    let top = std.simd.i32x4.splat((1i32 << depth.to_i32()) - 1)
+    let zero = std.simd.i32x4.splat(0)
+    let last = (20 - depth).to_i32()
+    if coefs.len() > 0 {
+        let m: [i32; 16] = [0; 16]
+        for v in coefs { m[(v & 15).to_u64()] = (v >> 16).to_i16().to_i32() }
+        let r = if j.residual == Residual.Sine { inverse4(m, last, true) } else { inverse4(m, last, false) }
+        for y in 0..4u64 { q.rows[y] = std.simd.i32x4.min(std.simd.i32x4.max(q.rows[y] + r.rows[y], zero), top) }
+    }
+    for y in 0..4u64 {
+        let v = q.rows[y].to_array()
+        std.slice.copy_from(mut plane[at + y * stride..][0..4], [v[0].to_i16(), v[1].to_i16(), v[2].to_i16(), v[3].to_i16()])
+    }
+}
+
+/// The 17 reference samples. Missing ones repeat their nearest neighbour towards the lower left.
+@inline(always) @overflow(wrap)
+priv fn gather4(plane: [i16], at: u64, stride: u64, j: Job, depth: u64) -> [i32; 24] {
+    let line: [i32; 24] = [0; 24]
+    if j.sides & 7 != 7 {
+        let wide: [i16; 160] = [0; 160]
+        gather(plane, at, stride, 4, Around { below: j.below.to_u64(), sides: j.sides, right: j.right.to_u64() }, depth, mut wide)
+        for i in 0..17u64 { line[i] = wide[CORNER - 8 + i].to_i32() }
+        return line
+    }
+    let above = plane[at - stride - 1..][0..5]
+    for i in 0..5u64 { line[PIVOT + i] = above[i].to_i32() }
+    if j.right != 0 {
+        let more = plane[at - stride + 4..][0..4]
+        for i in 0..4u64 { line[PIVOT + 5 + i] = more[i].to_i32() }
+    } else {
+        for i in 0..4u64 { line[PIVOT + 5 + i] = above[4].to_i32() }
+    }
+    let beside = plane[at - 1..][0..3 * stride + 1]
+    for y in 0..4u64 { line[PIVOT - 1 - y] = beside[y * stride].to_i32() }
+    if j.below != 0 {
+        let more = plane[at - 1 + 4 * stride..][0..3 * stride + 1]
+        for y in 0..4u64 { line[PIVOT - 5 - y] = more[y * stride].to_i32() }
+    } else {
+        for y in 0..4u64 { line[PIVOT - 5 - y] = line[PIVOT - 4] }
+    }
+    line
+}
+
+@inline(always) @overflow(wrap)
+priv fn planar4(line: [i32; 24]) -> Quad {
+    let top = std.simd.i32x4.load_slice(line, PIVOT + 1)
+    let right = line[PIVOT + 5]
+    let low = line[PIVOT - 5]
+    let ahead = std.simd.i32x4.from_array([1, 2, 3, 4]) * std.simd.i32x4.splat(right)
+    let behind = std.simd.i32x4.from_array([3, 2, 1, 0])
+    let q = Quad.of(top)
+    for y in 0..4u64 {
+        let k = y.to_i32()
+        let sum = behind * std.simd.i32x4.splat(line[PIVOT - 1 - y]) + ahead + top * std.simd.i32x4.splat(3 - k) + std.simd.i32x4.splat((k + 1) * low + 4)
+        q.rows[y] = sum >> std.simd.i32x4.splat(3)
+    }
+    q
+}
+
+@inline(always) @overflow(wrap)
+priv fn average4(line: [i32; 24], edges: bool) -> Quad {
+    let l = line
+    let dc = (l[4] + l[5] + l[6] + l[7] + l[9] + l[10] + l[11] + l[12] + 4) >> 3
+    if !edges { return Quad.of(std.simd.i32x4.splat(dc)) }
+    let q = Quad.of(std.simd.i32x4.splat(dc))
+    let three = 3 * dc + 2
+    q.rows[0] = std.simd.i32x4.from_array([(l[7] + 2 * dc + l[9] + 2) >> 2, (l[10] + three) >> 2, (l[11] + three) >> 2, (l[12] + three) >> 2])
+    for y in 1..4u64 { q.rows[y] = std.simd.i32x4.from_array([(l[7 - y] + three) >> 2, dc, dc, dc]) }
+    q
+}
+
+/// Modes 2 to 34. Those below 18 are computed as if the picture were mirrored at its diagonal, then turned back.
+@inline(always) @overflow(wrap)
+priv fn angular4(line: [i32; 24], mode: u64, edges: bool, depth: u64) -> Quad {
+    let steep = mode >= 18
+    let angle = ANGLES[mode % 35]
+    // `refs[4]` is the corner, and the main side follows it.
+    let refs: [i32; 16] = [0; 16]
+    if steep {
+        for i in 0..9u64 { refs[4 + i] = line[PIVOT + i] }
+    } else {
+        for i in 0..9u64 { refs[4 + i] = line[PIVOT - i] }
+    }
+    if angle < 0 {
+        let inverse = INVERSE_ANGLES[(mode - 11) % 15]
+        let count = -((4 * angle) >> 5)
+        for i in 1..count + 1 {
+            let k = ((128 - i * inverse) >> 8).to_u64() & 7
+            refs[(4 - i.to_u64()) & 3] = if steep { line[PIVOT - k] } else { line[PIVOT + k] }
+        }
+    }
+    let q = Quad.of(std.simd.i32x4.splat(0))
+    for y in 0..4u64 {
+        let move_by = (y.to_i32() + 1) * angle
+        let from = (5 + (move_by >> 5)).to_u64() & 15
+        let part = move_by & 31
+        let near = std.simd.i32x4.load_slice(refs, std.num.min(from, 11))
+        let far = std.simd.i32x4.load_slice(refs, std.num.min(from + 1, 12))
+        q.rows[y] = (near * std.simd.i32x4.splat(32 - part) + far * std.simd.i32x4.splat(part) + std.simd.i32x4.splat(16)) >> std.simd.i32x4.splat(5)
+    }
+    if angle == 0 && edges {
+        // The first line across the direction follows the other side.
+        let top = (1i32 << depth.to_i32()) - 1
+        for y in 0..4u64 {
+            let side = if steep { line[PIVOT - 1 - y] } else { line[PIVOT + 1 + y] }
+            let v = std.num.clamp(refs[5] + ((side - refs[4]) >> 1), 0, top)
+            let r = q.rows[y].to_array()
+            q.rows[y] = std.simd.i32x4.from_array([v, r[1], r[2], r[3]])
+        }
+    }
+    if steep { q } else { q.turned() }
+}
+
+/// The residual of a block with the coefficients `m` and a transform, sine or cosine. `last` is the final shift.
+@inline(always) @overflow(wrap)
+priv fn inverse4(m: [i32; 16], last: i32, sine: bool) -> Quad {
+    let q = Quad { rows: [std.simd.i32x4.load_slice(m, 0), std.simd.i32x4.load_slice(m, 4), std.simd.i32x4.load_slice(m, 8), std.simd.i32x4.load_slice(m, 12)] }
+    turn_columns(turn_columns(q, 7, sine).turned(), last, sine).turned()
+}
+
+/// Transforms the columns and rounds the results to 16 bits.
+@inline(always) @overflow(wrap)
+priv fn turn_columns(q: Quad, shift: i32, sine: bool) -> Quad {
+    let (a, b, c, d) = (q.rows[0], q.rows[1], q.rows[2], q.rows[3])
+    let half = std.simd.i32x4.splat(1 << (shift - 1))
+    let out = if sine {
+        // The last weight, 84, is the sum of the first two, 29 and 55.
+        let (s0, s1, s2) = (a + c, c + d, a - d)
+        let mid = b * std.simd.i32x4.splat(74)
+        [
+            s0 * std.simd.i32x4.splat(29) + s1 * std.simd.i32x4.splat(55) + mid,
+            s2 * std.simd.i32x4.splat(55) - s1 * std.simd.i32x4.splat(29) + mid,
+            (a - c + d) * std.simd.i32x4.splat(74),
+            s0 * std.simd.i32x4.splat(55) + s2 * std.simd.i32x4.splat(29) - mid,
+        ]
+    } else {
+        let e0 = (a + c) * std.simd.i32x4.splat(64)
+        let e1 = (a - c) * std.simd.i32x4.splat(64)
+        let o0 = b * std.simd.i32x4.splat(83) + d * std.simd.i32x4.splat(36)
+        let o1 = b * std.simd.i32x4.splat(36) - d * std.simd.i32x4.splat(83)
+        [e0 + o0, e1 + o1, e1 - o1, e0 - o0]
+    }
+    let (low, high) = (std.simd.i32x4.splat(-32768), std.simd.i32x4.splat(32767))
+    let r = Quad { rows: out }
+    for i in 0..4u64 { r.rows[i] = std.simd.i32x4.min(std.simd.i32x4.max((out[i] + half) >> std.simd.i32x4.splat(shift), low), high) }
+    r
+}

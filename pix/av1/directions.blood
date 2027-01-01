@@ -1,0 +1,256 @@
+/// Directional intra prediction with its edge filter and edge upsampling (AV1 sections 7.11.2.4 and 7.11.2.9 to 7.11.2.12).
+namespace pix.av1
+
+@derive(Copy)
+pub struct Directions {
+    /// Filter or upsample the edges at all.
+    pub filter: bool,
+    /// A neighbour uses a smooth predictor, which weakens or strengthens the edge filter.
+    smooth: bool,
+    /// Samples from the block to the right and lower edge of the frame.
+    max_w: u64,
+    max_h: u64,
+}
+
+/// Strength of the edge filter for a block with `size` samples along both sides together; 0 means none.
+priv fn strength(size: u64, angle: i64, smooth: bool) -> u64 {
+    if smooth {
+        if size <= 8 { return if angle >= 64 { 2 } else if angle >= 40 { 1 } else { 0 } }
+        if size <= 16 { return if angle >= 48 { 2 } else if angle >= 20 { 1 } else { 0 } }
+        return if size <= 24 && angle < 4 { 0 } else { 3 }
+    }
+    if size <= 8 { return if angle >= 56 { 1 } else { 0 } }
+    if size <= 16 { return if angle >= 40 { 1 } else { 0 } }
+    if size <= 24 { return if angle >= 32 { 3 } else if angle >= 16 { 2 } else if angle >= 8 { 1 } else { 0 } }
+    if size <= 32 { return if angle >= 32 { 3 } else if angle >= 4 { 2 } else { 1 } }
+    3
+}
+
+priv fn upsamples(size: u64, angle: i64, smooth: bool) -> bool { angle < 40 && size <= (if smooth { 8 } else { 16 }) }
+
+/// One edge running away from the corner, which is entry 7. The entries before it repeat it, and those after the known samples
+/// repeat the last one.
+priv struct Rim { p: [i16; 256] }
+
+priv const START: u64 = 8
+
+/// Takes `n` samples after the corner, either rightwards (`step` 1) or downwards (`step` -1), and `more` entries of padding.
+@inline(always) @overflow(wrap)
+priv fn Rim.take(mut l: Rim, e: [i16; 320], step: i64, n: u64, more: u64) {
+    std.simd.i16x8.store_slice(std.simd.i16x8.splat(e[CORNER]), mut l.p, 0)
+    let i: u64 = 0
+    while i < n {
+        let v = if step > 0 {
+            std.simd.i16x8.load_slice(e, CORNER + 1 + (i & 127))
+        } else {
+            let back = std.simd.i16x8.load_slice(e, CORNER - 8 - (i & 127)).to_array()
+            std.simd.i16x8.from_array([back[7], back[6], back[5], back[4], back[3], back[2], back[1], back[0]])
+        }
+        std.simd.i16x8.store_slice(v, mut l.p, START + (i & 127))
+        i += 8
+    }
+    l.pad(n, more)
+}
+
+/// Repeats the last of `n` samples `more` times, rounded up to whole vectors.
+@inline(always) @overflow(wrap)
+priv fn Rim.pad(mut l: Rim, n: u64, more: u64) {
+    let v = std.simd.i16x8.splat(l.p[START + n - 1])
+    let i: u64 = 0
+    while i < more {
+        std.simd.i16x8.store_slice(v, mut l.p, START + n + i)
+        i += 8
+    }
+}
+
+/// Smooths the first `n` samples, except that those from `limit` on stay as they are.
+@overflow(wrap)
+priv fn Rim.smooth(mut l: Rim, n: u64, limit: u64, strength: u64) {
+    let taps: (i32, i32, i32) = match strength { 1 => (0, 4, 8), 2 => (0, 5, 6), _ => (2, 4, 4) }
+    let (outer, inner, middle) = (std.simd.i32x8.splat(taps.0), std.simd.i32x8.splat(taps.1), std.simd.i32x8.splat(taps.2))
+    let end = START + std.num.min(n, limit)
+    let at = START
+    // Neighbours before the first sample of a group, from before the group ahead of it was written.
+    let (second, first) = (std.simd.i16x8.load_slice(l.p, at - 2), std.simd.i16x8.load_slice(l.p, at - 1))
+    while at < end {
+        let here = std.simd.i16x8.load_slice(l.p, at)
+        let far = std.simd.i32x8.widen_i16(second + std.simd.i16x8.load_slice(l.p, at + 2)) * outer
+        let near = std.simd.i32x8.widen_i16(first + std.simd.i16x8.load_slice(l.p, at + 1)) * inner
+        let sum = far + near + std.simd.i32x8.widen_i16(here) * middle + std.simd.i32x8.splat(8)
+        let v = pix.simd.narrow_i16(sum >> std.simd.i32x8.splat(4))
+        second = std.simd.i16x8.load_slice(l.p, at + 6)
+        first = std.simd.i16x8.load_slice(l.p, at + 7)
+        let ahead = std.simd.i16x8.splat((end - at).to_i16())
+        std.simd.i16x8.store_slice(std.simd.i16x8.select(std.simd.i16x8.from_array([0, 1, 2, 3, 4, 5, 6, 7]) < ahead, v, here), mut l.p, at)
+        at += 8
+    }
+}
+
+/// Doubles the density of the first `n` samples, up to 16. The corner moves to entry 6, and entry 7 lies between it and the
+/// first sample.
+@overflow(wrap)
+priv fn Rim.upsample(mut l: Rim, n: u64, depth: u64) {
+    let (zero, max) = (std.simd.i32x8.splat(0), std.simd.i32x8.splat((1i32 << depth.to_i32()) - 1))
+    // From the end on, since the results take twice the room.
+    let i = (n + 7) & 24
+    while i > 0 {
+        i -= 8
+        let at = START + i
+        let here = std.simd.i16x8.load_slice(l.p, at)
+        let near = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(l.p, at - 1) + here) * std.simd.i32x8.splat(9)
+        // The sample before the corner repeats it.
+        let far = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(l.p, at - 2) + std.simd.i16x8.load_slice(l.p, at + 1))
+        let v = (near - far + std.simd.i32x8.splat(8)) >> std.simd.i32x8.splat(4)
+        let (a, b) = (pix.simd.narrow_i16(std.simd.i32x8.min(std.simd.i32x8.max(v, zero), max)).to_array(), here.to_array())
+        let both = std.simd.i16x16.from_array([
+            a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3], a[4], b[4], a[5], b[5], a[6], b[6], a[7], b[7],
+        ])
+        std.simd.i16x16.store_slice(both, mut l.p, START - 1 + 2 * i)
+    }
+}
+
+/// Eight samples of a dense edge, each between entry `at + 2 * i` and the one after.
+@inline(always) @overflow(wrap)
+priv fn Rim.between_dense(l: Rim, at: u64, part: i32) -> simd<i16, 8> {
+    let (a, b) = ((64 - part).to_i16(), part.to_i16())
+    let weights = std.simd.i16x16.from_array([a, b, a, b, a, b, a, b, a, b, a, b, a, b, a, b])
+    let sum = std.simd.i16x16.madd(std.simd.i16x16.load_slice(l.p, at), weights)
+    pix.simd.narrow_i16((sum + std.simd.i32x8.splat(32)) >> std.simd.i32x8.splat(6))
+}
+
+/// Eight samples between entry `at` and the one after, at `part` 64ths of the way.
+@inline(always) @overflow(wrap)
+priv fn Rim.between(l: Rim, at: u64, part: i32) -> simd<i16, 8> {
+    let a = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(l.p, at))
+    let b = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(l.p, at + 1))
+    let sum = a * std.simd.i32x8.splat(64 - part) + b * std.simd.i32x8.splat(part) + std.simd.i32x8.splat(32)
+    pix.simd.narrow_i16(sum >> std.simd.i32x8.splat(6))
+}
+
+@inline(always) @overflow(wrap)
+priv fn Rim.one_between(l: Rim, at: u64, part: i32) -> i16 {
+    (l.p[at & 255].to_i32() * (64 - part) + l.p[at + 1 & 255].to_i32() * part + 32 >> 6).to_i16()
+}
+
+/// Prediction from a single edge along `w` samples, one row after another at `h` distances from it.
+@overflow(wrap)
+priv fn fan(mut l: Rim, e: [i16; 320], mut out: [i16], s: Area, step: i64, angle: i64, d: Directions) {
+    let both = s.w + s.h
+    let n = s.w + std.num.min(s.w, s.h)
+    let slope = ANGLE_STEP[(angle >> 1 & 63).to_u64()].to_u64()
+    let off = 90 - angle
+    if d.filter && upsamples(both, off, d.smooth) {
+        l.take(e, step, n, both - n + 8)
+        l.upsample(both, s.depth)
+        l.pad(2 * both - 1, 2 * s.w + 16)
+        for y in 0..s.h {
+            let at = (y + 1) * slope * 2
+            let base = START + std.num.min(at >> 6, 2 * both - 2)
+            let x: u64 = 0
+            while x < s.w {
+                std.simd.i16x8.store_slice(l.between_dense(base + 2 * x, (at & 62).to_i32()), mut out, s.first + y * s.stride + x)
+                x += 8
+            }
+        }
+        return
+    }
+    let last = n - 1
+    let k = if d.filter { strength(both, off, d.smooth) } else { 0 }
+    l.take(e, step, n, both - n + s.w + 16)
+    if k > 0 {
+        l.smooth(both, both, k)
+        l.pad(both, s.w + 8)
+        last = both - 1
+    }
+    for y in 0..s.h {
+        let at = (y + 1) * slope
+        let base = std.num.min(at >> 6, last)
+        let part = if at >> 6 >= last { 0 } else { (at & 62).to_i32() }
+        let x: u64 = 0
+        while x < s.w {
+            std.simd.i16x8.store_slice(l.between(START + base + x, part), mut out, s.first + y * s.stride + x)
+            x += 8
+        }
+    }
+}
+
+pub fn Edges.from_top(mut e: Edges, mut out: [i16], s: Area, angle: i64, d: Directions) { fan(mut e.above, e.p, mut out, s, 1, angle, d) }
+
+/// The same as from the top, with rows and columns swapped.
+@overflow(wrap)
+pub fn Edges.from_left(mut e: Edges, mut out: [i16], s: Area, angle: i64, d: Directions) {
+    let t = Area { w: s.h, h: s.w, first: 0, stride: s.h, depth: s.depth }
+    fan(mut e.left, e.p, mut e.turned, t, -1, 270 - angle, d)
+    if s.w == 4 || s.h == 4 {
+        for y in 0..s.h { for x in 0..s.w { out[s.first + y * s.stride + x] = e.turned[x * s.h + y & 4095] } }
+        return
+    }
+    let y: u64 = 0
+    while y < s.h {
+        let x: u64 = 0
+        while x < s.w {
+            let v = [std.simd.i16x8.splat(0); 8]
+            for i in 0..8 { v[i] = std.simd.i16x8.load_slice(e.turned, (x + i) * s.h + y & 4095) }
+            let r = pix.simd.transpose8(v)
+            for i in 0..8 { std.simd.i16x8.store_slice(r[i], mut out, s.first + (y + i) * s.stride + x) }
+            x += 8
+        }
+        y += 8
+    }
+}
+
+/// Angles between 90 and 180 degrees reach the row above for the upper right part of the block and the left column for the rest.
+@overflow(wrap)
+pub fn Edges.from_both(mut e: Edges, mut out: [i16], s: Area, angle: i64, d: Directions) {
+    let both = s.w + s.h
+    let (off_top, off_left) = (angle - 90, 180 - angle)
+    e.above.take(e.p, 1, s.w, 16)
+    e.left.take(e.p, -1, s.h, 16)
+    let dx = ANGLE_STEP[(off_left >> 1 & 63).to_u64()].to_i64()
+    let dy = ANGLE_STEP[(off_top >> 1 & 63).to_u64()].to_i64()
+    let dense_top = d.filter && upsamples(both, off_top, d.smooth)
+    let dense_left = d.filter && upsamples(both, off_left, d.smooth)
+    if dense_top {
+        e.above.upsample(s.w, s.depth)
+    } else if d.filter {
+        let k = strength(both, off_top, d.smooth)
+        if k > 0 { e.above.smooth(s.w, d.max_w, k) }
+    }
+    if dense_left {
+        e.left.upsample(s.h, s.depth)
+    } else if d.filter {
+        let k = strength(both, off_left, d.smooth)
+        if k > 0 { e.left.smooth(s.h, d.max_h, k) }
+    }
+    let (up, down) = (if dense_top { 1i64 } else { 0 }, if dense_left { 1i64 } else { 0 })
+    let row: [i16; 80] = [0; 80]
+    for y in 0..s.h {
+        // Positions count from the corner in 64ths of a sample, or of half a sample along a dense edge.
+        let across = (64i64 << up) - (y.to_i64() + 1) * (dx << up)
+        let x: u64 = 0
+        while x < s.w && (across >> 6) + (x.to_i64() << up) < 0 {
+            let along = (y.to_i64() << (6 + down)) - (x.to_i64() + 1) * (dy << down)
+            row[x & 63] = e.left.one_between((START.to_i64() + (along >> 6)).to_u64(), (along & 62).to_i32())
+            x += 1
+        }
+        let part = (across & 62).to_i32()
+        if dense_top {
+            while x < s.w {
+                let at = (across >> 6) + 2 * x.to_i64() + START.to_i64() - 2
+                std.simd.i16x8.store_slice(e.above.between_dense(at.to_u64(), part), mut row, x & 63)
+                x += 8
+            }
+        } else {
+            while x < s.w {
+                let at = (across >> 6) + x.to_i64() + START.to_i64() - 1
+                std.simd.i16x8.store_slice(e.above.between(at.to_u64(), part), mut row, x & 63)
+                x += 8
+            }
+        }
+        x = 0
+        while x < s.w {
+            std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(row, x & 63), mut out, s.first + y * s.stride + x)
+            x += 8
+        }
+    }
+}

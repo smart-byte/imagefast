@@ -1,0 +1,60 @@
+/// The layers of a sensor whose top one has twice as many rows and columns: the others are raised to its size.
+///
+/// In a small neighbourhood each lower layer follows the top one along a straight line ("Guided Image Filtering", 2010).
+/// The line comes from the samples as large as the lower layers have them, and then tells what the top layer's fine detail
+/// means below. So edges are where the top layer has them, and get no fringes.
+namespace pix.raw.sigma
+
+/// Rows that a thread finishes at once.
+priv const ROWS_RAISED: u64 = 32
+
+/// The steepest line, for grey being 1.
+priv const STEEPEST: f32 = 2.0
+
+/// `parts` are the layers one after the other, the lower two of `s.w` by `s.h`. `balance` are the gains after which
+/// grey has three equal values.
+priv fn raised(parts: [Vec<u16>], s: Shape, scale: Scale, noise: [f32; 2], balance: [f32; 3]) -> Vec<u16> needs { std.tasks.Tasks } {
+    let w = s.w
+    // How much a lower layer changes for a change of 1 in the top one where the picture is grey.
+    let grey = [balance[2] / balance[0], balance[2] / balance[1]]
+    let out = Vec.filled<u16>(w * 2 * s.h * 2 * 3, 0)
+    std.tasks.par_for_chunks_mut<u16>(mut out, w * 2 * 3 * ROWS_RAISED) { i, mut band =>
+        let first = i * ROWS_RAISED
+        let count = band.len() / (w * 6)
+        // Rows of the lower layers that this band lies between, and one more on each side for the neighbourhoods.
+        let lines = count / 2 + 2
+        let from = (first / 2).to_i64() - 2
+        let above = rows_of(parts, 2, s, scale, from, lines + 2)
+        // Slope and height of the line of each lower layer.
+        let slopes = [Rows.new(lines, w), Rows.new(lines, w)]
+        let heights = [Rows.new(lines, w), Rows.new(lines, w)]
+        let sums = sums_for(w)
+        for c in 0..2u64 {
+            let own = rows_of(parts, c, s, scale, from, lines + 2)
+            for k in 0..lines {
+                sum_up(mut sums, own, above, k)
+                let to = own.place(k)
+                slopes_of(sums.light, sums.squares, sums.values, sums.products, grey[c], noise[c], mut slopes[c].at[to..to + w])
+                heights_at(own.inner(k + 1), above.inner(k + 1), slopes[c].inner(k), mut heights[c].at[to..to + w])
+                slopes[c].close(k)
+                heights[c].close(k)
+            }
+        }
+        let (slope, height, top) = (Vec.filled<f32>(w * 2, 0.0), Vec.filled<f32>(w * 2, 0.0), Vec.filled<f32>(w * 2, 0.0))
+        let rows = [Vec.filled<f32>(w * 2, 0.0) for _ in 0..3u64]
+        for k in 0..count {
+            let samples = parts[2][(first + k) * s.top_w..(first + k) * s.top_w + w * 2]
+            level(samples, scale.black[2], scale.times[2], mut top)
+            // The nearer of the two rows around this one and the further one.
+            let (near, far) = (k / 2 + 1, if k & 1 == 0 { k / 2 } else { k / 2 + 2 })
+            for c in 0..2u64 {
+                widen(slopes[c].row(near), slopes[c].row(far), mut slope)
+                widen(heights[c].row(near), heights[c].row(far), mut height)
+                follow(top, slope, height, mut rows[c])
+            }
+            level(samples, scale.black[2], scale.times[2], mut rows[2])
+            finish(mut rows, [], balance, mut band[k * w * 6..(k + 1) * w * 6])
+        }
+    }
+    out
+}

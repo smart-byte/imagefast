@@ -1,0 +1,37 @@
+/// One benchmark run. A decode that fails ends the program; an encode that fails prints an empty output.
+namespace pix.png.bench
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, pix.harness.Error } {
+    provide { std.tasks.PoolTasks } {
+        let job = pix.harness.Job.parse(std.os.args())?
+        if job.args[0] == "encode" {
+            let raster = pix.harness.read_rgba(job, 2)?
+            let options = pix.png.encode.Options { level: job.quality.to_u8() }
+            let pixels = pix.Pixels.Packed(move raster)
+            if job.args[1] == "once" { time_once(pixels, options)? } else { pix.harness.run(job, "pix.png.encode") { encoded(pixels, options) }? }
+        } else if job.args[0] == "batch" {
+            run_batch(std.sys.Fs.read(job.args[1])?, pix.Options { long_edge: job.want })?
+        } else {
+            pix.harness.decode(job, "pix.png") { bytes, options => try pix.png.decode(bytes, options) }?
+        }
+        0
+    }
+}
+
+/// One run, for levels that take many seconds.
+priv fn time_once(pixels: pix.Pixels, options: pix.png.encode.Options) needs { std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    let hw = std.perf.HwCounters.open()
+    defer std.perf.HwCounters.close(move hw)
+    let (counters, start) = (hw.read(), std.perf.now_ns())
+    let size = encoded(pixels, options).bytes.len()
+    let took = std.perf.now_ns() - start
+    let used = std.perf.HwSample.diff(hw.read(), counters)
+    std.sys.Stdio.write_out("{\"best_ns\":$took,\"cycles\":${used.cycles ?? 0},\"bytes_out\":$size}\n")?
+}
+
+priv fn encoded(pixels: pix.Pixels, options: pix.png.encode.Options) -> pix.harness.Output needs { std.tasks.Tasks } {
+    match try pix.png.encode.encode(pixels, options) {
+        .Ok(bytes) => pix.harness.Output { w: 1, h: 1, bytes: move bytes },
+        .Err(_) => pix.harness.Output { w: 0, h: 0, bytes: [] },
+    }
+}

@@ -1,0 +1,214 @@
+/// The prefix codes of VP8L (WebP lossless specification, section 6.2.1) as two-level lookup tables, all in one
+/// vector.
+namespace pix.webp
+
+/// Low bits of an entry: how many bits the code takes.
+priv const ENTRY_BITS: u64 = 63
+/// The entry leads to a second table: its offset is in bits 8 to 28, its index width in the low bits.
+priv const ENTRY_LINK: u32 = 0x8000_0000
+/// A green symbol that is no colour value. With `ENTRY_COPY` it is a length prefix, else an index of the colour cache.
+priv const ENTRY_OTHER: u32 = 0x4000_0000
+priv const ENTRY_COPY: u32 = 0x2000_0000
+
+/// One code: `1 << bits` entries from `at` on, then the second-level tables. A code of a single symbol has one
+/// entry that takes no bits. Other entries hold the symbol from bit 8 on.
+@derive(Copy)
+priv struct LCode { at: u32 = 0, bits: u32 = 0 }
+
+priv const VP8L_CODE_ORDER: [u64; 19] = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+/// Adds one to a code of `len` bits that is stored in reversed bit order.
+@inline(always) @overflow(wrap)
+priv fn next_reversed(key: u32, len: u32) -> u32 {
+    let step = 1u32 << (len - 1)
+    while key & step != 0 { step >>= 1 }
+    if step == 0 { 0 } else { (key & (step - 1)) + step }
+}
+
+/// The entry of `symbol` for a code of `len` bits. In a green code, symbols from 256 on are marked.
+@inline(always) @overflow(wrap)
+priv fn code_entry(symbol: u32, len: u32, green: bool) -> u32 {
+    if !green || symbol < 256 { return (symbol << 8) | len }
+    if symbol < 280 { ENTRY_OTHER | ENTRY_COPY | ((symbol - 256) << 8) | len } else { ENTRY_OTHER | ((symbol - 280) << 8) | len }
+}
+
+/// Symbols in the order of their codes, and how many codes there are of each length.
+priv struct Canonical { order: [u16; 2328], count: [u32; 16], used: u32 }
+
+@overflow(wrap)
+priv fn canonical(lens: [u8], mut c: Canonical) {
+    c.count = [0; 16]
+    for l in lens { c.count[(l & 15).to_u64()] += 1 }
+    c.used = lens.len().to_u32() - c.count[0]
+    let next: [u32; 16] = [0; 16]
+    for l in 1..15 { next[l + 1] = next[l] + c.count[l] }
+    for s in 0..lens.len() {
+        let l = (lens[s] & 15).to_u64()
+        if l != 0 {
+            c.order[next[l].to_u64()] = s.to_u16()
+            next[l] += 1
+        }
+    }
+}
+
+/// How to lay out the tables of a code: at most `root` bits in the first level, or exactly that many when `full`.
+@derive(Copy)
+priv struct Shape { root: u32, green: bool = false, full: bool = false }
+
+/// Appends the tables for the code lengths `lens` (0 means unused). An empty, incomplete or oversubscribed code is
+/// malformed.
+@overflow(wrap)
+priv fn code_table(lens: [u8], shape: Shape, mut c: Canonical, mut pool: Vec<u32>) -> LCode fails { pix.Error } {
+    let Shape { root, green, full } = shape
+    canonical(lens, mut c)
+    if c.used == 0 { fail .Malformed }
+    let at = pool.len()
+    if c.used == 1 {
+        let bits = if full { root } else { 0 }
+        for _ in 0..1u64 << bits.to_u64() { pool.push(code_entry(c.order[0].to_u32(), 0, green)) }
+        return LCode { at: at.to_u32(), bits }
+    }
+    let (space, longest) = (0u32, 0u32)
+    for l in 1..16 {
+        space += c.count[l] << (15 - l).to_u32()
+        if c.count[l] > 0 { longest = l.to_u32() }
+    }
+    if space != 32768 { fail .Malformed }
+    let bits = if full { root } else { std.num.min(root, longest) }
+    let size = 1u64 << bits.to_u64()
+    for _ in 0..size { pool.push(0) }
+    let (key, symbol) = (0u32, 0u64)
+    // Every length doubles the table: the first half holds the shorter codes already.
+    for l in 1..bits + 1 {
+        let half = 1u64 << (l - 1).to_u64()
+        std.slice.copy_within(mut pool[at..at + 2 * half], half, 0, half)
+        for _ in 0..c.count[l.to_u64()] {
+            pool[at + key.to_u64()] = code_entry(c.order[symbol].to_u32(), l, green)
+            key = next_reversed(key, l)
+            symbol += 1
+        }
+    }
+    if longest > bits { second_level(c, bits, longest, green, key, symbol, at, mut pool) }
+    LCode { at: at.to_u32(), bits }
+}
+
+/// The codes longer than `bits`, from `first_key` and `first_symbol` on. Codes with the same first `bits` bits follow one another.
+@overflow(wrap)
+priv fn second_level(c: Canonical, bits: u32, longest: u32, green: bool, first_key: u32, first_symbol: u64, at: u64, mut pool: Vec<u32>) {
+    let (key, symbol) = (first_key, first_symbol)
+    let mask = (1u32 << bits) - 1
+    let (low, table, width) = (0xffff_ffffu32, 0u64, 0u32)
+    for l in bits + 1..longest + 1 {
+        for i in 0..c.count[l.to_u64()] {
+            if key & mask != low {
+                low = key & mask
+                table = pool.len()
+                // As wide as the codes that still fit under this prefix need.
+                width = l - bits
+                let left = (1i64 << width.to_i64()) - (c.count[l.to_u64()] - i).to_i64()
+                while left > 0 && bits + width < longest {
+                    width += 1
+                    left = left * 2 - c.count[(bits + width).to_u64()].to_i64()
+                }
+                for _ in 0..1u64 << width.to_u64() { pool.push(0) }
+                pool[at + low.to_u64()] = ENTRY_LINK | ((table - at).to_u32() << 8) | width
+            }
+            let entry = code_entry(c.order[symbol].to_u32(), l, green)
+            let slot = (key >> bits).to_u64()
+            while slot < 1u64 << width.to_u64() {
+                pool[table + slot] = entry
+                slot += 1u64 << (l - bits).to_u64()
+            }
+            key = next_reversed(key, l)
+            symbol += 1
+        }
+    }
+}
+
+/// The entry for the next bits of `w`.
+@inline(always) @overflow(wrap)
+priv fn code_lookup(pool: [u32], code: LCode, w: u64) -> u32 {
+    let e = pool[code.at.to_u64() + (w & ((1u64 << code.bits.to_u64()) - 1))]
+    if e < ENTRY_LINK { e } else { code_follow(pool, code, e, w) }
+}
+
+/// The second-level entry behind the link `e`.
+@inline(always) @overflow(wrap)
+priv fn code_follow(pool: [u32], code: LCode, e: u32, w: u64) -> u32 {
+    let index = (w >> code.bits.to_u64()) & ((1u64 << (e & 15).to_u64()) - 1)
+    pool[code.at.to_u64() + ((e & 0x1fff_ffff) >> 8).to_u64() + index]
+}
+
+/// Room for reading codes, used again for each one.
+priv struct CodeScratch { lens: [u8; 2328], sorted: Canonical, pool: Vec<u32> }
+
+priv fn code_scratch() -> CodeScratch {
+    CodeScratch { lens: [0; 2328], sorted: Canonical { order: [0; 2328], count: [0; 16], used: 0 }, pool: Vec.with_capacity(128) }
+}
+
+/// Reads one prefix code over `alphabet` symbols and appends its tables to `pool`.
+priv fn read_code(mut r: LBits, alphabet: u64, shape: Shape, mut s: CodeScratch, mut pool: Vec<u32>) -> LCode fails { pix.Error } {
+    read_lengths(mut r, mut s.lens[0..alphabet], mut s.sorted, mut s.pool)?
+    code_table(s.lens[0..alphabet], shape, mut s.sorted, mut pool)?
+}
+
+/// Reads the lengths of a code: one or two symbols by name, or a list.
+priv fn read_lengths(mut r: LBits, mut lens: [u8], mut sorted: Canonical, mut table: Vec<u32>) fails { pix.Error } {
+    std.slice.fill(mut lens, 0)
+    if !lbits_flag(mut r) {
+        read_length_list(mut r, mut lens, mut sorted, mut table)?
+        return
+    }
+    let two = lbits_flag(mut r)
+    let wide = lbits_flag(mut r)
+    let first = lbits_read(mut r, if wide { 8 } else { 1 }).to_u64()
+    if first < lens.len() { lens[first] = 1 }
+    if two {
+        let second = lbits_read(mut r, 8).to_u64()
+        if second < lens.len() { lens[second] = 1 }
+    }
+}
+
+/// Reads code lengths that are themselves prefix coded.
+@overflow(wrap)
+priv fn read_length_list(mut r: LBits, mut lens: [u8], mut sorted: Canonical, mut table: Vec<u32>) fails { pix.Error } {
+    let code_lens: [u8; 19] = [0; 19]
+    for i in 0..lbits_read(mut r, 4).to_u64() + 4 { code_lens[VP8L_CODE_ORDER[i]] = lbits_read(mut r, 3).to_u8() }
+    table.clear()
+    let code = code_table(code_lens, Shape { root: 7 }, mut sorted, mut table)?
+    let alphabet = lens.len()
+    let budget = alphabet
+    if lbits_flag(mut r) {
+        let width = 2 + 2 * lbits_read(mut r, 3)
+        budget = 2 + lbits_read(mut r, width).to_u64()
+        if budget > alphabet { fail .Malformed }
+    }
+    let (symbol, before) = (0u64, 8u8)
+    while symbol < alphabet && budget > 0 {
+        budget -= 1
+        if r.nbits < 14 { lbits_fill(mut r) }
+        let e = code_lookup(table, code, r.buf)
+        let taken = e.to_u64() & ENTRY_BITS
+        r.buf >>= taken
+        r.nbits -= taken
+        let len = (e >> 8).to_u8()
+        if len < 16 {
+            lens[symbol] = len
+            symbol += 1
+            if len != 0 { before = len }
+            continue
+        }
+        let (value, repeat) = if len == 16 {
+            (before, 3 + lbits_read(mut r, 2).to_u64())
+        } else if len == 17 {
+            (0u8, 3 + lbits_read(mut r, 3).to_u64())
+        } else {
+            (0u8, 11 + lbits_read(mut r, 7).to_u64())
+        }
+        if repeat > alphabet - symbol { fail .Malformed }
+        for _ in 0..repeat {
+            lens[symbol] = value
+            symbol += 1
+        }
+    }
+}

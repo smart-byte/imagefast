@@ -1,0 +1,13 @@
+/// TIFF decoding: classic and BigTIFF, strips and tiles, every common sample depth, colour space and compression.
+Package {
+    name: "pix.tiff"
+    caps: [.Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.flate", caps: [.Scheduler] }
+        Dep { name: "pix.icc", caps: [.Scheduler] }
+        Dep { name: "pix.jpeg", caps: [.Scheduler] }
+        Dep { name: "pix.simd" }
+        Dep { name: "pix.webp", caps: [.Scheduler] }
+    ]
+}

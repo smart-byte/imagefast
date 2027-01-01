@@ -1,0 +1,339 @@
+/// Reads one stream at several places at once.
+///
+/// The stream is cut into pieces at arbitrary bits. Such codes fall into step after a few symbols, so decoding from a
+/// guessed bit is right from some symbol on. `join` finds that symbol: it walks from the known end of one piece and from
+/// the start of the next until both meet. Even one thread gains by this, because it decodes several pieces in turns:
+/// the lookups of one stream have to wait for each other, those of different streams do not.
+namespace pix.raw.stream
+
+/// The symbols found in one piece: their differences modulo 65536.
+priv struct Piece {
+    found: Vec<u16>,
+    /// Symbols before the first one that is certain.
+    skip: u64,
+    /// Symbols in all.
+    count: u64,
+    /// First bit after the last symbol.
+    pos: u64,
+    /// The piece starts at the first bit and goes on until it reaches the second.
+    begin: u64,
+    end: u64,
+    /// The differences of 16 bits, which `found` only marks, in their order: symbol and value.
+    wide: Vec<(u64, i32)>,
+}
+
+/// Bits that a symbol takes at most.
+priv const LONGEST: u64 = 30
+
+/// A bit at or after `from` at which a symbol probably starts.
+///
+/// One of the next 30 bits starts a symbol, so if the walks from all of them meet, it is certain. They never meet where
+/// the picture is flat, because the same code repeats at a fixed distance. There the walk with the smallest differences
+/// is the right one.
+@inline(never) @overflow(wrap)
+priv fn settle(at: view [u32; 16384], data: [u8], from: u64) -> u64 {
+    let walks: [u64; 30] = [0; 30]
+    for i in 0..LONGEST { walks[i] = from + i }
+    let n = LONGEST
+    for _ in 0..500 {
+        if n == 1 { return walks[0] }
+        let (used, _) = symbol_at(at, bits_at(data, walks[0]))
+        let to = walks[0] + used
+        let i: u64 = 1
+        while i < n && walks[i] < to {
+            walks[i - 1] = walks[i]
+            i += 1
+        }
+        if i < n && walks[i] == to {
+            n -= 1
+            while i <= n {
+                walks[i - 1] = walks[i]
+                i += 1
+            }
+        } else {
+            walks[i - 1] = to
+        }
+    }
+    let best = walks[0]
+    let least = std.u64.MAX
+    for i in 0..n {
+        let pos = walks[i]
+        let size: u64 = 0
+        for _ in 0..24 {
+            let (used, d) = symbol_at(at, bits_at(data, pos))
+            pos += used
+            size += (if d & 0x8000 == 0 { d & 0xffff } else { 0x10000 - (d & 0xffff) }).to_u64()
+        }
+        if size < least {
+            least = size
+            best = walks[i]
+        }
+    }
+    best
+}
+
+/// Symbols per lane and turn. Their bits fit into one load.
+priv const TURN: u64 = 4
+/// The sum of four entries has one of these bits set if one of them is `LONG`.
+priv const ANY_LONG: u32 = 0x7000
+
+/// Four symbols; returns the sum of their entries.
+@inline(always) @overflow(wrap)
+priv fn turn(at: view [u32; 16384], bits: u64, mut out: [u16]) -> u32 requires out.len == 4 {
+    let e0 = at[bits >> 50]
+    let w1 = bits << e0.to_u64()
+    let e1 = at[w1 >> 50]
+    let w2 = w1 << e1.to_u64()
+    let e2 = at[w2 >> 50]
+    let w3 = w2 << e2.to_u64()
+    let e3 = at[w3 >> 50]
+    out[0] = (e0 >> 16).to_u16()
+    out[1] = (e1 >> 16).to_u16()
+    out[2] = (e2 >> 16).to_u16()
+    out[3] = (e3 >> 16).to_u16()
+    e0 + e1 + e2 + e3
+}
+
+@inline(always) @overflow(wrap)
+priv fn load(data: [u8], pos: u64) -> u64 { std.bytes.load_u64_be(data, pos >> 3) << (pos & 7) }
+
+/// Lanes that take turns. With fewer, a processor waits for the lookups; with more, it runs out of registers.
+priv const LANES: u64 = 6
+
+/// Turns that every lane can make before it reaches its end, or 0.
+@inline(always) @overflow(wrap)
+priv fn safe_turns(pos: [u64; 6], end: [u64; 6]) -> u64 {
+    let least = std.u64.MAX
+    for i in 0..LANES {
+        if pos[i] >= end[i] { return 0 }
+        least = std.num.min(least, end[i] - pos[i])
+    }
+    std.num.max(least / (TURN * LONGEST), 1)
+}
+
+/// Moves all lanes on by the same number of symbols, a multiple of `TURN`, and returns it. Stops when the first lane
+/// reaches its end or the outputs are full.
+///
+/// Kernel: table lookups of independent streams, interleaved.
+/// Reference: `append`, which takes one symbol at a time.
+/// Test: "streams give back their samples".
+@inline(never) @overflow(wrap)
+priv fn run_lanes(
+    at: view [u32; 16384], data: [u8], mut pos: [u64; 6], ends: [u64; 6],
+    mut o0: [u16], mut o1: [u16], mut o2: [u16], mut o3: [u16], mut o4: [u16], mut o5: [u16],
+) -> u64
+    requires data.len >= 8 && o1.len == o0.len && o2.len == o0.len && o3.len == o0.len && o4.len == o0.len && o5.len == o0.len
+{
+    let last = (data.len() - 8) << 3
+    let end = ends
+    for i in 0..LANES { end[i] = std.num.min(end[i], last) }
+    let n: u64 = 0
+    loop {
+        let turns = std.num.min(safe_turns(pos, end), (o0.len() - n) / TURN)
+        if turns == 0 { return n }
+        let (p0, p1, p2, p3, p4, p5) = (pos[0], pos[1], pos[2], pos[3], pos[4], pos[5])
+        for _ in 0..turns {
+            let s0 = turn(at, load(data, p0), mut o0[n..n + 4])
+            p0 += (s0 & 255).to_u64()
+            let s1 = turn(at, load(data, p1), mut o1[n..n + 4])
+            p1 += (s1 & 255).to_u64()
+            let s2 = turn(at, load(data, p2), mut o2[n..n + 4])
+            p2 += (s2 & 255).to_u64()
+            let s3 = turn(at, load(data, p3), mut o3[n..n + 4])
+            p3 += (s3 & 255).to_u64()
+            let s4 = turn(at, load(data, p4), mut o4[n..n + 4])
+            p4 += (s4 & 255).to_u64()
+            let s5 = turn(at, load(data, p5), mut o5[n..n + 4])
+            p5 += (s5 & 255).to_u64()
+            if (s0 | s1 | s2 | s3 | s4 | s5) & ANY_LONG != 0 {
+                if s0 & ANY_LONG != 0 { p0 = slow_turn(at, data, p0 - (s0 & 255).to_u64(), mut o0[n..n + 4]) }
+                if s1 & ANY_LONG != 0 { p1 = slow_turn(at, data, p1 - (s1 & 255).to_u64(), mut o1[n..n + 4]) }
+                if s2 & ANY_LONG != 0 { p2 = slow_turn(at, data, p2 - (s2 & 255).to_u64(), mut o2[n..n + 4]) }
+                if s3 & ANY_LONG != 0 { p3 = slow_turn(at, data, p3 - (s3 & 255).to_u64(), mut o3[n..n + 4]) }
+                if s4 & ANY_LONG != 0 { p4 = slow_turn(at, data, p4 - (s4 & 255).to_u64(), mut o4[n..n + 4]) }
+                if s5 & ANY_LONG != 0 { p5 = slow_turn(at, data, p5 - (s5 & 255).to_u64(), mut o5[n..n + 4]) }
+            }
+            n += TURN
+        }
+        pos = [p0, p1, p2, p3, p4, p5]
+    }
+}
+
+/// Four symbols one by one, resolving `LONG` entries. Returns the position after them.
+@inline(never) @overflow(wrap)
+priv fn slow_turn(at: view [u32; 16384], data: [u8], from: u64, mut out: [u16]) -> u64 requires out.len == 4 {
+    let pos = from
+    for i in 0..4 {
+        let (used, d) = symbol_at(at, bits_at(data, pos))
+        pos += used
+        out[i] = d.to_u16()
+    }
+    pos
+}
+
+@inline @overflow(wrap)
+priv fn append(at: view [u32; 16384], data: [u8], mut p: Piece) {
+    let (used, d) = symbol_at(at, bits_at(data, p.pos))
+    grow(mut p)
+    p.found[p.count] = d.to_u16()
+    p.pos += used
+    p.count += 1
+}
+
+/// Makes room for more symbols if there is little left.
+priv fn grow(mut p: Piece) {
+    if p.count + 64 <= p.found.len() { return }
+    let more = Vec.filled<u16>(p.found.len() * 2 + 64, 0)
+    let _ = std.slice.copy_from(mut more.slice_mut(0, p.count), p.found.view_of()[0..p.count])
+    p.found = move more
+}
+
+/// Takes further symbols until the piece reaches its end.
+@inline(never) @overflow(wrap)
+priv fn finish(at: view [u32; 16384], data: [u8], mut p: Piece) {
+    if data.len() >= 8 {
+        let end = std.num.min(p.end, (data.len() - 8) << 3)
+        while p.pos < end {
+            grow(mut p)
+            let from = p.count
+            let s = turn(at, load(data, p.pos), mut p.found.slice_mut(from, from + 4))
+            if s & ANY_LONG != 0 {
+                p.pos = slow_turn(at, data, p.pos, mut p.found.slice_mut(from, from + 4))
+            } else {
+                p.pos += (s & 255).to_u64()
+            }
+            p.count += TURN
+        }
+    }
+    while p.pos < p.end { append(at, data, mut p) }
+}
+
+/// Extends `p` until it falls into step with the piece that started at bit `guess`, and returns how many symbols that
+/// one read before. `.None` if they do not meet before bit `limit`, or shortly after `guess` if that comes later.
+@overflow(wrap)
+priv fn join(at: view [u32; 16384], data: [u8], mut p: Piece, guess: u64, limit: u64) -> Option<u64> {
+    let other = guess
+    let skip: u64 = 0
+    while p.pos != other {
+        if other < p.pos {
+            let (used, _) = symbol_at(at, bits_at(data, other))
+            other += used
+            skip += 1
+        } else {
+            if p.pos >= limit && p.pos >= guess + LONGEST { return .None }
+            append(at, data, mut p)
+        }
+    }
+    .Some(skip)
+}
+
+/// An unread piece from bit `from` to bit `to`, in the buffer of an old one. `size` is what a symbol takes about.
+priv fn piece_new(from: u64, to: u64, size: u64, move found: Vec<u16>) -> Piece {
+    let room = (to - std.num.min(from, to)) / size * 9 / 8 + 64
+    if found.len() < room { found = Vec.filled<u16>(room, 0) }
+    Piece { found, skip: 0, count: 0, pos: from, begin: from, end: to, wide: [] }
+}
+
+/// Takes piece `i` out of the list, so that all lanes can be written at once.
+priv fn take_piece(mut pieces: Vec<Piece>, i: u64) -> Piece {
+    std.mem.replace(mut pieces[i], Piece { found: [], skip: 0, count: 0, pos: 0, begin: 0, end: 0, wide: [] })
+}
+
+/// The pieces the lanes work on: their numbers, and the next one that nobody has begun.
+@derive(Copy)
+priv struct Work { index: [u64; 6], next: u64 }
+
+/// If `p`, the piece of lane `lane`, is close to its end, finishes it and goes on with the next one. False if there is
+/// none.
+priv fn renew(at: view [u32; 16384], data: [u8], mut p: Piece, lane: u64, mut pieces: Vec<Piece>, mut w: Work) -> bool {
+    let last = (data.len() - 8) << 3
+    while p.pos >= std.num.min(p.end, last) {
+        if w.next == pieces.len() { return false }
+        finish(at, data, mut p)
+        let fresh = take_piece(mut pieces, w.next)
+        pieces[w.index[lane]] = std.mem.replace(mut p, move fresh)
+        w.index[lane] = w.next
+        w.next += 1
+    }
+    grow(mut p)
+    true
+}
+
+/// Reads all pieces, `LANES` at a time.
+priv fn read_pieces(at: view [u32; 16384], data: [u8], mut pieces: Vec<Piece>) {
+    if pieces.len() >= LANES && data.len() >= 8 {
+        let w = Work { index: [0, 1, 2, 3, 4, 5], next: LANES }
+        let p0 = take_piece(mut pieces, 0)
+        let p1 = take_piece(mut pieces, 1)
+        let p2 = take_piece(mut pieces, 2)
+        let p3 = take_piece(mut pieces, 3)
+        let p4 = take_piece(mut pieces, 4)
+        let p5 = take_piece(mut pieces, 5)
+        while renew(at, data, mut p0, 0, mut pieces, mut w)
+            && renew(at, data, mut p1, 1, mut pieces, mut w)
+            && renew(at, data, mut p2, 2, mut pieces, mut w)
+            && renew(at, data, mut p3, 3, mut pieces, mut w)
+            && renew(at, data, mut p4, 4, mut pieces, mut w)
+            && renew(at, data, mut p5, 5, mut pieces, mut w) {
+            let c = [p0.count, p1.count, p2.count, p3.count, p4.count, p5.count]
+            let size = std.num.min(
+                std.num.min(std.num.min(p0.found.len() - c[0], p1.found.len() - c[1]), p2.found.len() - c[2]),
+                std.num.min(std.num.min(p3.found.len() - c[3], p4.found.len() - c[4]), p5.found.len() - c[5]),
+            )
+            let pos = [p0.pos, p1.pos, p2.pos, p3.pos, p4.pos, p5.pos]
+            let n = run_lanes(
+                at, data, mut pos, [p0.end, p1.end, p2.end, p3.end, p4.end, p5.end],
+                mut p0.found.slice_mut(c[0], c[0] + size),
+                mut p1.found.slice_mut(c[1], c[1] + size),
+                mut p2.found.slice_mut(c[2], c[2] + size),
+                mut p3.found.slice_mut(c[3], c[3] + size),
+                mut p4.found.slice_mut(c[4], c[4] + size),
+                mut p5.found.slice_mut(c[5], c[5] + size),
+            )
+            p0.count += n
+            p0.pos = pos[0]
+            p1.count += n
+            p1.pos = pos[1]
+            p2.count += n
+            p2.pos = pos[2]
+            p3.count += n
+            p3.pos = pos[3]
+            p4.count += n
+            p4.pos = pos[4]
+            p5.count += n
+            p5.pos = pos[5]
+        }
+        pieces[w.index[0]] = move p0
+        pieces[w.index[1]] = move p1
+        pieces[w.index[2]] = move p2
+        pieces[w.index[3]] = move p3
+        pieces[w.index[4]] = move p4
+        pieces[w.index[5]] = move p5
+    }
+    for p in mut pieces { finish(at, data, mut p) }
+}
+
+/// Puts the lower bits of the differences that `list_wide` listed in the place of their marks.
+@overflow(wrap)
+priv fn unmark_wide(mut p: Piece) {
+    for i in 0..p.wide.len() { p.found[p.wide[i].0] = p.wide[i].1.to_u16() }
+}
+
+/// Lists the differences that `ESCAPE` stands for, reading the piece again if it has any.
+@inline(never) @overflow(wrap)
+priv fn list_wide(t: view Table, data: [u8], mut p: Piece) {
+    if !t.wide { return }
+    let hits: u16 = 0
+    for v in p.found.view_of()[0..p.count] { hits |= if v.to_u32() == ESCAPE { 1u16 } else { 0 } }
+    if hits == 0 { return }
+    let (at, pos) = (t.at.view(), p.begin)
+    for i in 0..p.count {
+        let bits = bits_at(data, pos)
+        let (used, d) = symbol_at(at, bits)
+        if d == ESCAPE {
+            let v = (bits << (used - 16) >> 48).to_i32()
+            p.wide.push((i, if v < 0x8000 { v - 0xffff } else { v }))
+        }
+        pos += used
+    }
+}

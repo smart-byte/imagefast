@@ -1,0 +1,252 @@
+/// Progressive files: the picture's coefficients split into the scans of libjpeg's standard script.
+namespace pix.jpeg.encode
+
+/// The quantised blocks of one band, as `Strip` makes them. `masks` has three for each block: the coefficients whose
+/// magnitude has bits from position 0, 1 and 2 on.
+priv struct BandBlocks { from: u64, to: u64, count: u64, coefs: Vec<i16>, masks: Vec<u64> }
+
+/// A scan: components (one, or all of them for DC), coefficients `from..=to`, and which bits. `high` is 0 for the first
+/// scan of a coefficient, else the position of the last bit sent; `low` is the position of the bit that this one ends with.
+@derive(Copy)
+priv struct Scan { component: u64, from: u8, to: u8, high: u8, low: u8 }
+
+/// `component` of a scan that has them all.
+priv const ALL: u64 = 3
+
+priv const COLOUR_SCRIPT: [Scan; 10] = [
+    Scan { component: ALL, from: 0, to: 0, high: 0, low: 1 },
+    Scan { component: 0, from: 1, to: 5, high: 0, low: 2 },
+    Scan { component: 2, from: 1, to: 63, high: 0, low: 1 },
+    Scan { component: 1, from: 1, to: 63, high: 0, low: 1 },
+    Scan { component: 0, from: 6, to: 63, high: 0, low: 2 },
+    Scan { component: 0, from: 1, to: 63, high: 2, low: 1 },
+    Scan { component: ALL, from: 0, to: 0, high: 1, low: 0 },
+    Scan { component: 2, from: 1, to: 63, high: 1, low: 0 },
+    Scan { component: 1, from: 1, to: 63, high: 1, low: 0 },
+    Scan { component: 0, from: 1, to: 63, high: 1, low: 0 },
+]
+
+priv const GRAY_SCRIPT: [Scan; 6] = [
+    Scan { component: ALL, from: 0, to: 0, high: 0, low: 1 },
+    Scan { component: 0, from: 1, to: 5, high: 0, low: 2 },
+    Scan { component: 0, from: 6, to: 63, high: 0, low: 2 },
+    Scan { component: 0, from: 1, to: 63, high: 2, low: 1 },
+    Scan { component: ALL, from: 0, to: 0, high: 1, low: 0 },
+    Scan { component: 0, from: 1, to: 63, high: 1, low: 0 },
+]
+
+/// Appends all scans, each with its own optimal tables. The bands of every scan are coded side by side.
+priv fn write_progressive(pixels: pix.Pixels, l: Layout, quant: [Quantizer; 2], mut out: Vec<Vec<u8>>) needs { std.tasks.Tasks } {
+    let bands = std.tasks.par_map_dynamic(band_rows(l).view_of(), 1) { rows => band_blocks(pixels, l, quant, rows.0, rows.1) }
+    let script = if l.colour { COLOUR_SCRIPT.to_vec() } else { GRAY_SCRIPT.to_vec() }
+    let jobs = Vec.with_capacity<(u64, u64)>(script.len() * bands.len())
+    for s in 0..script.len() {
+        for b in 0..bands.len() { jobs.push((s, b)) }
+    }
+    let n = bands.len()
+    let parts = std.tasks.par_map_dynamic(jobs.view_of(), 1) { job => scan_part(script[job.0], l, bands, job.1) }
+    let scans = Vec.from_fn(script.len()) { s => s }
+    let tables = std.tasks.par_map_dynamic(scans.view_of(), 1) { s => optimal_tables(parts[s * n..(s + 1) * n]) }
+    let coded = std.tasks.par_map_dynamic(jobs.view_of(), 1) { job => parts[job.0 * n + job.1].coded(tables[job.0], job.1 + 1 == n) }
+    let next: u64 = 0
+    for part in move join_bits(coded) {
+        if next % n == 0 {
+            let scan = script[next / n]
+            let head = Vec.with_capacity<u8>(512)
+            write_tables(mut head, tables[next / n])
+            let components = if scan.component == ALL { l.components() } else { [scan.component].to_vec() }
+            write_scan(mut head, components, scan.from, scan.to, scan.high, scan.low)
+            out.push(move head)
+        }
+        next += 1
+        out.push(move part)
+    }
+}
+
+/// Quantises the MCU rows `from..to`.
+priv fn band_blocks(pixels: pix.Pixels, l: Layout, quant: [Quantizer; 2], from: u64, to: u64) -> BandBlocks {
+    let per = l.blocks()
+    let strip = Strip.new()
+    let count = (to - from) * l.mcux * per
+    let out = BandBlocks { from, to, count, coefs: Vec.filled(count * 64, 0), masks: Vec.filled(count * 3, 0) }
+    let done: u64 = 0
+    for row in from..to {
+        let at: u64 = 0
+        while at < l.mcux {
+            let end = std.num.min(at + l.strip_mcus(), l.mcux)
+            strip.fill(pixels, l, quant, row, at, end)
+            let blocks = (end - at) * per
+            std.slice.copy_from(mut out.coefs[done * 64..(done + blocks) * 64], strip.coefs[..blocks * 64])
+            for i in 0..blocks {
+                let coefs = strip.coefs[i * 64..i * 64 + 64]
+                out.masks[(done + i) * 3] = strip.masks[i]
+                out.masks[(done + i) * 3 + 1] = magnitude_mask(coefs, 1)
+                out.masks[(done + i) * 3 + 2] = magnitude_mask(coefs, 2)
+            }
+            done += blocks
+            at = end
+        }
+    }
+    out
+}
+
+priv fn scan_part(scan: Scan, l: Layout, bands: [BandBlocks], b: u64) -> Tokens {
+    let band = bands[b]
+    if scan.from == 0 {
+        if scan.high == 0 { return dc_first(l, bands, b, scan.low.to_i32()) }
+        let out = Tokens.new(band.count)
+        for i in 0..band.count { out.bits(1, (band.coefs[i * 64] >> scan.low.to_i16()).to_u32() & 1) }
+        return out
+    }
+    let c = scan.component
+    let (hs, vs) = if c == 0 { (l.hs, l.vs) } else { (1u64, 1u64) }
+    let first = if c == 0 { 0 } else { l.hs * l.vs + c - 1 }
+    // Scans of one component leave out the blocks that only complete an MCU.
+    let (w, h) = if c == 0 { (l.bw, l.bh) } else { (l.mcux, l.mcuy) }
+    let low = scan.low.to_u64()
+    let ac = AcScan.new(scan, if c == 0 { AC_SLOT } else { CHROMA_SLOTS + AC_SLOT }, w * vs * (band.to - band.from))
+    for y in band.from * vs..std.num.min(band.to * vs, h) {
+        for x in 0..w {
+            let i = ((y / vs - band.from) * l.mcux + x / hs) * l.blocks() + first + y % vs * hs + x % hs
+            let coefs = band.coefs[i * 64..i * 64 + 64]
+            let set = band.masks[i * 3 + low] & ac.band
+            if scan.high == 0 { ac.first(coefs, set) } else { ac.refine(coefs, set, band.masks[i * 3 + low + 1]) }
+        }
+    }
+    ac.end_blocks()
+    ac.out
+}
+
+/// The DC values of all blocks without their `low` lowest bits.
+priv fn dc_first(l: Layout, bands: [BandBlocks], b: u64, low: i32) -> Tokens {
+    let (per, lumas) = (l.blocks(), l.hs * l.vs)
+    let last = [0i32; 3]
+    if b > 0 {
+        let coefs = bands[b - 1].coefs.view_of()
+        for c in 0..if l.colour { 3u64 } else { 1u64 } {
+            last[c] = coefs[coefs.len() - (per - (lumas - 1 + c)) * 64].to_i32() >> low
+        }
+    }
+    let out = Tokens.new(bands[b].count)
+    for i in 0..bands[b].count {
+        let k = i % per
+        let c = if k < lumas { 0 } else { k - lumas + 1 }
+        let dc = bands[b].coefs[i * 64].to_i32() >> low
+        out.value(if c == 0 { DC_SLOT } else { CHROMA_SLOTS + DC_SLOT }, 0, dc - last[c])
+        last[c] = dc
+    }
+    out
+}
+
+/// An AC scan of one component in progress.
+priv struct AcScan {
+    out: Tokens,
+    slot: u64,
+    /// The positions of the scan as bits of a mask.
+    band: u64,
+    last: u64,
+    low: i32,
+    /// Blocks since the last coded coefficient that have nothing (more) to code.
+    run: u32,
+    /// Correction bits of those blocks, as tokens.
+    waiting: Vec<u32>,
+}
+
+priv fn AcScan.new(scan: Scan, slot: u64, blocks: u64) -> AcScan {
+    let last = scan.to.to_u64()
+    let band = (~0u64 >> (63 - last)) & (~0u64 << scan.from.to_u64())
+    AcScan { out: Tokens.new(blocks * 4), slot, band, last, low: scan.low.to_i32(), run: 0, waiting: [] }
+}
+
+/// Codes the blocks that have ended, and then their correction bits.
+priv fn AcScan.end_blocks(mut s: AcScan) {
+    if s.run == 0 { return }
+    let size = value_size(s.run.to_i32()) - 1
+    s.out.symbol(s.slot, (size << 4).to_u64(), size, s.run - (1u32 << size))
+    s.run = 0
+    for token in s.waiting { s.out.list.push(token) }
+    s.waiting.clear()
+}
+
+priv fn AcScan.end_block(mut s: AcScan) {
+    s.run += 1
+    if s.run == 0x7FFF { s.end_blocks() }
+}
+
+/// First scan of the coefficients: all bits but the `low` lowest. `set` marks those that have any.
+@overflow(wrap)
+priv fn AcScan.first(mut s: AcScan, coefs: [i16], set: u64) requires coefs.len == 64 {
+    let next = s.band.trailing_zeros()
+    if set != 0 { s.end_blocks() }
+    let left = set
+    while left != 0 {
+        let k = left.trailing_zeros()
+        left &= left - 1
+        let run = k - next
+        while run > 15 {
+            s.out.symbol(s.slot, 0xF0, 0, 0)
+            run -= 16
+        }
+        let v = coefs[ZIGZAG[k & 63].to_u64() & 63].to_i32()
+        // The shift rounds towards zero.
+        s.out.value(s.slot, run, (v + ((v >> 31) & ((1 << s.low) - 1))) >> s.low)
+        next = k + 1
+    }
+    if next <= s.last { s.end_block() }
+}
+
+/// One more bit of every coefficient. Those that were not zero before, marked in `old`, get a correction bit. The others
+/// in `set` are coded with the zeros before them, and then come the correction bits passed on the way.
+@overflow(wrap)
+priv fn AcScan.refine(mut s: AcScan, coefs: [i16], set: u64, old: u64) requires coefs.len == 64 {
+    let new = set & ~old
+    let last_new = if new == 0 { 0 } else { 63 - new.leading_zeros() }
+    let bits: u64 = 0
+    let count: u32 = 0
+    let next = s.band.trailing_zeros()
+    // Coefficients passed since `next` that only have a correction bit.
+    let passed: u64 = 0
+    let left = set
+    while left != 0 {
+        let k = left.trailing_zeros()
+        left &= left - 1
+        let run = k - next - passed
+        while run > 15 && k <= last_new {
+            s.end_blocks()
+            s.out.symbol(s.slot, 0xF0, 0, 0)
+            push_bits(mut s.out.list, bits, count)
+            bits = 0
+            count = 0
+            run -= 16
+            next += 16
+        }
+        let v = coefs[ZIGZAG[k & 63].to_u64() & 63].to_i32()
+        if (old >> k) & 1 == 1 {
+            bits = (bits << 1) | ((v.abs() >> s.low) & 1).to_u64()
+            count += 1
+            passed += 1
+            continue
+        }
+        s.end_blocks()
+        s.out.symbol(s.slot, (run << 4) | 1, 1, if v < 0 { 0 } else { 1 })
+        push_bits(mut s.out.list, bits, count)
+        bits = 0
+        count = 0
+        next = k + 1
+        passed = 0
+    }
+    if next + passed <= s.last || count > 0 {
+        push_bits(mut s.waiting, bits, count)
+        s.end_block()
+    }
+}
+
+/// Appends up to 64 bits as tokens.
+priv fn push_bits(mut list: Vec<u32>, bits: u64, count: u32) {
+    let left = count
+    while left > 0 {
+        let size = std.num.min(left, 16)
+        left -= size
+        list.push((4u32 << 29) | (size << 16) | ((bits >> left).to_u32() & ((1u32 << size) - 1)))
+    }
+}

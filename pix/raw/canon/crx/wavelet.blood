@@ -1,0 +1,218 @@
+// Kernel: join_across, lift_even and lift_odd undo one level of the reversible 5/3 wavelet of JPEG 2000.
+// Reference: pix/raw/canon/crx_file_tests.blood#plain_join
+// Test: pix/raw/canon/crx_tests.blood#wavelet files give the samples that a plain encoder saw
+/// CR3: from the bands of a C-RAW plane to its rows. Rows come out one after another from any place on, so
+/// that every worker makes its own part of the picture with a few rows of memory.
+namespace pix.raw.canon
+
+/// Kernels work on eight coefficients at a time and may go this far past the end of a row.
+priv const REACH: u64 = 24
+
+/// The coefficients of a tile's bands, by their place in `CrxTile.bands`, and its steps.
+priv struct Pieces { coarse: [Vec<i32>; 4], fine: Vec<Vec<i16>>, steps: Steps }
+
+/// One level at work.
+priv struct Lift {
+    /// Its bands high across, high down, and high both ways, and the place of the first in the tile's list.
+    bands: [Band; 3],
+    first: u64,
+    /// Width of the result, and rows of the low band.
+    w: u64,
+    lows: u64,
+    /// Rows `2 * at` and `2 * at + 1` of the result are in `even` and `odd`.
+    at: u64,
+    even: Vec<i32>,
+    odd: Vec<i32>,
+    /// Row `2 * at + 2`, and the high rows `at` and `at + 1` after joining them across.
+    after: Vec<i32>,
+    high: Vec<i32>,
+    high_after: Vec<i32>,
+    /// The row that was joined last, and scratch.
+    fresh: Vec<i32>,
+    low_part: Vec<i32>,
+    high_part: Vec<i32>,
+    evens: Vec<i32>,
+    scales: Vec<i32>,
+}
+
+/// A plane of a tile, read row by row. The first lift is the finest.
+priv struct PlaneRows { plane: u64, coarse: Band, lifts: Vec<Lift> }
+
+priv fn line(w: u64) -> Vec<i32> { Vec.filled<i32>(w + REACH, 0) }
+
+priv fn plane_rows(tile: CrxTile, plane: u64, levels: u64) -> PlaneRows {
+    let base = plane * (1 + 3 * levels)
+    let lifts: Vec<Lift> = []
+    let w = tile.w / 2
+    for level in 1..levels + 1 {
+        let first = base + 1 + (levels - level) * 3
+        let bands = [tile.bands[first], tile.bands[first + 1], tile.bands[first + 2]]
+        lifts.push(Lift {
+            bands, first, w, lows: bands[0].h, at: 0,
+            even: line(w), odd: line(w), after: line(w), high: line(w), high_after: line(w),
+            fresh: line(w), low_part: line(w), high_part: line(w), evens: line(w), scales: line(w),
+        })
+        // The low band is the result of the next level.
+        w = bands[1].w
+    }
+    PlaneRows { plane, coarse: tile.bands[base], lifts }
+}
+
+/// Makes ready for rows from `y` on, which must then be asked for in order.
+priv fn seek_row(mut p: PlaneRows, t: Pieces, y: u64) { seek_level(mut p, t, 0, y) }
+
+/// Row `y` of the plane, which `advance` made, and up to `REACH` values behind it.
+priv fn plane_row(p: PlaneRows, y: u64) -> [i32] from { p } {
+    let l = p.lifts[0]
+    if y & 1 == 0 { l.even } else { l.odd }
+}
+
+/// Goes on until rows `2 * at` and `2 * at + 1` of level `k` are there.
+priv fn advance(mut p: PlaneRows, t: Pieces, k: u64, at: u64) {
+    while p.lifts[k].at < at {
+        p.lifts[k].at += 1
+        std.mem.swap(mut p.lifts[k].even, mut p.lifts[k].after)
+        std.mem.swap(mut p.lifts[k].high, mut p.lifts[k].high_after)
+        finish_pair(mut p, t, k)
+    }
+}
+
+priv fn seek_level(mut p: PlaneRows, t: Pieces, k: u64, y: u64) {
+    let at = y / 2
+    if k + 1 < p.lifts.len() { seek_level(mut p, t, k + 1, at) }
+    p.lifts[k].at = at
+    high_row(mut p.lifts[k], t, at.to_i64() - 1)
+    std.mem.swap(mut p.lifts[k].fresh, mut p.lifts[k].high_after)
+    high_row(mut p.lifts[k], t, at.to_i64())
+    std.mem.swap(mut p.lifts[k].fresh, mut p.lifts[k].high)
+    low_row(mut p, t, k, at)
+    std.mem.swap(mut p.lifts[k].fresh, mut p.lifts[k].even)
+    lift_even(mut p.lifts[k].even, p.lifts[k].high_after, p.lifts[k].high)
+    finish_pair(mut p, t, k)
+}
+
+/// From an even row and the high row behind it to the next even row and the odd one between them.
+priv fn finish_pair(mut p: PlaneRows, t: Pieces, k: u64) {
+    let at = p.lifts[k].at
+    high_row(mut p.lifts[k], t, at.to_i64() + 1)
+    std.mem.swap(mut p.lifts[k].fresh, mut p.lifts[k].high_after)
+    if at + 1 < p.lifts[k].lows {
+        low_row(mut p, t, k, at + 1)
+        std.mem.swap(mut p.lifts[k].fresh, mut p.lifts[k].after)
+        lift_even(mut p.lifts[k].after, p.lifts[k].high, p.lifts[k].high_after)
+    } else {
+        // The picture ends with an odd row, and the even one before it counts twice.
+        std.slice.copy_from(mut p.lifts[k].after.view_of_mut(), p.lifts[k].even)
+    }
+    lift_odd(p.lifts[k].even, p.lifts[k].after, p.lifts[k].high, mut p.lifts[k].odd)
+}
+
+/// Joins row `at` of the low bands of level `k` across.
+priv fn low_row(mut p: PlaneRows, t: Pieces, k: u64, at: u64) {
+    if k + 1 < p.lifts.len() {
+        advance(mut p, t, k + 1, at / 2)
+        let row = if at & 1 == 0 { std.mem.take(mut p.lifts[k + 1].even) } else { std.mem.take(mut p.lifts[k + 1].odd) }
+        join_low(mut p.lifts[k], t, row, at)
+        if at & 1 == 0 { p.lifts[k + 1].even = move row } else { p.lifts[k + 1].odd = move row }
+    } else {
+        let b = p.coarse
+        let coefs = t.coarse[p.plane & 3].view_of()[at * b.w..at * b.w + b.w]
+        let row = std.mem.take(mut p.lifts[k].low_part)
+        if b.factor == 0 {
+            for i in 0..b.w { row[i] = coefs[i].wrapping_mul(b.base) }
+        } else {
+            steps_across(t.steps, b, at, mut p.lifts[k].scales.view_of_mut())
+            for i in 0..b.w { row[i] = coefs[i].wrapping_mul(p.lifts[k].scales[i]) }
+        }
+        join_low(mut p.lifts[k], t, row, at)
+        p.lifts[k].low_part = move row
+    }
+}
+
+priv fn join_low(mut l: Lift, t: Pieces, low: [i32], at: u64) {
+    high_part(mut l, t, 0, at)
+    join_across(low, l.high_part, mut l.evens.view_of_mut(), mut l.fresh.view_of_mut(), l.bands[1].w)
+}
+
+/// Joins row `at` of the high bands across. Rows above the first and below the last mirror those.
+priv fn high_row(mut l: Lift, t: Pieces, at: i64) {
+    let b = l.bands[1]
+    let y = std.num.clamp(at, 0, b.h.to_i64() - 1).to_u64()
+    let low = l.low_part.view_of_mut()
+    scale_row(t.steps, b, y, t.fine[l.first + 1].view_of()[y * b.w..y * b.w + b.w], mut l.scales.view_of_mut(), mut low[0..b.w])
+    high_part(mut l, t, 2, y)
+    join_across(l.low_part, l.high_part, mut l.evens.view_of_mut(), mut l.fresh.view_of_mut(), b.w)
+}
+
+/// Row `y` of one of the bands that are high across, with a neighbour at both ends.
+priv fn high_part(mut l: Lift, t: Pieces, which: u64, y: u64) {
+    let b = l.bands[which]
+    let first = 1 - b.lead.to_u64()
+    let coefs = t.fine[l.first + which].view_of()[y * b.w..y * b.w + b.w]
+    let high = l.high_part.view_of_mut()
+    scale_row(t.steps, b, y, coefs, mut l.scales.view_of_mut(), mut high[first..first + b.w])
+    if first == 1 { l.high_part[0] = l.high_part[1] }
+    l.high_part[first + b.w] = l.high_part[first + b.w - 1]
+}
+
+/// Coefficients times their steps.
+@inline(never)
+@overflow(wrap)
+priv fn scale_row(s: Steps, b: Band, y: u64, coefs: [i16], mut scales: [i32], mut out: [i32])
+    requires coefs.len == out.len && scales.len >= out.len
+{
+    let whole = out.len() & ~7
+    if b.factor == 0 {
+        let by = std.simd.i32x8.splat(b.base)
+        for k in 0..whole / 8 {
+            let i = k * 8
+            std.simd.i32x8.store_slice(pix.simd.widen_i16(std.simd.i16x8.load_slice(coefs, i)) * by, mut out, i)
+        }
+        for i in whole..out.len() { out[i] = coefs[i].to_i32() * b.base }
+        return
+    }
+    steps_across(s, b, y, mut scales)
+    for k in 0..whole / 8 {
+        let i = k * 8
+        let by = std.simd.i32x8.load_slice(scales, i)
+        std.simd.i32x8.store_slice(pix.simd.widen_i16(std.simd.i16x8.load_slice(coefs, i)) * by, mut out, i)
+    }
+    for i in whole..out.len() { out[i] = coefs[i].to_i32() * scales[i] }
+}
+
+/// Undoes a level along a row: `low` and `high` coefficients alternate in the result. `high` starts with the
+/// one before the first low coefficient.
+@inline(never)
+@overflow(wrap)
+priv fn join_across(low: [i32], high: [i32], mut evens: [i32], mut out: [i32], lows: u64) requires lows > 0 {
+    let two = std.simd.i32x8.splat(2)
+    let one = std.simd.i32x8.splat(1)
+    for k in 0..(lows + 7) / 8 {
+        let i = k * 8
+        let around = std.simd.i32x8.load_slice(high, i) + std.simd.i32x8.load_slice(high, i + 1)
+        std.simd.i32x8.store_slice(std.simd.i32x8.load_slice(low, i) - ((around + two) >> two), mut evens, i)
+    }
+    evens[lows] = evens[lows - 1]
+    for k in 0..(lows + 7) / 8 {
+        let i = k * 8
+        let even = std.simd.i32x8.load_slice(evens, i)
+        let odd = std.simd.i32x8.load_slice(high, i + 1) + ((even + std.simd.i32x8.load_slice(evens, i + 1)) >> one)
+        let (a, b) = (even.to_array(), odd.to_array())
+        std.simd.i32x8.store_slice(std.simd.i32x8.from_array([a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3]]), mut out, 2 * i)
+        std.simd.i32x8.store_slice(std.simd.i32x8.from_array([a[4], b[4], a[5], b[5], a[6], b[6], a[7], b[7]]), mut out, 2 * i + 8)
+    }
+}
+
+/// Turns a low row into the even row it stands for, given the high rows before and behind it.
+@inline(never)
+@overflow(wrap)
+priv fn lift_even(mut row: [i32], before: [i32], behind: [i32]) requires row.len == before.len && row.len == behind.len {
+    for i in 0..row.len() { row[i] -= (before[i] + behind[i] + 2) >> 2 }
+}
+
+/// The odd row between two even ones.
+@inline(never)
+@overflow(wrap)
+priv fn lift_odd(before: [i32], behind: [i32], high: [i32], mut out: [i32]) requires out.len == before.len && out.len == behind.len && out.len == high.len {
+    for i in 0..out.len() { out[i] = high[i] + ((before[i] + behind[i]) >> 1) }
+}

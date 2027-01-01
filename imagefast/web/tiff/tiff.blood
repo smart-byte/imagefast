@@ -1,0 +1,17 @@
+/// WebAssembly module that reads TIFF files and nothing else. `imagefast.abi` describes the functions.
+namespace imagefast.web.tiff
+
+@export("imagefast_probe")
+pub fn c_probe(bytes: [u8], mut info: [u32]) -> i32 { imagefast.abi.probe(try pix.tiff.probe(bytes), .Tiff, mut info) }
+
+@export("imagefast_thumbnail")
+pub fn c_thumbnail(bytes: [u8], width: u32, height: u32, flags: u32, mut rgba: [u8], mut info: [u32]) -> i32 {
+    provide { std.tasks.Tasks.Deterministic } {
+        let made = try {
+            imagefast.thumbnail_with(bytes, imagefast.abi.box_of(width, height, flags), pix.tiff.probe(bytes)?) { data, options =>
+                try pix.tiff.decode(data, options)
+            }?
+        }
+        imagefast.abi.thumbnail(move made, .Tiff, mut rgba, mut info)
+    }
+}

@@ -1,0 +1,85 @@
+/// Image sequences without a primary item: the first samples of the colour track and of its alpha track.
+namespace pix.avif
+
+/// What a track says about itself and its first sample.
+priv struct Track {
+    id: u32,
+    picture: pix.heif.Picture,
+    /// Tracks that this one is an alpha channel of.
+    alpha_of: Vec<u32> = [],
+    /// Tracks whose alpha this one's colours are multiplied by.
+    premultiplied_by: Vec<u32> = [],
+}
+
+priv fn first_of_sequence(bytes: [u8]) -> pix.heif.Picture fails { pix.Error } {
+    let moov = pix.bmff.inside(bytes, pix.bmff.Section { kind: 0, from: 0, to: bytes.len() }, [b"moov"]) ?? { fail .Malformed }
+    let colour: Option<Track> = .None
+    let others: Vec<Track> = []
+    for trak in pix.bmff.list(bytes, moov.from, moov.to) {
+        if trak.kind != pix.bmff.code(b"trak") || pix.bmff.inside(bytes, trak, [b"tref", b"thmb"]) is .Some(_) { continue }
+        let hdlr = pix.bmff.inside(bytes, trak, [b"mdia", b"hdlr"]) ?? { fail .Malformed }
+        let handler = pix.heif.rd(bytes, hdlr.from + 8, 4)?.to_u32()
+        if ![b"pict", b"vide", b"auxv"].any({ k => pix.bmff.code(k) == handler }) { continue }
+        let extra = pix.bmff.inside(bytes, trak, [b"tref", b"auxl"]) is .Some(_)
+        let wanted = if extra { others.len() < MAX_TRACKS && pix.heif.carries_alpha(bytes, trak) } else { colour is .None && handler != pix.bmff.code(b"auxv") }
+        if !wanted || pix.heif.is_empty(bytes, trak)? { continue }
+        let track = Track.read(bytes, trak)?
+        if extra { others.push(move track) } else { colour = .Some(move track) }
+    }
+    let .Some(found) = move colour else { fail .Unsupported }
+    let picture = move found.picture
+    for other in move others {
+        if picture.alpha.len() > 0 || !other.alpha_of.contains(found.id) { continue }
+        picture.premultiplied = found.premultiplied_by.contains(other.id)
+        picture.alpha.push(move other.picture)
+    }
+    picture
+}
+
+/// Auxiliary tracks that are looked at.
+priv const MAX_TRACKS: u64 = 16
+
+priv fn Track.read(bytes: [u8], trak: pix.bmff.Section) -> Track fails { pix.Error } {
+    let tkhd = pix.bmff.inside(bytes, trak, [b"tkhd"]) ?? { fail .Malformed }
+    let id = pix.heif.rd(bytes, tkhd.from + (if pix.heif.rd(bytes, tkhd.from, 1)? == 1 { 20 } else { 12 }), 4)?.to_u32()
+    let stbl = pix.bmff.inside(bytes, trak, [b"mdia", b"minf", b"stbl"]) ?? { fail .Malformed }
+    let t = Track { id, picture: first_sample(bytes, stbl)? }
+    let .Some(tref) = pix.bmff.find(bytes, trak.from, trak.to, pix.bmff.code(b"tref")) else { return t }
+    for b in pix.bmff.list(bytes, tref.from, tref.to) {
+        for i in 0..(b.to - b.from) / 4 {
+            let to = pix.heif.rd(bytes, b.from + i * 4, 4)?.to_u32()
+            if b.kind == pix.bmff.code(b"auxl") { t.alpha_of.push(to) }
+            if b.kind == pix.bmff.code(b"prem") { t.premultiplied_by.push(to) }
+        }
+    }
+    t
+}
+
+/// The first sample as a picture.
+priv fn first_sample(bytes: [u8], stbl: pix.bmff.Section) -> pix.heif.Picture fails { pix.Error } {
+    let entry = pix.heif.sample_entry(bytes, stbl)?
+    if entry.kind != pix.bmff.code(b"av01") { fail .Unsupported }
+    let w = pix.heif.rd(bytes, entry.from + 24, 2)?.to_u32()
+    let h = pix.heif.rd(bytes, entry.from + 26, 2)?.to_u32()
+    let stsz = pix.bmff.inside(bytes, stbl, [b"stsz"]) ?? { fail .Malformed }
+    let size = pix.heif.rd(bytes, stsz.from + 4, 4)?
+    if size == 0 { size = pix.heif.rd(bytes, stsz.from + 12, 4)? }
+    let from = if pix.bmff.find(bytes, stbl.from, stbl.to, pix.bmff.code(b"co64")) is .Some(co) { pix.heif.rd(bytes, co.from + 8, 8)? }
+        else { pix.heif.rd(bytes, (pix.bmff.inside(bytes, stbl, [b"stco"]) ?? { fail .Malformed }).from + 8, 4)? }
+    if from > bytes.len() || size > bytes.len() - from || w == 0 || h == 0 { fail .Malformed }
+    let item = pix.heif.Item { id: 0, w, h, ranges: [pix.heif.ByteRange { from, to: from + size }], config: .None }
+    // The boxes follow the fixed fields of a visual sample entry.
+    let props: Vec<pix.heif.Prop> = []
+    for b in pix.bmff.list(bytes, entry.from + 78, entry.to) { props.push(pix.heif.read_prop(bytes, b)?) }
+    let nclx: Option<pix.heif.Nclx> = .None
+    let icc: Option<pix.heif.ByteRange> = .None
+    for prop in props {
+        match prop {
+            .Av1c(r) => item.config = .Some(.Av1(r)),
+            .Nclx(n) => nclx = .Some(n),
+            .Icc(r) => icc = .Some(r),
+            _ => {},
+        }
+    }
+    pix.heif.Picture { shape: .Coded(move item), w, h, transform: pix.heif.fold(props, w, h)?, nclx, icc }
+}

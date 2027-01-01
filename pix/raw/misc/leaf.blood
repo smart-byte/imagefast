@@ -1,0 +1,147 @@
+/// Leaf MOS files: a TIFF directory with one tile, and Leaf's own tree of named values.
+namespace pix.raw.misc
+
+priv const TAG_LEAF_TREE: u16 = 34310
+/// "PKTS" and a version, 40 bytes of name and the length of the value. A value can hold packets itself.
+priv const LEAF_PACKET: u64 = 52
+priv const LEAF_DEPTH: u64 = 8
+
+/// Backs by their number, as dcraw.c lists them.
+priv const LEAF_MODELS: [str; 39] = [
+    "", "DCB2", "Volare", "Cantare", "CMost", "Valeo 6", "Valeo 11", "Valeo 22", "Valeo 11p", "Valeo 17", "", "Aptus 17",
+    "Aptus 22", "Aptus 75", "Aptus 65", "Aptus 54S", "Aptus 65S", "Aptus 75S", "AFi 5", "AFi 6", "AFi 7", "AFi-II 7",
+    "Aptus-II 7", "", "Aptus-II 6", "", "", "Aptus-II 10", "Aptus-II 5", "", "", "", "", "Aptus-II 10R", "Aptus-II 8", "",
+    "Aptus-II 12", "", "AFi-II 12",
+]
+
+/// What the tree says about a picture.
+priv struct LeafNotes {
+    model: u64 = 0,
+    /// Turn of the sensor and of the picture, clockwise in degrees.
+    sensor_turn: u64 = 0,
+    turn: u64 = 0,
+    planes: u64 = 1,
+    /// Place of the red sample in the first tile, counted clockwise.
+    red: u64 = 0,
+    /// Whether the rows come from both ends of the picture in turns.
+    folded: bool = false,
+    neutral: Vec<f64> = [],
+    romm: Vec<f64> = [],
+    /// From where to where in the file the preview is.
+    preview: Option<(u64, u64)> = .None,
+}
+
+priv fn leaf_sniff(d: pix.ifd.Directory) -> bool {
+    if d.find(TAG_LEAF_TREE) is .Some(e) { d.tiff.bytes(e).starts_with(b"PKTS") } else { false }
+}
+
+/// The numbers of a value, which is text with one on each line.
+priv fn leaf_numbers(value: [u8]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let all = std.text.from_utf8_lossy(value[..value.find_byte(0, std.num.min(value.len(), 1024), 0)])
+    for part in all.split("\n") {
+        let .Ok(v) = try std.num.parse_f64(part.trim()) else { break }
+        out.push(v)
+    }
+    out
+}
+
+priv fn leaf_number(value: [u8]) -> u64 {
+    let all = leaf_numbers(value)
+    if all.len() > 0 && all[0] > 0.0 && all[0] < 1.0e6 { all[0].to_u64() } else { 0 }
+}
+
+priv fn leaf_notes(d: pix.ifd.Directory) -> LeafNotes {
+    let n = LeafNotes {}
+    if d.find(TAG_LEAF_TREE) is .Some(e) { leaf_walk(d.tiff.bytes(e), e.at, d.tiff.big_endian, 0, mut n) }
+    n
+}
+
+/// Reads the values of a tree that starts at `place` in the file.
+priv fn leaf_walk(tree: [u8], place: u64, big_endian: bool, depth: u64, mut n: LeafNotes) {
+    let at: u64 = 0
+    while tree.len() - at >= LEAF_PACKET && tree[at..].starts_with(b"PKTS") {
+        let len = (if big_endian { std.bytes.load_u32_be(tree, at + 48) } else { std.bytes.load_u32_le(tree, at + 48) }).to_u64()
+        let name = tree[at + 8..at + 48]
+        let from = at + LEAF_PACKET
+        let value = tree[from..from + std.num.min(len, tree.len() - from)]
+        at = from + value.len()
+        if value.starts_with(b"PKTS") {
+            if depth < LEAF_DEPTH { leaf_walk(value, place + from, big_endian, depth + 1, mut n) }
+            continue
+        }
+        match std.text.from_utf8_lossy(name[..name.find_byte(0, name.len(), 0)]) {
+            "ShootObj_back_type" => n.model = leaf_number(value),
+            "CaptProf_color_matrix" => n.romm = leaf_numbers(value),
+            "CaptProf_number_of_planes" => n.planes = leaf_number(value),
+            "CaptProf_raw_data_rotation" => n.sensor_turn = leaf_number(value),
+            "ImgProf_rotation_angle" => n.turn = leaf_number(value),
+            "NeutObj_neutrals" => if n.neutral.is_empty() { n.neutral = leaf_numbers(value) },
+            "Rows_data" => n.folded = value.len() >= 4 && value[if big_endian { 3u64 } else { 0 }] & 1 != 0,
+            "CaptProf_mosaic_pattern" => {
+                let order = leaf_numbers(value)
+                for i in 0..std.num.min(order.len(), 4) { if order[i] == 1.0 { n.red = i ^ i >> 1 } }
+            },
+            "JPEG_preview_data" => n.preview = .Some((place + from, place + at)),
+            _ => {},
+        }
+    }
+}
+
+priv fn leaf_data(d: pix.ifd.Directory) -> [u8] fails { pix.Error } { samples_from(d.tiff.data, d.number(324) ?? d.number(TAG_STRIP) ?? 0)? }
+
+/// How the samples are packed, `.None` if they are a lossless JPEG.
+priv fn leaf_packing(d: pix.ifd.Directory, w: u64, h: u64) -> Option<pix.raw.packed.Rows> fails { pix.Error } {
+    // The first backs stored several tiles, or one plane for each colour.
+    if (d.number(323) ?? h) < h || (d.number(322) ?? w) != w || (d.number(TAG_SAMPLES_PER_PIXEL) ?? 1) != 1 { fail .Unsupported }
+    if (d.number(TAG_COMPRESSION) ?? 1) == 1 { .Some(plain_words(d.tiff.big_endian)) } else { .None }
+}
+
+/// Puts the rows in order: the first, the last, the second, the last but one and so on.
+priv fn unfolded(stored: [u16], w: u64, h: u64) -> Vec<u16> needs { std.tasks.Tasks } {
+    let out = Vec.filled<u16>(w * h, 0)
+    std.tasks.par_for_chunks_mut<u16>(mut out.view_of_mut(), w * ROW_BAND) { band, mut chunk =>
+        for i in 0..chunk.len() / w {
+            let y = band * ROW_BAND + i
+            let from = if y * 2 < h { y * 2 } else { (h - 1 - y) * 2 + 1 }
+            let _ = std.slice.copy_from(mut chunk[i * w..(i + 1) * w], stored[from * w..(from + 1) * w])
+        }
+    }
+    out
+}
+
+priv fn leaf_frame(d: pix.ifd.Directory) -> pix.raw.sensor.Frame fails { pix.Error } {
+    let (w, h) = size_of(d)?
+    let n = leaf_notes(d)
+    if n.planes != 1 { fail .Unsupported }
+    if leaf_packing(d, w, h)?.is_none() && is_refused_jpeg(leaf_data(d) ?? []) { fail .Unsupported }
+    let orientation: pix.Orientation = match (n.turn + 360 - n.sensor_turn % 360) % 360 { 90 => .Rotate90, 180 => .Rotate180, 270 => .Rotate270, _ => .Up }
+    framed_by(.None, w, h, orientation)
+}
+
+priv fn leaf_read(d: pix.ifd.Directory, f: pix.raw.sensor.Frame) -> pix.raw.sensor.Sensor needs { std.tasks.Tasks } fails { pix.Error } {
+    let notes = leaf_notes(d)
+    let data = leaf_data(d)?
+    let packing = leaf_packing(d, f.w, f.h)?
+    let samples = if packing is .Some(p) { pix.raw.packed.unpack(data, p, f.w, f.h)? } else { leaf_decode(data, f.w, f.h)? }
+    if packing.is_none() && notes.folded { samples = unfolded(samples, f.w, f.h) }
+    let camera = pix.raw.matrix.find("Leaf ${if notes.model < LEAF_MODELS.len() { LEAF_MODELS[notes.model] } else { "" }}")
+    let n = notes.neutral
+    pix.raw.sensor.Sensor {
+        w: f.w.to_u32(),
+        h: f.h.to_u32(),
+        samples,
+        mosaic: .Bayer(match (notes.sensor_turn / 90 + notes.red) % 4 {
+            0 => [0, 1, 1, 2],
+            1 => [1, 0, 2, 1],
+            2 => [2, 1, 1, 0],
+            _ => [1, 2, 0, 1],
+        }),
+        crop: f.crop,
+        black: [0; 4],
+        white: if packing.is_none() && pix.ljpeg.probe(data)?.precision == 15 { 0x1fff } else { 0x3fff },
+        gains: if n.len() >= 4 && n[1] > 0.0 && n[2] > 0.0 && n[3] > 0.0 { gains_of(1.0 / n[1], 1.0 / n[2], 1.0 / n[3]) } else { [1.0; 3] },
+        from_xyz: if camera is .Some(c) { c.from_xyz } else { from_romm(notes.romm) ?? pix.raw.matrix.typical().from_xyz },
+        orientation: f.orientation,
+    }
+}

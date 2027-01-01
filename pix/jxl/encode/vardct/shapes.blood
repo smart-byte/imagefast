@@ -1,0 +1,97 @@
+/// Which blocks a square of 16 by 16 pixels is cut into: four of 8 by 8, one, or two that are tall or wide. The one wins that
+/// takes the fewest bits, where an error counts as the bits that it saves.
+namespace pix.jxl.encode
+
+/// What a coefficient costs in bits: `ONE`, and `DOUBLE` for each doubling, if it is not dropped, and `ERROR` times the
+/// square of the error in steps if it is. A block costs `BLOCK`.
+priv const ONE: f32 = 3.5
+priv const DOUBLE: f32 = 2.0
+priv const ERROR: f32 = 8.0
+priv const BLOCK: f32 = 6.0
+
+/// The logarithm to base 2, to within 0.09.
+@inline(always)
+priv fn rough_log(v: simd<f32, 8>) -> simd<f32, 8> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.f32x8.store(v, mut t, 0)
+    pix.simd.mla(std.simd.i32x8.to_f32(std.simd.i32x8.load(t, 0)), std.simd.f32x8.splat(0.00000011920929), std.simd.f32x8.splat(-126.94))
+}
+
+/// What a block costs whose coefficients are `samples`.
+@inline(always) @overflow(wrap)
+priv fn cost_of(samples: [f32], units: [f32]) -> f32 requires units.len == samples.len {
+    let n = samples.len()
+    // A twelfth is the mean square of what rounding takes away.
+    let (least, doubling) = (std.simd.f32x8.splat(LEAST_BRIGHT), std.simd.f32x8.splat(DOUBLE))
+    let (coded, dropped, sum) = (std.simd.f32x8.splat(ONE + ERROR / 12.0), std.simd.f32x8.splat(ERROR), std.simd.f32x8.splat(0.0))
+    let i: u64 = 0
+    while i + 8 <= n {
+        let a = pix.simd.abs(std.simd.f32x8.load_slice(samples, i) * std.simd.f32x8.load_slice(units, i))
+        sum = sum + std.simd.f32x8.select(a < least, a * a * dropped, pix.simd.mla(rough_log(a), doubling, coded))
+        i += 8
+    }
+    BLOCK + std.simd.f32x8.reduce_add(sum)
+}
+
+/// The halves of a tall block go where `size_of_shape` says.
+@inline(always)
+priv fn put_tall(from: [f32], mut out: [f32]) requires from.len == 128 {
+    let _ = std.slice.copy_from(mut out[0..64], from[0..64])
+    let _ = std.slice.copy_from(mut out[128..192], from[64..128])
+}
+
+/// Transforms a block of any shape.
+@overflow(wrap)
+priv fn transform(shape: u8, from: [f32], mut out: [f32]) {
+    if shape == SQUARE_8 { return dct_square_8(from, TILE, mut out[0..64]) }
+    if shape == SQUARE_16 { return dct_square_16(from, TILE, mut out[0..256]) }
+    if shape == WIDE { return dct_wide(from, TILE, mut out[0..128]) }
+    let t: [f32; 128] = [0.0; 128]
+    dct_tall(from, TILE, mut t[0..128])
+    put_tall(t[0..128], mut out)
+}
+
+/// Transforms the brightness of a square in the shapes that suit it best, which are returned for its four blocks of 8 by 8.
+/// The colours of a block are nearly always better off with the same shape, so that they ask for no trials of their own.
+@overflow(wrap)
+priv fn choose_shapes(from: [f32], s: Steps, mut waves: [f32], mut t: Trial) -> [u8; 4] requires waves.len == 256 {
+    dct_trial(from, TILE, mut waves, mut t)
+    let whole = cost_of(t.whole[0..256], s.units[1][192..448])
+    let out = [SQUARE_8; 4]
+    let (small, tall, wide): ([f32; 4], [f32; 2], [f32; 2]) = ([0.0; 4], [0.0; 2], [0.0; 2])
+    let (by_columns, by_rows): (f32, f32) = (1e30, 1e30)
+    // Two blocks could not be cheaper than the least that they cost.
+    if whole > 2.0 * BLOCK {
+        for i in 0..4 { small[i] = cost_of(waves[64 * i..64 * i + 64], s.units[1][0..64]) }
+        for i in 0..2 {
+            tall[i] = cost_of(t.tall[128 * i..128 * i + 128], s.units[1][64..192])
+            wide[i] = cost_of(t.wide[128 * i..128 * i + 128], s.turned)
+        }
+        by_columns = std.num.min(tall[0], small[0] + small[2]) + std.num.min(tall[1], small[1] + small[3])
+        by_rows = std.num.min(wide[0], small[0] + small[1]) + std.num.min(wide[1], small[2] + small[3])
+    }
+    if whole < by_columns && whole < by_rows {
+        let _ = std.slice.copy_from(mut waves, t.whole)
+        return [SQUARE_16, COVERED, COVERED, COVERED]
+    }
+    for i in 0..2 {
+        if by_columns < by_rows {
+            if tall[i] >= small[i] + small[i + 2] { continue }
+            out[i] = TALL
+            out[i + 2] = COVERED
+            put_tall(t.tall[128 * i..128 * i + 128], mut waves[64 * i..])
+        } else {
+            if wide[i] >= small[2 * i] + small[2 * i + 1] { continue }
+            out[2 * i] = WIDE
+            out[2 * i + 1] = COVERED
+            put_wide(t.wide, i, mut waves[128 * i..128 * i + 128])
+        }
+    }
+    out
+}
+
+/// The size of a shape, see `table_at`, and how far apart the parts of 64 coefficients lie.
+@inline(always)
+priv fn size_of_shape(shape: u8) -> (u64, u64) {
+    if shape == SQUARE_8 { (0, 64) } else if shape == SQUARE_16 { (2, 64) } else { (1, if shape == TALL { 128 } else { 64 }) }
+}

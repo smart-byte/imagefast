@@ -1,0 +1,219 @@
+/// Raw deflate streams (RFC 1951): block headers, stored blocks, and the loop that runs near the ends of the slices.
+namespace pix.flate
+
+/// Entries for two symbols cost time to build, so they need this much output to pay off.
+priv const PAIRS_MIN_OUTPUT: u64 = 8192
+
+/// Inflates all blocks of a raw deflate stream; returns the output length and the input bytes used. A stream that holds
+/// more than `out` is malformed; one that holds less is returned as it is.
+priv fn inflate_blocks(input: [u8], mut out: [u8]) -> (u64, u64) fails { pix.Error } {
+    let t = new_tables()
+    let s = State { at: 0, buf: 0, left: 0, pos: 0 }
+    while !inflate_block(input, mut out, mut s, mut t)? {}
+    (s.pos, (bits_used(s) + 7) / 8)
+}
+
+/// Inflates one block; returns whether it was the last one. After an error, `out` holds everything before the damage, or all
+/// that fits, up to `s.pos`.
+priv fn inflate_block(input: [u8], mut out: [u8], mut s: State, mut t: Tables) -> bool fails { pix.Error } {
+    let (last, kind) = block_header(input, mut s)
+    if kind == 0 {
+        stored_block(input, mut out, mut s)?
+        return last
+    }
+    let pairs = out.len() - s.pos >= PAIRS_MIN_OUTPUT && s.at + READ_MARGIN < input.len()
+    block_tables(input, mut s, mut t, kind, pairs)?
+    block_rest(input, mut out, mut s, t, last)?
+}
+
+/// Decodes up to the end of the block whose tables are in `t`; returns `last`.
+priv fn block_rest(input: [u8], mut out: [u8], mut s: State, t: Tables, last: bool) -> bool fails { pix.Error } {
+    let stop = decode_fast(input, mut out, mut s, t)
+    if stop is .Margin { stop = decode_careful(input, mut out, mut s, t, std.u64.MAX) }
+    if stop is .Broken || is_past(s, input) { fail .Malformed }
+    last
+}
+
+/// The first three bits of a block: whether it is the last one, and its kind.
+@overflow(wrap)
+priv fn block_header(input: [u8], mut s: State) -> (bool, u64) {
+    refill(input, mut s)
+    let bits = take(mut s, 3)
+    (bits & 1 != 0, bits >> 1)
+}
+
+/// Bits consumed so far.
+@inline @overflow(wrap)
+priv fn bits_used(s: State) -> u64 { s.at * 8 - s.left }
+
+/// Whether bits past the end of `input` were consumed.
+@inline
+priv fn is_past(s: State, input: [u8]) -> bool { bits_used(s) > input.len() * 8 }
+
+/// Fills the window to at least 56 bits, with zeros past the end of the input.
+@inline @overflow(wrap)
+priv fn refill(input: [u8], mut s: State) {
+    if s.at + 8 <= input.len() {
+        s.buf |= std.bytes.load_u64_le(input, s.at) << s.left
+        s.at += refill_step(s.left)
+        s.left |= 56
+        return
+    }
+    while s.left < 56 {
+        if s.at < input.len() { s.buf |= input[s.at].to_u64() << s.left }
+        s.at += 1
+        s.left += 8
+    }
+}
+
+/// Takes `n` bits that are in the window.
+@inline @overflow(wrap)
+priv fn take(mut s: State, n: u64) -> u64 {
+    let v = s.buf & ((1 << n) - 1)
+    s.buf >>= n
+    s.left -= n
+    v
+}
+
+priv fn stored_block(input: [u8], mut out: [u8], mut s: State) fails { pix.Error } {
+    let len = stored_length(input, mut s)?
+    let most = std.num.min(out.len() - s.pos, input.len() - s.at)
+    copy_stored(input, mut out, mut s, std.num.min(len, most))
+    if len > most { fail .Malformed }
+}
+
+/// Reads the length of a stored block and moves to its first byte. The input can end before the block does.
+priv fn stored_length(input: [u8], mut s: State) -> u64 fails { pix.Error } {
+    let from = (bits_used(s) + 7) / 8
+    if from + 4 > input.len() { fail .Malformed }
+    let head = std.bytes.load_u32_le(input, from).to_u64()
+    let len = head & 0xffff
+    if len != (head >> 16) ^ 0xffff { fail .Malformed }
+    s = State { at: from + 4, buf: 0, left: 0, pos: s.pos }
+    len
+}
+
+priv fn copy_stored(input: [u8], mut out: [u8], mut s: State, len: u64) {
+    std.slice.copy_bytes(mut out[s.pos..s.pos + len], input[s.at..s.at + len])
+    s.at += len
+    s.pos += len
+}
+
+/// Reads the code lengths of a block and builds its tables. `kind` is 1 for the fixed codes, 2 for its own.
+priv fn block_tables(input: [u8], mut s: State, mut t: Tables, kind: u64, pairs: bool) fails { pix.Error } {
+    if kind > 2 { fail .Malformed }
+    if kind == 1 && t.fixed { return }
+    let lits: u64 = 288
+    let dists: u64 = 32
+    if kind == 1 {
+        for i in 0..320u64 { t.lens[i] = if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else if i < 288 { 8 } else { 5 } }
+    } else {
+        let (a, b) = read_lengths(input, mut s, mut t)?
+        lits = a
+        dists = b
+    }
+    t.fixed = kind == 1
+    build_table(mut t.dist, t.lens[lits..lits + dists], DIST_RESULTS, DIST_BITS, false, false, mut t.sorted)?
+    let lit = t.lit.view_of_mut()
+    t.lit_bits = build_table(mut lit[0], t.lens[0..lits], LIT_RESULTS, LIT_BITS_SINGLE, true, pairs, mut t.sorted)?
+}
+
+/// Reads the header of a dynamic block into `t.lens`; returns the number of literal and of distance codes.
+@overflow(wrap)
+priv fn read_lengths(input: [u8], mut s: State, mut t: Tables) -> (u64, u64) fails { pix.Error } {
+    let lits = take(mut s, 5) + 257
+    let dists = take(mut s, 5) + 1
+    let count = take(mut s, 4) + 4
+    if lits > 286 || dists > 30 { fail .Malformed }
+    let code_lens: [u8; 19] = [0; 19]
+    for i in 0..count {
+        if s.left < 3 { refill(input, mut s) }
+        code_lens[(CLEN_ORDER[i % 19] % 19).to_u64()] = take(mut s, 3).to_u8()
+    }
+    let c = census(code_lens, mut t.sorted)?
+    if !c.complete { fail .Malformed }
+    let table: [u32; 128] = [0; 128]
+    build_table(mut table, code_lens, CLEN_RESULTS, 7, false, false, mut t.sorted)?
+    let total = lits + dists
+    let i: u64 = 0
+    while i < total {
+        if s.left < 14 { refill(input, mut s) }
+        let e = table[s.buf & 127].to_u64()
+        take(mut s, e & 7)
+        let symbol = e >> 16
+        if symbol < 16 {
+            t.lens[i] = symbol.to_u8()
+            i += 1
+            continue
+        }
+        // Runs are written at full length; what is too much is overwritten or never read.
+        if symbol == 16 {
+            if i == 0 { fail .Malformed }
+            let v = std.simd.u8x16.splat(t.lens[i - 1])
+            std.simd.u8x16.store(v, mut t.lens, i)
+            i += 3 + take(mut s, 2)
+        } else if symbol == 17 {
+            std.simd.u8x16.store(std.simd.u8x16.splat(0), mut t.lens, i)
+            i += 3 + take(mut s, 3)
+        } else {
+            let n = 11 + take(mut s, 7)
+            let k: u64 = 0
+            while k < n {
+                std.simd.u8x16.store(std.simd.u8x16.splat(0), mut t.lens, i + k)
+                k += 16
+            }
+            i += n
+        }
+    }
+    if i != total || t.lens[256] == 0 || is_past(s, input) { fail .Malformed }
+    (lits, dists)
+}
+
+/// Decodes one symbol at a time with every access checked, up to the end of the block, or until `until` bytes are there.
+@inline(never) @overflow(wrap)
+priv fn decode_careful(input: [u8], mut out: [u8], mut s: State, t: Tables, until: u64) -> Stop {
+    let lit = t.lit.view()
+    let mask = (1 << t.lit_bits) - 1
+    loop {
+        if s.pos >= until { return .Margin }
+        refill(input, mut s)
+        let e = lit[s.buf & mask].to_u64()
+        if e & LITERAL.to_u64() == 0 && e & SUBTABLE.to_u64() != 0 {
+            take(mut s, e & 63)
+            e = lit[(e >> 16) + (s.buf & ((1 << ((e >> 8) & 31)) - 1))].to_u64()
+        }
+        let seen = s.buf
+        take(mut s, e & 63)
+        if is_past(s, input) { return .Broken }
+        if e & LITERAL.to_u64() != 0 {
+            for k in 0..1 + ((e >> 12) & 1) {
+                if s.pos >= out.len() { return .Broken }
+                out[s.pos] = (e >> (15 + 8 * k)).to_u8()
+                s.pos += 1
+            }
+            continue
+        }
+        if e & EXCEPTIONAL.to_u64() != 0 { return if e & INVALID.to_u64() != 0 { .Broken } else { .BlockEnd } }
+        let base = (e >> 16) & 0x1ff
+        if e & FUSED.to_u64() != 0 {
+            if s.pos >= out.len() { return .Broken }
+            out[s.pos] = (e >> 23).to_u8()
+            s.pos += 1
+            base = base & 0x7f
+        }
+        let length = base + extra_of(e, seen)
+        let d = t.dist[s.buf & 255].to_u64()
+        if d & SUBTABLE.to_u64() != 0 {
+            take(mut s, 8)
+            d = t.dist[(d >> 16) + (s.buf & ((1 << ((d >> 8) & 31)) - 1))].to_u64()
+        }
+        if d & EXCEPTIONAL.to_u64() != 0 { return .Broken }
+        let distance = (d >> 16) + extra_of(d, s.buf)
+        take(mut s, d & 63)
+        if is_past(s, input) || distance > s.pos { return .Broken }
+        let fits = std.num.min(length, out.len() - s.pos)
+        for k in s.pos..s.pos + fits { out[k] = out[k - distance] }
+        s.pos += fits
+        if fits < length { return .Broken }
+    }
+}

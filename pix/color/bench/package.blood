@@ -1,0 +1,11 @@
+/// Times the plane-to-RGBA conversion on its own.
+Package {
+    name: "pix.color.bench"
+    entry: "pix.color.bench.main"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.color", caps: [.Scheduler] }
+        Dep { name: "pix.harness", caps: [.Fs, .Stdio, .Scheduler] }
+    ]
+}

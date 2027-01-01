@@ -1,0 +1,199 @@
+// Kernel: decode_marks is decode_fast for 16-bit symbols; resolve_marks turns them into bytes, 128 at a time.
+// Reference: pix/flate/fast.blood#decode_fast
+// Test: pix/flate/parallel_tests.blood#a stream cut into pieces decodes to the same bytes
+
+/// Decoding from the middle of a stream, where the 32 KiB before the first byte are not known yet. Symbols from
+/// `MARK` up stand for a byte of that window; copies carry them along like any other symbol. The method is that of
+/// pugz and rapidgzip.
+namespace pix.flate
+
+/// `MARK + i` is byte `i` of the unknown window.
+priv const MARK: u16 = 0x8000
+
+/// Symbols at the front of a new buffer: one mark for each byte of the window.
+priv fn mark_window(mut symbols: [u16]) {
+    for i in 0..WINDOW { symbols[i] = MARK + i.to_u16() }
+}
+
+/// Decodes until a block ends or a slice does, like `decode_fast`, into symbols.
+@inline(never) @overflow(wrap)
+priv fn decode_marks(input: [u8], mut out: [u16], mut s: State, t: Tables) -> Stop {
+    let lit = t.lit.view()
+    let mask = (1 << t.lit_bits) - 1
+    let read_len = input.len()
+    let write_len = out.len()
+    if mask > 4095 || read_len < READ_MARGIN || write_len < WRITE_MARGIN || read_len > 1 << 60 || write_len > 1 << 60 { return .Margin }
+    let read_end = read_len - READ_MARGIN
+    let write_end = write_len - WRITE_MARGIN
+    let at = s.at
+    let pos = s.pos
+    if at > read_end || pos > write_end { return .Margin }
+    let left = s.left & 63
+    let buf = s.buf | (std.bytes.load_u64_le(input, at) << left)
+    at += refill_step(left)
+    left |= 56
+    let e = lit[buf & mask].to_u64()
+    let stop: Stop = .Margin
+    while pos <= write_end && at <= read_end {
+        let seen = buf
+        buf >>= e & 63
+        left -= e
+        if e & LITERAL.to_u64() != 0 {
+            out[pos] = ((e >> 15) & 255).to_u16()
+            out[pos + 1] = ((e >> 23) & 255).to_u16()
+            pos += 1 + ((e >> 12) & 1)
+            e = lit[buf & mask].to_u64()
+            seen = buf
+            buf >>= e & 63
+            left -= e
+            if e & LITERAL.to_u64() != 0 {
+                out[pos] = ((e >> 15) & 255).to_u16()
+                out[pos + 1] = ((e >> 23) & 255).to_u16()
+                pos += 1 + ((e >> 12) & 1)
+                e = lit[buf & mask].to_u64()
+                seen = buf
+                buf >>= e & 63
+                left -= e
+                if e & LITERAL.to_u64() != 0 {
+                    out[pos] = ((e >> 15) & 255).to_u16()
+                    out[pos + 1] = ((e >> 23) & 255).to_u16()
+                    pos += 1 + ((e >> 12) & 1)
+                    e = lit[buf & mask].to_u64()
+                    buf |= std.bytes.load_u64_le(input, at) << (left & 63)
+                    at += refill_step(left)
+                    left |= 56
+                    continue
+                }
+            }
+        }
+        if e & EXCEPTIONAL.to_u64() != 0 {
+            if e & END.to_u64() != 0 {
+                stop = if e & INVALID.to_u64() != 0 { .Broken } else { .BlockEnd }
+                break
+            }
+            e = lit[((e >> 16) + (buf & ((1 << ((e >> 8) & 31)) - 1))) % LIT_ENTRIES].to_u64()
+            seen = buf
+            buf >>= e & 63
+            left -= e
+            if e & LITERAL.to_u64() != 0 {
+                out[pos] = ((e >> 15) & 255).to_u16()
+                pos += 1
+                e = lit[buf & mask].to_u64()
+                buf |= std.bytes.load_u64_le(input, at) << (left & 63)
+                at += refill_step(left)
+                left |= 56
+                continue
+            }
+            if e & EXCEPTIONAL.to_u64() != 0 {
+                stop = if e & INVALID.to_u64() != 0 { .Broken } else { .BlockEnd }
+                break
+            }
+        }
+        let fused = (e >> 13) & 1
+        out[pos] = ((e >> 23) & 255).to_u16()
+        pos += fused
+        let length = ((e >> 16) & ((fused - 1) | 0x7f) & 0x1ff) + extra_of(e, seen)
+        let d = t.dist[buf & 255].to_u64()
+        if left & 63 < 40 {
+            buf |= std.bytes.load_u64_le(input, at) << (left & 63)
+            at += refill_step(left)
+            left |= 56
+        }
+        if d & EXCEPTIONAL.to_u64() != 0 {
+            if d & SUBTABLE.to_u64() == 0 {
+                stop = .Broken
+                break
+            }
+            buf >>= 8
+            left -= 8
+            d = t.dist[((d >> 16) + (buf & ((1 << ((d >> 8) & 31)) - 1))) % DIST_ENTRIES].to_u64()
+            if d & EXCEPTIONAL.to_u64() != 0 {
+                stop = .Broken
+                break
+            }
+        }
+        let distance = (d >> 16) + extra_of(d, buf)
+        buf >>= d & 63
+        left -= d
+        length &= 511
+        if distance > pos || pos > write_len - 600 {
+            stop = .Broken
+            break
+        }
+        e = lit[buf & mask].to_u64()
+        buf |= std.bytes.load_u64_le(input, at) << (left & 63)
+        at += refill_step(left)
+        left |= 56
+        copy_marks(mut out[0..write_len], pos, distance, length)
+        pos += length
+    }
+    s = State { at, buf, left: left & 63, pos }
+    stop
+}
+
+@inline(always) @overflow(wrap)
+priv fn copy_marks(mut out: [u16], pos: u64, distance: u64, length: u64)
+    requires out.len >= 600 && out.len <= 1 << 60 && pos <= out.len - 600 && distance <= pos && length <= 511
+{
+    let to = pos
+    let end = pos + length
+    let from = pos - distance
+    if distance >= 16 {
+        while to < end && from < end {
+            std.simd.u16x16.store_slice(std.simd.u16x16.load_slice(out, from), mut out, to)
+            to += 16
+            from += 16
+        }
+    } else {
+        while to < end && from < end {
+            out[to] = out[from]
+            to += 1
+            from += 1
+        }
+    }
+}
+
+/// One more than the index of the last mark in `symbols[from..]`, or `from` if there is none.
+priv fn last_mark(symbols: [u16], from: u64) -> u64 {
+    let i = symbols.len()
+    while i > from && symbols[i - 1] < MARK { i -= 1 }
+    i
+}
+
+/// Moves `clean_from` behind the last mark from `scanned` on, and `scanned` to the end. Each symbol is looked at once,
+/// however many blocks, even empty ones, the stream is cut into.
+priv fn look_for_marks(symbols: [u16], mut clean_from: u64, mut scanned: u64) {
+    let end = last_mark(symbols, scanned)
+    if end > scanned { clean_from = end }
+    scanned = symbols.len()
+}
+
+/// Symbols that are looked at together before they are resolved.
+priv const RESOLVE_STEP: u64 = 128
+
+/// Writes symbols as bytes. `table` has a byte for every symbol: the first 256 stand for themselves, and from `MARK`
+/// on lies the window.
+@inline(never) @overflow(wrap)
+priv fn resolve_marks(symbols: [u16], table: [u8], mut out: [u8]) requires table.len == 65536 {
+    let n = std.num.min(symbols.len(), out.len())
+    if n > 1 << 60 { return }
+    let i: u64 = 0
+    while i + RESOLVE_STEP <= n {
+        let group = symbols[i..i + RESOLVE_STEP]
+        let any: u16 = 0
+        for v in group { any |= v }
+        if any < MARK { narrow(group, mut out[i..i + RESOLVE_STEP]) } else { look_up(group, table, mut out[i..i + RESOLVE_STEP]) }
+        i += RESOLVE_STEP
+    }
+    look_up(symbols[i..n], table, mut out[i..n])
+}
+
+@inline(always)
+priv fn look_up(symbols: [u16], table: [u8], mut out: [u8]) requires table.len == 65536 && symbols.len == out.len {
+    for k in 0..symbols.len() { out[k] = table[symbols[k].to_u64()] }
+}
+
+@inline
+priv fn narrow(symbols: [u16], mut out: [u8]) {
+    for i in 0..std.num.min(symbols.len(), out.len()) { out[i] = (symbols[i] & 255).to_u8() }
+}

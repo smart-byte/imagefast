@@ -1,0 +1,67 @@
+/// Lossless pictures: the VP8L bitstream.
+namespace pix.webp.encode
+
+priv fn encode_lossless(pixels: pix.Pixels, options: Options) -> Vec<u8> needs { std.tasks.Tasks } fails { pix.Error } {
+    let (w, h) = pixels.size()?
+    if w > MAX_SIDE || h > MAX_SIDE { fail .TooLarge { w, h } }
+    match pixels {
+        .Packed(r) if r.layout == .Rgba => lossless_rgba(r, options),
+        _ => lossless_rgba(pix.color.into_rgba(pixels.clone()), options),
+    }
+}
+
+priv fn lossless_rgba(raster: pix.Raster, options: Options) -> Vec<u8> needs { std.tasks.Tasks } {
+    let (w, h) = (raster.w, raster.h)
+    let (bgra, opaque) = swap_red_blue(raster.data, w.to_u64())
+    let stream = vp8l_stream(bgra, w, h, !opaque, options.effort)
+    riff("VP8L", [stream], [], w, h, !opaque, options)
+}
+
+/// RGBA as the BGRA that VP8L works on, and whether all pixels are opaque.
+priv fn swap_red_blue(data: [u8], w: u64) -> (Vec<u8>, bool) needs { std.tasks.Tasks } {
+    let out = Vec.filled<u8>(data.len(), 0)
+    let clear = std.sync.Atomic.new(false)
+    let part = w * 64
+    std.tasks.par_for_chunks_mut<u8>(mut out, part) { i, mut to =>
+        let from = data[i * part..i * part + to.len()]
+        let order = std.simd.u8x16.from_array([2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15])
+        let (all, k) = (std.simd.u8x16.splat(255), 0u64)
+        while k + 16 <= to.len() {
+            let v = std.simd.u8x16.load(from, k)
+            all = all & v
+            std.simd.u8x16.store(std.simd.u8x16.swizzle(v, order), mut to, k)
+            k += 16
+        }
+        let least = all.to_array()
+        let a = least[3] & least[7] & least[11] & least[15]
+        while k < to.len() {
+            for j in 0..4 { to[k + j] = from[k + (if j == 3 { 3 } else { 2 - j })] }
+            a &= from[k + 3]
+            k += 4
+        }
+        if a != 255 { clear.store(true, .Relaxed) }
+    }
+    (out, !clear.load(.Relaxed))
+}
+
+/// The bitstream: header, transforms, then the image.
+priv fn vp8l_stream(px: [u8], w: u32, h: u32, has_alpha: bool, effort: u32) -> Vec<u8> needs { std.tasks.Tasks } {
+    let b = Bits.new(px.len() / 2 + 64)
+    b.put(0x2f, 8)
+    b.put(w - 1, 14)
+    b.put(h - 1, 14)
+    b.put(if has_alpha { 1 } else { 0 }, 1)
+    b.put(0, 3)
+    let (residual, modes, across) = transform_forward(px, w.to_u64(), h.to_u64(), effort > 0)
+    // Predictor transform.
+    b.put(1, 1)
+    b.put(0, 2)
+    b.put(TILE_BITS - 2, 3)
+    write_entropy_image(mut b, modes, across, false)
+    // Subtract green, and no more transforms.
+    b.put(1, 1)
+    b.put(2, 2)
+    b.put(0, 1)
+    write_entropy_image(mut b, residual, w.to_u64(), true)
+    b.finish()
+}

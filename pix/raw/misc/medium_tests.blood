@@ -1,0 +1,150 @@
+namespace pix.raw.misc
+
+/// The first place where the two differ and both values there.
+priv fn first_difference(a: [u16], b: [u16]) -> Option<(u64, u16, u16)> {
+    for i in 0..std.num.min(a.len(), b.len()) { if a[i] != b[i] { return .Some((i, a[i], b[i])) } }
+    if a.len() == b.len() { .None } else { .Some((std.num.min(a.len(), b.len()), 0, 0)) }
+}
+
+test "encoded files give back their samples" {
+    provide { std.tasks.PoolTasks } {
+        for format in [3u64, 5, 8, 6] {
+            let (bytes, samples) = iiq_file(format)
+            assert (format, first_difference(read(bytes)?.samples, samples)) == (format, .None)
+        }
+        for file in [dcr_file(), hasselblad_file(), mos_file(false)] { assert first_difference(read(file.0)?.samples, file.1) == .None }
+        // Its rows come from the top and from the bottom in turn.
+        let (bytes, stored) = mos_file(true)
+        let samples = read(bytes)?.samples
+        for y in 0..40u64 {
+            let at = if y % 2 == 0 { y / 2 } else { 39 - y / 2 }
+            assert first_difference(samples[at * 64..(at + 1) * 64], stored[y * 64..(y + 1) * 64]) == .None
+        }
+    }
+}
+
+test "noise reads as it does in LibRaw" {
+    // Hashes of what LibRaw 0.22.1 unpacks from the same bytes.
+    let files = [
+        (iiq_file(0).0, 0xbc6e_8783_bd3b_eef3u64), (iiq_file(1).0, 0x841d_eb49_55fd_6791u64), (iiq_file(2).0, 0xe2db_eabf_f0c7_119bu64),
+        (erf_file(), 0x8add_589a_9138_22adu64), (mef_file(), 0xce14_9d1a_1d20_233du64), (kdc_file(), 0x3c85_b6f7_1df8_8442u64),
+        (dc50_file(), 0x8b60_a7be_cb2a_ead8u64), (dc120_file(), 0x8561_12a0_f563_4593u64), (dcs_file(), 0x1d59_3adf_6102_2228u64),
+    ]
+    provide { std.tasks.PoolTasks } { for file in files { assert fnv1a(read(file.0)?.samples) == file.1 } }
+}
+
+test "levels, balance, crop and turn of the medium formats and the old ones" {
+    provide { std.tasks.PoolTasks } {
+        let phase = read(iiq_file(3).0)?
+        assert phase.black == [900; 4] && phase.white == 65532 && phase.gains == [2.0, 1.0, 1.5]
+        assert (phase.crop.x, phase.crop.y, phase.crop.w, phase.crop.h) == (6, 3, 300, 230)
+        assert phase.mosaic == .Bayer([1, 2, 0, 1])
+        let hasselblad = read(hasselblad_file().0)?
+        assert hasselblad.black == [256; 4] && hasselblad.white == 32767 && hasselblad.gains == [2.0, 1.0, 1.25]
+        assert (hasselblad.crop.x, hasselblad.crop.y, hasselblad.crop.w, hasselblad.crop.h) == (4, 2, 40, 36)
+        assert hasselblad.orientation == .Rotate90
+        let leaf = read(mos_file(false).0)?
+        assert leaf.white == 16383 && leaf.gains == [1.5, 1.0, 2.0] && leaf.mosaic == .Bayer([1, 2, 0, 1]) && leaf.orientation == .Rotate90
+        let epson = read(erf_file())?
+        assert epson.black == [61, 64, 63, 60] && epson.white == 4095
+        assert (epson.crop.x, epson.crop.y, epson.crop.w, epson.crop.h) == (4, 4, 32, 16)
+        let kodak = read(dcr_file().0)?
+        assert kodak.white == 3580 && kodak.gains == [2.0, 1.0, 0.5] && kodak.mosaic == .Bayer([1, 0, 2, 1])
+        assert read(kdc_file())?.gains == [1.953125, 1.0, 1.5625]
+        assert read(dc50_file())?.gains == [1.0, 1.0, 1.0]
+        // It names no balance, so daylight has to do.
+        let mamiya = read(mef_file())?
+        assert mamiya.orientation == .Rotate90 && mamiya.gains[0] > 1.1 && mamiya.gains[1] == 1.0 && mamiya.gains[2] > 1.1
+    }
+}
+
+test "the headers tell what the reader finds" {
+    let files = [
+        iiq_file(3).0, hasselblad_file().0, mos_file(true).0, erf_file(), mef_file(), dcr_file().0, kdc_file(), dc50_file(), dc120_file(), dcs_file(),
+        mrw_file(2, 2, 12, 12, [408, 256, 256, 450], [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc]),
+    ]
+    provide { std.tasks.PoolTasks } {
+        for file in files {
+            let s = read(file)?
+            assert probe(file)? == pix.raw.sensor.Frame { w: s.w.to_u64(), h: s.h.to_u64(), crop: s.crop, orientation: s.orientation }
+        }
+    }
+}
+
+/// The file with `to` in place of the first bytes that are `from`.
+priv fn patched(file: [u8], from: [u8], to: [u8]) -> Vec<u8> {
+    let at: u64 = 0
+    while file[at..at + from.len()] != from { at += 1 }
+    let out = file.to_vec()
+    for i in 0..to.len() { out[at + i] = to[i] }
+    out
+}
+
+test "probe refuses what read does not know" {
+    provide { std.sys.SystemFs } {
+        let files = [
+            // Samples of 14 bits, and packed rows that end inside a pair.
+            mrw_file(2, 1, 14, 12, [256, 256, 256, 256], [0x12, 0x34, 0x56, 0x78]), mrw_file(3, 2, 12, 12, [256, 256, 256, 256], noise(20, 1)),
+            framed(true, noise(40 * 48, 8), sensor_fields(40, 24, 14, 1), [words(271, "Mamiya"), words(272, "ZD")]),
+            // The tag of the crop becomes that of the depth.
+            patched(fixture("stream.orf")?, [0x12, 6, 3, 0], [0x11, 6]),
+            // The number for the first colour, and packets that do not fill a row.
+            patched(fixture("format4.rw2")?, [9, 0, 3, 0, 1, 0, 0, 0, 1], [9, 0, 3, 0, 1, 0, 0, 0, 7]),
+            patched(fixture("format4.rw2")?, [2, 0, 3, 0, 1, 0, 0, 0, 112], [2, 0, 3, 0, 1, 0, 0, 0, 110]),
+            // Strips with a limit, and with a shift.
+            patched(fixture("format8.rw2")?, [59, 0, 3, 0, 1, 0, 0, 0, 255], [59, 0, 3, 0, 1, 0, 0, 0, 9]),
+            patched(fixture("format8.rw2")?, [17, 0, 0, 0, 0, 0], [17, 0, 1]),
+            // Other compressions, and one whose blocks do not fill a row.
+            patched(fixture("stream.pef")?, [3, 1, 3, 0, 1, 0, 0, 0, 255, 255], [3, 1, 3, 0, 1, 0, 0, 0, 5, 0]),
+            patched(fixture("blocks3-0.srw")?, [0, 1, 4, 0, 1, 0, 0, 0, 96], [0, 1, 4, 0, 1, 0, 0, 0, 90]),
+            iiq_file(7).0,
+            framed(false, noise(9, 1), sensor_fields(756, 504, 8, 7), [words(271, "Kodak"), words(272, "DC50")]),
+            // Hasselblad's other predictor, and a JPEG in a Leaf file that is not lossless.
+            patched(hasselblad_file().0, [0xff, 0xda, 0, 8, 1, 0, 0, 1], [0xff, 0xda, 0, 8, 1, 0, 0, 11]),
+            patched(mos_file(false).0, [0xff, 0xc3], [0xff, 0xc1]),
+        ]
+        for i in 0..files.len() { assert (i, (try probe(files[i])).err()) == (i, .Some(pix.Error.Unsupported)) }
+    }
+}
+
+test "Olympus files of 14 bits have a longer head and a black level of their own" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs } {
+        let plain = fixture("stream.orf")?
+        // The strip begins a byte earlier, and the tags of the crop and of black become those of the depth and of the other black.
+        let deep = patched(plain, [17, 1, 4, 0, 1, 0, 0, 0, 0, 4], [17, 1, 4, 0, 1, 0, 0, 0, 255, 3])
+        deep = patched(deep, [0x12, 6, 3, 0, 2, 0, 0, 0, 8], [0x11, 6, 3, 0, 2, 0, 0, 0, 14])
+        deep = patched(deep, [0, 6, 3, 0], [6, 6, 3, 0])
+        let (a, b) = (read(plain)?, read(deep)?)
+        assert a.samples == b.samples && a.black == b.black
+        assert a.white == 4095 && b.white == 16383
+    }
+}
+
+test "damaged files of the medium formats and the old ones end in a value or an error" {
+    let files = [
+        iiq_file(0).0, iiq_file(3).0, iiq_file(5).0, iiq_file(6).0, iiq_file(8).0, dcr_file().0, hasselblad_file().0, mos_file(false).0, mos_file(true).0,
+        erf_file(), mef_file(), kdc_file(), dc50_file(), dcs_file(),
+    ]
+    let d = Dice { state: 1147 }
+    provide { std.tasks.PoolTasks } {
+        for whole in files {
+            for n in 0..40u64 { assert survives(whole[..whole.len() * n / 40]) }
+            for _ in 0..40 {
+                let bad = whole.clone()
+                for _ in 0..=roll(mut d, 3) {
+                    // The directories are at the end, those of Phase One's notes too.
+                    let at = roll(mut d, if roll(mut d, 2) == 0 { std.num.min(700, bad.len()) } else { bad.len() })
+                    at = bad.len() - 1 - at
+                    bad[at] = [0u8, 255, 16, roll(mut d, 256).to_u8()][roll(mut d, 4)]
+                }
+                assert survives(bad)
+            }
+        }
+    }
+}
+
+test "a Leaf scan header that ends the file is malformed" {
+    // A frame, then a scan header of length two at the very end.
+    let data: [u8; 19] = [0xff, 0xd8, 0xff, 0xc3, 0, 11, 16, 0, 16, 0, 16, 1, 0, 0x11, 0, 0xff, 0xda, 0, 2]
+    assert (try leaf_scan(data[..])).is_err()
+}

@@ -1,0 +1,196 @@
+/// The first ARW files: one Huffman stream that runs through the picture by columns from right to left, in each column
+/// through the even rows and then through the odd ones. Every sample is the sum of all differences so far.
+///
+/// With every bit inverted, the code is one that a lossless JPEG can declare, and each difference changes its sign. So
+/// `pix.ljpeg`, which decodes one stream on all cores, takes the data as a picture whose rows are the columns.
+namespace pix.raw.sony
+
+/// The headers of that JPEG: 16 bits, one component, the 18 codes, predictor 1. Categories above 12 cannot occur; the
+/// file's code has two for more than 15 bits, which both count as 16 here.
+priv fn jpeg_head(rows: u64, columns: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(b"\xff\xd8\xff\xc3\x00\x0b\x10")
+    for v in [columns, rows] {
+        out.push((v >> 8).to_u8())
+        out.push(v.to_u8())
+    }
+    out.push_bytes(b"\x01\x01\x11\x00\xff\xc4\x00\x25\x00")
+    out.push_bytes(b"\x00\x02\x03\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x02\x00")
+    out.push_bytes(b"\x01\x02\x00\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x10")
+    out.push_bytes(b"\xff\xda\x00\x08\x01\x01\x00\x01\x00\x00")
+    out
+}
+
+/// Decodes `w` columns of `h` rows, an even number. Rows from `shown` on stay 0.
+priv fn read_columns(data: [u8], w: u64, h: u64, shown: u64) -> Vec<u16> needs { std.tasks.Tasks } fails { pix.Error } {
+    if h % 2 != 0 || h > 65535 { fail .Unsupported }
+    // The shortest code has three bits.
+    if w * h > data.len() / 3 * 8 { fail .Malformed }
+    let jpeg = inverted(data, jpeg_head(h, w))
+    let columns = Vec.filled<u16>(w * h, 0)
+    let _ = pix.ljpeg.decode_parallel_into(jpeg, mut columns.view_of_mut(), h)?
+    let starts = column_starts(columns, h)
+    let out = Vec.filled<u16>(w * h, 0)
+    std.tasks.par_for_chunks_mut<u16>(mut out.view_of_mut(), w * COLUMN_ROWS) { band, mut chunk =>
+        let from = band * COLUMN_ROWS
+        if from < shown { turn_rows(columns, starts, h, from, std.num.min(chunk.len() / w, shown - from), mut chunk) }
+    }
+    out
+}
+
+priv const COLUMN_ROWS: u64 = 64
+
+/// Bytes of the data between two known places of the output, and bytes of the output that one task writes.
+priv const KNOWN_EVERY: u64 = 16384
+priv const INVERT_CHUNK: u64 = 262144
+
+/// `head`, then the bytes of `data` inverted, with a zero after each 0xFF as JPEG wants it.
+@overflow(wrap)
+priv fn inverted(data: [u8], head: [u8]) -> Vec<u8> needs { std.tasks.Tasks } {
+    let n = (data.len() + KNOWN_EVERY - 1) / KNOWN_EVERY
+    // Where each part of the data starts in the output, and the end.
+    let places = Vec.filled<u64>(n + 1, 0)
+    std.tasks.par_for_chunks_mut<u64>(mut places.slice_mut(1, n + 1), 16) { band, mut part =>
+        for i in 0..part.len() {
+            let from = (band * 16 + i) * KNOWN_EVERY
+            let some = data[from..std.num.min(from + KNOWN_EVERY, data.len())]
+            part[i] = some.len() + zeros(some)
+        }
+    }
+    for i in 0..n { places[i + 1] += places[i] }
+    let out = Vec.filled<u8>(head.len() + places[n], 0)
+    let _ = std.slice.copy_from(mut out.slice_mut(0, head.len()), head)
+    std.tasks.par_for_chunks_mut<u8>(mut out.slice_mut(head.len(), head.len() + places[n]), INVERT_CHUNK) { i, mut chunk =>
+        invert_from(data, places, i * INVERT_CHUNK, mut chunk)
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn zeros(data: [u8]) -> u64 {
+    let (n, i): (u64, u64) = (0, 0)
+    while i + 32 <= data.len() {
+        n += (std.simd.u8x32.load(data, i) == std.simd.u8x32.splat(0)).bitmask().popcount().to_u64()
+        i += 32
+    }
+    for b in data[i..] { n += if b == 0 { 1 } else { 0 } }
+    n
+}
+
+/// Fills `out`, the part of the output that starts at `place`.
+@overflow(wrap)
+priv fn invert_from(data: [u8], places: [u64], place: u64, mut out: [u8]) {
+    let i = std.num.min(place / KNOWN_EVERY, places.len() - 1)
+    while places[i] > place { i -= 1 }
+    let (from, at) = (i * KNOWN_EVERY, places[i])
+    while at + 64 <= place && from + 32 <= data.len() {
+        at += 32 + zeros(data[from..from + 32])
+        from += 32
+    }
+    while at < place && from < data.len() {
+        at += if data[from] == 0 { 2 } else { 1 }
+        from += 1
+    }
+    // One too far: the part starts with the zero behind a 0xFF, which it has already.
+    let extra = std.num.min(at - place, out.len())
+    invert(data[from..], mut out[extra..])
+}
+
+/// Goes on until the data ends or `out` is full. `out` holds zeros before.
+@overflow(wrap)
+priv fn invert(data: [u8], mut out: [u8]) {
+    let (from, to): (u64, u64) = (0, 0)
+    while from + 32 <= data.len() && to + 33 <= out.len() {
+        let v = ~std.simd.u8x32.load(data, from)
+        std.simd.u8x32.store(v, mut out, to)
+        let full = (v == std.simd.u8x32.splat(255)).bitmask()
+        if full == 0 {
+            to += 32
+            from += 32
+        } else {
+            // Goes on behind the first 0xFF.
+            let n = full.trailing_zeros().to_u64() + 1
+            out[to + n] = 0
+            to += n + 1
+            from += n
+        }
+    }
+    while from < data.len() && to < out.len() {
+        out[to] = ~data[from]
+        if out[to] == 255 && to + 1 < out.len() { out[to + 1] = 0 }
+        to += if data[from] == 0 { 2 } else { 1 }
+        from += 1
+    }
+}
+
+/// What to subtract the decoded values of each column from. A row of a JPEG goes on from the first sample of the one
+/// before, a column of these files from the last one.
+@overflow(wrap)
+priv fn column_starts(columns: [u16], h: u64) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let start: u16 = 0x8000
+    for c in 0..columns.len() / h {
+        out.push(start)
+        start += columns[c * h] - columns[(c + 1) * h - 1]
+    }
+    out
+}
+
+/// Writes `count` rows from row `from`, an even number, on.
+///
+/// Kernel: squares of 8 by 8 samples, 8 columns and 32 rows at a time.
+/// Reference: `turn_one`.
+/// Test: "columns become rows".
+@overflow(wrap)
+priv fn turn_rows(columns: [u16], starts: [u16], h: u64, from: u64, count: u64, mut out: [u16]) {
+    let w = starts.len()
+    let y: u64 = 0
+    while y + 32 <= count {
+        let x: u64 = 0
+        while x + 8 <= w {
+            turn_square(columns, starts, h, w - 1 - x, (from + y) / 2, w, mut out[y * w + x..])
+            turn_square(columns, starts, h, w - 1 - x, (h + from + y) / 2, w, mut out[(y + 1) * w + x..])
+            x += 8
+        }
+        while x < w {
+            for k in 0..32u64 { out[(y + k) * w + x] = turn_one(columns, starts, h, w - 1 - x, from + y + k) }
+            x += 1
+        }
+        y += 32
+    }
+    while y < count {
+        for x in 0..w { out[y * w + x] = turn_one(columns, starts, h, w - 1 - x, from + y) }
+        y += 1
+    }
+}
+
+@overflow(wrap)
+priv fn turn_one(columns: [u16], starts: [u16], h: u64, column: u64, row: u64) -> u16 {
+    starts[column] - columns[column * h + row / 2 + (row & 1) * (h / 2)]
+}
+
+/// Sixteen samples from place `at` of eight columns, from `right` down, become eight samples of every other row.
+@inline(always) @overflow(wrap)
+priv fn turn_square(columns: [u16], starts: [u16], h: u64, right: u64, at: u64, w: u64, mut out: [u16]) {
+    let upper: [simd<i16, 8>; 8] = [std.simd.i16x8.splat(0); 8]
+    let lower: [simd<i16, 8>; 8] = [std.simd.i16x8.splat(0); 8]
+    for k in 0..8u64 {
+        let c = right - k
+        let v = std.simd.u16x16.splat(starts[c]) - std.simd.u16x16.load_slice(columns, c * h + at)
+        let t: [u8; 32] = [0; 32]
+        std.simd.u16x16.store(v, mut t, 0)
+        upper[k] = std.simd.i16x8.load(t, 0)
+        lower[k] = std.simd.i16x8.load(t, 16)
+    }
+    put_rows(pix.simd.transpose8(upper), w * 2, mut out)
+    put_rows(pix.simd.transpose8(lower), w * 2, mut out[w * 16..])
+}
+
+@inline(always) @overflow(wrap)
+priv fn put_rows(rows: [simd<i16, 8>; 8], step: u64, mut out: [u16]) {
+    for k in 0..8u64 {
+        let v = rows[k].to_array()
+        let row: [u16; 8] = [v[0].to_u16(), v[1].to_u16(), v[2].to_u16(), v[3].to_u16(), v[4].to_u16(), v[5].to_u16(), v[6].to_u16(), v[7].to_u16()]
+        let _ = std.slice.copy_from(mut out[k * step..k * step + 8], row)
+    }
+}

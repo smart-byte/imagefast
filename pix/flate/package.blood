@@ -1,0 +1,6 @@
+/// zlib streams for the formats that embed them: PNG, TIFF, DNG and PSD.
+Package {
+    name: "pix.flate"
+    caps: [.Scheduler]
+    deps: [Dep { name: "pix" }]
+}

@@ -1,0 +1,128 @@
+/// Whole lossy pictures against libwebp's planes, reduced decodes, orientation, and damaged files.
+namespace pix.webp
+
+priv const NAMES: [str; 4] = ["normal", "simple", "alpha", "strong"]
+/// FNV-1a over Y, Cb, Cr and alpha as libwebp decodes them.
+priv const HASHES: [u64; 4] = [0x4f41_7bb8_28ac_653f, 0xc663_ad68_521c_3bb1, 0xab3a_3449_ba56_8d89, 0x6aea_e4ff_d357_ef45]
+
+priv fn load(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("pix/webp/fixtures/${name}.webp")?
+}
+
+priv fn hash_plane(p: pix.Plane, before: u64) -> u64 {
+    let h = before
+    for y in 0..p.h.to_u64() {
+        for v in p.data[y * p.stride..y * p.stride + p.w.to_u64()] { h = (h ^ v.to_u64()).wrapping_mul(0x100_0000_01b3) }
+    }
+    h
+}
+
+priv fn hash_yuv(yuv: pix.Yuv) -> u64 {
+    let h = hash_plane(yuv.cr, hash_plane(yuv.cb, hash_plane(yuv.y, 0xcbf2_9ce4_8422_2325)))
+    if yuv.alpha is .Some(a) { hash_plane(a, h) } else { h }
+}
+
+priv fn planes_of(move image: pix.Image) -> pix.Yuv fails { pix.Error } {
+    match move image.pixels {
+        .Planar(yuv) => yuv,
+        _ => fail .Unsupported,
+    }
+}
+
+test "lossy planes equal libwebp's, on one worker and on several" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs } {
+        for i in 0..4 {
+            let data = load(NAMES[i])?
+            let yuv = planes_of(move decode(data, pix.Options {})?)?
+            assert hash_yuv(yuv) == HASHES[i]
+            let chunks = webp_chunks(data, false)?
+            let frame = chunks[layout_of(chunks)?.image].data
+            for k in [1u64, 2, 5] {
+                let serial = hash_yuv(vp8_decode(frame, k, 1)?)
+                for workers in 2..6 { assert hash_yuv(vp8_decode(frame, k, workers)?) == serial }
+            }
+        }
+    }
+}
+
+test "reduced planes stay close to means of the exact ones" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs } {
+        for name in NAMES {
+            let data = load(name)?
+            let exact = planes_of(move decode(data, pix.Options {})?)?
+            // Pictures with alpha stay whole, so there is no reduction to compare.
+            if exact.alpha.is_some() { continue }
+            for k in [2u32, 3, 5] {
+                let small = planes_of(move decode(data, pix.Options { long_edge: std.num.max(exact.w, exact.h) / k })?)?
+                assert small.w == (exact.w + k - 1) / k && small.h == (exact.h + k - 1) / k
+                assert small.alpha.is_some() == exact.alpha.is_some()
+                let red = Reduction { w: exact.w.to_u64(), h: exact.h.to_u64(), k: k.to_u64() }
+                let want = Vec.zeroed_u8(small.y.data.len())
+                let sums: Vec<u16> = Vec.filled(red.w, 0)
+                reduce_strip(red, exact.y.data, exact.y.stride, 0, red.h, mut sums[..], mut want[..])
+                let error: u64 = 0
+                for i in 0..want.len() {
+                    let d = want[i].to_i64() - small.y.data[i].to_i64()
+                    error += (d * d).to_u64()
+                }
+                // Better than 38 dB.
+                assert error * 6310 < want.len() * 65025
+            }
+        }
+    }
+}
+
+test "the orientation of an EXIF chunk is reported" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs } {
+        let frame = load("normal")?
+        let tiff: [u8] = [73, 73, 42, 0, 8, 0, 0, 0, 1, 0, 18, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0]
+        let mark: [u8] = [69, 120, 105, 102, 0, 0]
+        for marker in [mark[0..0], mark] {
+            // VP8X with the EXIF flag and the size less one, the frame, and the EXIF chunk.
+            let body: Vec<u8> = [87, 69, 66, 80, 86, 80, 56, 88, 10, 0, 0, 0, 8, 0, 0, 0, 69, 0, 0, 49, 0, 0]
+            for b in frame[12..] { body.push(b) }
+            for b in [69u8, 88, 73, 70, (marker.len() + tiff.len()).to_u8(), 0, 0, 0] { body.push(b) }
+            for b in marker { body.push(b) }
+            for b in tiff { body.push(b) }
+            let data: Vec<u8> = [82, 73, 70, 70]
+            for i in 0..4 { data.push((body.len() >> (8 * i).to_u32()).to_u8()) }
+            for b in body { data.push(b) }
+            assert probe(data)?.orientation == pix.Orientation.Rotate90
+            assert decode(data, pix.Options {})?.orientation == pix.Orientation.Rotate90
+        }
+    }
+}
+
+test "segmentation without segment data decodes as in libwebp" {
+    provide { std.tasks.PoolTasks } {
+        // 16 by 16, quantiser index 100, segmentation on, neither map nor data.
+        let data: [u8] = [
+            82, 73, 70, 70, 36, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 32, 24, 0, 0, 0, 16, 1, 0, 157, 1, 42, 16, 0, 16, 0, 33, 64, 50, 0, 0, 3, 112, 0,
+            254, 83, 31, 245, 64, 0,
+        ]
+        let yuv = planes_of(move decode(data, pix.Options {})?)?
+        assert yuv.y.data[0] == 129 && yuv.cb.data[0] == 130 && yuv.cr.data[0] == 128
+    }
+}
+
+test "damaged files end in a value or an error" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs } {
+        let r = TestRandom { state: 77 }
+        for name in NAMES {
+            let data = load(name)?
+            let refused: u64 = 0
+            for cut in 0..data.len() { if (try decode(data[0..cut], pix.Options {})).err().is_some() { refused += 1 } }
+            assert refused == data.len()
+            for _ in 0..150 {
+                let bad = data.clone()
+                let reach = if draw(mut r, 2) == 0 { std.num.min(data.len(), 80) } else { data.len() }
+                for _ in 0..1 + draw(mut r, 6) {
+                    let at = draw(mut r, reach)
+                    bad[at] = draw(mut r, 256).to_u8()
+                }
+                let options = pix.Options { long_edge: draw(mut r, 60).to_u32(), max_pixels: 1_000_000 }
+                if (try decode(bad, options)) is .Ok(image) { assert image.full_w > 0 }
+            }
+        }
+    }
+}

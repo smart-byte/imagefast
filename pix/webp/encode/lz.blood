@@ -1,0 +1,78 @@
+/// Backward references for VP8L: copies of `len` pixels from `dist` pixels back, with literals between them. Pixels are
+/// four bytes each: blue, green, red, alpha.
+namespace pix.webp.encode
+
+/// Literals and then a copy; the last one of a part ends with `len` 0.
+@derive(Copy)
+priv struct Token { pub literals: u32, pub len: u32, pub dist: u32 }
+
+/// Shortest copy of the pixels to the left or above, and from elsewhere, where the distance takes more bits.
+priv const MIN_NEAR: u64 = 3
+priv const MIN_FAR: u64 = 4
+priv const MAX_MATCH: u64 = 4096
+/// Distance codes above 120 are sent as `dist + 120`, and the largest code is 2^20.
+priv const MAX_DIST: u64 = 1_048_576 - 120
+
+priv const TABLE_BITS: u32 = 15
+/// Pixels before a part that its table begins with.
+priv const LEAD: u64 = 1 << 16
+
+@inline(always)
+priv fn pair(px: [u8], at: u64) -> u64 { std.bytes.load_u64_le(px, 4 * at) }
+
+@inline(always) @overflow(wrap)
+priv fn slot(pair: u64) -> u64 { (pair * 0x9E37_79B9_7F4A_7C15) >> (64 - TABLE_BITS) }
+
+/// Length of the match of the pixels from `at` on with those `dist` before, up to `limit`. Copies may overlap.
+@inline(always)
+priv fn run_len(px: [u8], at: u64, dist: u64, limit: u64) -> u64 {
+    let k: u64 = 0
+    while k + 2 <= limit {
+        let change = pair(px, at + k) ^ pair(px, at + k - dist)
+        if change != 0 { return if change.to_u32() == 0 { k + 1 } else { k } }
+        k += 2
+    }
+    if k < limit && std.bytes.load_u32_le(px, 4 * (at + k)) == std.bytes.load_u32_le(px, 4 * (at + k - dist)) { k + 1 } else { k }
+}
+
+/// Greedy parse of pixels `from..to` in rows of `w`. Candidates are the left neighbour, the pixel above and the last place
+/// with the same pair of pixels.
+priv fn lz_tokens(px: [u8], w: u64, from: u64, to: u64) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let table = Vec.filled<u32>(1 << TABLE_BITS.to_u64(), 0)
+    for i in from - std.num.min(from, LEAD)..from { table[slot(pair(px, i))] = i.to_u32() + 1 }
+    let (i, begin) = (from, from)
+    while i + MIN_NEAR <= to {
+        let two = pair(px, i)
+        let at = slot(two)
+        let last = table[at].to_u64()
+        table[at] = i.to_u32() + 1
+        let (len, dist): (u64, u64) = (0, 0)
+        let limit = std.num.min(to - i, MAX_MATCH)
+        if i > 0 && pair(px, i - 1) == two { len = run_len(px, i, 1, limit); dist = 1 }
+        if i >= w && pair(px, i - w) == two {
+            let l = run_len(px, i, w, limit)
+            if l > len { len = l; dist = w }
+        }
+        if len < MIN_NEAR { len = 0 }
+        if last > 0 && i + 1 - last <= MAX_DIST && pair(px, last - 1) == two {
+            let l = run_len(px, i, i + 1 - last, limit)
+            if l > len && l >= MIN_FAR { len = l; dist = i + 1 - last }
+        }
+        if len == 0 {
+            i += 1
+            continue
+        }
+        out.push(Token { literals: (i - begin).to_u32(), len: len.to_u32(), dist: dist.to_u32() })
+        // Later copies look at every pixel, so that some places of a long one are enough to find it.
+        let k = i + 1
+        i += len
+        while k < i && k + 1 < to {
+            table[slot(pair(px, k))] = k.to_u32() + 1
+            k += if len < 32 { 1 } else { 4 }
+        }
+        begin = i
+    }
+    out.push(Token { literals: (to - begin).to_u32(), len: 0, dist: 0 })
+    out
+}

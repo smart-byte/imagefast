@@ -1,0 +1,121 @@
+/// Image sequences without a still picture: their first sample is the picture.
+namespace pix.heif
+
+/// The first sample of the picture track, or of the video track when there is no picture track. Thumbnail tracks and auxiliary
+/// ones such as depth are skipped; a sequence with an alpha track is unsupported because its pictures would lose it.
+priv fn first_of_sequence(bytes: [u8], moov: pix.bmff.Section) -> Picture fails { pix.Error } {
+    let traks: Vec<pix.bmff.Section> = []
+    for trak in pix.bmff.list(bytes, moov.from, moov.to) {
+        if trak.kind != pix.bmff.code(b"trak") || is_empty(bytes, trak)? { continue }
+        if pix.bmff.inside(bytes, trak, [b"tref", b"auxl"]) is .None { traks.push(trak) } else if carries_alpha(bytes, trak) { fail .Unsupported }
+    }
+    for kind in [b"pict", b"vide"] {
+        for trak in traks {
+            if pix.bmff.inside(bytes, trak, [b"tref", b"thmb"]) is .Some(_) { continue }
+            let hdlr = pix.bmff.inside(bytes, trak, [b"mdia", b"hdlr"]) ?? { fail .Malformed }
+            if rd(bytes, hdlr.from + 8, 4)?.to_u32() == pix.bmff.code(kind) { return first_sample(bytes, trak)? }
+        }
+    }
+    fail .Unsupported
+}
+
+/// Whether an auxiliary track is alpha. Old files do not say what theirs is for, and then it counts as alpha.
+pub fn carries_alpha(bytes: [u8], trak: pix.bmff.Section) -> bool {
+    let .Some(stsd) = pix.bmff.inside(bytes, trak, [b"mdia", b"minf", b"stbl", b"stsd"]) else { return true }
+    let .Some(entry) = pix.bmff.read(bytes, stsd.from + 8, stsd.to) else { return true }
+    let .Some(auxi) = pix.bmff.find(bytes, entry.from + 78, entry.to, pix.bmff.code(b"auxi")) else { return true }
+    names_alpha(bytes[0..auxi.to], auxi.from + 4)
+}
+
+/// Whether a track has no samples.
+pub fn is_empty(bytes: [u8], trak: pix.bmff.Section) -> bool fails { pix.Error } {
+    let .Some(stsc) = pix.bmff.inside(bytes, trak, [b"mdia", b"minf", b"stbl", b"stsc"]) else { return false }
+    rd(bytes, stsc.from + 4, 4)? == 0
+}
+
+/// The description of the first sample of a track, whose tables are in `stbl`.
+pub fn sample_entry(bytes: [u8], stbl: pix.bmff.Section) -> pix.bmff.Section fails { pix.Error } {
+    let stsd = pix.bmff.inside(bytes, stbl, [b"stsd"]) ?? { fail .Malformed }
+    // The first chunk holds the first sample, and the first entry of `stsc` says which description it uses.
+    let stsc = pix.bmff.inside(bytes, stbl, [b"stsc"]) ?? { fail .Malformed }
+    if rd(bytes, stsc.from + 4, 4)? == 0 { fail .Malformed }
+    let index = rd(bytes, stsc.from + 16, 4)?
+    if index == 0 || index > rd(bytes, stsd.from + 4, 4)? { fail .Malformed }
+    let .Some(entry) = pix.bmff.read(bytes, stsd.from + 8, stsd.to) else { fail .Malformed }
+    for _ in 1..index {
+        let .Some(next) = pix.bmff.read(bytes, entry.to, stsd.to) else { fail .Malformed }
+        entry = next
+    }
+    entry
+}
+
+priv fn first_sample(bytes: [u8], trak: pix.bmff.Section) -> Picture fails { pix.Error } {
+    check_edits(bytes, trak)?
+    let stbl = pix.bmff.inside(bytes, trak, [b"mdia", b"minf", b"stbl"]) ?? { fail .Malformed }
+    let entry = sample_entry(bytes, stbl)?
+    if !is_coded(entry.kind) { fail .Unsupported }
+    let w = rd(bytes, entry.from + 24, 2)?.to_u32()
+    let h = rd(bytes, entry.from + 26, 2)?.to_u32()
+    let stsz = pix.bmff.inside(bytes, stbl, [b"stsz"]) ?? { fail .Malformed }
+    let size = rd(bytes, stsz.from + 4, 4)?
+    if size == 0 { size = rd(bytes, stsz.from + 12, 4)? }
+    let at = if pix.bmff.find(bytes, stbl.from, stbl.to, pix.bmff.code(b"co64")) is .Some(co) { rd(bytes, co.from + 8, 8)? }
+        else { rd(bytes, (pix.bmff.inside(bytes, stbl, [b"stco"]) ?? { fail .Malformed }).from + 8, 4)? }
+    if w == 0 || h == 0 { fail .Malformed }
+    let item = Item { id: 0, w, h, ranges: [ByteRange { from: at, to: at.saturating_add(size) }], config: .None }
+    let nclx: Option<Nclx> = .None
+    let icc: Option<ByteRange> = .None
+    let props: Vec<Prop> = []
+    // The boxes follow the fixed fields of a visual sample entry.
+    for b in pix.bmff.list(bytes, entry.from + 78, entry.to) {
+        let prop = read_prop(bytes, b)?
+        props.push(prop)
+        match prop {
+            .Hvcc(r) => item.config = .Some(.Hevc(r)),
+            .Av1c(r) => item.config = .Some(.Av1(r)),
+            .Nclx(n) => nclx = .Some(n),
+            .Icc(r) => icc = .Some(r),
+            _ => {},
+        }
+    }
+    let transform = fold(props, w, h)?
+    let turn = turn_of(bytes, trak)?
+    if turn != .Up {
+        if transform.orientation != .Up { fail .Unsupported }
+        transform.orientation = turn
+    }
+    Picture { shape: .Coded(move item), w, h, transform, nclx, icc }
+}
+
+/// How the matrix in the track header turns or mirrors the picture.
+priv fn turn_of(bytes: [u8], trak: pix.bmff.Section) -> pix.Orientation fails { pix.Error } {
+    let .Some(head) = pix.bmff.inside(bytes, trak, [b"tkhd"]) else { return .Up }
+    let at = head.from + (if rd(bytes, head.from, 1)? == 1 { 52 } else { 40 })
+    // The point (x, y) goes to (a x + c y, b x + d y). A one has 16 bits behind the point.
+    let (a, b, c, d) = (rd_i32(bytes, at)?, rd_i32(bytes, at + 4)?, rd_i32(bytes, at + 12)?, rd_i32(bytes, at + 16)?)
+    for v in [a, b, c, d] { if v != 0 && v != 0x1_0000 && v != -0x1_0000 { fail .Unsupported } }
+    if (a == 0) != (d == 0) || (b == 0) != (c == 0) || (a == 0) == (b == 0) { fail .Unsupported }
+    orientation_of(a >> 16, c >> 16, b >> 16, d >> 16)
+}
+
+/// Fails if the edit list of the track begins behind its first sample, which then is no part of the presentation.
+priv fn check_edits(bytes: [u8], trak: pix.bmff.Section) fails { pix.Error } {
+    let .Some(e) = pix.bmff.inside(bytes, trak, [b"edts", b"elst"]) else { return }
+    let own = bytes[0..e.to]
+    // An entry has a duration and then the media time where it begins, all ones for a pause.
+    let (size, width, pause) = if rd(own, e.from, 1)? == 1 { (20u64, 8u64, std.u64.MAX) } else { (12u64, 4u64, 0xffff_ffffu64) }
+    for i in 0..rd(own, e.from + 4, 4)? {
+        let begin = rd(own, e.from + 8 + i * size + width, width)?
+        if begin == pause { continue }
+        // The sample is shown from its composition offset on, for as long as it lasts.
+        let late = begin.to_i64().saturating_sub(first_entry(bytes, trak, b"ctts")?.to_u32().to_i32().to_i64())
+        if late > 0 && late >= first_entry(bytes, trak, b"stts")?.to_i64() { fail .Unsupported }
+        return
+    }
+}
+
+/// The value for the first sample in a table that has a number of samples and a value in each entry, 0 without one.
+priv fn first_entry(bytes: [u8], trak: pix.bmff.Section, table: [u8; 4]) -> u64 fails { pix.Error } {
+    let .Some(t) = pix.bmff.inside(bytes, trak, [b"mdia", b"minf", b"stbl", table]) else { return 0 }
+    if rd(bytes, t.from + 4, 4)? == 0 { 0 } else { rd(bytes[0..t.to], t.from + 12, 4)? }
+}

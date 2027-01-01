@@ -1,0 +1,251 @@
+/// Builds small files of every kind the reader knows.
+namespace pix.raw.sony
+
+/// One directory entry; values of up to four bytes stand in it.
+@derive(Copy)
+priv struct Tag { id: u16, kind: u16, count: u64, value: u64 }
+
+priv fn put(mut out: Vec<u8>, v: u64, bytes: u64) {
+    for i in 0..bytes { out.push((v >> (i * 8)).to_u8()) }
+}
+
+priv fn put_directory(mut out: Vec<u8>, tags: [Tag]) {
+    put(mut out, tags.len(), 2)
+    for t in tags {
+        put(mut out, t.id.to_u64(), 2)
+        put(mut out, t.kind.to_u64(), 2)
+        put(mut out, t.count, 4)
+        put(mut out, t.value, 4)
+    }
+    put(mut out, 0, 4)
+}
+
+/// What the test files differ in.
+priv struct Shot {
+    w: u64,
+    h: u64,
+    compression: u64 = 32767,
+    /// 32803 for photosites, 6 for brightness and colours.
+    kind: u64 = 32803,
+    model: str = "ILCE-7M3",
+    /// Side of a tile, 0 for one strip.
+    tile: u64 = 0,
+    /// Height of a tile where it is not square.
+    tall: u64 = 0,
+    /// Strip or tiles, and how long each is.
+    data: Vec<u8>,
+    sizes: Vec<u64> = [],
+}
+
+priv const KEY: u64 = 0x44332211
+
+/// A first directory with the model and the private data, whose directory of levels is encrypted, and a sub-directory
+/// for the sensor data.
+priv fn arw(s: view Shot) -> Vec<u8> {
+    let first_at: u64 = 8
+    let first_size: u64 = 2 + 12 * 5 + 4
+    let raw_size: u64 = 2 + 12 * 16 + 4
+    let raw_at = first_at + first_size
+    let private_at = raw_at + raw_size
+    let levels_at = private_at + 2 + 12 * 3 + 4
+    let levels_size: u64 = 2 + 12 * 2 + 4 + 16 + 2
+    let extra_at = levels_at + levels_size
+    let model = std.bytes.of_str(s.model)
+    let bends_at = extra_at + 32
+    let corner_at = bends_at + 8
+    let lists_at = corner_at + 8
+    let count = s.sizes.len()
+    let data_at = lists_at + count * 8
+
+    let levels: Vec<u8> = []
+    put_directory(mut levels, [
+        Tag { id: 0x7310, kind: 3, count: 4, value: levels_at + 30 },
+        Tag { id: 0x7313, kind: 8, count: 4, value: levels_at + 38 },
+    ])
+    for v in [512u64, 513, 514, 515, 2048, 1024, 1024, 1536] { put(mut levels, v, 2) }
+    put(mut levels, 0, 2)
+    let hidden = decrypt(levels, KEY.to_u32())
+
+    let out: Vec<u8> = b"II\x2a\x00\x08\x00\x00\x00".to_vec()
+    put_directory(mut out, [
+        Tag { id: 271, kind: 2, count: 4, value: 0x594e4f53 },
+        Tag { id: 272, kind: 2, count: model.len() + 1, value: extra_at },
+        Tag { id: 274, kind: 3, count: 1, value: 6 },
+        Tag { id: 330, kind: 4, count: 1, value: raw_at },
+        Tag { id: 50740, kind: 1, count: 4, value: private_at },
+    ])
+    put_directory(mut out, [
+        Tag { id: 256, kind: 4, count: 1, value: s.w },
+        Tag { id: 257, kind: 4, count: 1, value: s.h },
+        Tag { id: 258, kind: 3, count: 1, value: 14 },
+        Tag { id: 259, kind: 3, count: 1, value: s.compression },
+        Tag { id: 262, kind: 3, count: 1, value: s.kind },
+        Tag { id: 273, kind: 4, count: 1, value: data_at },
+        Tag { id: 279, kind: 4, count: 1, value: s.data.len() },
+        Tag { id: 0x7010, kind: 3, count: 4, value: bends_at },
+        Tag { id: 322, kind: 3, count: 1, value: s.tile },
+        Tag { id: 323, kind: 3, count: 1, value: if s.tall > 0 { s.tall } else { s.tile } },
+        Tag { id: 324, kind: 4, count, value: if count == 1 { data_at } else { lists_at } },
+        Tag { id: 325, kind: 4, count, value: if count == 1 { s.sizes[0] } else { lists_at + count * 4 } },
+        Tag { id: 33422, kind: 1, count: 4, value: 0x02010100 },
+        Tag { id: 50717, kind: 4, count: 1, value: 16300 },
+        Tag { id: 50719, kind: 4, count: 2, value: corner_at },
+        Tag { id: 50720, kind: 4, count: 2, value: extra_at + 24 },
+    ])
+    put_directory(mut out, [
+        Tag { id: 0x7200, kind: 4, count: 1, value: levels_at },
+        Tag { id: 0x7201, kind: 4, count: 1, value: levels_size },
+        Tag { id: 0x7221, kind: 7, count: 4, value: KEY },
+    ])
+    out.push_bytes(hidden)
+    out.push_bytes(model)
+    while out.len() < extra_at + 24 { out.push(0) }
+    put(mut out, s.w - 4, 4)
+    put(mut out, s.h - 3, 4)
+    for v in [8000u64, 10400, 12900, 14100] { put(mut out, v, 2) }
+    put(mut out, 2, 4)
+    put(mut out, 1, 4)
+    let at = data_at
+    for size in s.sizes {
+        put(mut out, at, 4)
+        at += size
+    }
+    for size in s.sizes { put(mut out, size, 4) }
+    out.push_bytes(s.data)
+    out
+}
+
+/// Repeatable random numbers.
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn roll(mut d: Dice, below: u64) -> u64 {
+    d.state ^= d.state << 13
+    d.state ^= d.state >> 7
+    d.state ^= d.state << 17
+    (d.state >> 20) % below
+}
+
+priv fn noise(n: u64, seed: u64) -> Vec<u8> {
+    let d = Dice { state: seed }
+    [roll(mut d, 256).to_u8() for _ in 0..n]
+}
+
+/// Values that wander, as a picture has them.
+priv fn drift(n: u64, seed: u64, most: u64) -> Vec<u16> {
+    let d = Dice { state: seed }
+    let v = most / 2
+    let out: Vec<u16> = []
+    for _ in 0..n {
+        let step = roll(mut d, if roll(mut d, 20) == 0 { most } else { 40 })
+        v = if roll(mut d, 2) == 0 { v.saturating_sub(step) } else { std.num.min(v + step, most) }
+        out.push(v.to_u16())
+    }
+    out
+}
+
+/// Bits from the highest down.
+priv struct Bits { out: Vec<u8>, held: u64 = 0, count: u64 = 0, stuffed: bool }
+
+priv fn put_bits(mut b: Bits, v: u64, n: u64) {
+    b.held = b.held << n | v & ((1 << n) - 1)
+    b.count += n
+    while b.count >= 8 {
+        let byte = (b.held >> (b.count - 8)).to_u8()
+        b.out.push(byte)
+        if b.stuffed && byte == 255 { b.out.push(0) }
+        b.count -= 8
+        b.held &= (1 << b.count) - 1
+    }
+}
+
+/// The bits a difference needs, and those that spell it.
+@overflow(wrap)
+priv fn spelled(d: i32) -> (u64, u64) {
+    let size: u64 = 0
+    let left = if d < 0 { -d } else { d }
+    while left > 0 { left = left >> 1; size += 1 }
+    (size, (if d < 0 { d - 1 } else { d }).to_i64().to_u64())
+}
+
+/// The stream of the first ARW files.
+priv fn column_stream(samples: [u16], w: u64, h: u64) -> Vec<u8> {
+    let b = Bits { out: [], stuffed: false }
+    let before: i32 = 0
+    for c in 0..w {
+        for i in 0..h {
+            let row = if i < h / 2 { i * 2 } else { (i - h / 2) * 2 + 1 }
+            let v = samples[row * w + w - 1 - c].to_i32()
+            let (size, low) = spelled(v - before)
+            before = v
+            match size {
+                0 => put_bits(mut b, 3, 3),
+                1 => put_bits(mut b, 3, 2),
+                2 => put_bits(mut b, 2, 2),
+                3 => put_bits(mut b, 2, 3),
+                4 => put_bits(mut b, 1, 3),
+                _ => put_bits(mut b, 1, size - 1),
+            }
+            put_bits(mut b, low, size)
+        }
+    }
+    put_bits(mut b, 0, 7)
+    move b.out
+}
+
+/// A lossless JPEG with a code of five bits for every size. `lumas` samples come before the two colours, or 0 for
+/// frames of four equal components. Differences are in the order of the stream.
+priv fn jpeg(w: u64, h: u64, lumas: u64, precision: u8, differences: [i32]) -> Vec<u8> {
+    let n: u64 = if lumas == 0 { 4 } else { 3 }
+    let out: Vec<u8> = b"\xff\xd8\xff\xc3\x00".to_vec()
+    out.push((8 + 3 * n).to_u8())
+    out.push(precision)
+    for v in [h, w] {
+        out.push((v >> 8).to_u8())
+        out.push(v.to_u8())
+    }
+    out.push(n.to_u8())
+    for i in 0..n {
+        out.push(i.to_u8())
+        out.push(if i > 0 || lumas == 0 { 0x11 } else if lumas == 2 { 0x21 } else { 0x22 })
+        out.push(0)
+    }
+    out.push_bytes(b"\xff\xc4\x00\x23\x00\x00\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    for i in 0..16u64 { out.push(i.to_u8()) }
+    out.push_bytes(b"\xff\xda\x00")
+    out.push((6 + 2 * n).to_u8())
+    out.push(n.to_u8())
+    for i in 0..n {
+        out.push(i.to_u8())
+        out.push(0)
+    }
+    out.push_bytes(b"\x01\x00\x00")
+    let b = Bits { out, stuffed: true }
+    for d in differences {
+        let (size, low) = spelled(d)
+        put_bits(mut b, size, 5)
+        put_bits(mut b, low, size)
+    }
+    put_bits(mut b, 127, 7)
+    b.out.push_bytes(b"\xff\xd9")
+    move b.out
+}
+
+/// A tile of photosites: a JPEG of half its size with the four samples of each square.
+priv fn square_tile(samples: [u16], side: u64) -> Vec<u8> {
+    let out: Vec<i32> = []
+    let left: [i32; 4] = [0; 4]
+    let above: [i32; 4] = [8192; 4]
+    for y in 0..side / 2 {
+        for x in 0..side / 2 {
+            for k in 0..4u64 {
+                let v = samples[(y * 2 + k / 2) * side + x * 2 + k % 2].to_i32()
+                out.push(v - (if x == 0 { above[k] } else { left[k] }))
+                if x == 0 { above[k] = v }
+                left[k] = v
+            }
+        }
+    }
+    jpeg(side / 2, side / 2, 0, 14, out)
+}

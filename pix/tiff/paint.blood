@@ -1,0 +1,288 @@
+/// Turns the samples of one row into gray or RGB, with or without alpha.
+namespace pix.tiff
+
+/// What rows need for their conversion, the same for the whole picture.
+pub struct Paint {
+    pub layout: pix.Layout,
+    pub depth: Depth,
+    /// That of real alpha with bounds, which are its own.
+    priv alpha_depth: Option<Depth>,
+    /// The samples that matter: colours, then alpha.
+    pub wanted: Vec<u64>,
+    /// Colours of a palette, red lowest.
+    priv map: Vec<u32>,
+    priv ycc: Option<YccTables>,
+    priv lab: Option<pix.icc.LabToSrgb>,
+    priv inks: Option<pix.icc.Transform>,
+}
+
+/// Room for one row at each step. Every core has its own.
+priv struct Lines {
+    /// All samples of a row.
+    samples: Vec<u8> = [],
+    codes: Vec<u16> = [],
+    /// Only the wanted samples, one behind the other for each pixel.
+    chosen: Vec<u8> = [],
+    inks: pix.Raster = pix.Raster { w: 0, h: 1, layout: .Rgba, data: [] },
+}
+
+pub fn Paint.new(dir: pix.ifd.Directory, p: view Page, profile: [u8]) -> Paint needs { std.tasks.Tasks } fails { pix.Error } {
+    let has_alpha = p.alpha.is_some()
+    let wanted = [i for i in 0..colour_samples(p.space)]
+    if p.alpha is .Some(a) { wanted.push(a) }
+    let gray = p.space == .White || p.space == .Black
+    let layout: pix.Layout = if gray { if has_alpha { .GrayAlpha } else { .Gray } } else if has_alpha { .Rgba } else { .Rgb }
+    // One scale serves all colours: from the lowest of their bounds to the highest.
+    let (lowest, highest) = (real_of(dir, TAG_LOWEST, 0, 0.0), real_of(dir, TAG_HIGHEST, 0, 1.0))
+    for i in 1..colour_samples(p.space) {
+        lowest = std.num.min(lowest, real_of(dir, TAG_LOWEST, i, lowest))
+        highest = std.num.max(highest, real_of(dir, TAG_HIGHEST, i, highest))
+    }
+    let bounded = dir.find(TAG_LOWEST).is_some() && dir.find(TAG_HIGHEST).is_some()
+    let alpha_depth: Option<Depth> = match p.alpha {
+        .Some(a) if bounded && p.format == .Real => .Some(Depth.new(p.bits, .Real, p.big_endian, real_of(dir, TAG_LOWEST, a, lowest), real_of(dir, TAG_HIGHEST, a, highest))),
+        _ => .None,
+    }
+    Paint {
+        layout, wanted, alpha_depth: move alpha_depth,
+        depth: Depth.new(p.bits, p.format, p.big_endian, if bounded { lowest } else { 0.0 }, if bounded { highest } else { 1.0 }),
+        map: if p.space == .Palette { palette_of(dir, p.bits)? } else { [] },
+        ycc: if p.space == .Ycc { .Some(ycc_of(dir, if p.format == .Real { 8 } else { p.bits })?) } else { .None },
+        lab: if p.space == .Lab || p.space == .LabOffset { .Some(pix.icc.LabToSrgb.new()?) } else { .None },
+        inks: if p.space == .Inks && !profile.is_empty() { (try pix.icc.Transform.new(profile)).ok() } else { .None },
+    }
+}
+
+/// The levels of the picture's YCbCr samples with `bits` bits each, as 8-bit codes for the tables.
+priv fn levels_of(dir: pix.ifd.Directory, bits: u64) -> [f64; 6] {
+    // The shift of 64 bits would overflow, so the top value is written out.
+    let top: f64 = if bits == 64 { 18446744073709551615.0 } else { ((1u64 << bits) - 1).to_f64() }
+    let middle = (top + 1.0) / 2.0
+    let fallback: [f64; 6] = [0.0, top, middle, top, middle, top]
+    let range: [f64; 6] = [0.0; 6]
+    for i in 0..6u64 {
+        let v = real_of(dir, TAG_REFERENCE_BLACK_WHITE, i, fallback[i])
+        range[i] = if bits == 8 { v } else { (v * 255.0 / top + 0.5).to_i32().to_f64() }
+    }
+    range
+}
+
+priv fn ycc_of(dir: pix.ifd.Directory, bits: u64) -> YccTables fails { pix.Error } {
+    let weights: [f64; 3] = [0.299, 0.587, 0.114]
+    for i in 0..3u64 { weights[i] = real_of(dir, TAG_YCC_WEIGHTS, i, weights[i]) }
+    YccTables.new(weights, levels_of(dir, bits))?
+}
+
+/// All reds, all greens, all blues, each with 16 bits; some writers use only the lower eight.
+priv fn palette_of(dir: pix.ifd.Directory, bits: u64) -> Vec<u32> fails { pix.Error } {
+    let size = 1u64 << bits
+    let .Some(e) = dir.find(TAG_COLOR_MAP) else { fail .Malformed }
+    if e.count < size * 3 { fail .Malformed }
+    let values = [number(dir.tiff, e, i)? for i in 0..size * 3]
+    let wide = values.any { v => v > 255 }
+    let out: Vec<u32> = []
+    for i in 0..size {
+        let colour: u32 = 0
+        for c in 0..3u64 { colour |= ((if wide { values[c * size + i] >> 8 } else { values[c * size + i] }) & 255).to_u32() << (c * 8).to_u32() }
+        out.push(colour)
+    }
+    out
+}
+
+/// Whether the samples of a row are already pixels, so that only their depth has to change.
+pub fn Paint.plain(paint: view Paint, p: view Page) -> bool {
+    match p.space {
+        .White | .Black | .Rgb => !p.planar && paint.wanted.len() == p.samples && (p.alpha is .None || p.alpha == .Some(p.samples - 1)),
+        _ => false,
+    }
+}
+
+/// Row `y` of the blocks in `band` to pixels in `out`.
+pub fn Paint.row(paint: view Paint, p: view Page, band: Band, y: u64, mut lines: Lines, mut out: [u8]) needs { std.tasks.Tasks } {
+    if p.space == .Palette {
+        paint.mapped(p, band, y, mut lines, mut out)
+    } else if paint.lab is .Some(t) {
+        paint.lab_row(t, p, band, y, mut lines, mut out)
+    } else if p.space == .Ycc && p.subsampled() {
+        let .Some(t) = paint.ycc else { return }
+        for x in 0..p.across {
+            let left = x * p.block_w
+            let units = band.row(p, 0, x, y / p.sub_y)
+            t.units(units, p.sub_x, p.sub_y, y % p.sub_y, std.num.min(p.block_w, p.w - left), mut out[left * 3..])
+        }
+    } else if paint.plain(p) {
+        paint.unpack(p, band, 0, y, mut out)
+    } else {
+        paint.choose(p, band, y, mut lines)
+        paint.colour(p, mut lines, mut out)
+    }
+    if p.space == .White { invert(mut out, paint.layout.channels()) }
+    if p.premultiplied { divide_alpha(mut out, paint.layout.channels()) }
+}
+
+/// The samples of a row of one plane, as bytes.
+priv fn Paint.unpack(paint: view Paint, p: view Page, band: Band, plane: u64, y: u64, mut out: [u8]) {
+    let n = p.chunk_samples()
+    for x in 0..p.across {
+        let left = x * p.block_w
+        let count = std.num.min(p.block_w, p.w - left) * n
+        let src = band.row(p, plane, x, y)
+        // Data that ends early leaves the rest at 0.
+        let there = std.num.min(count, src.len() * 8 / p.bits)
+        paint.depth.to_bytes(src, there, mut out[left * n..left * n + count])
+        if paint.alpha_depth is .Some(d) && p.alpha is .Some(a) {
+            if !p.planar {
+                for i in 0..there / n { d.to_bytes(src[(i * n + a) * p.bits / 8..], 1, mut out[(left + i) * n + a..]) }
+            } else if paint.wanted[plane] == a {
+                d.to_bytes(src, there, mut out[left..left + count])
+            }
+        }
+        for i in there..count { out[left * n + i] = 0 }
+    }
+}
+
+/// Collects the wanted samples of a row in `lines.chosen`.
+priv fn Paint.choose(paint: view Paint, p: view Page, band: Band, y: u64, mut lines: Lines) {
+    let m = paint.wanted.len()
+    at_least(mut lines.chosen, p.w * m, 0)
+    if p.planar {
+        at_least(mut lines.samples, p.w, 0)
+        for i in 0..m {
+            paint.unpack(p, band, i, y, mut lines.samples)
+            for x in 0..p.w { lines.chosen[x * m + i] = lines.samples[x] }
+        }
+    } else if m == p.samples {
+        paint.unpack(p, band, 0, y, mut lines.chosen)
+    } else {
+        at_least(mut lines.samples, p.w * p.samples, 0)
+        paint.unpack(p, band, 0, y, mut lines.samples)
+        for i in 0..m {
+            let from = paint.wanted[i]
+            for x in 0..p.w { lines.chosen[x * m + i] = lines.samples[x * p.samples + from] }
+        }
+    }
+}
+
+/// Pixels from the wanted samples.
+priv fn Paint.colour(paint: view Paint, p: view Page, mut lines: Lines, mut out: [u8]) needs { std.tasks.Tasks } {
+    let (m, ch) = (paint.wanted.len(), paint.layout.channels())
+    let n = p.w
+    match p.space {
+        .Ycc => {
+            let .Some(t) = paint.ycc else { return }
+            let tables = t.tables.view()
+            for x in 0..n {
+                let (r, g, b) = ycc_to_rgb(tables, lines.chosen[x * m], lines.chosen[x * m + 1], lines.chosen[x * m + 2])
+                out[x * ch] = r
+                out[x * ch + 1] = g
+                out[x * ch + 2] = b
+            }
+        },
+        .Inks => paint.inks_to_rgb(m, ch, n, mut lines, mut out),
+        _ => {
+            std.slice.copy_bytes(mut out, lines.chosen[0..n * ch])
+            return
+        },
+    }
+    if ch == 4 { for x in 0..n { out[x * 4 + 3] = lines.chosen[x * m + m - 1] } }
+}
+
+priv fn Paint.inks_to_rgb(paint: view Paint, m: u64, ch: u64, n: u64, mut lines: Lines, mut out: [u8]) needs { std.tasks.Tasks } {
+    if paint.inks is .Some(t) {
+        lines.inks.w = n.to_u32()
+        clear_to(mut lines.inks.data, n * 4, 0)
+        for x in 0..n { for c in 0..4u64 { lines.inks.data[x * 4 + c] = lines.chosen[x * m + c] } }
+        if (try t.apply_cmyk(mut lines.inks, false)) is .Ok(_) {
+            for x in 0..n { for c in 0..3u64 { out[x * ch + c] = lines.inks.data[x * 4 + c] } }
+            return
+        }
+    }
+    for x in 0..n {
+        let light = 255 - lines.chosen[x * m + 3].to_u32()
+        for c in 0..3u64 { out[x * ch + c] = (((255 - lines.chosen[x * m + c].to_u32()) * light + 127) / 255).to_u8() }
+    }
+}
+
+/// A row of a palette picture.
+priv fn Paint.mapped(paint: view Paint, p: view Page, band: Band, y: u64, mut lines: Lines, mut out: [u8]) {
+    let ch = paint.layout.channels()
+    let n = p.chunk_samples()
+    let map = paint.map.view_of()
+    at_least(mut lines.codes, p.block_w * n, 0)
+    for x in 0..p.across {
+        let left = x * p.block_w
+        let count = std.num.min(p.block_w, p.w - left)
+        let src = band.row(p, 0, x, y)
+        let there = std.num.min(count, src.len() * 8 / (p.bits * n))
+        paint.depth.codes(src, there * n, mut lines.codes)
+        for i in there * n..count * n { lines.codes[i] = 0 }
+        for i in 0..count {
+            let colour = map[lines.codes[i * n].to_u64()]
+            let to = (left + i) * ch
+            out[to] = colour.to_u8()
+            out[to + 1] = (colour >> 8).to_u8()
+            out[to + 2] = (colour >> 16).to_u8()
+        }
+    }
+    let .Some(alpha) = p.alpha else { return }
+    at_least(mut lines.samples, p.w * n, 0)
+    paint.unpack(p, band, if p.planar { 1 } else { 0 }, y, mut lines.samples)
+    for x in 0..p.w { out[x * 4 + 3] = lines.samples[if p.planar { x } else { x * n + alpha }] }
+}
+
+/// A row of L*a*b*, which needs all bits and has signed samples of its own kind.
+priv fn Paint.lab_row(paint: view Paint, t: pix.icc.LabToSrgb, p: view Page, band: Band, y: u64, mut lines: Lines, mut out: [u8]) {
+    let ch = paint.layout.channels()
+    let n = p.chunk_samples()
+    let top: f64 = if p.bits == 8 { 255.0 } else if p.space == .Lab { 65535.0 } else { 65280.0 }
+    let unit: f64 = if p.bits == 8 { 1.0 } else { 1.0 / 256.0 }
+    let planes: u64 = if p.planar { 3 } else { 1 }
+    let half = 1u32 << (p.bits - 1).to_u32()
+    // Flipping the highest bit turns signed samples into those with an offset.
+    let flip = if p.space == .Lab { half } else { 0 }
+    at_least(mut lines.codes, p.block_w * n * 3, 0)
+    for x in 0..p.across {
+        let left = x * p.block_w
+        let count = std.num.min(p.block_w, p.w - left)
+        for i in 0..planes {
+            let src = band.row(p, i, x, y)
+            let there = std.num.min(count, src.len() * 8 / (p.bits * n)) * n
+            let to = i * p.block_w
+            paint.depth.codes(src, there, mut lines.codes[to..])
+            for k in there..count * n { lines.codes[to + k] = 0 }
+        }
+        let (step, next): (u64, u64) = if p.planar { (1, p.block_w) } else { (n, 1) }
+        for i in 0..count {
+            let l = lines.codes[i * step].to_f64() * 100.0 / top
+            let a = ((lines.codes[i * step + next].to_u32() ^ flip).to_f64() - half.to_f64()) * unit
+            let b = ((lines.codes[i * step + next * 2].to_u32() ^ flip).to_f64() - half.to_f64()) * unit
+            let rgb = t.convert(l, a, b)
+            for c in 0..3u64 { out[(left + i) * ch + c] = rgb[c] }
+        }
+    }
+    let .Some(alpha) = p.alpha else { return }
+    at_least(mut lines.samples, p.w * n, 0)
+    paint.unpack(p, band, if p.planar { 3 } else { 0 }, y, mut lines.samples)
+    for x in 0..p.w { out[x * 4 + 3] = lines.samples[if p.planar { x } else { x * n + alpha }] }
+}
+
+priv fn invert(mut row: [u8], ch: u64) {
+    if ch == 1 {
+        for v in mut row { v ^= 255 }
+    } else {
+        for i in 0..row.len() / 2 { row[i * 2] ^= 255 }
+    }
+}
+
+/// Divides colours by alpha, the last channel.
+priv fn divide_alpha(mut row: [u8], ch: u64) {
+    if ch != 2 && ch != 4 { return }
+    for i in 0..row.len() / ch {
+        let a = row[i * ch + ch - 1].to_u32()
+        if a == 255 { continue }
+        for c in 0..ch - 1 {
+            let v = row[i * ch + c].to_u32()
+            row[i * ch + c] = if a == 0 { 0 } else { std.num.min((v * 255 + a / 2) / a, 255).to_u8() }
+        }
+    }
+}

@@ -1,0 +1,128 @@
+/// What a frame stores apart from the coefficients, all of it predicted from the samples around: the means of the blocks, the
+/// shapes and the fineness of these, and how the colours follow brightness. Each part covers 256 by 256 blocks. An alpha
+/// channel is coded in the same way, but with the groups.
+namespace pix.jxl.encode
+
+/// Side of a part in blocks.
+priv const PART_BLOCKS: u64 = 256
+
+/// The symbols of a part.
+priv struct Coarse { pub low: Vec<u16> = [], pub layout: Vec<u16> = [], pub blocks: u64 = 0 }
+
+/// The first context of the samples of each kind.
+@derive(Copy)
+priv struct Contexts { pub alpha: u64, pub low: u64, pub tints: u64, pub shapes: u64, pub fineness: u64, pub sharpness: u64 }
+
+/// Strength of the edge-preserving filter, the same everywhere.
+priv const SHARPNESS: u64 = 4
+
+/// The contexts, and the parts of the tree in the order that the format numbers streams and channels in. `parts` is how
+/// many parts of 256 by 256 blocks there are. The alpha channel of a picture with a single group comes first, others last.
+priv fn contexts_of(parts: u64, alpha: bool, alone: bool) -> (Contexts, Vec<Part>) {
+    let out: Vec<Part> = []
+    let c = Contexts { alpha: 0, low: CLASSES, tints: 4 * CLASSES, shapes: 4 * CLASSES + 2, fineness: 4 * CLASSES + 4, sharpness: 4 * CLASSES + 5 }
+    if alpha && alone { out.push(Part { base: c.alpha, property: STREAM, limit: 0 }) }
+    for i in 0..3 { out.push(Part { base: c.low + CLASSES * i, limit: i, property: if i == 2 { STREAM } else { CHANNEL } }) }
+    out[out.len() - 1].limit = parts
+    for i in 0..2 { out.push(Part { base: c.tints + i, classes: 1, limit: i }) }
+    // A row with shapes, those after a usual one apart from the others, and one with finenesses.
+    out.push(Part { base: c.shapes, classes: 1, predictor: BY_ZERO, property: WEST })
+    out.push(Part { base: c.shapes + 1, classes: 1, predictor: BY_ZERO, property: ROW })
+    out.push(Part { base: c.fineness, classes: 1, predictor: BY_WEST, limit: 2 })
+    out.push(Part { base: c.sharpness, classes: 1, predictor: BY_ZERO, property: STREAM, limit: 3 * parts })
+    if alpha && !alone { out.push(Part { base: c.alpha }) }
+    (c, out)
+}
+
+/// The differences of a row to what the samples around suggest, as `residual` has them for smaller numbers. Samples begin at
+/// place 1, and there is room at both ends.
+@overflow(wrap)
+priv fn push_row(mut above: [i32; 260], mut here: [i32; 260], n: u64, first: bool, context: u64, classes: u64, mut out: Vec<u16>) {
+    if first { above[1] = 0 }
+    here[0] = above[1]
+    above[0] = above[1]
+    above[n + 1] = above[n]
+    for i in 1..n + 1 {
+        let (w, nw, north, ne) = (here[i - 1], above[i - 1], above[i], above[i + 1])
+        let guess = if first { w } else { std.num.clamp(w + north - nw, std.num.min(w, north), std.num.max(w, north)) }
+        let most = if first { 0 } else { std.num.max(std.num.max((w - nw).abs(), (nw - north).abs()), (north - ne).abs()) }
+        let class = std.num.min(32 - most.to_u32().leading_zeros().to_u64(), classes - 1)
+        push_number_in(mut out, code_of(here[i] - guess), context + class)
+    }
+}
+
+/// Even numbers from zero up, odd ones for -1 and below.
+@inline(always) @overflow(wrap)
+priv fn code_of(v: i32) -> u64 { ((v << 1) ^ (v >> 31)).to_u32().to_u64() }
+
+/// Which blocks of the picture a part has: `cols` by `rows` from column `left` and row `top` on. The picture is `across` groups
+/// wide.
+@derive(Copy)
+priv struct Region { left: u64, top: u64, cols: u64, rows: u64, across: u64 }
+
+/// Codes part `at` of a picture of `w` by `h` blocks in pieces of 32 by 32.
+priv fn code_part(pieces: [Piece], w: u64, h: u64, at: u64, c: Contexts) -> Coarse {
+    let parts_across = ceil_div(w, PART_BLOCKS)
+    let (left, top) = (at % parts_across * PART_BLOCKS, at / parts_across * PART_BLOCKS)
+    let r = Region { left, top, cols: std.num.min(PART_BLOCKS, w - left), rows: std.num.min(PART_BLOCKS, h - top), across: ceil_div(w, GROUP_BLOCKS) }
+    let out = Coarse {}
+    code_means(pieces, r, c.low, mut out.low)
+    code_tints(pieces, r, c.tints, mut out.layout)
+    let first = code_shapes(pieces, r, c.shapes, mut out)
+    // A row with the fineness of each block. The first one is predicted by the shape above it, the others by the one before.
+    for i in 0..out.blocks { push_number_in(mut out.layout, if i == 0 { code_of(FINENESS.to_i32() - 1 - first.to_i32()) } else { 0 }, c.fineness) }
+    for _i in 0..r.cols * r.rows { push_number_in(mut out.layout, code_of(SHARPNESS.to_i32()), c.sharpness) }
+    out
+}
+
+/// The means of the blocks: brightness, then red against green, then blue.
+priv fn code_means(pieces: [Piece], r: Region, context: u64, mut out: Vec<u16>) {
+    let (above, here): ([i32; 260], [i32; 260]) = ([0; 260], [0; 260])
+    for (place, channel) in [(0u64, 1u64), (1, 0), (2, 2)] {
+        for y in 0..r.rows {
+            for i in 0..ceil_div(r.cols, GROUP_BLOCKS) {
+                let (piece, x) = ((r.top + y) / GROUP_BLOCKS * r.across + r.left / GROUP_BLOCKS + i, GROUP_BLOCKS * i)
+                let n = std.num.min(GROUP_BLOCKS, r.cols - x)
+                let from = (channel * (pieces[piece].low.len() / 3 / n) + y % GROUP_BLOCKS) * n
+                for k in 0..n { here[x + k + 1] = pieces[piece].low[from + k].to_i32() }
+            }
+            push_row(mut above, mut here, r.cols, y == 0, context + CLASSES * place, CLASSES, mut out)
+            above = here
+        }
+    }
+}
+
+/// How the colours follow brightness: a value for each tile of 8 by 8 blocks, four by four in a piece.
+priv fn code_tints(pieces: [Piece], r: Region, context: u64, mut out: Vec<u16>) {
+    let (above, here): ([i32; 260], [i32; 260]) = ([0; 260], [0; 260])
+    let cols = ceil_div(r.cols, TILE_BLOCKS)
+    for k in 0..2 {
+        for y in 0..ceil_div(r.rows, TILE_BLOCKS) {
+            for x in 0..cols {
+                let piece = (r.top / TILE_BLOCKS + y) / 4 * r.across + r.left / GROUP_BLOCKS + x / 4
+                here[x + 1] = pieces[piece].tints[k][y % 4 * std.num.min(4, cols - x / 4 * 4) + x % 4].to_i32()
+            }
+            push_row(mut above, mut here, cols, y == 0, context + k, 1, mut out)
+            above = here
+        }
+    }
+}
+
+/// A row with the shape of each block, and how many there are. Returns the first shape.
+priv fn code_shapes(pieces: [Piece], r: Region, context: u64, mut out: Coarse) -> u8 {
+    let (first, last) = (0u8, 0u8)
+    for y in 0..r.rows {
+        for i in 0..ceil_div(r.cols, GROUP_BLOCKS) {
+            let piece = (r.top + y) / GROUP_BLOCKS * r.across + r.left / GROUP_BLOCKS + i
+            let n = std.num.min(GROUP_BLOCKS, r.cols - GROUP_BLOCKS * i)
+            for shape in pieces[piece].shapes[y % GROUP_BLOCKS * n..(y % GROUP_BLOCKS + 1) * n] {
+                if shape == COVERED { continue }
+                push_number_in(mut out.layout, 2 * shape.to_u64(), context + (if last > 0 { 1 } else { 0 }))
+                if out.blocks == 0 { first = shape }
+                last = shape
+                out.blocks += 1
+            }
+        }
+    }
+    first
+}

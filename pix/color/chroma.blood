@@ -1,0 +1,191 @@
+/// Brings the rows of a chroma plane to the width and number of luma rows.
+///
+/// Halved axes get the triangle filter of libjpeg's "fancy upsampling", with the same rounding: three parts of the
+/// nearest sample and one of the next nearest. Every other ratio repeats samples, as libjpeg does too. It also does that for chroma less than
+/// three samples wide, where these filters go on.
+namespace pix.color
+
+@derive(Eq, Copy)
+pub enum Ratio { Same, HalfWidth, HalfHeight, HalfBoth, Other }
+
+pub fn Ratio.of(p: pix.Plane, w: u64, h: u64) -> Ratio {
+    let (pw, ph) = (p.w.to_u64(), p.h.to_u64())
+    let half_w = pw < w && pw == (w + 1) / 2
+    let half_h = ph < h && ph == (h + 1) / 2
+    if pw == w && ph == h { .Same }
+    else if half_w && half_h { .HalfBoth }
+    else if half_w && ph == h { .HalfWidth }
+    else if half_h && pw == w { .HalfHeight }
+    else { .Other }
+}
+
+/// How far the filters read past the last sample of a row.
+priv const PAST: u64 = 34
+
+/// Rows of a chroma plane with their outer samples repeated on both sides: once on the left, `PAST` times on the right.
+pub struct Padded { stride: u64, data: Vec<u8> }
+
+/// Takes `count` rows from row `from` on. Rows outside the plane repeat its outer ones.
+@overflow(wrap)
+pub fn Padded.of(p: pix.Plane, from: i64, count: u64) -> Padded {
+    let w = p.w.to_u64()
+    let stride = 1 + w + PAST
+    let data = Vec.with_capacity<u8>(stride * count)
+    for i in 0..count {
+        let row = std.num.clamp(from + i.to_i64(), 0, p.h.to_i64() - 1).to_u64()
+        let samples = p.data[row * p.stride..row * p.stride + w]
+        data.push(samples[0])
+        data.push_bytes(samples)
+        data.resize_u8(stride * (i + 1), samples[w - 1])
+    }
+    Padded { stride, data }
+}
+
+/// The first `n` samples of row `i`, counting the one repeated on the left.
+@overflow(wrap)
+pub fn Padded.row(p: Padded, i: u64, n: u64) -> [u8] { p.data[i * p.stride..i * p.stride + n] }
+
+/// The samples of a row at double width, those of the even columns apart from those of the odd ones. `odd` starts with
+/// one that lies left of the picture.
+priv struct Halves { even: Vec<u8>, odd: Vec<u8> }
+
+priv fn Halves.with_room(n: u64) -> Halves { Halves { even: Vec.filled<u8>(n, 0), odd: Vec.filled<u8>(n, 0) } }
+
+/// One chroma plane as a band of luma rows needs it.
+pub struct Chroma { ratio: Ratio, padded: Padded, three: i16, upper: Halves, lower: Halves, row: Vec<u8> }
+
+/// Prepares `rows` luma rows from the even row `first` on, for luma of `w` by `h`.
+@overflow(wrap)
+pub fn Chroma.of(p: pix.Plane, w: u64, h: u64, first: u64, rows: u64) -> Chroma {
+    let ratio = Ratio.of(p, w, h)
+    let padded = match ratio {
+        .Same | .Other => Padded { stride: 0, data: [] },
+        .HalfWidth => Padded.of(p, first.to_i64(), rows),
+        .HalfHeight | .HalfBoth => Padded.of(p, first.to_i64() / 2 - 1, (rows + 1) / 2 + 2),
+    }
+    // Whole blocks of 32 columns, and one sample more for `odd`.
+    let room = (w + 31) / 32 * 16 + 16
+    let halved = if ratio == .HalfBoth || ratio == .HalfWidth { room } else { 0 }
+    let row = if ratio == .Same { 0 } else { std.num.max(halved * 2, (w + 15) / 16 * 16) }
+    Chroma {
+        ratio, padded, three: 3,
+        upper: Halves.with_room(halved),
+        lower: Halves.with_room(halved),
+        row: Vec.filled<u8>(row, 0),
+    }
+}
+
+pub fn Chroma.halved(c: Chroma) -> bool { c.ratio == .HalfWidth || c.ratio == .HalfBoth }
+
+/// Fills `upper` for an odd luma row of the band, `lower` for an even one. Takes the rows in order. Only for planes of
+/// half the width.
+@overflow(wrap)
+pub fn Chroma.widen(mut c: Chroma, r: u64) {
+    let n = c.lower.odd.len() + 1
+    if c.ratio == .HalfWidth {
+        let samples = c.padded.row(r, n)
+        if r % 2 == 1 { widen(samples, mut c.upper.even, mut c.upper.odd) } else { widen(samples, mut c.lower.even, mut c.lower.odd) }
+    } else if r == 0 || r % 2 == 1 {
+        // An odd row and the even one below it lie between the same two rows of the plane.
+        let above = (r + 1) / 2
+        widen_between(
+            c.padded.row(above, n), c.padded.row(above + 1, n), c.three,
+            mut c.upper.even, mut c.upper.odd, mut c.lower.even, mut c.lower.odd,
+        )
+    }
+}
+
+/// The samples for luma row `r` of the band. Takes the rows in order.
+@overflow(wrap)
+pub fn Chroma.whole(mut c: Chroma, p: pix.Plane, w: u64, h: u64, first: u64, r: u64) -> [u8] {
+    match c.ratio {
+        .Same => return p.data[(first + r) * p.stride..(first + r) * p.stride + w],
+        .Other => repeat(p, w, h, first + r, mut c.row),
+        .HalfHeight => {
+            let n = c.row.len() + 1
+            blend(c.padded.row(r / 2 + 1, n), c.padded.row(r / 2 + r % 2 * 2, n), r % 2 == 1, mut c.row)
+        }
+        .HalfWidth | .HalfBoth => {
+            c.widen(r)
+            if r % 2 == 1 { interleave(c.upper.even, c.upper.odd[1..], mut c.row) }
+            else { interleave(c.lower.even, c.lower.odd[1..], mut c.row) }
+        }
+    }
+    c.row[0..w]
+}
+
+/// Doubles the width of a row: two samples between each pair of neighbours a and b.
+/// (3a + b + 2) / 4 and (a + 3b + 1) / 4 are means of means.
+@overflow(wrap)
+priv fn widen(row: [u8], mut even: [u8], mut odd: [u8]) requires even.len == odd.len && row.len == odd.len + 1 {
+    for i in 0..odd.len() / 16 {
+        let a = std.simd.u8x16.load(row, i * 16)
+        let b = std.simd.u8x16.load(row, i * 16 + 1)
+        std.simd.u8x16.store(pix.simd.mean_up(a, pix.simd.mean_down(a, b)), mut odd, i * 16)
+        std.simd.u8x16.store(pix.simd.mean_down(b, pix.simd.mean_up(a, b)), mut even, i * 16)
+    }
+}
+
+/// Blends a row with the next nearest one, which lies below it or above.
+@overflow(wrap)
+priv fn blend(near: [u8], far: [u8], below: bool, mut out: [u8]) requires near.len == out.len + 1 && far.len == near.len {
+    for i in 0..out.len() / 16 {
+        let a = std.simd.u8x16.load(near, i * 16 + 1)
+        let b = std.simd.u8x16.load(far, i * 16 + 1)
+        let v = if below { pix.simd.mean_up(a, pix.simd.mean_down(a, b)) } else { pix.simd.mean_down(a, pix.simd.mean_up(a, b)) }
+        std.simd.u8x16.store(v, mut out, i * 16)
+    }
+}
+
+/// Fills in the two rows between a row and the one below it, at double width: weights 9, 3, 3 and 1.
+///
+/// With a and b above c and d, the sample nearest to a is (9a + 3b + 3c + d) / 16, the mean of a and
+/// (a + 3b + 3c + d) / 8. The one nearest to d shares that second term. `three` is an argument because LLVM makes more
+/// instructions of the number itself.
+@overflow(wrap)
+priv fn widen_between(
+    top: [u8], bottom: [u8], three: i16,
+    mut upper_even: [u8], mut upper_odd: [u8], mut lower_even: [u8], mut lower_odd: [u8],
+) requires upper_odd.len == upper_even.len && lower_even.len == upper_even.len && lower_odd.len == upper_even.len
+    && top.len == upper_even.len + 1 && bottom.len == upper_even.len + 1
+{
+    let weight = std.simd.i16x16.splat(three)
+    let shift = std.simd.i16x16.splat(3)
+    let seven = std.simd.i16x16.splat(7)
+    for i in 0..upper_even.len() / 16 {
+        let a = std.simd.u8x16.load(top, i * 16)
+        let b = std.simd.u8x16.load(top, i * 16 + 1)
+        let c = std.simd.u8x16.load(bottom, i * 16)
+        let d = std.simd.u8x16.load(bottom, i * 16 + 1)
+        let ad = std.simd.i16x16.widen_u8(a) + std.simd.i16x16.widen_u8(d)
+        let bc = std.simd.i16x16.widen_u8(b) + std.simd.i16x16.widen_u8(c)
+        let s = ad + bc * weight
+        let t = bc + ad * weight
+        // libjpeg rounds halves down in the odd columns and up in the even ones.
+        std.simd.u8x16.store(pix.simd.mean_down(a, pix.simd.narrow_u8((s + seven) >> shift)), mut upper_odd, i * 16)
+        std.simd.u8x16.store(pix.simd.mean_up(b, pix.simd.narrow_u8(t >> shift)), mut upper_even, i * 16)
+        std.simd.u8x16.store(pix.simd.mean_down(c, pix.simd.narrow_u8((t + seven) >> shift)), mut lower_odd, i * 16)
+        std.simd.u8x16.store(pix.simd.mean_up(d, pix.simd.narrow_u8(s >> shift)), mut lower_even, i * 16)
+    }
+}
+
+@overflow(wrap)
+priv fn interleave(even: [u8], odd: [u8], mut out: [u8]) {
+    for i in 0..odd.len() / 16 {
+        let (p, q) = pix.simd.zip(std.simd.u8x16.load(even, i * 16), std.simd.u8x16.load(odd, i * 16))
+        std.simd.u8x16.store(p, mut out, i * 32)
+        std.simd.u8x16.store(q, mut out, i * 32 + 16)
+    }
+}
+
+@overflow(wrap)
+priv fn repeat(p: pix.Plane, w: u64, h: u64, row: u64, mut out: [u8]) {
+    let pw = p.w.to_u64()
+    let y = source(row, h, p.h.to_u64())
+    let samples = p.data[y * p.stride..y * p.stride + pw]
+    for x in 0..w { out[x] = samples[source(x, w, pw)] }
+}
+
+/// The sample for position `i` of `n` on an axis with `m` samples. A quarter rounded up is the usual case.
+@inline(always) @overflow(wrap)
+priv fn source(i: u64, n: u64, m: u64) -> u64 { if (n + 3) / 4 == m { i / 4 } else { i * m / n } }

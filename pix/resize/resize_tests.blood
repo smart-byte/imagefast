@@ -1,0 +1,74 @@
+namespace pix.resize
+
+test "orient turns a gray image clockwise and back" {
+    provide { std.tasks.PoolTasks } {
+        let cw = orient(pix.Raster { w: 3, h: 2, layout: .Gray, data: [1u8, 2, 3, 4, 5, 6] }, .Rotate90)
+        assert cw.w == 2 && cw.h == 3 && cw.data == [4u8, 1, 5, 2, 6, 3]
+        let ccw = orient(pix.Raster { w: 3, h: 2, layout: .Gray, data: [1u8, 2, 3, 4, 5, 6] }, .Rotate270)
+        assert ccw.data == [3u8, 6, 2, 5, 1, 4]
+        let tv = orient(pix.Raster { w: 3, h: 2, layout: .Gray, data: [1u8, 2, 3, 4, 5, 6] }, .Transverse)
+        assert tv.data == [6u8, 3, 5, 2, 4, 1]
+        let flipped = orient(pix.Raster { w: 3, h: 2, layout: .Gray, data: [1u8, 2, 3, 4, 5, 6] }, .Rotate180)
+        assert flipped.data == [6u8, 5, 4, 3, 2, 1]
+    }
+}
+
+test "orient flips a gray image in x and in y" {
+    provide { std.tasks.PoolTasks } {
+        let fx = orient(pix.Raster { w: 3, h: 2, layout: .Gray, data: [1u8, 2, 3, 4, 5, 6] }, .FlipX)
+        assert fx.w == 3 && fx.h == 2 && fx.data == [3u8, 2, 1, 6, 5, 4]
+        let fy = orient(pix.Raster { w: 3, h: 2, layout: .Gray, data: [1u8, 2, 3, 4, 5, 6] }, .FlipY)
+        assert fy.data == [4u8, 5, 6, 1, 2, 3]
+    }
+}
+
+test "orient transposes a gray image" {
+    provide { std.tasks.PoolTasks } {
+        let t = orient(pix.Raster { w: 3, h: 2, layout: .Gray, data: [1u8, 2, 3, 4, 5, 6] }, .Transpose)
+        assert t.w == 2 && t.h == 3 && t.data == [1u8, 4, 2, 5, 3, 6]
+    }
+}
+
+test "orient of an empty image is empty" {
+    provide { std.tasks.PoolTasks } {
+        let turned = orient(pix.Raster { w: 0, h: 0, layout: .Rgba, data: [] }, .Rotate90)
+        assert turned.w == 0 && turned.h == 0 && turned.data.len() == 0
+    }
+}
+
+test "resize from one pixel to many and many to one" {
+    provide { std.tasks.PoolTasks } {
+        let up = resize_to_rgba(.Packed(pix.Raster { w: 1, h: 1, layout: .Gray, data: [90] }), 3, 2, .Lanczos3)
+        assert up.w == 3 && up.h == 2 && up.data.len() == 24
+        for i in 0..6 { assert up.data[i * 4] == 90 && up.data[i * 4 + 3] == 255 }
+        let down = resize_to_rgba(.Packed(pix.Raster { w: 3, h: 3, layout: .Gray, data: [0u8, 0, 0, 0, 0, 0, 0, 0, 0] }), 1, 1, .Bicubic)
+        assert down.data == [0u8, 0, 0, 255]
+    }
+}
+
+test "a box enlargement takes the sample that each output lies on, even at the edge of a box" {
+    provide { std.tasks.PoolTasks } {
+        let data: Vec<u8> = [(i * 8).to_u8() for i in 0..32]
+        let up = resize_to_rgba(.Packed(pix.Raster { w: 32, h: 1, layout: .Gray, data }), 49, 1, .Box)
+        assert up.w == 49 && up.h == 1
+        for o in 0..49 {
+            let v = up.data[o * 4].to_u64()
+            assert (v + 1) % 8 <= 2
+        }
+    }
+}
+
+test "planes of a picture that keeps its size keep their chroma too" {
+    provide { std.tasks.PoolTasks } {
+        // Chroma at 2:3 of luma, as JPEG writes with sampling factors 3, 2, 2.
+        let yuv = pix.Yuv {
+            w: 48, h: 8,
+            y: pix.Plane { w: 48, h: 8, stride: 48, data: Vec.zeroed_u8(384) },
+            cb: pix.Plane { w: 32, h: 8, stride: 32, data: Vec.zeroed_u8(256) },
+            cr: pix.Plane { w: 32, h: 8, stride: 32, data: Vec.zeroed_u8(256) },
+            alpha: .None, matrix: pix.Matrix.Bt601, full_range: false,
+        }
+        let .Planar(p) = resize(.Planar(yuv), 48, 8, .Bilinear) else { assert false; return }
+        assert p.cb.w == 32 && p.cr.w == 32 && p.cb.h == 8
+    }
+}

@@ -1,0 +1,14 @@
+/// Quality of the demosaicing: a mosaic round trip.
+Package {
+    name: "pix.raw.develop.bench"
+    entry: "pix.raw.develop.bench.main"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.color", caps: [.Scheduler] }
+        Dep { name: "pix.raw.sensor" }
+        Dep { name: "pix.raw.matrix" }
+        Dep { name: "pix.raw.develop", caps: [.Scheduler] }
+        Dep { name: "pix.harness", caps: [.Fs, .Stdio, .Scheduler] }
+    ]
+}

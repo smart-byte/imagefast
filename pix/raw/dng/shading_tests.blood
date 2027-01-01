@@ -1,0 +1,108 @@
+namespace pix.raw.dng
+
+/// A gain map with one row of points from edge to edge: the parameters behind its region.
+priv fn gain_row(mut out: Vec<u8>, planes: u32, gains: [f32]) {
+    let across = gains.len().to_u32() / planes
+    for v in [1u32, across] { out.push_u32_be(v) }
+    for v in [1.0f64, 1.0 / std.num.max(across - 1, 1).to_f64(), 0.0, 0.0] { out.push_u64_be(v.to_bits()) }
+    out.push_u32_be(planes)
+    for v in gains { out.push_u32_be(v.to_bits()) }
+}
+
+/// 8 by 8 photosites of 1000 with these opcodes in the given list, as counts above black, 1000 being an unchanged one.
+priv fn brightened(tag: u32, list: [u8]) -> Vec<u32> needs { std.tasks.Tasks } fails { pix.Error } {
+    let tags = mosaic_tags(16, 1)
+    tags.push(short_tag(50714, [500]))
+    tags.push(short_tag(50717, [4500]))
+    tags.push(byte_tag(tag, list))
+    let s = read(dng_file(8, 8, .None, move tags, [le16(Vec.filled<u16>(64, 1500))]))?
+    assert s.white == 65535 && s.black == [PEDESTAL; 4]
+    [((v - PEDESTAL).to_u32() * 4000 + 30720) / 61439 for v in s.samples]
+}
+
+test "gain maps and vignettes give back the light at the edges" {
+    provide { std.tasks.PoolTasks } {
+        // From 1 at the left edge to 3 at the right one, for one photosite in four.
+        let some = area_of(0, 0, 8, 8, 2)
+        gain_row(mut some, 1, [1.0, 3.0])
+        let list: Vec<u8> = [0, 0, 0, 1]
+        push_opcode(mut list, 9, some)
+        assert brightened(51009, list)?[..10] == [1125u32, 1000, 1625, 1000, 2125, 1000, 2625, 1000, 1000, 1000]
+
+        // For finished colours: red twice as bright at the left edge, blue at the right one.
+        let colors = area_of(0, 0, 8, 8, 1)
+        colors[23] = 3
+        gain_row(mut colors, 3, [2.0, 1.0, 1.0, 1.0, 1.0, 2.0])
+        // And 1 more in the corners than in the middle.
+        let round: Vec<u8> = []
+        for v in [1.0f64, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5] { round.push_u64_be(v.to_bits()) }
+        let first: Vec<u8> = [0, 0, 0, 1]
+        push_opcode(mut first, 9, colors)
+        let got = brightened(51022, first)?
+        assert got[0] == 1938 && got[6] == 1188 && got[1] == 1000 && got[8] == 1000 && got[9] == 1188 && got[15] == 1938
+        let second: Vec<u8> = [0, 0, 0, 1]
+        push_opcode(mut second, 3, round)
+        let vignette = brightened(51022, second)?
+        // The four photosites around the middle have the smallest gain, 1 + 1/49.
+        assert vignette[27] == 1000 && vignette[0] == 1960 && vignette[7] == 1960 && vignette[56] == 1960 && vignette[3] > 1450 && vignette[3] < 1500
+    }
+}
+
+test "gains for one of the finished colours leave the others alone" {
+    provide { std.tasks.PoolTasks } {
+        let green = area_of(0, 0, 8, 8, 1)
+        green[19] = 1
+        gain_row(mut green, 1, [2.0])
+        let list: Vec<u8> = [0, 0, 0, 1]
+        push_opcode(mut list, 9, green)
+        assert brightened(51022, list)?[..10] == [1000u32, 2000, 1000, 2000, 1000, 2000, 1000, 2000, 2000, 1000]
+        // Before the third list a mosaic has a single plane, the first.
+        assert brightened(51009, list)? == Vec.filled<u32>(64, 1000)
+    }
+}
+
+test "a vignette fits pictures of a single row or column" {
+    provide { std.tasks.PoolTasks } {
+        let corners: Vec<u8> = []
+        for v in [1.0f64, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5] { corners.push_u64_be(v.to_bits()) }
+        let list: Vec<u8> = [0, 0, 0, 1]
+        push_opcode(mut list, 3, corners)
+        for (w, h) in [(65u64, 1u64), (1, 65)] {
+            let tags = mosaic_tags(16, 1)
+            tags.push(byte_tag(51022, list))
+            let s = read(dng_file(w, h, .None, move tags, [le16(Vec.filled<u16>(65, 20000))]))?
+            let light: Vec<f64> = [(v.to_f64() - PEDESTAL.to_f64()) / 20000.0 * 65535.0 / (65535 - PEDESTAL).to_f64() for v in s.samples]
+            assert (light[32] - 1.0).abs() < 0.001 && (light[0] - 2.0).abs() < 0.001 && (light[64] - 2.0).abs() < 0.001
+        }
+    }
+}
+
+test "a gain map with far more points than photosites is left out" {
+    provide { std.tasks.PoolTasks } {
+        // Every row of the picture would go over all of them.
+        let dense = area_of(0, 0, 8, 8, 1)
+        gain_row(mut dense, 1, Vec.from_fn(5000) { i => 1.0 + i.to_f32() })
+        let list: Vec<u8> = [0, 0, 0, 1]
+        push_opcode(mut list, 9, dense)
+        let tags = mosaic_tags(16, 1)
+        tags.push(byte_tag(51009, list))
+        assert read(dng_file(8, 8, .None, move tags, [le16(scene(64))]))?.samples == scene(64)
+    }
+}
+
+test "a gain below one darkens its photosites and leaves the others as they are" {
+    provide { std.tasks.PoolTasks } {
+        let unity = area_of(0, 0, 8, 8, 1)
+        gain_row(mut unity, 1, [1.0])
+        let half = area_of(0, 4, 8, 8, 1)
+        gain_row(mut half, 1, [0.5])
+        let plain: Vec<u8> = [0, 0, 0, 1]
+        push_opcode(mut plain, 9, unity)
+        let darker: Vec<u8> = [0, 0, 0, 1]
+        push_opcode(mut darker, 9, half)
+        let before = brightened(51009, plain)?
+        let after = brightened(51009, darker)?
+        assert after[0] == before[0] && after[3] == before[3]
+        assert after[4] < before[4] && after[7] < before[7]
+    }
+}

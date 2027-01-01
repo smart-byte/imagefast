@@ -1,0 +1,104 @@
+/// Canon CR2 and CR3. A CR2 is a TIFF file whose last directory holds the sensor samples as a lossless JPEG,
+/// cut into vertical slices. White balance, picture area and model come from the maker notes.
+namespace pix.raw.canon
+
+priv const TAG_COMPRESSION: u16 = 259
+priv const TAG_MAKE: u16 = 271
+priv const TAG_MODEL: u16 = 272
+priv const TAG_STRIP: u16 = 273
+priv const TAG_STRIP_BYTES: u16 = 279
+priv const TAG_MAKER_NOTE: u16 = 37500
+/// Colours of the first four photosites: 1 RGGB, 2 BGGR, 3 GBRG, 4 GRBG.
+priv const TAG_CFA: u16 = 0xC5E0
+/// Number of slices but the last, their width, width of the last.
+priv const TAG_SLICES: u16 = 0xC640
+
+/// True for a CR3 file, and for a TIFF file whose first directory names Canon as its maker.
+pub fn sniff(bytes: [u8]) -> bool {
+    if is_cr3(bytes) { return true }
+    if pix.ifd.Directory.first(bytes) is .Some(d) { d.text(TAG_MAKE) == "Canon" } else { false }
+}
+
+/// Size, picture and orientation, from headers alone.
+pub fn probe(bytes: [u8]) -> pix.raw.sensor.Frame fails { pix.Error } {
+    if is_cr3(bytes) {
+        let file = open_cr3(bytes)?
+        let (format, _) = main_picture(bytes, file)?
+        return frame_of(file.main, read_notes(file.notes), format.w, format.h)
+    }
+    let main = pix.ifd.Directory.first(bytes) ?? { fail .Malformed }
+    let (_, strip) = raw_directory(main.tiff) ?? { return packed_frame(main)? }
+    cr2_frame(main, read_notes(notes_directory(main)), pix.ljpeg.probe(strip)?)
+}
+
+/// Reads the sensor samples of a CR2 or CR3 file, or of the firmware-hack files of one compact camera.
+pub fn read(bytes: [u8]) -> pix.raw.sensor.Sensor needs { std.tasks.Tasks } fails { pix.Error } {
+    if is_cr3(bytes) { return read_cr3(bytes)? }
+    if !sniff(bytes) { fail .Malformed }
+    let main = pix.ifd.Directory.first(bytes) ?? { fail .Malformed }
+    let (dir, strip) = raw_directory(main.tiff) ?? { return read_packed(main)? }
+    let notes = read_notes(notes_directory(main))
+    let head = pix.ljpeg.probe(strip)?
+    let f = cr2_frame(main, notes, head)
+    pix.raw.sensor.admit(f.w, f.h)?
+    let slices = slices_of(dir)
+    let camera = camera_of(notes.id, main.text(TAG_MODEL))
+    if head.lumas > 1 {
+        return pix.raw.sensor.Sensor {
+            w: f.w.to_u32(), h: f.h.to_u32(), samples: read_reduced(strip, head, slices, notes, f.w, f.h)?, mosaic: .Full, crop: f.crop,
+            black: [0; 4], white: 16383, gains: notes.gains, from_xyz: camera.from_xyz, orientation: f.orientation,
+        }
+    }
+    if head.precision < 8 { fail .Malformed }
+    let samples = read_full(strip, head, slices, f.w, f.h)?
+    let mosaic: [u8; 4] = match dir.number(TAG_CFA) ?? 1 {
+        2 => [2, 1, 1, 0],
+        3 => [1, 2, 0, 1],
+        4 => [1, 0, 2, 1],
+        _ => [0, 1, 1, 2],
+    }
+    let depth_white = ((1u32 << head.precision.to_u32()) - 1).to_u16()
+    pix.raw.sensor.Sensor {
+        w: f.w.to_u32(), h: f.h.to_u32(), mosaic: .Bayer(mosaic), crop: f.crop,
+        black: black_of(samples, f.w, f.h, f.crop, notes.id),
+        white: if camera.white > 0 && camera.white < depth_white { camera.white } else { depth_white },
+        samples, gains: notes.gains, from_xyz: camera.from_xyz, orientation: f.orientation,
+    }
+}
+
+/// The lossless JPEG in the chain of directories, and its directory.
+priv fn raw_directory(t: pix.ifd.Tiff) -> Option<(pix.ifd.Directory, [u8])> {
+    for dir in t.directories() {
+        if dir.number(TAG_COMPRESSION) == .Some(6) {
+            let from = dir.number(TAG_STRIP) ?? 0
+            let size = dir.number(TAG_STRIP_BYTES) ?? 0
+            if from < t.data.len() {
+                let strip = t.data[from..from + std.num.min(size, t.data.len() - from)]
+                if pix.ljpeg.sniff(strip) { return .Some((dir, strip)) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn cr2_frame(main: pix.ifd.Directory, notes: Notes, head: pix.ljpeg.Header) -> pix.raw.sensor.Frame {
+    let (w, h) = (head.row(), head.rows())
+    if head.lumas > 1 {
+        h = h * (head.lumas.to_u64() / 2)
+        // All reduced files are 3:2; two models store filler behind that, of which a few columns stay.
+        w = std.num.min(w / head.values(), (h * 3 / 2 + 5) / 2) * 2
+    } else if notes.w > 0 && notes.h > 0 && notes.w < 65536 && notes.h < 65536 && notes.w * notes.h <= w * h {
+        // Some cameras write two sensor rows as one JPEG row, so the notes know the size better.
+        w = notes.w
+        h = notes.h
+    }
+    frame_of(.Some(main), notes, w, h)
+}
+
+/// The frame with the picture that the notes describe, or with everything when that does not fit the samples.
+priv fn frame_of(main: Option<pix.ifd.Directory>, notes: Notes, w: u64, h: u64) -> pix.raw.sensor.Frame {
+    let p = notes.picture
+    let (x, y) = (p.x.to_u64(), p.y.to_u64())
+    let crop = pix.raw.sensor.Area.inside(w, h, x, y, std.num.min(p.w.to_u64(), w.saturating_sub(x)), std.num.min(p.h.to_u64(), h.saturating_sub(y)))
+    pix.raw.sensor.Frame { w, h, crop: crop ?? pix.raw.sensor.Area.whole(w, h), orientation: if main is .Some(d) { d.orientation() } else { .Up } }
+}

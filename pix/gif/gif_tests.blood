@@ -1,0 +1,287 @@
+namespace pix.gif
+
+/// A frame of 16-colour indices for `gif_of`.
+priv struct Drawing { x: u64, y: u64, w: u64, h: u64, interlace: bool, disposal: Disposal, transparent: u32, pixels: Vec<u8> }
+
+/// A GIF file whose streams hold literals only, with a clear code after every twelve.
+priv fn gif_of(w: u64, h: u64, drawings: [Drawing]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(b"GIF89a")
+    push_u16(mut out, w)
+    push_u16(mut out, h)
+    out.push_bytes([0xb3, 0, 0])
+    for i in 0..16u64 { out.push_bytes([(i * 17).to_u8(), (i * 40 % 256).to_u8(), (255 - i * 9).to_u8()]) }
+    for d in drawings {
+        let kind: u8 = match d.disposal { .Keep => 1, .Clear => 2, .Restore => 3 }
+        out.push_bytes([0x21, 0xf9, 4, kind * 4 + (if d.transparent == NO_INDEX { 0u8 } else { 1u8 }), 7, 0, d.transparent.to_u8(), 0, 0x2c])
+        for v in [d.x, d.y, d.w, d.h] { push_u16(mut out, v) }
+        out.push_bytes([if d.interlace { 0x40u8 } else { 0u8 }, 4])
+        let codes = Bits { bytes: [], count: 0 }
+        let rows = Vec.filled<u64>(d.h, 0)
+        for y in 0..d.h { rows[plain_row(d, y)] = y }
+        for i in 0..d.w * d.h {
+            if i % 12 == 0 { put_bits(mut codes, 16, 5) }
+            put_bits(mut codes, d.pixels[rows[i / d.w] * d.w + i % d.w].to_u64(), 5)
+        }
+        put_bits(mut codes, 17, 5)
+        let at: u64 = 0
+        while at < codes.bytes.len() {
+            let n = std.num.min(255, codes.bytes.len() - at)
+            out.push(n.to_u8())
+            out.push_bytes(codes.bytes.view_of()[at..at + n])
+            at += n
+        }
+        out.push(0)
+    }
+    out.push(0x3b)
+    out
+}
+
+priv fn push_u16(mut out: Vec<u8>, v: u64) { out.push_bytes([(v % 256).to_u8(), (v / 256).to_u8()]) }
+
+/// How many rows of an interlaced frame are stored before row `y`.
+priv fn plain_row(d: Drawing, y: u64) -> u64 {
+    if !d.interlace { return y }
+    let before: u64 = 0
+    for pass in [(0u64, 8u64), (4, 8), (2, 4), (1, 2)] {
+        let row = pass.0
+        while row < d.h {
+            if row == y { return before }
+            before += 1
+            row += pass.1
+        }
+    }
+    before
+}
+
+priv fn random_drawings(mut dice: Dice, w: u64, h: u64, count: u64) -> Vec<Drawing> {
+    let all: Vec<Drawing> = []
+    for _ in 0..count {
+        let (fw, fh) = (below(mut dice, w) + 1, below(mut dice, h) + 1)
+        let disposal: Disposal = match below(mut dice, 3) { 0 => .Keep, 1 => .Clear, _ => .Restore }
+        let transparent = if below(mut dice, 3) == 0 { NO_INDEX } else { below(mut dice, 16).to_u32() }
+        let pixels: Vec<u8> = []
+        let last: u64 = 0
+        for _ in 0..fw * fh {
+            if below(mut dice, 9) == 0 { last = below(mut dice, 16) }
+            pixels.push(last.to_u8())
+        }
+        all.push(Drawing { x: below(mut dice, w), y: below(mut dice, h), w: fw, h: fh, interlace: below(mut dice, 2) == 0, disposal, transparent, pixels: move pixels })
+    }
+    all
+}
+
+/// Every screen as the format description asks for, pixel by pixel.
+priv fn plain_frames(w: u64, h: u64, drawings: [Drawing]) -> Vec<Vec<u8>> {
+    let screen = Vec.filled<u8>(w * h * 4, 0)
+    let all: Vec<Vec<u8>> = []
+    for d in drawings {
+        let before = screen.clone()
+        for y in d.y..std.num.min(d.y + d.h, h) {
+            for x in d.x..std.num.min(d.x + d.w, w) {
+                let i = d.pixels[(y - d.y) * d.w + x - d.x].to_u64()
+                if i.to_u32() == d.transparent { continue }
+                let at = (y * w + x) * 4
+                screen[at] = (i * 17).to_u8()
+                screen[at + 1] = (i * 40 % 256).to_u8()
+                screen[at + 2] = (255 - i * 9).to_u8()
+                screen[at + 3] = 255
+            }
+        }
+        all.push(screen.clone())
+        if d.disposal is .Restore { screen = move before }
+        if d.disposal is .Clear {
+            for y in d.y..std.num.min(d.y + d.h, h) {
+                for at in (y * w + d.x) * 4..(y * w + std.num.min(d.x + d.w, w)) * 4 { screen[at] = 0 }
+            }
+        }
+    }
+    all
+}
+
+/// Averages of `step` by `step` pixels, colours only of opaque ones.
+priv fn plain_average(rgba: [u8], w: u64, h: u64, step: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for by in 0..(h + step - 1) / step {
+        for bx in 0..(w + step - 1) / step {
+            let sums: [u64; 4] = [0; 4]
+            let count: u64 = 0
+            for y in by * step..std.num.min(by * step + step, h) {
+                for x in bx * step..std.num.min(bx * step + step, w) {
+                    for c in 0..4u64 { sums[c] += rgba[(y * w + x) * 4 + c].to_u64() }
+                    count += 1
+                }
+            }
+            let seen = sums[3] / 255
+            for c in 0..3u64 { out.push(if seen == 0 { 0u8 } else { ((sums[c] + seen / 2) / seen).to_u8() }) }
+            out.push(((sums[3] + count / 2) / count).to_u8())
+        }
+    }
+    out
+}
+
+test "frames of any place, disposal and transparency are composed like the plain reference" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let dice = Dice { state: seed }
+        // Both sides of the size from which on the screen is cut into bands.
+        let (w, h) = if seed % 2 == 0 { (61u64, 43u64) } else { (300u64, 211u64) }
+        let drawings = random_drawings(mut dice, w, h, 9)
+        let file = gif_of(w, h, drawings)
+        let want = plain_frames(w, h, drawings)
+        let got = frames(file, pix.Options {})?
+        assert got.len() == 9
+        for i in 0..9u64 {
+            assert got[i].pixels.data == want[i]
+            assert got[i].delay_ms == 70
+        }
+        let played: u64 = 0
+        play(file, pix.Options {}) { move f => if played < 9 && f.pixels.data == want[played] { played += 1 } }?
+        assert played == 9
+        let .Packed(first) = decode(file, pix.Options {})?.pixels else { fail pix.Error.Unsupported }
+        assert first.data == want[0]
+        let options = pix.Options { long_edge: (w / 5).to_u32() }
+        let step = options.reduction(w.to_u32(), h.to_u32()).to_u64()
+        assert step > 1
+        let small = frames(file, options)?
+        for i in 0..9u64 { assert small[i].pixels.data == plain_average(want[i], w, h, step) }
+        let .Packed(thumb) = decode(file, options)?.pixels else { fail pix.Error.Unsupported }
+        assert thumb.data == plain_average(want[0], w, h, step)
+    }
+}
+
+/// Literals with a table that starts at the first of them, and a clear code.
+priv fn put_literals(mut b: Bits, mut dice: Dice, count: u64) {
+    let known: u64 = 0
+    for _ in 0..count {
+        put_bits(mut b, below(mut dice, 256), width_at(known, 8))
+        known = if known == 0 { 258 } else { std.num.min(known + 1, CODES) }
+    }
+    put_bits(mut b, 256, width_at(known, 8))
+}
+
+/// The first `most` indices of a stream.
+priv fn unpacked(b: Bits, most: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let codes = b.bytes.clone()
+    codes.resize_u8(codes.len() + CODE_PAD, 0)
+    let strand = unpack(codes, 8, most)
+    let out = Vec.filled<u8>(strand.len, 0)
+    each_run(strand, 0, most) { run, at =>
+        let _ = std.slice.copy_bytes(mut out[at..at + run.len()], run)
+    }
+    out
+}
+
+test "a stream cut at clear codes gives the same pixels as in one go" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let dice = Dice { state: seed }
+        let b = Bits { bytes: [], count: 0 }
+        if seed % 2 == 0 {
+            b = random_codes(mut dice, 8, 200_000)
+        } else {
+            // Clear codes at even distances, with one missing late in the stream.
+            for i in 0..60u64 { put_literals(mut b, mut dice, if i == 40 { 5000 } else { 3000 }) }
+        }
+        let want = spell_plainly(b, 8)
+        for most in [want.len(), want.len() / 2] { assert unpacked(b, most).view_of() == want[0..most] }
+    }
+}
+
+test "a long stream whose clear codes stop early is decoded in parts too" {
+    provide { std.tasks.PoolTasks } {
+        let dice = Dice { state: 7 }
+        let b = Bits { bytes: [], count: 0 }
+        // Uneven distances, then a tail of more than two parts without a clear code.
+        for count in [1000u64, 3000, 2000, 150_000] { put_literals(mut b, mut dice, count) }
+        // Two bytes less take the last clear code away.
+        b.bytes.truncate(b.bytes.len() - 2)
+        b.count = b.bytes.len() * 8
+        let want = spell_plainly(b, 8)
+        assert unpacked(b, want.len()) == want
+    }
+}
+
+test "neither tiny reduced frames nor a tiny screen let a small file cost any amount of work" {
+    provide { std.tasks.PoolTasks } {
+        let dots: Vec<Drawing> = []
+        for _ in 0..17 { dots.push(Drawing { x: 0, y: 0, w: 1, h: 1, interlace: false, disposal: .Keep, transparent: NO_INDEX, pixels: [1] }) }
+        let file = gif_of(100, 100, dots)
+        let options = pix.Options { long_edge: 10, max_pixels: 10_000 }
+        assert (try frames(file, options)).err() == .Some(pix.Error.TooLarge { w: 100, h: 100 })
+        dots.truncate(16)
+        assert frames(gif_of(100, 100, dots), options)?.len() == 16
+        // A frame may be larger than the screen, and is unpacked as a whole.
+        let sheets: Vec<Drawing> = []
+        for _ in 0..17 {
+            sheets.push(Drawing { x: 0, y: 0, w: 100, h: 100, interlace: false, disposal: .Keep, transparent: NO_INDEX, pixels: Vec.filled<u8>(10_000, 1) })
+        }
+        assert (try frames(gif_of(1, 1, sheets), options)).err() == .Some(pix.Error.TooLarge { w: 1, h: 1 })
+        sheets.truncate(16)
+        assert frames(gif_of(1, 1, sheets), options)?.len() == 16
+        // 17 screens of 19 pixels are 323, above 16 times 20 and below 16 times 21.
+        let row: Vec<Drawing> = []
+        for x in 0..17u64 { row.push(Drawing { x, y: 0, w: 1, h: 1, interlace: false, disposal: .Keep, transparent: NO_INDEX, pixels: [1] }) }
+        let wide = gif_of(19, 1, row)
+        assert (try frames(wide.clone(), pix.Options { long_edge: 1, max_pixels: 20 })).err() == .Some(pix.Error.TooLarge { w: 19, h: 1 })
+        assert frames(wide, pix.Options { long_edge: 1, max_pixels: 21 })?.len() == 17
+    }
+}
+
+test "damaged files end in a picture or an error" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let dice = Dice { state: seed }
+        let good = gif_of(23, 17, random_drawings(mut dice, 23, 17, 3))
+        let options = pix.Options { max_pixels: 1_000_000 }
+        for n in 0..good.len() {
+            let _ = try frames(good.view_of()[0..n], options)
+            let cut = try decode(good.view_of()[0..n], options)
+            // The header and the image descriptor are needed, all else is not.
+            assert cut.is_ok() == (n >= 80)
+        }
+        for _ in 0..300u64 {
+            let bad = good.clone()
+            for _ in 0..below(mut dice, 5) + 1 { bad[below(mut dice, good.len())] = below(mut dice, 256).to_u8() }
+            let _ = try frames(bad, options)
+            let _ = try decode(bad, options)
+        }
+    }
+}
+
+test "a frame without data, a table or a screen size is still a picture" {
+    provide { std.tasks.PoolTasks } {
+        let file: Vec<u8> = []
+        file.push_bytes(b"GIF87a")
+        file.push_bytes([0, 0, 0, 0, 0, 0, 0, 0x2c, 0, 0, 0, 0, 2, 0, 1, 0, 0, 8, 5, 0x00, 0x05, 0xfc, 0x0b, 0x08, 0, 0x3b])
+        let info = probe(file)?
+        assert info.w == 2 && info.h == 1 && !info.has_alpha
+        let .Packed(gray) = decode(file, pix.Options {})?.pixels else { fail pix.Error.Unsupported }
+        assert gray.data == [2, 2, 2, 255, 255, 255, 255, 255]
+        let .Packed(blank) = decode(file.view_of()[0..24], pix.Options {})?.pixels else { fail pix.Error.Unsupported }
+        assert blank.data == [0u8; 8]
+        assert (try decode(file, pix.Options { max_pixels: 1 })).err() == .Some(pix.Error.TooLarge { w: 2, h: 1 })
+    }
+}
+
+test "a plain text extension uses up the graphic control before it" {
+    provide { std.tasks.PoolTasks } {
+        let file: Vec<u8> = [71, 73, 70, 56, 57, 97, 1, 0, 1, 0, 0x80, 0, 0, 0, 0, 0, 0, 255, 0, 0]
+        file.push_bytes([0x21, 0xf9, 4, 1, 0, 0, 0, 0])
+        file.push_bytes([0x21, 0x01, 12, 0, 0, 0, 0, 1, 0, 1, 0, 1, 1, 0, 1, 1, 0x41, 0])
+        file.push_bytes([0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 0x01, 0, 0x3b])
+        let .Packed(r) = decode(file, pix.Options {})?.pixels else { fail pix.Error.Unsupported }
+        assert r.data == [0u8, 0, 0, 255]
+    }
+}
+
+test "an ICC profile in an application extension comes with the picture" {
+    provide { std.tasks.PoolTasks } {
+        let file: Vec<u8> = [71, 73, 70, 56, 57, 97, 1, 0, 1, 0, 0x80, 0, 0, 0, 0, 0, 0, 255, 0, 0]
+        for data in [[0u8].to_vec(), [2u8, 9, 8, 1, 7, 0].to_vec()] {
+            file.push_bytes([0x21, 0xff, 11])
+            file.push_bytes(b"ICCRGBG1012")
+            file.push_bytes(data)
+        }
+        file.push_bytes([0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 0x01, 0, 0x3b])
+        let image = decode(file, pix.Options {})?
+        assert image.icc == [9u8, 8, 7]
+    }
+}

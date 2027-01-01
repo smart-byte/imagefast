@@ -1,0 +1,81 @@
+namespace pix.jpeg.encode
+
+/// One-dimensional step of libjpeg's jpeg_fdct_islow on eight values, `step` apart.
+priv fn reference_pass(mut d: [i64; 64], at: u64, step: u64, first: bool) {
+    let x = [0i64; 8]
+    for i in 0..8 { x[i] = d[at + i * step] }
+    let shift: i64 = if first { 11 } else { 15 }
+    let round = 1i64 << (shift - 1)
+    let (t0, t7, t1, t6) = (x[0] + x[7], x[0] - x[7], x[1] + x[6], x[1] - x[6])
+    let (t2, t5, t3, t4) = (x[2] + x[5], x[2] - x[5], x[3] + x[4], x[3] - x[4])
+    let (t10, t13, t11, t12) = (t0 + t3, t0 - t3, t1 + t2, t1 - t2)
+    d[at] = if first { (t10 + t11 - 1024) * 4 } else { (t10 + t11 + 2) >> 2 }
+    d[at + 4 * step] = if first { (t10 - t11) * 4 } else { (t10 - t11 + 2) >> 2 }
+    let e = (t12 + t13) * 4433
+    d[at + 2 * step] = (e + t13 * 6270 + round) >> shift
+    d[at + 6 * step] = (e - t12 * 15137 + round) >> shift
+    let z5 = (t4 + t6 + t5 + t7) * 9633
+    let (z1, z2) = (-(t4 + t7) * 7373, -(t5 + t6) * 20995)
+    let (z3, z4) = (z5 - (t4 + t6) * 16069, z5 - (t5 + t7) * 3196)
+    d[at + 7 * step] = (t4 * 2446 + z1 + z3 + round) >> shift
+    d[at + 5 * step] = (t5 * 16819 + z2 + z4 + round) >> shift
+    d[at + 3 * step] = (t6 * 25172 + z2 + z3 + round) >> shift
+    d[at + step] = (t7 * 12299 + z1 + z4 + round) >> shift
+}
+
+/// libjpeg's accurate DCT and its division, value by value.
+priv fn reference_block(s: [u8], at: u64, stride: u64, table: [u32; 64]) -> [i16; 64] {
+    let d = [0i64; 64]
+    for i in 0..64 { d[i] = s[at + i / 8 * stride + i % 8].to_i64() }
+    for r in 0..8 { reference_pass(mut d, r * 8, 1, true) }
+    for c in 0..8 { reference_pass(mut d, c, 8, false) }
+    let out = [0i16; 64]
+    for i in 0..64 {
+        let q = table[i].to_i64()
+        let size = (d[i].abs() + 4 * q) / (8 * q)
+        out[i] = (if d[i] < 0 { -size } else { size }).to_i16()
+    }
+    out
+}
+
+test "the transform and quantiser equal libjpeg's scalar arithmetic" {
+    let seed: u64 = 1
+    let samples = [0u8; 256]
+    let coefs = [0i16; 64]
+    for round in 0u64..300 {
+        for i in 0..256 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let noise = (seed >> 40).to_u8()
+            samples[i] = match round % 3 {
+                0 => noise,
+                1 => if noise > 127 { 255 } else { 0 },
+                _ => std.num.min(255, i % 16 * (round % 9) + i / 16 * (round % 7) + (noise % 8).to_u64()).to_u8(),
+            }
+        }
+        let table = scaled_quant(if round % 2 == 0 { LUMA_QUANT } else { CHROMA_QUANT }, (round % 100).to_u32() + 1)
+        let q = Quantizer.new(table)
+        for upright in [false, true] {
+            let mask = transform(samples, 3, 16, q, std.simd.i16x8.splat(q.shift), upright, mut coefs)
+            assert coefs == reference_block(samples, 3, 16, table)
+            for i in 0u64..64 { assert ((mask >> i) & 1 == 1) == (coefs[ZIGZAG[i]] != 0) }
+        }
+    }
+}
+
+test "division by reciprocals is exact for every table and every value of the transform" {
+    for quality in 1u32..101 {
+        for base in [LUMA_QUANT, CHROMA_QUANT] {
+            let table = scaled_quant(base, quality)
+            let q = Quantizer.new(table)
+            for i in 0..64 {
+                for x in 0u64..8400 {
+                    let n = (x >> 2) + q.bias[i].to_u64()
+                    let size = (n * q.reciprocal[i].to_u64()) >> (16 + q.shift.to_u64())
+                    assert size == (x + 4 * table[i].to_u64()) / (8 * table[i].to_u64())
+                    let wide = n * q.wide[i].to_u64()
+                    assert wide >> 20 == size && wide < 1 << 31
+                }
+            }
+        }
+    }
+}

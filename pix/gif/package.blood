@@ -1,0 +1,6 @@
+/// GIF decoding: GIF87a and 89a, every frame with its disposal, transparency, interlace and local tables.
+Package {
+    name: "pix.gif"
+    caps: [.Scheduler]
+    deps: [Dep { name: "pix" }]
+}

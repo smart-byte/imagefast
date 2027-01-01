@@ -1,0 +1,233 @@
+/// Inflating one zlib stream on all cores. The compressed data is cut into pieces that start at blocks found by
+/// trial; each is decoded without the 32 KiB before it, and what refers to them is filled in at the end. A piece
+/// counts only if the one before it ends exactly where it starts. From the first piece that fails this, or that
+/// did not decode, the serial decoder goes on, so the result is always that of `unzlib_into`.
+namespace pix.flate
+
+/// Compressed bytes per piece, at least.
+priv const PIECE_BYTES: u64 = 131072
+/// How far into its piece a search goes; common encoders write a block at least that often.
+priv const SEARCH_BYTES: u64 = 262144
+priv const PIECES_PER_THREAD: u64 = 3
+/// Symbols decoded between two looks at the last 32 KiB.
+priv const MARK_STEP: u64 = 8192
+priv const OUT_CHUNK: u64 = 131072
+
+/// One piece, decoded from bit `start` up to bit `end`. The output is `marks` symbols, which follow a window of marks
+/// in `symbols`, then `plain` bytes, which follow the 32 KiB before them in `bytes`.
+priv struct Piece {
+    start: u64,
+    end: u64,
+    last: bool,
+    symbols: Vec<u16>,
+    marks: u64,
+    bytes: Vec<u8>,
+    history: u64,
+    plain: u64,
+}
+
+/// Inflates a zlib stream into `out` like `unzlib_into`, on every core if it is long enough.
+pub fn unzlib_parallel_into(input: [u8], mut out: [u8]) -> u64 needs { std.tasks.Tasks } fails { pix.Error } {
+    let body = zlib_body(input)?
+    let starts = cut_points(body)
+    if starts.len() < 2 { return unzlib_into(input, mut out)? }
+    join_pieces(body, decode_pieces(body, starts, out.len()), mut out)?
+}
+
+/// Where to cut a stream for decoding on all cores; less than two places if that does not pay off.
+priv fn cut_points(body: [u8]) -> Vec<u64> needs { std.tasks.Tasks } {
+    let threads = std.tasks.Tasks.width()
+    if threads < 2 || body.len() < 2 * PIECE_BYTES { return [] }
+    // Stored blocks are copied faster than they are searched.
+    if (body[0] >> 1) & 3 == 0 && body[2] >= 32 { return [] }
+    let count = std.num.min(body.len() / PIECE_BYTES, threads * PIECES_PER_THREAD)
+    piece_starts(body, body.len() / count, count)
+}
+
+/// Bit positions of a block start in each piece that has one, rising.
+priv fn piece_starts(body: [u8], size: u64, count: u64) -> Vec<u64> needs { std.tasks.Tasks } {
+    let all: Vec<u64> = [i for i in 0..count]
+    let found = std.tasks.par_map_dynamic(all, 1) { i => piece_start(body, i * size, std.num.min(size, SEARCH_BYTES)) }
+    let starts = Vec.with_capacity<u64>(count)
+    for f in found { if f is .Some(bit) { starts.push(bit) } }
+    starts
+}
+
+priv fn piece_start(body: [u8], from: u64, size: u64) -> Option<u64> {
+    if from == 0 { return .Some(0) }
+    let t = new_tables()
+    find_block(body, from * 8, (from + size) * 8, mut t)
+}
+
+priv fn decode_pieces(body: [u8], starts: [u64], out_len: u64) -> Vec<Piece> needs { std.tasks.Tasks } {
+    let all: Vec<u64> = [i for i in 0..starts.len()]
+    // Memory for all buffers. A valid stream stays below it, a hostile one is left to the serial decoder.
+    let budget = std.sync.Atomic.new<u64>(8 * out_len + starts.len() * 1048576)
+    std.tasks.par_map_dynamic(all, 1) { i =>
+        let end = if i + 1 < starts.len() { starts[i + 1] } else { body.len() * 8 }
+        let guess = (end - starts[i]) / 8 * (16 * out_len / body.len()) / 16
+        decode_piece(body, starts[i], end, guess, budget)
+    }
+}
+
+/// Decodes whole blocks from bit `start` until one ends at `end` or behind. What cannot be decoded is left out: the
+/// piece then ends early.
+priv fn decode_piece(body: [u8], start: u64, end: u64, guess: u64, budget: std.sync.Atomic<u64>) -> Piece {
+    let p = Piece { start, end: start, last: false, symbols: Vec.new(), marks: 0, bytes: Vec.new(), history: 0, plain: 0 }
+    let t = new_tables()
+    let s = state_at(body, start, 0)
+    let rest: Rest = .Whole
+    if start != 0 {
+        match decode_front(body, end, guess, mut p, mut s, mut t, budget) {
+            .None => return p,
+            .Some(r) => rest = r,
+        }
+        p.history = WINDOW
+    }
+    let marks = if start == 0 { 0u64 } else { s.pos - WINDOW }
+    if !grow(mut p.bytes, p.history + 2 * guess + 65536, budget) { return p }
+    if start != 0 {
+        narrow(p.symbols[marks..marks + WINDOW], mut p.bytes[0..WINDOW])
+        s.pos = WINDOW
+    }
+    loop {
+        let before = s
+        let done = match rest {
+            .Whole => try inflate_block(body, mut p.bytes.view_of_mut(), mut s, mut t),
+            .Inside(last) => try block_rest(body, mut p.bytes.view_of_mut(), mut s, t, last),
+        }
+        match done {
+            .Err(_) => {
+                // Out of room if what is left cannot hold a stored block; otherwise the data is damaged.
+                if p.bytes.len() - s.pos > 65536 || !grow(mut p.bytes, 2 * p.bytes.len(), budget) { return p }
+                s = before
+                continue
+            },
+            .Ok(last) => p.last = last,
+        }
+        rest = .Whole
+        p.marks = marks
+        p.plain = s.pos - p.history
+        p.end = bits_used(s)
+        if p.last || p.end >= end { return p }
+    }
+}
+
+/// Where the bytes take over from the symbols: between two blocks, or inside one that may be the last.
+@derive(Copy)
+priv enum Rest { Whole, Inside(bool) }
+
+/// Decodes into symbols until the last 32 KiB hold no marks. Returns nothing if the piece ended before that.
+priv fn decode_front(body: [u8], end: u64, guess: u64, mut p: Piece, mut s: State, mut t: Tables, budget: std.sync.Atomic<u64>) -> Option<Rest> {
+    if !grow_symbols(mut p.symbols, guess + guess / 4 + 4 * WINDOW, budget) { return .None }
+    mark_window(mut p.symbols.view_of_mut())
+    s.pos = WINDOW
+    let clean_from = WINDOW
+    let scanned = WINDOW
+    let scratch = Vec.new<u8>()
+    loop {
+        let (last, kind) = block_header(body, mut s)
+        if kind == 0 {
+            if !stored_marks(body, mut p.symbols, mut s, mut scratch, budget) { return .None }
+        } else {
+            if (try block_tables(body, mut s, mut t, kind, true)).is_err() { return .None }
+            loop {
+                let limit = s.pos + MARK_STEP + WRITE_MARGIN
+                if limit > p.symbols.len() && !grow_symbols(mut p.symbols, 2 * p.symbols.len(), budget) { return .None }
+                let stop = if s.at + READ_MARGIN <= body.len() { decode_marks(body, mut p.symbols[0..limit], mut s, t) }
+                    else { decode_tail(body, mut p.symbols[0..limit], mut s, t) }
+                if stop is .Broken || is_past(s, body) { return .None }
+                if stop is .BlockEnd { break }
+                look_for_marks(p.symbols[0..s.pos], mut clean_from, mut scanned)
+                if s.pos - clean_from >= WINDOW { return .Some(.Inside(last)) }
+            }
+        }
+        p.marks = s.pos - WINDOW
+        p.end = bits_used(s)
+        p.last = last
+        if last || p.end >= end { return .None }
+        look_for_marks(p.symbols[0..s.pos], mut clean_from, mut scanned)
+        if s.pos - clean_from >= WINDOW { return .Some(.Whole) }
+    }
+}
+
+/// `decode_marks` for the last bytes of the stream, with zeros behind them.
+@overflow(wrap)
+priv fn decode_tail(body: [u8], mut symbols: [u16], mut s: State, t: Tables) -> Stop {
+    let from = s.at
+    let tail: [u8; 96] = [0; 96]
+    for i in from..body.len() { tail[i - from] = body[i] }
+    s.at = 0
+    let stop = decode_marks(tail, mut symbols, mut s, t)
+    s.at += from
+    stop
+}
+
+/// A stored block as symbols. `bytes` is memory for it that is kept from one block to the next.
+priv fn stored_marks(body: [u8], mut symbols: Vec<u16>, mut s: State, mut bytes: Vec<u8>, budget: std.sync.Atomic<u64>) -> bool {
+    if bytes.len() == 0 { bytes = Vec.zeroed_u8(65536) }
+    let from = s.pos
+    s.pos = 0
+    if (try stored_block(body, mut bytes.view_of_mut(), mut s)).is_err() { return false }
+    let len = s.pos
+    s.pos = from + len
+    if s.pos > symbols.len() && !grow_symbols(mut symbols, 2 * symbols.len() + len, budget) { return false }
+    for i in 0..len { symbols[from + i] = bytes[i].to_u16() }
+    true
+}
+
+/// Makes a buffer at least `len` long and keeps its contents, if the budget allows.
+priv fn grow(mut bytes: Vec<u8>, len: u64, budget: std.sync.Atomic<u64>) -> bool {
+    if !allow(budget, len) { return false }
+    let more = Vec.zeroed_u8(len)
+    let old = bytes.len()
+    if old > 0 { std.slice.copy_bytes(mut more[0..old], bytes) }
+    bytes = more
+    true
+}
+
+priv fn grow_symbols(mut symbols: Vec<u16>, len: u64, budget: std.sync.Atomic<u64>) -> bool {
+    if !allow(budget, 2 * len) { return false }
+    let more = Vec.filled<u16>(len, 0)
+    for i in 0..symbols.len() { more[i] = symbols[i] }
+    symbols = more
+    true
+}
+
+/// Takes `bytes` from the budget if that much is left.
+priv fn allow(budget: std.sync.Atomic<u64>, bytes: u64) -> bool {
+    let left = budget.load(.Relaxed)
+    while left >= bytes {
+        let (seen, taken) = budget.compare_exchange(left, left - bytes, .Relaxed, .Relaxed)
+        if taken { return true }
+        left = seen
+    }
+    false
+}
+
+/// Puts the pieces together as far as they fit, then decodes what is left.
+priv fn join_pieces(body: [u8], move pieces: Vec<Piece>, mut out: [u8]) -> u64 needs { std.tasks.Tasks } fails { pix.Error } {
+    let strand = assemble(move pieces, out.len(), false)
+    let total = strand.len
+    let cells = Vec.zeroed_atomic_u32(total / OUT_CHUNK + 1)
+    let sums = cells.view_of()
+    std.tasks.par_for_chunks_mut(mut out[0..total], OUT_CHUNK) { c, mut chunk =>
+        strand.fill(c * OUT_CHUNK, mut chunk)
+        sums[c].store(adler32(chunk), .Relaxed)
+    }
+    let sum: u32 = 1
+    for c in 0..(total + OUT_CHUNK - 1) / OUT_CHUNK {
+        sum = adler32_combine(sum, sums[c].load(.Relaxed), std.num.min(OUT_CHUNK, total - c * OUT_CHUNK))
+    }
+    let used = strand.used
+    if !strand.last {
+        let t = new_tables()
+        let s = state_at(body, used, total)
+        while !inflate_block(body, mut out, mut s, mut t)? {}
+        sum = adler32_from(sum, out[total..s.pos])
+        used = bits_used(s)
+        total = s.pos
+    }
+    if trailer(body, (used + 7) / 8)? != sum { fail .Malformed }
+    total
+}

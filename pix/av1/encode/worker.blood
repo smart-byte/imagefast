@@ -1,0 +1,115 @@
+/// What a thread needs to code one row of superblocks after the other, of whichever tile comes next.
+namespace pix.av1.encode
+
+pub struct Worker {
+    /// The planes of a tile from one row above the superblocks on: those of the picture, and as decoders have them before their
+    /// filters.
+    source: Vec<pix.av1.Plane>,
+    rebuilt: Vec<pix.av1.Plane>,
+    /// The tile in units of four samples
+    area: pix.av1.TileData,
+    around: Around,
+    plan: Box<Plan>,
+    script: Script,
+    /// `Script.tokens` and `Script.some` while the row grows, and how many of them are in use.
+    tokens: Vec<u32>,
+    some: Vec<u32>,
+    used: u64,
+    somes: u64,
+    edges: Box<pix.av1.Edges>,
+    residue: Box<pix.av1.Residue>,
+    bench: Box<Bench>,
+    /// The transform at hand and the best one before it.
+    now: Box<Quantiser>,
+    best: Box<Quantiser>,
+    /// The planes of the superblock at hand.
+    cut: Box<[[i16; 4104]; 3]>,
+    /// Predictions to choose from.
+    tries: Box<[[i16; 4104]; 8]>,
+    /// The detail of luma that chroma is predicted from.
+    detail: Box<[i16; 1032]>,
+}
+
+/// For tiles of up to `across` superblocks. A picture without chroma leaves the planes for it as they are.
+pub fn Worker.new(across: u64, mono: bool) -> Worker {
+    let w = Worker {
+        source: [],
+        rebuilt: [],
+        area: pix.av1.TileData {},
+        around: Around {},
+        plan: Box.new(Plan {
+            divided: [false; 88], depth: [0; 88], first: [Choice {}; 88], second: [Choice {}; 88], slopes: [Slopes {}; 88], steps: Steps {},
+        }),
+        script: Script {},
+        tokens: Vec.filled(across * (64 * 64 * 3 / 2) + 1024, 0),
+        some: Vec.filled(across * (64 * 64 * 3 / 2) + 1024, 0),
+        used: 0,
+        somes: 0,
+        edges: Box.new(pix.av1.Edges {}),
+        residue: pix.av1.Residue.new(),
+        bench: Bench.zero(),
+        now: Quantiser.zero(),
+        best: Quantiser.zero(),
+        cut: Box.new([[0; 4104]; 3]),
+        tries: Box.new([[0; 4104]; 8]),
+        detail: Box.new([0; 1032]),
+    }
+    for p in 0..(if mono { 1u64 } else { 3 }) {
+        let ss: u64 = if p == 0 { 0 } else { 1 }
+        // One row above for luma would do, but the rows of chroma are made of two.
+        for planes in 0..2 {
+            let made = pix.av1.Plane.part(across * 64 >> ss, 66 >> ss, 0, 66 >> ss)
+            if planes == 0 { w.source.push(move made) } else { w.rebuilt.push(move made) }
+        }
+    }
+    w
+}
+
+/// Copies the samples of superblock `x` of a row to `cut`.
+@overflow(wrap)
+priv fn Worker.cut_out(mut w: Worker, x: u64, y: u64) {
+    let cut = w.cut.view_of_mut()
+    for p in 0..w.source.len() {
+        let side = if p == 0 { 64u64 } else { 32 }
+        for r in 0..side {
+            let from = w.source[p].at(x * side, y * side + r)
+            std.slice.copy_from(mut cut[0][p][r * 64..r * 64 + side], w.source[p].data[from..from + side])
+        }
+    }
+}
+
+/// Codes row `y` of the superblocks of a tile, and writes what can be written now.
+@overflow(wrap)
+pub fn Worker.row(mut w: Worker, jobs: [Job], t: Sheet, pixels: pix.Pixels, y: u64, failed: std.sync.Atomic<u64>, never: std.sync.WaitFlag) {
+    let j = jobs[t.job]
+    w.area = pix.av1.TileData { x0: t.x0, y0: t.y0, x1: t.x1, y1: t.y1 }
+    w.around = Around {}
+    w.used = 0
+    w.somes = 0
+    for p in 0..w.source.len() {
+        let ss: u64 = if p == 0 { 0 } else { 1 }
+        w.source[p].width = t.across * 64 >> ss
+        w.rebuilt[p].width = w.source[p].width
+        w.source[p].top = (y * 64 >> ss) - (2 >> ss)
+        w.rebuilt[p].top = w.source[p].top
+    }
+    j.source.load(pixels, t.x0 * 4, t.y0 * 4 + y * 64, mut w.source)
+    for x in 0..t.across {
+        let (fx, fy) = (t.x0 + x * 16, t.y0 + y * 16)
+        w.cut_out(x, y)
+        w.plan(j, fx, fy)
+        w.script.qidx.push(w.plan.view_of()[0].steps.qidx.to_u8())
+        // Nothing is above the first row.
+        if y > 0 { w.look_up(t, x, y, failed, never) } else { w.around = Around { left: w.around.left, uv_left: w.around.uv_left } }
+        w.square(j, 1, 0, fx, fy, pix.av1.EDGE_TOP_RIGHT)
+        w.hand_down(t, x, y)
+    }
+    w.script.tokens = w.tokens[..w.used].to_vec()
+    w.script.some = w.some[..w.somes].to_vec()
+    let script = std.mem.replace(mut w.script, Script {})
+    let work = t.desk.with { mut d => d.hand_in(y, move script) }
+    while move work is .Some((stream, rows, at)) {
+        stream.row(j.f, rows, t.y0 + at * 16)
+        work = t.desk.with { mut d => d.hand_back(move stream) }
+    }
+}

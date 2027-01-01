@@ -1,0 +1,135 @@
+/// Photosites that do not measure light: broken ones, which the settings list, and those that focus the lens.
+namespace pix.raw.sigma
+
+/// Every `right`th photosite of every `down`th row, from `x0` and `y0` on, up to `x1` and `y1`.
+@derive(Copy)
+priv struct Lattice { x0: u64, y0: u64, x1: u64, y1: u64, right: u64, down: u64 }
+
+/// The focusing photosites of the sd Quattro and the sd Quattro H by their number: in the lower layers, then the two rows
+/// of each in the top layer.
+priv const FOCUS: [(f64, [Lattice; 3]); 2] = [
+    (40.0, [
+        Lattice { x0: 108, y0: 232, x1: 2820, y1: 1656, right: 8, down: 16 },
+        Lattice { x0: 217, y0: 464, x1: 5641, y1: 3312, right: 16, down: 32 },
+        Lattice { x0: 217, y0: 465, x1: 5641, y1: 3313, right: 16, down: 32 },
+    ]),
+    (41.0, [
+        Lattice { x0: 116, y0: 296, x1: 3212, y1: 1944, right: 8, down: 16 },
+        Lattice { x0: 233, y0: 592, x1: 6425, y1: 3888, right: 16, down: 32 },
+        Lattice { x0: 233, y0: 593, x1: 6425, y1: 3889, right: 16, down: 32 },
+    ]),
+]
+
+/// The photosites of a layer that need repair: a list and a mark for each of the layer.
+priv struct Spots { w: u64, h: u64, marks: Vec<u64>, list: Vec<(u64, u64)> }
+
+priv fn Spots.add(mut s: Spots, x: u64, y: u64) {
+    if x >= s.w || y >= s.h || s.has(x, y) { return }
+    let at = y * s.w + x
+    s.marks[at / 64] |= 1u64 << (at & 63)
+    s.list.push((x, y))
+}
+
+priv fn Spots.has(s: Spots, x: u64, y: u64) -> bool {
+    let at = y * s.w + x
+    s.marks[at / 64] >> (at & 63) & 1 != 0
+}
+
+priv fn Spots.lattice(mut s: Spots, l: Lattice) {
+    let y = l.y0
+    while y <= l.y1 && y < s.h {
+        let x = l.x0
+        while x <= l.x1 && x < s.w { s.add(x, y); x += l.right }
+        y += l.down
+    }
+}
+
+/// A photosite and which of its neighbours stand in for it: left, right, above and below.
+@derive(Copy)
+priv struct Repair { x: u64, y: u64, from: [bool; 4] }
+
+/// Clusters that take more rounds than this stay as they are.
+priv const MOST_ROUNDS: u64 = 64
+
+/// Photosites to repair in the lower layers or, in cameras whose top layer is larger, that one, in the order to do it.
+pub fn Settings.repairs(s: Settings, w: u64, h: u64, top: bool) -> Vec<Repair> {
+    let spots = Spots { w, h, marks: Vec.filled<u64>(w * h / 64 + 1, 0), list: [] }
+    if !top {
+        if s.table("BadPixels") is .Some(t) {
+            let kept = s.kept(w, h)
+            for v in t.values {
+                let word = v.to_u64()
+                let (x, y) = (word >> 8 & 4095, word >> 20)
+                if x >= kept.x0 && y >= kept.y0 { spots.add(x - kept.x0, y - kept.y0) }
+            }
+        }
+        for name in ["BadPixelsF20", "Jpeg_BadClusters"] {
+            let t = s.table(name) ?? { continue }
+            for i in 0..t.values.len() / 3 { spots.add(t.values[i * 3 + 1].to_u64(), t.values[i * 3].to_u64()) }
+        }
+        if s.table("HighlightPixelsInfo") is .Some(t) && t.values.len() == 4 {
+            let (right, down) = (t.values[2].to_u64(), t.values[3].to_u64())
+            if right > 1 && down > 1 { spots.lattice(Lattice { x0: t.values[0].to_u64(), y0: t.values[1].to_u64(), x1: w, y1: h, right, down }) }
+        }
+    }
+    if s.table(if top { "BadPixelsLumaF23" } else { "BadPixelsChromaF23" }) is .Some(t) {
+        // The number of a row, then column and kind of each of its spots, then a zero.
+        let row: Option<u64> = .None
+        let i: u64 = 0
+        while i < t.values.len() {
+            let v = t.values[i].to_u64()
+            i += 1
+            if row is .Some(y) {
+                if v == 0 { row = .None; continue }
+                spots.add(v, y)
+                i += 1
+            } else {
+                row = .Some(v)
+            }
+        }
+    }
+    let camera = s.number("CAMERAID") ?? 0.0
+    for (number, l) in FOCUS {
+        if number != camera { continue }
+        if top { spots.lattice(l[1]); spots.lattice(l[2]) } else { spots.lattice(l[0]) }
+    }
+    spots.order()
+}
+
+/// Round by round, those that have good neighbours: all four, or both beside or both above and below. Two at a corner only
+/// serve when there is nothing better.
+priv fn Spots.order(mut s: Spots) -> Vec<Repair> {
+    let out: Vec<Repair> = []
+    let corners = false
+    for _ in 0..MOST_ROUNDS {
+        let (left, begin): (Vec<(u64, u64)>, u64) = ([], out.len())
+        for (x, y) in s.list {
+            let good = [x > 0 && !s.has(x - 1, y), x + 1 < s.w && !s.has(x + 1, y), y > 0 && !s.has(x, y - 1), y + 1 < s.h && !s.has(x, y + 1)]
+            let (beside, above) = (good[0] && good[1], good[2] && good[3])
+            let from = if beside && above { good } else if beside { [true, true, false, false] } else if above { [false, false, true, true] } else { good }
+            let count: u64 = 0
+            for g in good { if g { count += 1 } }
+            if beside || above || (corners && count == 2) { out.push(Repair { x, y, from }) } else { left.push((x, y)) }
+        }
+        for r in out[begin..] { let at = r.y * s.w + r.x; s.marks[at / 64] ^= 1u64 << (at & 63) }
+        if left.is_empty() || (corners && out.len() == begin) { break }
+        corners = corners || out.len() == begin
+        s.list = move left
+    }
+    out
+}
+
+/// Gives the photosites the mean of the neighbours that stand in for them. `samples` starts with the first sample of the
+/// layer and has one of it at every `step`; a row has `w` of them.
+priv fn repair(mut samples: [u16], step: u64, w: u64, list: [Repair]) {
+    for r in list {
+        let (sum, count): (u32, u32) = (0, 0)
+        let at = r.y * w + r.x
+        for i in 0..4u64 {
+            if !r.from[i] { continue }
+            sum += samples[(if i == 0 { at - 1 } else if i == 1 { at + 1 } else if i == 2 { at - w } else { at + w }) * step].to_u32()
+            count += 1
+        }
+        samples[at * step] = ((sum + count / 2) / count).to_u16()
+    }
+}

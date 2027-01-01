@@ -1,0 +1,326 @@
+/// Mode info and coefficients of one block (AV1 sections 5.11.5 to 5.11.47).
+namespace pix.av1
+
+/// Sizes in units of four pixels, with their logarithms.
+@derive(Copy)
+pub struct Extent {
+    pub w: u64,
+    pub h: u64,
+    log2_w: u64,
+    log2_h: u64,
+    /// The part inside the picture.
+    pub in_w: u64,
+    pub in_h: u64,
+}
+
+/// What an inter block tells its neighbours besides its prediction.
+@derive(Copy)
+priv struct Flags {
+    /// The block took references and motion from its neighbours.
+    skip_mode: bool = false,
+    /// It took its segment id from the primary reference.
+    old_segment: bool = false,
+}
+
+/// Extent of a block of the size `BS_*` at the current position.
+@inline(always)
+pub fn Tile.extent(t: Tile, f: Frame, size: u8) -> Extent {
+    let d = size.to_u64() * 4
+    let (w, h) = (BLOCK_DIM[d].to_u64(), BLOCK_DIM[d + 1].to_u64())
+    Extent {
+        w,
+        h,
+        log2_w: BLOCK_DIM[d + 2].to_u64(),
+        log2_h: BLOCK_DIM[d + 3].to_u64(),
+        in_w: std.num.min(w, f.cols - t.x),
+        in_h: std.num.min(h, f.rows - t.y),
+    }
+}
+
+/// Parses the block at the current position.
+pub fn Tile.block(mut t: Tile, f: Frame, data: [u8], size: u8, edges: u8) fails { pix.Error } {
+    let e = t.extent(f, size)
+    let (w, h) = (e.w, e.h)
+    let has_chroma = f.layout != 0 && (w > f.ss_x || t.x & 1 == 1) && (h > f.ss_y || t.y & 1 == 1)
+    let b = Block { x: t.x.to_u16(), y: t.y.to_u16(), size, edges, has_chroma }
+    let flags = t.segment_and_skip(f, data, mut b, e)
+    t.cdef_index(f, data, b, e)
+    t.deltas(f, data, b)
+    for i in 0..4 { b.delta_lf[i] = t.delta_lf[i].to_i8() }
+    let p = Prediction {}
+    if f.has_refs {
+        b.inter = flags.skip_mode || t.is_inter(f, data, b)
+    } else if f.header.allow_intrabc {
+        b.intrabc = t.m.flag(data, mut t.cdf, AT_INTRABC)
+        b.inter = b.intrabc
+    }
+    let lossless = f.header.seg.lossless[(b.segment & 7).to_u64()]
+    let tx_log2 = (e.log2_w, e.log2_h)
+    if b.intrabc {
+        let (dy, dx) = t.copy_vector(f, data, b)?
+        b.mv_y = (dy * 8).to_i16()
+        b.mv_x = (dx * 8).to_i16()
+        t.split_transforms(f, data, mut b, e, lossless)
+    } else if b.inter {
+        if f.header.inter is .Some(i) { p = t.prediction(f, i, data, b, e, flags.skip_mode) }
+        t.out.predictions.push(p)
+        t.split_transforms(f, data, mut b, e, lossless)
+    } else {
+        t.intra_modes(f, data, mut b, e, lossless)
+        if f.header.allow_screen_content_tools && w <= 16 && h <= 16 && w + h >= 4 { t.palettes(f, data, mut b) }
+        let filter = b.y_mode == DC_PRED && b.palette_y == 0 && w <= 8 && h <= 8 && f.seq.enable_filter_intra
+        if filter && t.m.flag(data, mut t.cdf, AT_USE_FILTER_INTRA + (size - BS_32X32).to_u64() * 2) {
+            b.y_mode = FILTER_PRED
+            b.y_angle = t.m.symbol(data, mut t.cdf, AT_FILTER_INTRA, 4).to_i8()
+        }
+        if b.palette_y > 0 { t.color_map(data, 0, b.palette_y.to_u64(), w * 4, h * 4, e.in_w * 4, e.in_h * 4) }
+        if b.palette_uv > 0 {
+            let n = b.palette_uv.to_u64()
+            t.color_map(data, 1, n, pixels(w, f.ss_x), pixels(h, f.ss_y), pixels(e.in_w, f.ss_x), pixels(e.in_h, f.ss_y))
+        }
+        t.transform_size(f, data, mut b, lossless)
+        let tx = b.tx.to_u64() * 8
+        tx_log2 = (TX_DIM[tx + 2].to_u64(), TX_DIM[tx + 3].to_u64())
+    }
+    if !b.inter {
+        b.near_smooth = t.near_smooth(f, has_chroma)
+    }
+    t.out.blocks.push(b)
+    if b.skip { t.no_residual(f, b, e) } else { t.residuals(f, data, b, e) }
+    t.remember(f, b, e, tx_log2)
+    if f.has_refs { t.remember_refs(b, p, e, flags) }
+}
+
+/// `Block.near_smooth`
+pub fn Tile.near_smooth(t: Tile, f: Frame, has_chroma: bool) -> u8 {
+    let (x, y) = (t.above(), t.y & 31)
+    let luma: u8 = if t.ctx[CTX_SMOOTH + x] | t.ctx[CTX_SMOOTH + CTX_LEFT + y] != 0 { 1 } else { 0 }
+    if has_chroma && t.ctx[CTX_SMOOTH_UV + (x >> f.ss_x)] | t.ctx[CTX_SMOOTH_UV + CTX_LEFT + (y >> f.ss_y)] != 0 { luma + 2 } else { luma }
+}
+
+/// Chroma pixels along `n` luma units.
+priv fn pixels(n: u64, ss: u64) -> u64 { ((n + ss) >> ss) * 4 }
+
+/// Leaves the traces of the block that later ones look at.
+pub fn Tile.remember(mut t: Tile, f: Frame, b: Block, e: Extent, tx_log2: (u64, u64)) {
+    t.mark_both(CTX_SKIP, e.log2_w, e.log2_h, if b.skip { 1 } else { 0 })
+    t.mark_both(CTX_MODE, e.log2_w, e.log2_h, if b.y_mode == FILTER_PRED { DC_PRED } else { b.y_mode })
+    t.mark(CTX_TX_INTRA + t.above(), e.log2_w, (tx_log2.0 + 1).to_u8())
+    t.mark(CTX_TX_INTRA + t.left(), e.log2_h, (tx_log2.1 + 1).to_u8())
+    t.mark_both(CTX_SMOOTH, e.log2_w, e.log2_h, smooth_flag(b, b.y_mode))
+    if b.has_chroma {
+        let v = smooth_flag(b, b.uv_mode)
+        t.mark(CTX_SMOOTH_UV + (t.above() >> f.ss_x), e.log2_w.saturating_sub(f.ss_x), v)
+        t.mark(CTX_SMOOTH_UV + CTX_LEFT + ((t.y & 31) >> f.ss_y), e.log2_h.saturating_sub(f.ss_y), v)
+    }
+    if f.header.allow_screen_content_tools {
+        t.mark_both(CTX_PALETTE, e.log2_w, e.log2_h, b.palette_y)
+        t.mark_both(CTX_PALETTE_UV, e.log2_w, e.log2_h, b.palette_uv)
+        if b.palette_y > 0 || b.palette_uv > 0 { t.keep_colors(b) }
+    }
+    if f.header.allow_intrabc || f.has_refs {
+        if !b.inter {
+            t.mark(CTX_TX + t.above(), e.log2_w, tx_log2.0.to_u8())
+            t.mark(CTX_TX + t.left(), e.log2_h, tx_log2.1.to_u8())
+        }
+        let mv = if b.intrabc { pack_mv(b.mv_y.to_i64(), b.mv_x.to_i64()) } else { NO_MV }
+        if !f.has_refs { t.out.motion.set(t.above(), t.y - t.out.y0, Moved { mv: [mv, 0], size: b.size }) }
+    }
+}
+
+@inline(always)
+priv fn smooth_flag(b: Block, mode: u8) -> u8 { if !b.inter && mode >= SMOOTH_PRED && mode <= SMOOTH_H_PRED { 1 } else { 0 } }
+
+/// Row of the skip flag.
+@inline(always)
+pub fn Tile.skip_row(t: Tile) -> u64 { AT_SKIP + (t.ctx[CTX_SKIP + t.above()] + t.ctx[CTX_SKIP + t.left()]).to_u64() * 2 }
+
+/// The segment id, skip mode and the skip flag, whose order depends on what the segments change.
+priv fn Tile.segment_and_skip(mut t: Tile, f: Frame, data: [u8], mut b: Block, e: Extent) -> Flags {
+    let coded = f.header.seg.enabled && f.header.seg.update_map
+    let early = coded && f.header.seg.preskip
+    let predicted = false
+    if early {
+        predicted = f.header.seg.temporal && t.segment_flag(data)
+        b.segment = if predicted { t.old_segment(e) } else { t.segment(f, data, false) }
+    } else if f.header.seg.enabled && !coded {
+        b.segment = t.old_segment(e)
+    }
+    let skip_mode = t.skip_mode(f, data, b, e)
+    if skip_mode || f.header.seg.skip[(b.segment & 7).to_u64()] {
+        b.skip = true
+    } else {
+        b.skip = t.m.flag(data, mut t.cdf, t.skip_row())
+    }
+    if !coded { return Flags { skip_mode } }
+    if !early {
+        predicted = !b.skip && f.header.seg.temporal && t.segment_flag(data)
+        b.segment = if predicted { t.old_segment(e) } else { t.segment(f, data, b.skip) }
+    }
+    let cols = t.out.cdef_cols * 16
+    for y in 0..e.in_h {
+        let at = (t.y - t.out.y0 + y) * cols + t.above()
+        std.slice.fill(mut t.out.segments[at..at + e.in_w], b.segment)
+    }
+    Flags { skip_mode, old_segment: predicted }
+}
+
+/// seg_id_predicted
+priv fn Tile.segment_flag(mut t: Tile, data: [u8]) -> bool {
+    let ctx = (t.ctx[CTX_REFS + t.above()] >> 7) + (t.ctx[CTX_REFS + t.left()] >> 7)
+    t.m.flag(data, mut t.cdf, AT_SEG_PRED + ctx.to_u64() * 2)
+}
+
+/// get_segment_id(): the smallest id that the primary reference has in the block's area.
+priv fn Tile.old_segment(t: Tile, e: Extent) -> u8 {
+    if t.old_segments.len() == 0 { return 0 }
+    let id: u8 = 7
+    let first = (t.y - t.out.y0) * (t.out.x1 - t.out.x0) + t.above()
+    for y in 0..e.in_h {
+        for x in 0..e.in_w { id = std.num.min(id, t.old_segments[first + y * (t.out.x1 - t.out.x0) + x]) }
+    }
+    id
+}
+
+/// intra_segment_id(): coded relative to a prediction from the neighbours, or just that prediction.
+priv fn Tile.segment(mut t: Tile, f: Frame, data: [u8], predicted: bool) -> u8 {
+    let cols = t.out.cdef_cols * 16
+    let at = (t.y - t.out.y0) * cols + t.above()
+    let has_left = t.x > t.out.x0
+    let has_above = t.y > t.out.y0
+    let ctx: u64 = 0
+    let guess: u8 = 0
+    if has_left && has_above {
+        let (l, a, corner) = (t.out.segments[at - 1], t.out.segments[at - cols], t.out.segments[at - cols - 1])
+        ctx = if l == a && corner == l { 2 } else if l == a || corner == l || a == corner { 1 } else { 0 }
+        guess = if a == corner { a } else { l }
+    } else if has_left {
+        guess = t.out.segments[at - 1]
+    } else if has_above {
+        guess = t.out.segments[at - cols]
+    }
+    if predicted { return guess }
+    let code = t.m.symbol(data, mut t.cdf, AT_SEG_ID + ctx * 8, 7)
+    let last = f.header.seg.last_active.to_i64()
+    let v = nearest_first(code.to_i64(), guess.to_i64(), last + 1)
+    if v < 0 || v > last { 0 } else { v.to_u8() }
+}
+
+/// neg_deinterleave(): code 0 means `guess`, and rising codes move away from it to both sides.
+priv fn nearest_first(code: i64, guess: i64, n: i64) -> i64 {
+    if guess == 0 { return code }
+    if guess >= n - 1 { return n - code - 1 }
+    let paired = if 2 * guess < n { 2 * guess } else { 2 * (n - guess - 1) }
+    if code <= paired { return if code & 1 == 1 { guess + (code + 1) / 2 } else { guess - code / 2 } }
+    if 2 * guess < n { code } else { n - code - 1 }
+}
+
+/// read_cdef(): the first block with coefficients in a 64x64 area carries the strength index.
+priv fn Tile.cdef_index(mut t: Tile, f: Frame, data: [u8], b: Block, e: Extent) {
+    if b.skip { return }
+    let cols = t.out.cdef_cols
+    let at = (t.y - t.out.y0) / 16 * cols + t.above() / 16
+    if t.out.cdef[at] != -1 { return }
+    let v = t.m.bits(data, f.header.cdef.bits).to_i8()
+    for y in 0..(e.h + 15) / 16 { for x in 0..(e.w + 15) / 16 { t.out.cdef[at + y * cols + x] = v } }
+}
+
+/// read_delta_qindex() and read_delta_lf(), at the first block of a superblock.
+priv fn Tile.deltas(mut t: Tile, f: Frame, data: [u8], b: Block) {
+    let big = f.seq.use_128x128_superblock
+    if (t.x | t.y) & (if big { 31 } else { 15 }) != 0 { return }
+    let d = f.header.delta
+    if !d.q || b.skip && b.size == (if big { BS_128X128 } else { BS_64X64 }) { return }
+    let before = t.qidx
+    let change = t.delta(data, AT_DELTA_Q) * (1u64 << d.q_shift).to_i64()
+    t.qidx = std.num.clamp(before.to_i64() + change, 1, 255).to_u64()
+    if t.qidx != before { t.steps = f.steps(t.qidx) }
+    if !d.lf { return }
+    let n: u64 = if !d.lf_multi { 1 } else if f.layout == 0 { 2 } else { 4 }
+    for i in 0..n {
+        let change = t.delta(data, AT_DELTA_LF + (if d.lf_multi { i + 1 } else { 0 }) * 4) * (1u64 << d.lf_shift).to_i64()
+        t.delta_lf[i] = std.num.clamp(t.delta_lf[i] + change, -63, 63)
+    }
+}
+
+priv fn Tile.delta(mut t: Tile, data: [u8], row: u64) -> i64 {
+    let v = t.m.symbol(data, mut t.cdf, row, 3)
+    if v == 3 {
+        let bits = t.m.bits(data, 3) + 1
+        v = t.m.bits(data, bits) + 1 + (1u64 << bits)
+    }
+    if v > 0 && t.m.bit(data) == 1 { -v.to_i64() } else { v.to_i64() }
+}
+
+priv fn has_angle(mode: u8) -> bool { mode >= VERT_PRED && mode <= VERT_LEFT_PRED }
+
+priv fn Tile.angle(mut t: Tile, data: [u8], mode: u8) -> i8 {
+    t.m.symbol(data, mut t.cdf, AT_ANGLE_DELTA + (mode - VERT_PRED).to_u64() * 8, 6).to_i8() - 3
+}
+
+/// Row of the luma mode in a key frame.
+@inline(always)
+pub fn Tile.y_mode_row(t: Tile) -> u64 {
+    let above = MODE_CTX[(t.ctx[CTX_MODE + t.above()] & 15).to_u64()].to_u64()
+    let left = MODE_CTX[(t.ctx[CTX_MODE + t.left()] & 15).to_u64()].to_u64()
+    AT_Y_MODE + (above * 5 + left) * 16
+}
+
+priv fn Tile.intra_modes(mut t: Tile, f: Frame, data: [u8], mut b: Block, e: Extent, lossless: bool) {
+    let row = if f.has_refs {
+        AT_INTER_Y_MODE + SIZE_GROUP[(b.size & 31).to_u64()].to_u64() * 16
+    } else {
+        t.y_mode_row()
+    }
+    b.y_mode = t.m.symbol(data, mut t.cdf, row, 12).to_u8()
+    let angles = e.log2_w + e.log2_h >= 2
+    if angles && has_angle(b.y_mode) { b.y_angle = t.angle(data, b.y_mode) }
+    if !b.has_chroma { return }
+    let cfl = if lossless {
+        (e.w + f.ss_x) >> f.ss_x == 1 && (e.h + f.ss_y) >> f.ss_y == 1
+    } else {
+        e.w <= 8 && e.h <= 8
+    }
+    let row = (if cfl { 13 } else { 0 }) + b.y_mode.to_u64()
+    b.uv_mode = t.m.symbol(data, mut t.cdf, AT_UV_MODE + row * 16, if cfl { 13 } else { 12 }).to_u8()
+    if b.uv_mode == CFL_PRED {
+        // Base three digits for U and V: none, negative, positive.
+        let signs = t.m.symbol(data, mut t.cdf, AT_CFL_SIGN, 7) + 1
+        let (u, v) = (signs / 3, signs % 3)
+        b.cfl_u = t.cfl_weight(data, u, v)
+        b.cfl_v = t.cfl_weight(data, v, u)
+    } else if angles && has_angle(b.uv_mode) {
+        b.uv_angle = t.angle(data, b.uv_mode)
+    }
+}
+
+priv fn Tile.cfl_weight(mut t: Tile, data: [u8], sign: u64, other: u64) -> i8 {
+    if sign == 0 { return 0 }
+    let ctx = (sign - 1) * 3 + other
+    let v = t.m.symbol(data, mut t.cdf, AT_CFL_ALPHA + ctx * 16, 15).to_i8() + 1
+    if sign == 1 { -v } else { v }
+}
+
+/// tx_size() of an intra block.
+priv fn Tile.transform_size(mut t: Tile, f: Frame, data: [u8], mut b: Block, lossless: bool) {
+    b.tx = TX_4X4
+    b.uv_tx = TX_4X4
+    if lossless { return }
+    let sizes = b.size.to_u64() * 4
+    b.tx = MAX_TX[sizes]
+    b.uv_tx = MAX_TX[sizes + f.layout]
+    let d = b.tx.to_u64() * 8
+    let large = TX_DIM[d + 5].to_u64()
+    if !f.header.tx_mode_select || large == 0 { return }
+    let depth = t.m.symbol(data, mut t.cdf, t.depth_row(d), std.num.min(large, 2))
+    for _ in 0..depth { b.tx = TX_DIM[b.tx.to_u64() * 8 + 6] }
+}
+
+/// Row of the symbol that tells how often the largest transform is split; `d` is that one's place in `TX_DIM`.
+@inline(always)
+pub fn Tile.depth_row(t: Tile, d: u64) -> u64 {
+    let ctx: u64 = 0
+    if t.ctx[CTX_TX_INTRA + t.left()] > TX_DIM[d + 3] { ctx += 1 }
+    if t.ctx[CTX_TX_INTRA + t.above()] > TX_DIM[d + 2] { ctx += 1 }
+    AT_TXSZ + ((TX_DIM[d + 5].to_u64() - 1) * 3 + ctx) * 4
+}

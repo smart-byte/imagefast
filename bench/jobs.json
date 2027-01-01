@@ -1,0 +1,234 @@
+[
+  { "name": "JPEG decode, 12 MP", "op": "decode", "format": "jpeg", "args": ["decode", "@jpeg/photo-12mp-ebisu_q92_420.jpg"] },
+  { "name": "JPEG decode, 24 MP", "op": "decode", "format": "jpeg", "args": ["decode", "@jpeg/photo-24mp-eretria_q92_420.jpg"] },
+  { "name": "JPEG decode, 48 MP", "op": "decode", "format": "jpeg", "args": ["decode", "@jpeg/photo-48mp-lavender-upscaled_q92_420.jpg"] },
+  { "name": "JPEG decode, 1024x768", "op": "decode", "format": "jpeg", "args": ["decode", "@jpeg/photo-1024-ebisu_q80_420.jpg"] },
+  { "name": "JPEG decode, 12 MP progressive", "op": "decode", "format": "jpeg", "args": ["decode", "@jpeg/photo-12mp-ebisu_q92_420_progressive.jpg"] },
+  { "name": "JPEG decode, 12 MP for 1024 px", "op": "decode", "format": "jpeg", "args": ["decode", "@jpeg/photo-12mp-ebisu_q92_420.jpg", "--want", "1024"] },
+  { "name": "JPEG decode, 24 MP for 512 px", "op": "decode", "format": "jpeg", "args": ["decode", "@jpeg/photo-24mp-eretria_q92_420.jpg", "--want", "512"] },
+  {
+    "name": "JPEG encode, 12 MP",
+    "op": "encode",
+    "format": "jpeg",
+    "args": ["encode", "jpeg", "@rgba/photo-12mp-ebisu_4032x3024.rgba", "4032", "3024", "--quality", "80"]
+  },
+  {
+    "name": "JPEG encode, 1024x768",
+    "op": "encode",
+    "format": "jpeg",
+    "args": ["encode", "jpeg", "@rgba/photo-1024-ebisu_opaque_1024x768.rgba", "1024", "768", "--quality", "80"]
+  },
+  { "name": "PNG decode, 12 MP photo", "op": "decode", "format": "png", "args": ["decode", "@png/photo-12mp-ebisu_rgb.png"] },
+  { "name": "PNG decode, 1280x800 screenshot", "op": "decode", "format": "png", "args": ["decode", "@png/ui/ui_console_1280x800_rgba.png"] },
+  {
+    "name": "PNG encode, 12 MP, fastest level",
+    "op": "encode",
+    "format": "png",
+    "args": ["encode", "png", "@rgba/photo-12mp-ebisu_4032x3024.rgba", "4032", "3024"],
+    "ours": ["encode", "png-fast", "@rgba/photo-12mp-ebisu_4032x3024.rgba", "4032", "3024"],
+    "skip": ["image-rs", "mtpng-z6"]
+  },
+  {
+    "name": "PNG encode, 12 MP, level 6",
+    "op": "encode",
+    "format": "png",
+    "args": ["encode", "png", "@rgba/photo-12mp-ebisu_4032x3024.rgba", "4032", "3024"],
+    "skip": ["image-rs", "png", "fpng", "libpng-z1", "mtpng"]
+  },
+  { "name": "WebP decode, 12 MP lossy", "op": "decode", "format": "webp", "args": ["decode", "@webp/photo-12mp-ebisu_lossy_q80.webp"] },
+  { "name": "WebP decode, 12 MP lossy, 8 partitions", "op": "decode", "format": "webp", "args": ["decode", "@webp/photo-12mp-ebisu_lossy_8partitions.webp"] },
+  { "name": "WebP decode, 1080p lossless", "op": "decode", "format": "webp", "args": ["decode", "@webp/photo-1080p-eretria_lossless.webp"] },
+  {
+    "name": "WebP encode, 12 MP lossy",
+    "op": "encode",
+    "format": "webp",
+    "args": ["encode", "webp", "@rgba/photo-12mp-ebisu_4032x3024.rgba", "4032", "3024", "--quality", "80"],
+    "skip": ["libwebp-m0", "libwebp-ll", "libwebp-ll-e0", "image-webp", "image-rs"]
+  },
+  {
+    "name": "WebP encode, 1080p lossless",
+    "op": "encode",
+    "format": "webp",
+    "args": ["encode", "webp", "@rgba/photo-1080p-eretria_opaque_1920x1080.rgba", "1920", "1080"],
+    "skip": ["libwebp", "libwebp-m0"],
+    "ours": ["encode", "webp-lossless", "@rgba/photo-1080p-eretria_opaque_1920x1080.rgba", "1920", "1080"]
+  },
+  {
+    "name": "WebP encode, 1080p lossless, small files",
+    "op": "encode",
+    "format": "webp",
+    "args": ["encode", "webp", "@rgba/photo-1080p-eretria_opaque_1920x1080.rgba", "1920", "1080"],
+    "skip": ["libwebp", "libwebp-m0", "image-webp", "image-rs"],
+    "ours": ["encode", "webp-lossless", "@rgba/photo-1080p-eretria_opaque_1920x1080.rgba", "1920", "1080"]
+  },
+  {
+    "name": "AVIF encode, 1024x768",
+    "op": "encode",
+    "format": "avif",
+    "args": ["encode", "avif", "@rgba/photo-1024-ebisu_opaque_1024x768.rgba", "1024", "768", "--quality", "60"]
+  },
+  {
+    "name": "AVIF encode, 12 MP",
+    "op": "encode",
+    "format": "avif",
+    "args": ["encode", "avif", "@rgba/photo-12mp-ebisu_4032x3024.rgba", "4032", "3024", "--quality", "60"],
+    "skip": ["libaom-s6", "ravif"]
+  },
+  {
+    "name": "JPEG XL encode, 1024x768 lossy",
+    "op": "encode",
+    "format": "jxl",
+    "args": ["encode", "jxl", "@rgba/photo-1024-ebisu_opaque_1024x768.rgba", "1024", "768", "--quality", "80"]
+  },
+  {
+    "name": "JPEG XL encode, 12 MP lossy",
+    "op": "encode",
+    "format": "jxl",
+    "args": ["encode", "jxl", "@rgba/photo-12mp-ebisu_4032x3024.rgba", "4032", "3024", "--quality", "80"]
+  },
+  {
+    "name": "JPEG XL encode, 12 MP lossless",
+    "op": "encode",
+    "format": "jxl-lossless",
+    "args": ["encode", "jxl-lossless", "@rgba/photo-12mp-ebisu_4032x3024.rgba", "4032", "3024"]
+  },
+  {
+    "name": "JPEG XL encode, 12 MP lossless, small files",
+    "op": "encode",
+    "format": "jxl-lossless",
+    "args": ["encode", "jxl-lossless", "@rgba/photo-12mp-ebisu_4032x3024.rgba", "4032", "3024"],
+    "skip": ["libjxl-e1", "libjxl-e2", "jixel", "zune-jpegxl"]
+  },
+  { "name": "HEIC decode, 12 MP in 48 tiles", "op": "decode", "format": "heic", "args": ["decode", "@photo/photo-12mp-ebisu.heic"] },
+  { "name": "AVIF decode, 12 MP", "op": "decode", "format": "avif", "args": ["decode", "@photo/photo-12mp-ebisu_libaom.avif"] },
+  { "name": "AVIF decode, 12 MP in 48 tiles", "op": "decode", "format": "avif", "args": ["decode", "@photo/photo-12mp-ebisu.avif"] },
+  { "name": "JPEG XL decode, 12 MP lossy", "op": "decode", "format": "jxl", "args": ["decode", "@photo/photo-12mp-ebisu.jxl"] },
+  { "name": "JPEG XL decode, 12 MP lossless", "op": "decode", "format": "jxl", "args": ["decode", "@photo/photo-12mp-ebisu_lossless.jxl"] },
+  { "name": "GIF decode, 12 MP", "op": "decode", "format": "gif", "args": ["decode", "@gif/generated/photo_4000x3000.gif"] },
+  { "name": "TIFF decode, 12 MP LZW", "op": "decode", "format": "tiff", "args": ["decode", "@tiff/photo-12mp-ebisu_lzw_predictor2.tif"] },
+  { "name": "TIFF decode, 1080p Deflate", "op": "decode", "format": "tiff", "args": ["decode", "@tiff/photo-1080p_deflate_predictor2.tif"] },
+  { "name": "PSD decode, 1080p", "op": "decode", "format": "psd", "args": ["decode", "@psd/photo-1080p_rgb_rle.psd"] },
+  { "name": "BMP decode, 12 MP", "op": "decode", "format": "bmp", "args": ["decode", "@photo/photo-12mp-ebisu.bmp"] },
+  { "name": "QOI decode, 12 MP", "op": "decode", "format": "qoi", "args": ["decode", "@photo/photo-12mp-ebisu.qoi"] },
+  {
+    "name": "RAW to RGB, CR2, 24 MP",
+    "op": "decode",
+    "format": "raw",
+    "args": ["decode", "@raw/cr2/EOS_80D_1294.CR2"],
+    "skip": ["libraw-preview", "imageio-preview", "libraw-half", "libraw-unpack", "rawler-unpack", "rawloader"]
+  },
+  {
+    "name": "RAW to RGB, CR3, 32 MP",
+    "op": "decode",
+    "format": "raw",
+    "args": ["decode", "@raw/cr3/IMG_4241.CR3"],
+    "skip": ["libraw-preview", "imageio-preview", "libraw-half", "libraw-unpack", "rawler-unpack", "rawloader"]
+  },
+  {
+    "name": "RAW to RGB, NEF, 16 MP",
+    "op": "decode",
+    "format": "raw",
+    "args": ["decode", "@raw/nef/Lossless compressed 12-bit D7000 NIK_3877.NEF"],
+    "skip": ["libraw-preview", "imageio-preview", "libraw-half", "libraw-unpack", "rawler-unpack", "rawloader"]
+  },
+  {
+    "name": "RAW to RGB, ARW, 20 MP",
+    "op": "decode",
+    "format": "raw",
+    "args": ["decode", "@raw/arw/DSC02484.ARW"],
+    "skip": ["libraw-preview", "imageio-preview", "libraw-half", "libraw-unpack", "rawler-unpack", "rawloader"]
+  },
+  {
+    "name": "RAW to RGB, RAF, 24 MP",
+    "op": "decode",
+    "format": "raw",
+    "args": ["decode", "@raw/raf/865_X-T2.RAF"],
+    "skip": ["libraw-preview", "imageio-preview", "libraw-half", "libraw-unpack", "rawler-unpack", "rawloader"]
+  },
+  {
+    "name": "RAW to RGB, RW2, 20 MP",
+    "op": "decode",
+    "format": "raw",
+    "args": ["decode", "@raw/rw2/P1000951.RW2"],
+    "skip": ["libraw-preview", "imageio-preview", "libraw-half", "libraw-unpack", "rawler-unpack", "rawloader"]
+  },
+  {
+    "name": "RAW to RGB, ORF, 20 MP",
+    "op": "decode",
+    "format": "raw",
+    "args": ["decode", "@raw/orf/_A180042.ORF"],
+    "skip": ["libraw-preview", "imageio-preview", "libraw-half", "libraw-unpack", "rawler-unpack", "rawloader"]
+  },
+  {
+    "name": "RAW to RGB, CRW, 6 MP",
+    "op": "decode",
+    "format": "raw",
+    "args": ["decode", "@raw/crw/3162_300D.CRW"],
+    "skip": ["libraw-preview", "imageio-preview", "libraw-half", "libraw-unpack", "rawler-unpack", "rawloader"]
+  },
+  {
+    "name": "RAW to RGB, DNG, 24 MP",
+    "op": "decode",
+    "format": "raw",
+    "args": ["decode", "@raw/dng/f5381888.dng"],
+    "skip": ["libraw-preview", "imageio-preview", "libraw-half", "libraw-unpack", "rawler-unpack", "rawloader"]
+  },
+  {
+    "name": "RAW for 1024 px, CR2, from the sensor",
+    "op": "decode",
+    "format": "raw",
+    "args": ["decode", "@raw/cr2/EOS_80D_1294.CR2", "--want", "1024"],
+    "skip": ["libraw-preview", "imageio-preview", "libraw-unpack", "rawler-unpack", "rawloader"]
+  },
+  {
+    "name": "RAW for 1024 px, CR2, the camera's JPEG",
+    "op": "decode",
+    "format": "raw",
+    "args": ["decode", "@raw/cr2/EOS_80D_1294.CR2", "--want", "1024"],
+    "ours": ["decode", "@raw/cr2/EOS_80D_1294.CR2", "--want", "1024", "--camera-jpeg"],
+    "skip": ["libraw-unpack", "rawler-unpack", "rawloader"]
+  },
+  {
+    "name": "Resize 12 MP to 1024 px, Lanczos3",
+    "op": "resize",
+    "format": "rgba",
+    "args": ["resize", "@rgba/photo-12mp-ebisu_4032x3024.rgba", "4032", "3024", "1024", "768", "--filter", "lanczos3"]
+  },
+  {
+    "name": "Resize 12 MP to 256 px, Lanczos3",
+    "op": "resize",
+    "format": "rgba",
+    "args": ["resize", "@rgba/photo-12mp-ebisu_4032x3024.rgba", "4032", "3024", "256", "192", "--filter", "lanczos3"]
+  },
+  {
+    "name": "12 MP JPEG to 1024 px JPEG",
+    "op": "thumb",
+    "format": "jpeg",
+    "args": ["thumb", "@jpeg/photo-12mp-ebisu_q92_420.jpg", "1024", "--to", "jpeg", "--quality", "80"]
+  },
+  {
+    "name": "24 MP JPEG to 512 px WebP",
+    "op": "thumb",
+    "format": "jpeg",
+    "args": ["thumb", "@jpeg/photo-24mp-eretria_q92_420.jpg", "512", "--to", "webp", "--quality", "80"],
+    "skip": ["libwebp-m0", "libwebp-ll", "libwebp-ll-e0", "image-webp", "image-rs"]
+  },
+  {
+    "name": "12 MP PNG to 1024 px JPEG",
+    "op": "thumb",
+    "format": "png",
+    "args": ["thumb", "@png/photo-12mp-ebisu_rgb.png", "1024", "--to", "jpeg", "--quality", "80"]
+  },
+  {
+    "name": "12 MP WebP to 1024 px JPEG",
+    "op": "thumb",
+    "format": "webp",
+    "args": ["thumb", "@webp/photo-12mp-ebisu_lossy_q80.webp", "1024", "--to", "jpeg", "--quality", "80"]
+  },
+  {
+    "name": "12 MP HEIC to 1024 px JPEG",
+    "op": "thumb",
+    "format": "heic",
+    "args": ["thumb", "@photo/photo-12mp-ebisu.heic", "1024", "--to", "jpeg", "--quality", "80"]
+  }
+]

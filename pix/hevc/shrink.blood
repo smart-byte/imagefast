@@ -1,0 +1,48 @@
+/// The way out for small versions of a picture: squares of samples become one, straight after prediction and residual.
+namespace pix.hevc
+
+/// The highest QP of a slice at which the loop filters can be left out. Above it their corrections still show after squares
+/// of samples have become one: at QP 40 without them, the result is 37.6 dB from the exact one.
+priv const ROUGH_QP: i32 = 32
+
+/// Averages row `y` of tree blocks as it is before the loop filters.
+pub fn Board.reduce(b: Board, y: u64, band: Band) -> Piece {
+    let out = Piece { planes: [[], [], []], deep: [[], [], []] }
+    for c in 0..if b.shape.cw > 0 { 3u64 } else { 1 } {
+        let stride = b.shape.stride(c)
+        out.planes[c] = b.reduce_plane(y, c, band.planes[c][stride..], stride)
+    }
+    out
+}
+
+/// Averages the visible samples of plane `c` in row `y` of tree blocks, which `rows` starts with. Squares at the right and
+/// lower edge average what they have. Chroma planes come out as large as the luma plane: colour that the stream has at half
+/// the size is not halved again.
+pub fn Board.reduce_plane(b: Board, y: u64, c: u64, rows: [i16], stride: u64) -> Vec<u8> {
+    let p = b.shape
+    let (right, down) = p.shifts(c)
+    let (across, along) = (b.aim.shrink - right, b.aim.shrink - down)
+    let k = 1u64 << along
+    let (_, _, whole, h) = visible(b.setup.sps, c)
+    let w = std.num.min(whole, pix.resize.shrunk(b.aim.most_w, right))
+    let first = y << (p.block - down)
+    let to = std.num.min(std.num.min(h, pix.resize.shrunk(b.aim.most_h, down)), first + p.rows_of(y, c))
+    if to <= first { return [] }
+    let depth = if c == 0 { b.setup.sps.depth_y } else { b.setup.sps.depth_c }
+    let wide = pix.resize.shrunk(whole, across)
+    let bytes: Vec<u8> = Vec.filled(pix.resize.shrunk(to - first, along) * wide, 0)
+    let sums: Vec<i16> = Vec.filled(w, 0)
+    let r = first
+    while r < to {
+        let n = std.num.min(k, to - r)
+        let square = rows[(r - first) * stride..]
+        let at = ((r - first) >> along) * wide
+        if across + along == 0 {
+            pix.resize.round_samples(square[0..w], (depth - 8).to_u64(), mut bytes[at..at + w])
+        } else {
+            pix.resize.average_samples(square, stride, n, across, (depth - 8).to_u64(), mut sums, mut bytes[at..at + pix.resize.shrunk(w, across)])
+        }
+        r += k
+    }
+    bytes
+}

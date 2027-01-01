@@ -1,0 +1,158 @@
+/// Table conversions on 8-bit pixels: a grid of finished sRGB values with tetrahedral interpolation, over magenta, yellow
+/// and black for CMYK, whose cyan is interpolated last.
+//
+// Kernel: `at3` and `at4` sort fraction and stride as one number per channel and mix rows of four 16-bit values.
+// Reference: pix/icc/kernel_tests.blood#exact_table
+// Test: pix/icc/kernel_tests.blood#table conversion matches exact arithmetic in every layout and width
+namespace pix.icc
+
+/// An axis entry has the distance to the next grid point in its low bits, then the grid point below, and at the top the
+/// way between them in 1/256. Points and distances are counted in bytes.
+priv const POINT_AT: u64 = 24
+priv const FRACTION_AT: u64 = 48
+
+/// Nodes a grid has room for: 17 to the power of 4 and 33 to the power of 3 fit.
+priv const ROOM: u64 = 131072
+
+/// Bytes of `ROOM` nodes, and 8 more because nodes are loaded in pairs. A masked index then needs no check.
+priv const NODE_BYTES: u64 = ROOM * 8 + 8
+
+/// 255 in a node.
+priv const FULL: f64 = 32640.0
+
+pub struct Grid {
+    channels: u64,
+    /// 256 entries per channel. Adding them up adds up the grid points. On the heap, because the threads of a host program
+    /// may have little stack.
+    axes: Box<[u64; 1024]>,
+    /// For each node red, green, blue and 0, in 16 bits each. The length is always `NODE_BYTES`.
+    nodes: Vec<u8>,
+}
+
+/// A grid whose colours are still missing. The first channel varies slowest. `place` tells where on the axis of a channel
+/// a value lies; both go from 0 to 1.
+pub fn Grid.new(channels: u64, points: u64, place: (u64, f64) -> f64 from {}) -> Grid {
+    let count: u64 = 1
+    for _ in 0..channels { count *= points }
+    let grid = Grid { channels, axes: Box.new([0; 1024]), nodes: Vec.filled<u8>(NODE_BYTES, 0) }
+    let axes = grid.axes.view_of_mut()
+    let stride = count
+    for c in 0..channels {
+        stride /= points
+        for v in 0..256u64 {
+            let pos = (std.f64.clamp(place(c, v.to_f64() / 255.0), 0.0, 1.0) * ((points - 1) * 256).to_f64()).round().to_u64()
+            let at = std.num.min(pos >> 8, points - 2)
+            axes[0][c * 256 + v] = stride * 8 | at * stride * 8 << POINT_AT | (pos - (at << 8)) << FRACTION_AT
+        }
+    }
+    grid
+}
+
+/// Fills the nodes for grid point `first` of the first channel. `values` holds the channel values of the grid points, one
+/// channel after the other, and `color` gives the linear sRGB of a combination.
+priv fn fill_slab(e: Encoder, points: u64, values: [f64], first: u64, mut nodes: [u8], color: [f64; 4] -> [f64; 3] from {}) {
+    let channels = values.len() / points
+    let v: [f64; 4] = [values[first], 0.0, 0.0, 0.0]
+    for i in 0..nodes.len() / 8 {
+        let rest = i
+        for back in 1..channels {
+            let c = channels - back
+            v[c] = values[c * points + rest % points]
+            rest /= points
+        }
+        let linear = color(v)
+        for c in 0..3u64 { store_node(mut nodes, i, c, e.encode(linear[c])) }
+    }
+}
+
+impl Pairs for Grid {
+    @inline(always) @overflow(wrap)
+    fn pair(k: Grid, pixels: [u8], second: u64) -> u64 {
+        let axes = k.axes.view()
+        if k.channels == 4 {
+            round(at4(axes, k.nodes, pixels, 0), at4(axes, k.nodes, pixels, second), 23)
+        } else {
+            round(at3(axes, k.nodes, pixels, 0), at3(axes, k.nodes, pixels, second), 15)
+        }
+    }
+}
+
+/// Sets channel `c` of a node to a value in 0..1.
+priv fn store_node(mut nodes: [u8], node: u64, c: u64, v: f64) {
+    std.bytes.store_u16_le_slice(mut nodes, node * 8 + c * 2, (v * FULL + 0.5).to_u16())
+}
+
+/// The smaller and the greater one of two axis entries.
+@inline(always) @overflow(wrap)
+priv fn sorted(a: u64, b: u64) -> (u64, u64) {
+    if a > b { (b, a) } else { (a, b) }
+}
+
+/// Axis entry of the pixel's channel `c`.
+@inline(always) @overflow(wrap)
+priv fn entry(axes: [u64; 1024], pixels: [u8], at: u64, c: u64) -> u64 requires at + c < pixels.len {
+    axes[c * 256 + pixels[at + c].to_u64()]
+}
+
+@inline(always) @overflow(wrap)
+priv fn at3(axes: [u64; 1024], nodes: [u8], pixels: [u8], at: u64) -> simd<i32, 4> requires nodes.len == NODE_BYTES {
+    let (a, b, c) = (entry(axes, pixels, at, 0), entry(axes, pixels, at, 1), entry(axes, pixels, at, 2))
+    Path.of(a, b, c).mix(nodes, (a + b + c) >> POINT_AT)
+}
+
+/// Values have 8 more fractional bits than those of `at3`.
+@inline(always) @overflow(wrap)
+priv fn at4(axes: [u64; 1024], nodes: [u8], pixels: [u8], at: u64) -> simd<i32, 4> requires nodes.len == NODE_BYTES {
+    let lead = entry(axes, pixels, at, 0)
+    let (a, b, c) = (entry(axes, pixels, at, 1), entry(axes, pixels, at, 2), entry(axes, pixels, at, 3))
+    let path = Path.of(a, b, c)
+    let point = (lead + a + b + c) >> POINT_AT
+    let near = path.mix(nodes, point)
+    let far = path.mix(nodes, point + lead)
+    (near << std.simd.i32x4.splat(8)) + (far - near) * std.simd.i32x4.splat((lead >> FRACTION_AT).to_i32())
+}
+
+/// The way through a cell, from its first corner to its last: the axis entries in the order of their fractions.
+@derive(Copy)
+priv struct Path { x: u64, y: u64, z: u64 }
+
+@inline(always) @overflow(wrap)
+priv fn Path.of(a: u64, b: u64, c: u64) -> Path {
+    let (low, high) = sorted(a, b)
+    let (rest, x) = sorted(high, c)
+    let (z, y) = sorted(low, rest)
+    Path { x, y, z }
+}
+
+/// 256 times the colour at the end of the path that starts at `point`.
+@inline(always) @overflow(wrap)
+priv fn Path.mix(p: Path, nodes: [u8], point: u64) -> simd<i32, 4> requires nodes.len == NODE_BYTES {
+    let n0 = node(nodes, point)
+    let n1 = node(nodes, point + p.x)
+    let n2 = node(nodes, point + p.x + p.y)
+    let n3 = node(nodes, point + p.x + p.y + p.z)
+    (n0 << std.simd.i32x4.splat(8)) + (n1 - n0) * fraction(p.x) + (n2 - n1) * fraction(p.y) + (n3 - n2) * fraction(p.z)
+}
+
+/// The bits above the point in `at` do not matter.
+@inline(always) @overflow(wrap)
+priv fn node(nodes: [u8], at: u64) -> simd<i32, 4> requires nodes.len == NODE_BYTES {
+    let v = std.simd.i16x8.load(nodes, at & (ROOM * 8 - 8)).to_array()
+    std.simd.i32x4.from_array([v[0].to_i32(), v[1].to_i32(), v[2].to_i32(), v[3].to_i32()])
+}
+
+@inline(always)
+priv fn fraction(entry: u64) -> simd<i32, 4> { std.simd.i32x4.splat((entry >> FRACTION_AT).to_i32()) }
+
+/// Eight bytes from numbers with `bits` fractional bits.
+@inline(always) @overflow(wrap)
+priv fn round(a: simd<i32, 4>, b: simd<i32, 4>, bits: i32) -> u64 {
+    let half = std.simd.i32x4.splat(1 << (bits - 1))
+    let n = std.simd.i32x4.splat(bits)
+    let (x, y) = (((a + half) >> n).to_array(), ((b + half) >> n).to_array())
+    let v = std.simd.i16x8.from_array([
+        x[0].to_i16(), x[1].to_i16(), x[2].to_i16(), x[3].to_i16(), y[0].to_i16(), y[1].to_i16(), y[2].to_i16(), y[3].to_i16(),
+    ]).to_array()
+    let bytes = [v[0].to_u8(), v[1].to_u8(), v[2].to_u8(), v[3].to_u8(), v[4].to_u8(), v[5].to_u8(), v[6].to_u8(), v[7].to_u8()]
+    std.bytes.load_u64_le(bytes, 0)
+}

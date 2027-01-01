@@ -1,0 +1,329 @@
+/// Video and sequence parameter sets (H.265 sections 7.3.2.1, 7.3.2.2 and annex E).
+namespace pix.hevc
+
+/// Tools of the range extensions. Extended precision is the only one that is not decoded.
+@derive(Copy, Eq, Show)
+priv struct RangeTools {
+    skip_rotation: bool = false,
+    skip_context: bool = false,
+    implicit_rdpcm: bool = false,
+    explicit_rdpcm: bool = false,
+    extended_precision: bool = false,
+    smoothing_off: bool = false,
+    precise_offsets: bool = false,
+    rice_adaptation: bool = false,
+    bypass_alignment: bool = false,
+}
+
+/// A short-term reference picture set: distances in picture order, and whether the current picture uses them.
+priv struct RefSet {
+    before: Vec<(i32, bool)>,
+    after: Vec<(i32, bool)>,
+}
+
+/// Uncompressed blocks: allowed sizes and sample depths.
+@derive(Copy)
+priv struct Pcm {
+    depth_y: u32,
+    depth_c: u32,
+    log2_min: u32,
+    log2_max: u32,
+    unfiltered: bool,
+}
+
+/// The colour description of the video usability information.
+@derive(Copy, Eq, Show)
+pub struct Colour {
+    pub primaries: u32 = 2,
+    pub transfer: u32 = 2,
+    pub matrix: u32 = 2,
+    pub full_range: bool = false,
+}
+
+pub struct Sps {
+    id: u32,
+    /// `chroma_format_idc`: 0 has no chroma, 1 is 4:2:0, 2 is 4:2:2, 3 is 4:4:4.
+    chroma: u32,
+    w: u32,
+    h: u32,
+    /// Conformance window: luma samples cut from each side.
+    crop_left: u32 = 0,
+    crop_right: u32 = 0,
+    crop_top: u32 = 0,
+    crop_bottom: u32 = 0,
+    depth_y: u32,
+    depth_c: u32,
+    log2_poc: u32 = 4,
+    log2_min_cb: u32 = 3,
+    log2_ctb: u32 = 4,
+    log2_min_tb: u32 = 2,
+    log2_max_tb: u32 = 5,
+    inter_split_depth: u32 = 0,
+    intra_split_depth: u32 = 0,
+    scaling: Option<Scaling> = .None,
+    asymmetric: bool = false,
+    sao: bool = false,
+    pcm: Option<Pcm> = .None,
+    ref_sets: Vec<RefSet> = [],
+    long_term: bool = false,
+    /// Whether the current picture may use each long-term candidate of the sequence.
+    long_term_used: Vec<bool> = [],
+    temporal_mvp: bool = false,
+    strong_smoothing: bool = false,
+    colour: Colour = Colour {},
+    range: RangeTools = RangeTools {},
+}
+
+/// Checks a video parameter set. Nothing in it is needed to decode the base layer.
+priv fn check_vps(mut b: Bits) fails { pix.Error } {
+    b.take(4)?
+    // Base layer flags and the number of layers.
+    b.skip(8)?
+    let sub_layers = b.take(3)?
+    b.flag()?
+    if b.take(16)? != 0xffff || sub_layers > 6 { fail .Malformed }
+    skip_profile(mut b, sub_layers)?
+}
+
+/// Skips `profile_tier_level`.
+priv fn skip_profile(mut b: Bits, sub_layers: u32) fails { pix.Error } {
+    b.skip(96)?
+    if sub_layers == 0 { return }
+    let present: [(bool, bool); 8] = [(false, false); 8]
+    for i in 0..8 {
+        let profile = b.flag()?
+        let level = b.flag()?
+        if i < sub_layers { present[i] = (profile, level) }
+    }
+    for p in present {
+        if p.0 { b.skip(88)? }
+        if p.1 { b.skip(8)? }
+    }
+}
+
+/// The three buffer sizes per temporal sub-layer.
+priv fn skip_ordering(mut b: Bits, sub_layers: u32) fails { pix.Error } {
+    let all = b.flag()?
+    for _ in 0..if all { sub_layers + 1 } else { 1 } {
+        for _ in 0..3 { b.ue(0xffff_fffe)? }
+    }
+}
+
+priv fn read_sps(mut b: Bits) -> Sps fails { pix.Error } {
+    b.take(4)?
+    let sub_layers = b.take(3)?
+    if sub_layers > 6 { fail .Malformed }
+    b.flag()?
+    skip_profile(mut b, sub_layers)?
+    let id = b.ue(15)?
+    let chroma = b.ue(3)?
+    let separate = chroma == 3 && b.flag()?
+    let w = b.ue(65535)?
+    let h = b.ue(65535)?
+    let s = Sps { id, chroma, w, h, depth_y: 8, depth_c: 8 }
+    if separate { fail .Unsupported }
+    if b.flag()? {
+        let across: u32 = if chroma == 1 || chroma == 2 { 2 } else { 1 }
+        let down: u32 = if chroma == 1 { 2 } else { 1 }
+        s.crop_left = b.ue(65535)? * across
+        s.crop_right = b.ue(65535)? * across
+        s.crop_top = b.ue(65535)? * down
+        s.crop_bottom = b.ue(65535)? * down
+        if s.crop_left + s.crop_right >= w || s.crop_top + s.crop_bottom >= h { fail .Malformed }
+    }
+    s.depth_y = b.ue(8)? + 8
+    s.depth_c = b.ue(8)? + 8
+    s.log2_poc = b.ue(12)? + 4
+    skip_ordering(mut b, sub_layers)?
+    s.log2_min_cb = b.ue(3)? + 3
+    s.log2_ctb = s.log2_min_cb + b.ue(3)?
+    s.log2_min_tb = b.ue(3)? + 2
+    s.log2_max_tb = s.log2_min_tb + b.ue(3)?
+    if s.log2_ctb < 4 || s.log2_ctb > 6 || s.log2_min_tb >= s.log2_min_cb { fail .Malformed }
+    if s.log2_max_tb > std.num.min(s.log2_ctb, 5) { fail .Malformed }
+    let unit = (1u32 << s.log2_min_cb) - 1
+    if w == 0 || h == 0 || w & unit != 0 || h & unit != 0 { fail .Malformed }
+    s.inter_split_depth = b.ue(s.log2_ctb - s.log2_min_tb)?
+    s.intra_split_depth = b.ue(s.log2_ctb - s.log2_min_tb)?
+    if b.flag()? {
+        s.scaling = .Some(if b.flag()? { read_scaling(mut b)? } else { Scaling.defaults() })
+    }
+    s.asymmetric = b.flag()?
+    s.sao = b.flag()?
+    if b.flag()? { s.pcm = .Some(read_pcm(mut b, s)?) }
+    let sets = b.ue(64)?
+    for i in 0..sets { s.ref_sets.push(read_ref_set(mut b, s.ref_sets, i, sets)?) }
+    s.long_term = b.flag()?
+    if s.long_term {
+        for _ in 0..b.ue(32)? {
+            b.take(s.log2_poc)?
+            s.long_term_used.push(b.flag()?)
+        }
+    }
+    s.temporal_mvp = b.flag()?
+    s.strong_smoothing = b.flag()?
+    if b.flag()? { s.colour = read_usability(mut b, sub_layers)? }
+    if b.flag()? {
+        let has_range = b.flag()?
+        // The multilayer and 3D extensions do not concern the base layer.
+        let others = b.take(7)?
+        if has_range { s.range = read_range_tools(mut b)? }
+        // Bit 4 is the screen content extension, which changes block decoding.
+        if others & 0x10 != 0 { fail .Unsupported }
+    }
+    s
+}
+
+/// Reads which uncompressed blocks may occur.
+priv fn read_pcm(mut b: Bits, s: Sps) -> Pcm fails { pix.Error } {
+    let depth_y = b.take(4)? + 1
+    let depth_c = b.take(4)? + 1
+    let log2_min = b.ue(2)? + 3
+    let log2_max = log2_min + b.ue(2)?
+    if depth_y > s.depth_y || depth_c > s.depth_c { fail .Malformed }
+    // No such block is larger than 32x32, even if the smallest coding unit is.
+    if log2_min < std.num.min(s.log2_min_cb, 5) || log2_max > std.num.min(s.log2_ctb, 5) { fail .Malformed }
+    Pcm { depth_y, depth_c, log2_min, log2_max, unfiltered: b.flag()? }
+}
+
+priv fn read_range_tools(mut b: Bits) -> RangeTools fails { pix.Error } {
+    RangeTools {
+        skip_rotation: b.flag()?,
+        skip_context: b.flag()?,
+        implicit_rdpcm: b.flag()?,
+        explicit_rdpcm: b.flag()?,
+        extended_precision: b.flag()?,
+        smoothing_off: b.flag()?,
+        precise_offsets: b.flag()?,
+        rice_adaptation: b.flag()?,
+        bypass_alignment: b.flag()?,
+    }
+}
+
+/// Reads `st_ref_pic_set(index)`; `count` sets belong to the sequence, and a set with that index sits in a slice header.
+priv fn read_ref_set(mut b: Bits, known: [RefSet], index: u32, count: u32) -> RefSet fails { pix.Error } {
+    let out = RefSet { before: [], after: [] }
+    if index > 0 && b.flag()? {
+        let back = if index == count { b.ue(index - 1)? + 1 } else { 1 }
+        let base = known[(index - back).to_u64()]
+        let negative = b.flag()?
+        let size = b.ue(32767)?.to_i32() + 1
+        let shift = if negative { -size } else { size }
+        let total = base.before.len() + base.after.len()
+        // Per picture of the base set, and once for the base picture itself: kept, and used now.
+        let kept: Vec<(bool, bool)> = []
+        for _ in 0..total + 1 {
+            let used = b.flag()?
+            kept.push((used || b.flag()?, used))
+        }
+        for i in 0..total + 1 {
+            // Distances below zero run from the nearest to the farthest, so the later pictures come first, reversed.
+            let (distance, slot) = if i < base.after.len() {
+                let k = base.after.len() - 1 - i
+                (base.after[k].0 + shift, base.before.len() + k)
+            } else if i == base.after.len() {
+                (shift, total)
+            } else {
+                let k = i - base.after.len() - 1
+                (base.before[k].0 + shift, k)
+            }
+            if distance < 0 && kept[slot].0 { out.before.push((distance, kept[slot].1)) }
+        }
+        for i in 0..total + 1 {
+            let (distance, slot) = if i < base.before.len() {
+                let k = base.before.len() - 1 - i
+                (base.before[k].0 + shift, k)
+            } else if i == base.before.len() {
+                (shift, total)
+            } else {
+                let k = i - base.before.len() - 1
+                (base.after[k].0 + shift, base.before.len() + k)
+            }
+            if distance > 0 && kept[slot].0 { out.after.push((distance, kept[slot].1)) }
+        }
+        if out.before.len() + out.after.len() > 16 { fail .Malformed }
+        return out
+    }
+    let before = b.ue(16)?
+    let after = b.ue(16 - before)?
+    let at: i32 = 0
+    for _ in 0..before {
+        at -= b.ue(32767)?.to_i32() + 1
+        out.before.push((at, b.flag()?))
+    }
+    at = 0
+    for _ in 0..after {
+        at += b.ue(32767)?.to_i32() + 1
+        out.after.push((at, b.flag()?))
+    }
+    out
+}
+
+/// Reads the video usability information and keeps its colour description.
+priv fn read_usability(mut b: Bits, sub_layers: u32) -> Colour fails { pix.Error } {
+    let colour = Colour {}
+    if b.flag()? && b.take(8)? == 255 { b.skip(32)? }
+    if b.flag()? { b.flag()? }
+    if b.flag()? {
+        b.take(3)?
+        colour.full_range = b.flag()?
+        if b.flag()? {
+            colour.primaries = b.take(8)?
+            colour.transfer = b.take(8)?
+            colour.matrix = b.take(8)?
+        }
+    }
+    if b.flag()? {
+        b.ue(5)?
+        b.ue(5)?
+    }
+    b.skip(3)?
+    if b.flag()? {
+        for _ in 0..4 { b.ue(0xffff_fffe)? }
+    }
+    if b.flag()? {
+        b.skip(64)?
+        if b.flag()? { b.ue(0xffff_fffe)? }
+        if b.flag()? { skip_buffering(mut b, sub_layers)? }
+    }
+    if b.flag()? {
+        b.skip(3)?
+        for _ in 0..5 { b.ue(0xffff_fffe)? }
+    }
+    colour
+}
+
+/// Skips `hrd_parameters` with its common part.
+priv fn skip_buffering(mut b: Bits, sub_layers: u32) fails { pix.Error } {
+    let nal = b.flag()?
+    let vcl = b.flag()?
+    let sub_pictures = false
+    if nal || vcl {
+        sub_pictures = b.flag()?
+        if sub_pictures { b.skip(19)? }
+        b.skip(8)?
+        if sub_pictures { b.skip(4)? }
+        b.skip(15)?
+    }
+    for _ in 0..sub_layers + 1 {
+        let fixed = b.flag()?
+        let within = fixed || b.flag()?
+        let low_delay = false
+        if within { b.ue(2047)? } else { low_delay = b.flag()? }
+        let schedules = if low_delay { 1 } else { b.ue(31)? + 1 }
+        for present in [nal, vcl] {
+            if !present { continue }
+            for _ in 0..schedules {
+                for _ in 0..2 { b.ue(0xffff_fffe)? }
+                if sub_pictures {
+                    for _ in 0..2 { b.ue(0xffff_fffe)? }
+                }
+                b.flag()?
+            }
+        }
+    }
+}
+
+/// By how many bits a luma position is shifted to give the chroma column and row.
+@inline(always)
+pub fn Sps.shifts(s: Sps) -> (u64, u64) { (if s.chroma == 3 { 0 } else { 1 }, if s.chroma == 1 { 1 } else { 0 }) }

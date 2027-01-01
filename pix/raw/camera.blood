@@ -1,0 +1,44 @@
+/// Which camera took the picture.
+namespace pix.raw
+
+/// Names for what files write in many ways: "NIKON CORPORATION", "OLYMPUS IMAGING CORP.", "SEIKO EPSON CORP.".
+priv const MAKERS: [str; 24] = [
+    "AgfaPhoto", "Canon", "Casio", "Epson", "Fujifilm", "Hasselblad", "Konica Minolta", "Kodak", "Leica", "Mamiya", "Minolta", "Motorola",
+    "Nikon", "Nokia", "Olympus", "Panasonic", "Pentax", "Phase One", "Ricoh", "Samsung", "Sigma", "Sinar", "Sony", "Leaf",
+]
+
+/// The name of the camera in one text, as DNG files have it.
+priv const TAG_DNG_MODEL: u16 = 50708
+
+/// Maker and model: "Nikon D850". Empty if the file does not say.
+pub fn camera(bytes: [u8]) -> str {
+    let (maker, model) = names_of(bytes)
+    let (low_maker, low_model) = (maker.ascii_lower_str(), model.ascii_lower_str())
+    // Many models repeat the maker, and some name another one: Pentax cameras are made by Ricoh now.
+    for m in MAKERS {
+        if !low_model.starts_with(m.ascii_lower_str()) { continue }
+        // A longer word is a name of its own: "Sinarback eVolution".
+        if model.len() > m.len() && low_model.byte(m.len()) >= 'a' && low_model.byte(m.len()) <= 'z' { return model }
+        return "$m ${model[m.len()..].trim()}".trim()
+    }
+    for m in MAKERS { if low_maker.contains(m.ascii_lower_str()) { return "$m $model".trim() } }
+    "$maker $model".trim()
+}
+
+/// Maker and model as the file has them.
+priv fn names_of(bytes: [u8]) -> (str, str) {
+    if pix.raw.crw.sniff(bytes) { return pix.raw.crw.camera(bytes) }
+    if pix.raw.sigma.sniff(bytes) { return pix.raw.sigma.camera(bytes) }
+    let d = main_directory(bytes) ?? { return ("", "") }
+    let (maker, model) = (d.text(TAG_MAKE), d.text(TAG_MODEL))
+    // Some writers of DNG files fill in that format's own field only.
+    if maker.is_empty() && model.is_empty() { ("", d.text(TAG_DNG_MODEL)) } else { (maker, model) }
+}
+
+/// The directory that names the camera and says how it was held.
+priv fn main_directory(bytes: [u8]) -> Option<pix.ifd.Directory> {
+    if pix.raw.canon.directories(bytes) is .Some((main, _)) { return .Some(main) }
+    if pix.raw.fuji.main_directory(bytes) is .Some(d) { return .Some(d) }
+    if pix.raw.misc.main_directory(bytes) is .Some(d) { return .Some(d) }
+    pix.ifd.Directory.first(bytes)
+}

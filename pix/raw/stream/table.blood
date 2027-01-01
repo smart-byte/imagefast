@@ -1,0 +1,83 @@
+/// Prefix codes for differences: a code gives a count of bits, and that many bits after it the difference as in JPEG.
+namespace pix.raw.stream
+
+/// A code of `len` bits that stands for `size` bits of difference. The stream leaves out the lowest `dropped` of them.
+@derive(Copy)
+pub struct Word {
+    pub code: u32,
+    pub len: u32,
+    pub size: u32,
+    pub dropped: u32 = 0,
+}
+
+/// Bits that select an entry. No code is longer, so an entry always knows how many bits its symbol takes.
+priv const INDEX_BITS: u64 = 14
+priv const ENTRIES: u64 = 16384
+
+/// Marks an entry whose difference does not fit into the index.
+priv const LONG: u32 = 0x1000
+
+/// Bits 0..5 of an entry count all the bits of the symbol. Bits 16..31 hold the difference, modulo 65536. If `LONG` is
+/// set, they hold what `Word` says instead: `size` from bit 16 on, `dropped` from bit 22 on, `len` from bit 28 on. The
+/// first two have six bits, so that an entry shifted down to one of them is a shift count.
+pub struct Table {
+    /// On the heap, because the threads of a host program may have little stack.
+    at: Box<[u32; 16384]>,
+    /// Fewest bits that any symbol takes.
+    least: u64,
+    /// Whether a difference can have 16 bits.
+    wide: bool,
+}
+
+/// Stands for every difference of 16 bits. Shorter ones never have this value.
+priv const ESCAPE: u32 = 0x8000
+
+/// The difference at the top of `bits`. The lowest six bits of `kind` are the `size` of its `Word`, the next six are
+/// `dropped`. A difference of 16 bits counts as dropped as a whole, which makes it `ESCAPE`.
+@inline(always) @overflow(wrap)
+priv fn difference(bits: u64, kind: u64) -> u32 {
+    let dropped = kind >> 6
+    let below = bits >> 63 ^ 1
+    let v = bits >> 1 >> (63 - kind + dropped)
+    // What was dropped reads as half of its range.
+    (((v << 1 | 1) << dropped >> 1) - (below << kind) + (below >> dropped)).to_u32() & 0xffff
+}
+
+/// Fails if a code is longer than the index. Where codes overlap, as in Panasonic's own tables, the first one counts.
+/// Bits that start no code read as no difference.
+@overflow(wrap)
+pub fn Table.of(words: [Word]) -> Table fails { pix.Error } {
+    let t = Table { at: Box.new([0; 16384]), least: 64, wide: false }
+    let at = t.at.view_of_mut()
+    for w in words {
+        if w.len == 0 { continue }
+        let len = w.len.to_u64()
+        // A difference of 16 bits is looked up again in the stream, which has to hold all of them.
+        let dropped_most = if w.size == 16 { 0 } else { std.num.min(std.num.max(w.size, 1) - 1, 7) }
+        if len > INDEX_BITS || w.size > 16 || w.dropped > dropped_most || w.code >> w.len != 0 { fail .Unsupported }
+        let kind = (w.size | (if w.size == 16 { 16 } else { w.dropped }) << 6).to_u64()
+        let all = len + (w.size - w.dropped).to_u64()
+        t.least = std.num.min(t.least, all)
+        t.wide = t.wide || w.size == 16
+        let from = w.code.to_u64() << (INDEX_BITS - len)
+        for i in from..from + (1u64 << (INDEX_BITS - len)) {
+            let high = if all > INDEX_BITS { (len << 12 | kind).to_u32() } else { difference(i << (64 - INDEX_BITS + len), kind) }
+            let mark = if all > INDEX_BITS { LONG } else { 0 }
+            if at[0][i & (ENTRIES - 1)] == 0 { at[0][i & (ENTRIES - 1)] = high << 16 | mark | all.to_u32() }
+        }
+    }
+    if t.least == 64 { fail .Malformed }
+    for i in 0..ENTRIES {
+        if at[0][i] == 0 { at[0][i] = t.least.to_u32() }
+    }
+    t
+}
+
+/// One symbol: how many bits it takes and its difference. Both kinds of entry take the same way, because a branch would
+/// often be guessed wrong.
+@inline(always) @overflow(wrap)
+priv fn symbol_at(at: view [u32; 16384], bits: u64) -> (u64, u32) {
+    let e = at[bits >> (64 - INDEX_BITS)].to_u64()
+    let long = difference(bits << (e >> 28), e >> 16)
+    (e & 63, if e & LONG.to_u64() == 0 { (e >> 16).to_u32() } else { long })
+}

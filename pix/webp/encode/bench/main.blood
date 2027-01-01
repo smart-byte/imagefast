@@ -1,0 +1,50 @@
+/// Times the encoder on a raw RGBA file: `encode webp IN.rgba W H [EFFORT [EXIF_ORIENTATION [ICC_FILE]]]` with
+/// `--quality`, or `encode webp-lossless ..`; a failure gives no bytes. `rebuild webp IN.rgba W H [EFFORT]` gives the
+/// lossy frame as the encoder itself reconstructs it before the loop filter: Y, Cb and Cr planes.
+namespace pix.webp.encode.bench
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, pix.harness.Error } {
+    provide { std.tasks.PoolTasks } {
+        let job = pix.harness.Job.parse(std.os.args())?
+        let lossless = job.args[1] == "webp-lossless"
+        if job.args[1] != "webp" && !lossless { fail .Usage }
+        let effort = if job.args.len() > 5 { job.number(5)? } else { 4 }
+        let raster = pix.harness.read_rgba(job, 2)?
+        let (w, h) = (raster.w, raster.h)
+        let pixels = pix.Pixels.Packed(move raster)
+        let options = pix.webp.encode.Options { lossless, effort, quality: job.quality }
+        if job.args[0] == "rebuild" {
+            pix.harness.run(job, "pix.webp.encode") {
+                pix.harness.Output { w, h, bytes: planes(pixels, options) ?? [] }
+            }?
+            return 0
+        }
+        if job.args.len() > 6 { options.orientation = pix.Orientation.from_exif(job.number(6)?.to_u64()) }
+        if job.args.len() > 7 { options.icc = std.sys.Fs.read(job.args[7])? }
+        pix.harness.run(job, "pix.webp.encode") {
+            let bytes = pix.webp.encode.encode(pixels, options) ?? []
+            pix.harness.Output { w, h, bytes }
+        }?
+        0
+    }
+}
+
+/// The reconstructed planes, cut to the picture's size.
+priv fn planes(pixels: pix.Pixels, options: pix.webp.encode.Options) -> Vec<u8> needs { std.tasks.Tasks } fails { pix.Error } {
+    let (w, h): (u64, u64) = match pixels {
+        .Packed(r) => (r.w.to_u64(), r.h.to_u64()),
+        .Planar(p) => (p.w.to_u64(), p.h.to_u64()),
+    }
+    let (_, kept) = pix.webp.encode.encode_lossy(pixels, options, true)?
+    let out: Vec<u8> = []
+    if kept is .Some(p) {
+        for y in 0..h { append(mut out, p.bands[y / 16], y % 16 * p.across * 16, w) }
+        let planes: [u64; 2] = [256, 320]
+        for plane in planes {
+            for y in 0..(h + 1) / 2 { append(mut out, p.bands[y / 8], p.across * (plane + y % 8 * 8), (w + 1) / 2) }
+        }
+    }
+    out
+}
+
+priv fn append(mut out: Vec<u8>, from: [u8], at: u64, n: u64) { for x in from[at..at + n] { out.push(x) } }

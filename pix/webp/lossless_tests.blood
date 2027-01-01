@@ -1,0 +1,219 @@
+namespace pix.webp
+
+/// A seeded generator, so that every run makes the same streams.
+@derive(Copy)
+priv struct TestRandom { state: u64 }
+
+priv fn draw(mut r: TestRandom, below: u64) -> u64 {
+    r.state ^= r.state << 13
+    r.state ^= r.state >> 7
+    r.state ^= r.state << 17
+    (r.state >> 11) % below
+}
+
+/// Bits, least significant first.
+priv struct BitSink { bytes: Vec<u8>, bits: u64 }
+
+priv fn put(mut s: BitSink, value: u64, count: u64) {
+    for i in 0..count {
+        if s.bits % 8 == 0 { s.bytes.push(0) }
+        let last = s.bytes.len() - 1
+        s.bytes[last] |= (((value >> i) & 1) << (s.bits % 8)).to_u8()
+        s.bits += 1
+    }
+}
+
+/// Lengths of a complete code for `count` of the first `among` symbols, none longer than 15 bits. Deep codes come
+/// from splitting the same leaf again and again.
+priv fn random_lengths(mut r: TestRandom, alphabet: u64, among: u64, count: u64) -> Vec<u8> {
+    let leaves: Vec<u8> = [0]
+    let deep = draw(mut r, 2) == 0
+    while leaves.len() < count {
+        let at = if deep && draw(mut r, 4) > 0 { leaves.len() - 1 } else { draw(mut r, leaves.len()) }
+        if leaves[at] == 15 { continue }
+        leaves[at] += 1
+        leaves.push(leaves[at])
+    }
+    let lens: Vec<u8> = Vec.filled(alphabet, 0)
+    if count == 1 { leaves[0] = 1 }
+    for l in leaves {
+        let s = draw(mut r, among)
+        while lens[s] != 0 { s = (s + 1) % among }
+        lens[s] = l
+    }
+    lens
+}
+
+/// Writes a code as a plain list: every length takes four bits.
+priv fn put_code(mut s: BitSink, lens: [u8]) {
+    put(mut s, 0, 1)
+    put(mut s, 15, 4)
+    for symbol in VP8L_CODE_ORDER { put(mut s, if symbol < 16 { 4 } else { 0 }, 3) }
+    put(mut s, 0, 1)
+    for l in lens { for k in 0..4 { put(mut s, (l.to_u64() >> (3 - k)) & 1, 1) } }
+}
+
+/// One symbol, found bit by bit from the lengths alone.
+priv fn ref_symbol(lens: [u8], data: [u8], mut at: u64) -> u64 {
+    let used: u64 = 0
+    let last: u64 = 0
+    for s in 0..lens.len() { if lens[s] > 0 { used += 1; last = s } }
+    if used == 1 { return last }
+    let (code, first) = (0u64, 0u64)
+    for len in 1..16 {
+        code = code * 2 + ref_bits(data, mut at, 1)
+        first *= 2
+        let count: u64 = 0
+        for l in lens { if l.to_u64() == len { count += 1 } }
+        if code < first + count {
+            let rank = code - first
+            for s in 0..lens.len() {
+                if lens[s].to_u64() == len {
+                    if rank == 0 { return s }
+                    rank -= 1
+                }
+            }
+        }
+        first += count
+    }
+    0
+}
+
+priv fn ref_bits(data: [u8], mut at: u64, count: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..count {
+        if at / 8 < data.len() { v |= ((data[at / 8].to_u64() >> (at % 8)) & 1) << i }
+        at += 1
+    }
+    v
+}
+
+priv fn ref_prefix(symbol: u64, data: [u8], mut at: u64) -> u64 {
+    if symbol < 4 { return symbol + 1 }
+    let extra = (symbol - 2) >> 1
+    ((2 + (symbol & 1)) << extra) + ref_bits(data, mut at, extra) + 1
+}
+
+/// Decodes one symbol after the other as the specification says. `codes` has five lists for each group.
+@overflow(wrap)
+priv fn ref_pixels(codes: [Vec<u8>], meta: [u64], meta_bits: u64, w: u64, h: u64, cache_bits: u32, data: [u8], start: u64) -> Option<Vec<u32>> {
+    let px: Vec<u32> = []
+    let cache: Vec<u32> = Vec.filled(2048, 0)
+    let at = start
+    while px.len() < w * h {
+        let (x, y) = (px.len() % w, px.len() / w)
+        let g = 5 * meta[(y >> meta_bits) * ((w + (1u64 << meta_bits) - 1) >> meta_bits) + (x >> meta_bits)]
+        let green = ref_symbol(codes[g], data, mut at)
+        let from = px.len()
+        if green < 256 {
+            let red = ref_symbol(codes[g + 1], data, mut at)
+            let blue = ref_symbol(codes[g + 2], data, mut at)
+            let alpha = ref_symbol(codes[g + 3], data, mut at)
+            px.push(((alpha << 24) | (red << 16) | (green << 8) | blue).to_u32())
+        } else if green < 280 {
+            let len = ref_prefix(green - 256, data, mut at)
+            let code = ref_prefix(ref_symbol(codes[g + 4], data, mut at), data, mut at)
+            let dist = plane_distance(w, code)
+            if dist > px.len() || len > w * h - px.len() { return .None }
+            for _ in 0..len { px.push(px[px.len() - dist]) }
+        } else {
+            px.push(cache[green - 280])
+        }
+        if cache_bits > 0 { for p in px[from..] { cache[((p * 0x1e35_a7bd) >> (32 - cache_bits)).to_u64()] = p } }
+    }
+    if at > data.len() * 8 { .None } else { .Some(px) }
+}
+
+/// Codes for one group: mostly literals, some matches with small distances, and cache hits if there is a cache.
+priv fn random_group(mut r: TestRandom, cache_bits: u32, mut codes: Vec<Vec<u8>>) {
+    let cache: u64 = if cache_bits > 0 { 1u64 << cache_bits.to_u64() } else { 0 }
+    let among: u64 = if draw(mut r, 3) == 0 { 256 } else if cache > 0 { 280 + cache } else { 270 }
+    let green = random_lengths(mut r, 280 + cache, among, 2 + draw(mut r, 200))
+    codes.push(move green)
+    let flat = draw(mut r, 4) == 0
+    for i in 0..3 {
+        let count = if flat || (i == 2 && draw(mut r, 3) > 0) { 1 } else { 1 + draw(mut r, 256) }
+        codes.push(random_lengths(mut r, 256, 256, count))
+    }
+    codes.push(random_lengths(mut r, 40, 12, 1 + draw(mut r, 12)))
+}
+
+test "pixel loops equal the plain decoder" {
+    let r = TestRandom { state: 0x2545_f491_4f6c_dd1d }
+    let whole: u64 = 0
+    for case in 0..120 {
+        let (w, h) = (1 + draw(mut r, 90), 1 + draw(mut r, 60))
+        let cache_bits = if case % 3 == 0 { 1 + draw(mut r, 11) } else { 0 }.to_u32()
+        let groups = if case % 2 == 0 { 1 } else { 2 + draw(mut r, 4) }
+        let meta_bits = 2 + draw(mut r, 5)
+        let s = BitSink { bytes: [], bits: 0 }
+        put(mut s, if cache_bits > 0 { 1 } else { 0 }, 1)
+        if cache_bits > 0 { put(mut s, cache_bits.to_u64(), 4) }
+        let meta: Vec<u64> = [0]
+        put(mut s, if groups > 1 { 1 } else { 0 }, 1)
+        if groups > 1 {
+            // The tiles' groups are an image of their own, with one code for eight green values.
+            put(mut s, meta_bits - 2, 3)
+            put(mut s, 0, 1)
+            let greens: Vec<u8> = Vec.filled(280, 0)
+            for i in 0..8 { greens[i] = 3 }
+            put_code(mut s, greens)
+            for _ in 0..4 { put(mut s, 1, 4) }
+            meta.clear()
+            let size = 1u64 << meta_bits
+            for _ in 0..(w + size - 1) / size * ((h + size - 1) / size) {
+                let g = draw(mut r, groups)
+                meta.push(g)
+                for k in 0..3 { put(mut s, (g >> (2 - k)) & 1, 1) }
+            }
+            // The largest index names the number of groups.
+            groups = 0
+            for g in meta { groups = std.num.max(groups, g + 1) }
+        } else {
+            meta_bits = 20
+        }
+        let codes: Vec<Vec<u8>> = []
+        for _ in 0..groups { random_group(mut r, cache_bits, mut codes) }
+        for lens in codes { put_code(mut s, lens) }
+        let start = s.bits
+        for _ in 0..draw(mut r, 12 * w * h) + 8 { put(mut s, draw(mut r, 256), 8) }
+        let want = ref_pixels(codes, meta, meta_bits, w, h, cache_bits, s.bytes, start)
+        let got = pixels_in_pieces(s.bytes, w, h, 1 + draw(mut r, h))
+        assert want.is_some() == got.is_some()
+        if want is .Some(a) {
+            if got is .Some(b) {
+                assert a == b
+                whole += 1
+            }
+        }
+    }
+    assert whole > 30
+}
+
+/// Decodes through the loops of the package, `rows` rows at a time.
+priv fn pixels_in_pieces(data: [u8], w: u64, h: u64, rows: u64) -> Option<Vec<u32>> {
+    let scratch = code_scratch()
+    let r = lbits(data)
+    match try image_head(mut r, w, h, true, mut scratch) {
+        .Ok(img) => {
+            let s = image_start(img, r)
+            let px: Vec<u32> = Vec.filled(w * h + PIXEL_SLACK, 0)
+            let y: u64 = 0
+            while y < h {
+                y = std.num.min(y + rows, h)
+                if !decode_until(img, data, mut s, mut px[..], y * w) { return .None }
+            }
+            px.truncate(w * h)
+            .Some(px)
+        },
+        .Err(_) => .None,
+    }
+}
+
+test "short streams refill to 56 to 63 bits" {
+    let data: [u8] = [0xA5, 0x3C, 0x7E]
+    let r = lbits(data)
+    lbits_fill(mut r)
+    assert r.nbits == 56
+    assert lbits_read(mut r, 8) == 0xA5
+}

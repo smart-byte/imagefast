@@ -1,0 +1,83 @@
+/// Every operation of the library behind the command line of the reference tools.
+namespace imagefast.bench
+
+priv fn encoding(name: str, quality: u32) -> imagefast.Encoding fails { pix.harness.Error } {
+    match name {
+        "jpeg" => .Jpeg { quality },
+        "webp" => .Webp { quality },
+        "webp-lossless" => .WebpLossless,
+        "avif" => .Avif { quality },
+        "jxl" => .Jxl { quality },
+        "jxl-lossless" => .JxlLossless,
+        "png" => .Png { level: 6 },
+        "png-fast" => .Png { level: 1 },
+        "gif" => .Gif,
+        "bmp" => .Bmp,
+        "qoi" => .Qoi,
+        "pnm" => .Pnm,
+        "tga" => .Tga,
+        _ => fail .Usage,
+    }
+}
+
+priv fn filter(name: str) -> pix.resize.Filter fails { pix.harness.Error } {
+    match name {
+        "box" => .Box,
+        "bilinear" => .Bilinear,
+        "bicubic" => .Bicubic,
+        "lanczos3" => .Lanczos3,
+        _ => fail .Usage,
+    }
+}
+
+priv fn or_nothing(move made: Result<pix.harness.Output, pix.Error>) -> pix.harness.Output {
+    match move made {
+        .Ok(out) => out,
+        .Err(_) => pix.harness.Output { w: 0, h: 0, bytes: [] },
+    }
+}
+
+priv fn thumb(bytes: [u8], b: imagefast.Box, to: imagefast.Encoding) -> pix.harness.Output needs { std.tasks.Tasks } fails { pix.Error } {
+    let p = imagefast.heic.thumbnail(bytes, b)?
+    let (w, h) = (p.w, p.h)
+    pix.harness.Output { w, h, bytes: imagefast.encode(p.pixels, to)? }
+}
+
+priv fn encoded(pixels: pix.Pixels, to: imagefast.Encoding) -> pix.harness.Output needs { std.tasks.Tasks } fails { pix.Error } {
+    let (w, h) = match pixels { .Packed(r) => (r.w, r.h), .Planar(p) => (p.w, p.h) }
+    pix.harness.Output { w, h, bytes: imagefast.encode(pixels, to)? }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, pix.harness.Error } {
+    provide { std.tasks.PoolTasks } {
+        let job = pix.harness.Job.parse(std.os.args())?
+        match job.args[0] {
+            "decode" | "fuzz" | "tags" => pix.harness.decode(job, "imagefast") { bytes, options => try imagefast.heic.decode(bytes, options) }?,
+            "encode" => {
+                let to = encoding(job.args[1], job.quality)?
+                let pixels: pix.Pixels = .Packed(pix.harness.read_rgba(job, 2)?)
+                let _ = encoded(pixels, to) catch { e => fail pix.harness.refused(e) }
+                pix.harness.run(job, "imagefast") { or_nothing(try encoded(pixels, to)) }?
+            },
+            "resize" => {
+                let kernel = filter(job.filter)?
+                let source = pix.harness.read_rgba(job, 1)?
+                let (w, h) = (job.number(4)?, job.number(5)?)
+                let pixels: pix.Pixels = .Packed(move source)
+                pix.harness.run(job, "imagefast") {
+                    let r = pix.color.into_rgba(pix.resize.resize(pixels, w, h, kernel))
+                    pix.harness.Output { w, h, bytes: move r.data }
+                }?
+            },
+            "thumb" => {
+                let to = encoding(job.to, job.quality)?
+                let b = imagefast.Box { width: job.number(2)?, packed: !to.takes_planes(), camera_jpeg: job.camera_jpeg }
+                let bytes = std.sys.Fs.read(job.args[1])?
+                let _ = thumb(bytes, b, to) catch { e => fail pix.harness.refused(e) }
+                pix.harness.run(job, "imagefast") { or_nothing(try thumb(bytes, b, to)) }?
+            },
+            _ => fail pix.harness.Error.Usage,
+        }
+        0
+    }
+}

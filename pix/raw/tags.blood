@@ -1,0 +1,30 @@
+/// Tags of the TIFF files that most cameras write.
+namespace pix.raw
+
+priv const TAG_WIDTH: u16 = 256
+priv const TAG_HEIGHT: u16 = 257
+priv const TAG_BITS: u16 = 258
+priv const TAG_COMPRESSION: u16 = 259
+priv const TAG_PHOTOMETRIC: u16 = 262
+priv const TAG_MAKE: u16 = 271
+priv const TAG_MODEL: u16 = 272
+priv const TAG_STRIP: u16 = 273
+priv const TAG_STRIP_BYTES: u16 = 279
+priv const TAG_TILES: u16 = 324
+priv const TAG_JPEG: u16 = 513
+priv const TAG_JPEG_BYTES: u16 = 514
+priv const TAG_MOSAIC: u16 = 33422
+priv const TAG_EXIF: u16 = 34665
+
+/// Values of `TAG_PHOTOMETRIC`: samples behind colour filters, red, green and blue of a sensor, and what is not for the eye.
+priv const FILTERED: u64 = 32803
+priv const LINEAR: u64 = 34892
+priv const TRANSPARENCY: u64 = 4
+priv const DEPTH: u64 = 51177
+priv const MASK: u64 = 52527
+
+/// Whether a directory describes undeveloped samples.
+priv fn holds_samples(d: pix.ifd.Directory) -> bool { d.number(TAG_PHOTOMETRIC) is .Some(FILTERED | LINEAR) }
+
+/// Whether a directory describes a mask, such as the one of the sky that iPhones store, or a map of depths.
+priv fn holds_mask(d: pix.ifd.Directory) -> bool { d.number(TAG_PHOTOMETRIC) is .Some(TRANSPARENCY | DEPTH | MASK) }

@@ -1,0 +1,91 @@
+/// The table of contents of a frame: where each of its sections lies. Follows libjxl's toc.cc and
+/// lehmer_code.h (BSD-3).
+namespace pix.jxl
+
+priv const MAX_SECTIONS: u64 = 65536
+priv const PERMUTATION_CONTEXTS: u64 = 8
+
+/// Byte ranges of the sections, relative to the codestream, in their logical order.
+priv struct Sections { pub spans: Vec<(u64, u64)>, pub end: u64 }
+
+/// How many sections a frame has: one for small frames, otherwise the global data, the groups at 1/8
+/// size, the global data of the coefficients and the groups of every pass.
+priv fn section_count(f: Frame) -> u64 fails { pix.Error } {
+    let (gw, gh) = f.groups()
+    let (dw, dh) = f.dc_groups()
+    if gw * gh == 1 && f.passes.count == 1 { return 1 }
+    let n = 2 + dw * dh + gw * gh * f.passes.count
+    if n > MAX_SECTIONS { fail .Malformed }
+    n
+}
+
+priv fn read_sections(mut r: Bits, f: Frame) -> Sections fails { pix.Error } {
+    let n = section_count(f)?
+    let order: Vec<u32> = []
+    if r.flag()? {
+        let codes = read_codes(mut r, PERMUTATION_CONTEXTS)?
+        let s = Source.open(codes, r, 0)?
+        order = read_permutation(mut s, codes, 0, n)?
+        s.close()?
+        r.skip(s.bits.at() - r.at())?
+    }
+    r.align()?
+    let sizes: Vec<u64> = []
+    for _i in 0..n {
+        sizes.push(r.u32(.Bits { n: 10, offset: 0 }, .Bits { n: 14, offset: 1024 }, .Bits { n: 22, offset: 17408 }, .Bits { n: 30, offset: 4211712 })?)
+    }
+    r.align()?
+    let at = r.at() / 8
+    let spans: Vec<(u64, u64)> = []
+    for size in sizes {
+        spans.push((at, at + size))
+        at += size
+    }
+    if at > r.data.len() { fail .Malformed }
+    if order.len() == 0 { return Sections { spans, end: at } }
+    let sorted: Vec<(u64, u64)> = []
+    for i in order { sorted.push(spans[i.to_u64()]) }
+    Sections { spans: sorted, end: at }
+}
+
+/// Reads a permutation of `0..n` whose first `skip` entries stay in place, stored as a Lehmer code.
+priv fn read_permutation(mut s: Source, codes: Codes, skip: u64, n: u64) -> Vec<u32> fails { pix.Error } {
+    let coded = s.next(codes, permutation_context(n)).to_u64()
+    if coded > n - skip { fail .Malformed }
+    // A binary indexed tree over the unused entries finds the k-th of them.
+    let top = 1u64 << bit_width(n - 1)
+    let unused: Vec<u32> = Vec.with_capacity(top + 1)
+    for i in 0..top + 1 { unused.push((i & (0 - i.to_i64()).to_u64()).to_u32()) }
+    let out: Vec<u32> = Vec.with_capacity(n)
+    let is_used: Vec<bool> = Vec.filled(top, false)
+    let last: u64 = 0
+    for i in 0..skip + coded {
+        let rank: u64 = 0
+        if i >= skip {
+            last = s.next(codes, permutation_context(last)).to_u64()
+            if last >= n - i { fail .Malformed }
+            rank = last
+        }
+        let left = rank.to_u32() + 1
+        let at: u64 = 0
+        let step = top
+        while step > 0 {
+            if at + step <= top && unused[at + step] < left {
+                at += step
+                left -= unused[at]
+            }
+            step = step / 2
+        }
+        out.push(at.to_u32())
+        is_used[at] = true
+        let k = at + 1
+        while k <= top {
+            unused[k] -= 1
+            k += k & (0 - k.to_i64()).to_u64()
+        }
+    }
+    for at in 0..n { if !is_used[at] { out.push(at.to_u32()) } }
+    out
+}
+
+priv fn permutation_context(v: u64) -> u64 { std.num.min(bit_width(v), PERMUTATION_CONTEXTS - 1) }

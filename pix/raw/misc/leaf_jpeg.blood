@@ -1,0 +1,106 @@
+/// The lossless JPEG inside Leaf files. Its scan calls the components 1 and 2 where the frame has 0 and 1, and it
+/// restarts every few rows, so groups of rows can be decoded at the same time, each as a JPEG of its own.
+namespace pix.raw.misc
+
+/// Restart intervals of a group. The markers between them count to eight.
+priv const LEAF_GROUP: u64 = 8
+/// Bytes that one task searches for restart markers.
+priv const LEAF_SEARCH: u64 = 1_048_576
+/// Longest header in front of the samples. Every group of rows gets a copy of it, and cameras write under 1 KB.
+priv const LEAF_HEAD: u64 = 4096
+
+/// Where the frame's payload and the scan's payload start, where the scan's header ends, and pixels per interval.
+@derive(Copy)
+priv struct LeafScan { frame: u64, scan: u64, end: u64, restart: u64 }
+
+priv fn leaf_scan(data: [u8]) -> LeafScan fails { pix.Error } {
+    let s = LeafScan { frame: 0, scan: 0, end: 0, restart: 0 }
+    let at: u64 = 2
+    loop {
+        // Any number of bytes 0xff may stand in front of a marker.
+        while at + 2 < data.len() && data[at] == 0xff && data[at + 1] == 0xff { at += 1 }
+        if at + 4 > data.len() || data[at] != 0xff { fail .Malformed }
+        let len = be16(data, at + 2)
+        if len < 2 || at + 2 + len > data.len() { fail .Malformed }
+        match data[at + 1] {
+            0xc3 => s.frame = at + 4,
+            0xdd => if len >= 4 { s.restart = be16(data, at + 4) },
+            0xda => {
+                s.scan = at + 4
+                s.end = at + 2 + len
+                break
+            },
+            _ => {},
+        }
+        at += 2 + len
+    }
+    if s.frame == 0 || s.end > LEAF_HEAD || s.scan >= data.len() || len_of(data, s.scan) < 6 + 2 * data[s.scan].to_u64() { fail .Malformed }
+    s
+}
+
+/// Length of the segment whose payload starts at `payload`.
+priv fn len_of(data: [u8], payload: u64) -> u64 { be16(data, payload - 2) }
+
+/// The bytes behind every restart marker.
+priv fn restart_places(data: [u8], from: u64) -> Vec<u64> needs { std.tasks.Tasks } {
+    let blocks = [i for i in 0..(data.len() - from + LEAF_SEARCH - 1) / LEAF_SEARCH]
+    let found = std.tasks.par_map_dynamic<u64, Vec<u64>>(blocks, 1) { b =>
+        let out: Vec<u64> = []
+        let at = from + b * LEAF_SEARCH
+        let end = std.num.min(at + LEAF_SEARCH, data.len() - 1)
+        while at < end {
+            at = data.find_byte(at, end, 0xff)
+            if at < end && data[at + 1] & 0xf8 == 0xd0 { out.push(at + 2) }
+            at += 1
+        }
+        out
+    }
+    let all: Vec<u64> = []
+    for part in found { for p in part { all.push(p) } }
+    all
+}
+
+priv fn joined(a: [u8], b: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(a.len() + b.len())
+    out.push_bytes(a)
+    out.push_bytes(b)
+    out
+}
+
+/// Decodes `h` rows of `w` samples.
+priv fn leaf_decode(data: [u8], w: u64, h: u64) -> Vec<u16> needs { std.tasks.Tasks } fails { pix.Error } {
+    let head = pix.ljpeg.probe(data)?
+    let s = leaf_scan(data)?
+    if head.row() != w || head.rows() != h || w * h > data.len() * 8 { fail .Malformed }
+    let front = data[..s.end].to_vec()
+    for i in 0..std.num.min(data[s.scan].to_u64(), head.components.to_u64()) { front[s.scan + 1 + 2 * i] = data[s.frame + 6 + 3 * i] }
+    let pixels = head.w.to_u64()
+    let rows = if s.restart == 0 || s.restart % pixels != 0 { h } else { s.restart / pixels * LEAF_GROUP }
+    let begins: Vec<u64> = [s.end]
+    if rows < h {
+        let places = restart_places(data, s.end)
+        let i = LEAF_GROUP - 1
+        while i < places.len() && begins.len() < (h + rows - 1) / rows {
+            begins.push(places[i])
+            i += LEAF_GROUP
+        }
+        if begins.len() != (h + rows - 1) / rows { fail .Malformed }
+    }
+    let out = Vec.filled<u16>(w * h, 0)
+    if begins.len() == 1 {
+        let _ = pix.ljpeg.decode_parallel_into(joined(front, data[s.end..]), mut out.view_of_mut(), w)?
+        return out
+    }
+    let broken = std.sync.Atomic.new(0u64)
+    std.tasks.par_for_chunks_mut<u16>(mut out.view_of_mut(), w * rows) { i, mut chunk =>
+        // The marker in front of the next group does not belong to this one.
+        let end = if i + 1 < begins.len() { begins[i + 1] - 2 } else { data.len() }
+        let part = joined(front, data[std.num.min(begins[i], end)..end])
+        let high = chunk.len() / w
+        part[s.frame + 1] = (high >> 8).to_u8()
+        part[s.frame + 2] = (high & 255).to_u8()
+        if (try pix.ljpeg.decode_into(part, mut chunk, w)).is_err() { broken.store(1, .Relaxed) }
+    }
+    if broken.load(.Relaxed) != 0 { fail .Malformed }
+    out
+}

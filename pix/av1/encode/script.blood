@@ -1,0 +1,52 @@
+/// What the blocks of a row of superblocks turned out to be, in the order of the stream.
+namespace pix.av1.encode
+
+priv struct Script {
+    /// The quantiser index of each superblock
+    qidx: Vec<u8> = [],
+    /// Whether each square is divided, down to 8x8.
+    divided: Vec<bool> = [],
+    blocks: Vec<pix.av1.Block> = [],
+    /// For each transform, also of blocks without any coefficients, how many tokens there are, from bit 11 on how many of them are
+    /// not zero, and from bit 22 on its type.
+    counts: Vec<u32> = [],
+    /// `Quantiser.tokens` and `Quantiser.some` of all transforms.
+    tokens: Vec<u32> = [],
+    some: Vec<u32> = [],
+}
+
+/// Rows of superblocks in the order in which they are ready, and the stream that they go to one after the other.
+pub struct Desk {
+    rows: Vec<Option<Script>>,
+    next: u64,
+    /// Away while a thread writes with it.
+    stream: Option<Stream>,
+}
+
+/// Takes the script of a row. Returns the stream and the next row of it if that one is there and nobody is writing.
+pub fn Desk.hand_in(mut d: Desk, y: u64, move s: Script) -> Option<(Stream, Script, u64)> {
+    d.rows[y] = .Some(move s)
+    d.pick()
+}
+
+/// Takes the stream back, and returns it with the next row if there is one.
+pub fn Desk.hand_back(mut d: Desk, move s: Stream) -> Option<(Stream, Script, u64)> {
+    d.stream = .Some(move s)
+    d.pick()
+}
+
+priv fn Desk.pick(mut d: Desk) -> Option<(Stream, Script, u64)> {
+    if d.next >= d.rows.len() || d.stream.is_none() || d.rows[d.next].is_none() { return .None }
+    let row = std.mem.replace(mut d.rows[d.next], .None)
+    let stream = std.mem.replace(mut d.stream, .None)
+    let (.Some(r), .Some(s)) = (move row, move stream) else { return .None }
+    d.next += 1
+    .Some((move s, move r, d.next - 1))
+}
+
+/// The bytes of the finished tile.
+pub fn Desk.finish(move d: Desk) -> Vec<u8> {
+    let .Some(s) = move d.stream else { return [] }
+    s.coder.finish(mut s.out)
+    s.out
+}

@@ -1,0 +1,37 @@
+/// The filters work on cells with what lies around them, so the borders of cells must not show.
+namespace pix.jxl
+
+/// A picture with edges in all directions, or the same with its columns in reverse.
+priv fn rough_planes(w: u64, h: u64, turned: bool) -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = []
+    for c in 0..3 {
+        let plane: Vec<f32> = Vec.with_capacity(w * h)
+        for y in 0..h {
+            for i in 0..w {
+                let x = if turned { w - 1 - i } else { i }
+                plane.push(((x * x * 7 + y * y * 3 + x * y * 5 + c * 11) % 97).to_f32() * 0.0004 + (if (x / 5 + y / 3) % 2 == 0 { 0.02 } else { 0.0 }))
+            }
+        }
+        out.push(move plane)
+    }
+    out
+}
+
+test "a picture and its mirror image are smoothed alike, whatever is left for the last cell" {
+    provide { std.tasks.PoolTasks } {
+        for (w, h) in [(257u64, 9u64), (258, 66), (260, 5), (263, 64), (265, 65), (513, 3), (2, 70), (1, 1)] {
+            for n in 0..4u64 {
+                // Every block is as strong as the next, and borders of blocks count like the rest.
+                let k = Filters { gaborish: n != 2, epf_iterations: n, epf_border: 1.0 }
+                let across = div_up(w, 8)
+                let sigma: Vec<f32> = Vec.filled(across * div_up(h, 8), -0.4)
+                let (a, b) = (rough_planes(w, h, false), rough_planes(w, h, true))
+                smooth(mut a, w, h, k, sigma, across)
+                smooth(mut b, w, h, k, sigma, across)
+                let worst: f32 = 0.0
+                for c in 0..3 { for y in 0..h { for x in 0..w { worst = std.num.max(worst, (a[c][y * w + x] - b[c][y * w + w - 1 - x]).abs()) } } }
+                assert worst < 0.000001
+            }
+        }
+    }
+}

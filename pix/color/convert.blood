@@ -1,0 +1,231 @@
+/// Rows of luma and chroma to RGBA, 16 pixels at a time.
+///
+/// Products of bytes cost half as much as products of 16-bit numbers, but a byte is too short for a factor. So every
+/// factor is split into two bytes. The products with the upper ones are summed with 5 to 7 fractional bits, those with
+/// the lower ones with 8 more, and that second sum is shifted into place. The result is the same as with one long
+/// product.
+namespace pix.color
+
+@derive(Eq, Copy)
+pub enum Kind { Full, Limited, Lifted, Identity }
+
+pub fn Kind.of(yuv: pix.Yuv) -> Kind {
+    match yuv.matrix {
+        .YCgCo => .Lifted,
+        .Identity => .Identity,
+        .Bt601 | .Bt709 | .Bt2020 => if yuv.full_range { .Full } else { .Limited },
+    }
+}
+
+/// `high * 256 + low`
+@derive(Eq, Show, Copy)
+pub struct Factor { high: i8, low: i8 }
+
+@overflow(wrap)
+pub fn Factor.of(v: f64) -> Factor {
+    let n = v.to_i32()
+    let high = (n + 128) >> 8
+    Factor { high: high.to_i8(), low: (n - (high << 8)).to_i8() }
+}
+
+/// What the chroma samples contribute, in fixed point. With full range, green has 15 fractional bits; with limited
+/// range, blue has 13; the rest has 14.
+@derive(Eq, Show, Copy)
+pub struct Factors { luma: u8, red: Factor, green_cb: Factor, green_cr: Factor, blue: Factor }
+
+/// The shares of red and blue in luma. The matrices that are no weighted sums of this kind do not use them.
+priv fn luma_shares(matrix: pix.Matrix) -> (f64, f64) {
+    match matrix {
+        .Bt709 => (0.2126, 0.0722),
+        .Bt2020 => (0.2627, 0.0593),
+        .Bt601 | .YCgCo | .Identity => (0.299, 0.114),
+    }
+}
+
+pub fn Factors.of(matrix: pix.Matrix, full_range: bool) -> Factors {
+    let (kr, kb) = luma_shares(matrix)
+    let kg: f64 = 1.0 - kr - kb
+    let red: f64 = 2.0 * (1.0 - kr)
+    let blue: f64 = 2.0 * (1.0 - kb)
+    let green_cb: f64 = -blue * kb / kg
+    let green_cr: f64 = -red * kr / kg
+    if full_range {
+        Factors {
+            luma: 64,
+            red: Factor.of((red * 16384.0).round()),
+            green_cb: Factor.of((green_cb * 32768.0).round()),
+            green_cr: Factor.of((green_cr * 32768.0).round()),
+            // Not to nearest: libjpeg makes 222 of 1.772 * 125.
+            blue: Factor.of((blue * 16384.0).ceil()),
+        }
+    } else {
+        let scale: f64 = 255.0 / 224.0
+        Factors {
+            luma: 0,
+            red: Factor.of((red * scale * 16384.0).round()),
+            green_cb: Factor.of((green_cb * scale * 16384.0).round()),
+            green_cr: Factor.of((green_cr * scale * 16384.0).round()),
+            blue: Factor.of((blue * scale * 8192.0).round()),
+        }
+    }
+}
+
+/// The chroma of a row, a sample per pixel.
+@overflow(wrap)
+priv fn convert_whole(y: [u8], cb: [u8], cr: [u8], alpha: [u8], kind: Kind, f: Factors, mut out: [u8])
+    requires cb.len == y.len && cr.len == y.len && alpha.len == y.len && out.len == y.len * 4
+{
+    let whole = y.len() / 16 * 16
+    whole_blocks(y[0..whole], cb[0..whole], cr[0..whole], alpha[0..whole], kind, f, mut out[0..whole * 4])
+    if whole < y.len() {
+        let last: [u8; 64] = [0; 64]
+        whole_blocks(tail(y, whole), tail(cb, whole), tail(cr, whole), tail(alpha, whole), kind, f, mut last)
+        let _ = std.slice.copy_bytes(mut out[whole * 4..y.len() * 4], last)
+    }
+}
+
+/// The samples from `at` on, filled up to 16.
+priv fn tail(row: [u8], at: u64) -> [u8; 16] { std.simd.u8x16.load_tail(row, at, 0).to_array() }
+
+priv fn whole_blocks(y: [u8], cb: [u8], cr: [u8], alpha: [u8], kind: Kind, f: Factors, mut out: [u8])
+    requires cb.len == y.len && cr.len == y.len && alpha.len == y.len && out.len == y.len * 4
+{
+    match kind {
+        .Full => each_whole(y, cb, cr, alpha, .Full, f, mut out),
+        .Limited => each_whole(y, cb, cr, alpha, .Limited, f, mut out),
+        .Lifted => each_whole(y, cb, cr, alpha, .Lifted, f, mut out),
+        .Identity => each_whole(y, cb, cr, alpha, .Identity, f, mut out),
+    }
+}
+
+/// Inlined with a constant `kind`, so that each kind gets its own loop.
+@inline(always) @overflow(wrap)
+priv fn each_whole(y: [u8], cb: [u8], cr: [u8], alpha: [u8], kind: Kind, f: Factors, mut out: [u8])
+    requires cb.len == y.len && cr.len == y.len && alpha.len == y.len && out.len == y.len * 4
+{
+    for i in 0..y.len() / 16 {
+        let (p, q) = pixels(
+            std.simd.u8x16.load(y, i * 16), std.simd.u8x16.load(cb, i * 16), std.simd.u8x16.load(cr, i * 16),
+            std.simd.u8x16.load(alpha, i * 16), kind, f,
+        )
+        std.simd.i16x16.store(p, mut out, i * 64)
+        std.simd.i16x16.store(q, mut out, i * 64 + 32)
+    }
+}
+
+/// The same for chroma in halves, which are at least as long as the row.
+@overflow(wrap)
+priv fn convert_halves(y: [u8], cb: Halves, cr: Halves, alpha: [u8], kind: Kind, f: Factors, mut out: [u8])
+    requires alpha.len == y.len && out.len == y.len * 4
+{
+    let whole = y.len() / 32 * 32
+    let half = whole / 2
+    half_blocks(
+        y[0..whole], cb.even[0..half], cb.odd[1..1 + half], cr.even[0..half], cr.odd[1..1 + half], alpha[0..whole], kind, f,
+        mut out[0..whole * 4],
+    )
+    if whole < y.len() {
+        let luma = std.simd.u8x32.load_tail(y, whole, 0).to_array()
+        let opacity = std.simd.u8x32.load_tail(alpha, whole, 0).to_array()
+        let end = half + 16
+        let last: [u8; 128] = [0; 128]
+        half_blocks(
+            luma, cb.even[half..end], cb.odd[half + 1..end + 1], cr.even[half..end], cr.odd[half + 1..end + 1], opacity, kind, f,
+            mut last,
+        )
+        let _ = std.slice.copy_bytes(mut out[whole * 4..y.len() * 4], last)
+    }
+}
+
+priv fn half_blocks(y: [u8], ue: [u8], uo: [u8], ve: [u8], vo: [u8], alpha: [u8], kind: Kind, f: Factors, mut out: [u8])
+    requires ue.len * 2 == y.len && uo.len == ue.len && ve.len == ue.len && vo.len == ue.len && alpha.len == y.len && out.len == y.len * 4
+{
+    match kind {
+        .Full => each_half(y, ue, uo, ve, vo, alpha, .Full, f, mut out),
+        .Limited => each_half(y, ue, uo, ve, vo, alpha, .Limited, f, mut out),
+        .Lifted => each_half(y, ue, uo, ve, vo, alpha, .Lifted, f, mut out),
+        .Identity => each_half(y, ue, uo, ve, vo, alpha, .Identity, f, mut out),
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn each_half(y: [u8], ue: [u8], uo: [u8], ve: [u8], vo: [u8], alpha: [u8], kind: Kind, f: Factors, mut out: [u8])
+    requires ue.len * 2 == y.len && uo.len == ue.len && ve.len == ue.len && vo.len == ue.len && alpha.len == y.len && out.len == y.len * 4
+{
+    for i in 0..ue.len() / 16 {
+        let (u0, u1) = pix.simd.zip(std.simd.u8x16.load(ue, i * 16), std.simd.u8x16.load(uo, i * 16))
+        let (v0, v1) = pix.simd.zip(std.simd.u8x16.load(ve, i * 16), std.simd.u8x16.load(vo, i * 16))
+        let (p, q) = pixels(std.simd.u8x16.load(y, i * 32), u0, v0, std.simd.u8x16.load(alpha, i * 32), kind, f)
+        let (s, t) = pixels(std.simd.u8x16.load(y, i * 32 + 16), u1, v1, std.simd.u8x16.load(alpha, i * 32 + 16), kind, f)
+        std.simd.i16x16.store(p, mut out, i * 128)
+        std.simd.i16x16.store(q, mut out, i * 128 + 32)
+        std.simd.i16x16.store(s, mut out, i * 128 + 64)
+        std.simd.i16x16.store(t, mut out, i * 128 + 96)
+    }
+}
+
+@inline(always)
+priv fn pixels(y: simd<u8, 16>, cb: simd<u8, 16>, cr: simd<u8, 16>, a: simd<u8, 16>, kind: Kind, f: Factors) -> (simd<i16, 16>, simd<i16, 16>) {
+    let (r, g, b) = match kind {
+        .Full => full(y, cb, cr, f),
+        .Limited => limited(y, cb, cr, f),
+        .Lifted => lifted(y, cb, cr),
+        .Identity => (cr, y, cb),
+    }
+    pix.simd.interleave4(r, g, b, a)
+}
+
+/// A sample's distance from 128.
+@inline(always)
+priv fn centred(v: simd<u8, 16>) -> simd<i8, 16> { pix.simd.signed(v ^ std.simd.u8x16.splat(128)) }
+
+@inline(always) @overflow(wrap)
+priv fn shifted(v: simd<i16, 16>, bits: i16) -> simd<i16, 16> { v >> std.simd.i16x16.splat(bits) }
+
+/// Bytes from numbers with `bits` fractional bits, less 128. Adding that last keeps LLVM from breaking the narrowing
+/// into single lanes when the bytes go into a shuffle.
+@inline(always)
+priv fn bytes(v: simd<i16, 16>, bits: i16) -> simd<u8, 16> {
+    pix.simd.unsigned(pix.simd.saturate_i8(shifted(v, bits))) ^ std.simd.u8x16.splat(128)
+}
+
+/// Luma keeps its value, with 6 fractional bits. The constant holds one half for rounding and the 128 for `bytes`.
+@inline(always) @overflow(wrap)
+priv fn full(y: simd<u8, 16>, cb: simd<u8, 16>, cr: simd<u8, 16>, f: Factors) -> (simd<u8, 16>, simd<u8, 16>, simd<u8, 16>) {
+    let (u, v) = (centred(cb), centred(cr))
+    let luma = std.simd.i16x16.widen_u8(y) * std.simd.i16x16.widen_u8(std.simd.u8x16.splat(f.luma)) + std.simd.i16x16.splat(32 - 128 * 64)
+    // Adding 1 changes no result, but LLVM then shifts and adds in one instruction.
+    let one = std.simd.i16x16.splat(1)
+    let r = luma + pix.simd.times(v, f.red.high) + shifted(pix.simd.times(v, f.red.low) + one, 8)
+    let b = luma + pix.simd.times(u, f.blue.high) + shifted(pix.simd.times(u, f.blue.low) + one, 8)
+    let below = pix.simd.times(u, f.green_cb.low) + pix.simd.times(v, f.green_cr.low)
+    let g = pix.simd.times(u, f.green_cb.high) + pix.simd.times(v, f.green_cr.high) + shifted(below, 8)
+    (bytes(r, 6), bytes(luma + shifted(g, 1), 6), bytes(b, 6))
+}
+
+/// Luma from 16..235 is stretched by 255 / 219: 19077 / 16384 for red and green, 9539 / 8192 for blue, whose range
+/// allows only 5 fractional bits. The constants hold the rounding and the shift of 16 as well.
+@inline(always) @overflow(wrap)
+priv fn limited(y: simd<u8, 16>, cb: simd<u8, 16>, cr: simd<u8, 16>, f: Factors) -> (simd<u8, 16>, simd<u8, 16>, simd<u8, 16>) {
+    let (p, u, v) = (centred(y), centred(cb), centred(cr))
+    // 19077 = 75 * 256 - 123, and 19077 * (128 - 16) + 8192 = 8378 * 256 + 48
+    let high = pix.simd.times(p, 75) + std.simd.i16x16.splat(8378 - 128 * 64)
+    let low = pix.simd.times(p, -123) + std.simd.i16x16.splat(48)
+    let r = high + pix.simd.times(v, f.red.high) + shifted(low + pix.simd.times(v, f.red.low), 8)
+    let g = high + pix.simd.times(u, f.green_cb.high) + pix.simd.times(v, f.green_cr.high)
+        + shifted(low + pix.simd.times(u, f.green_cb.low) + pix.simd.times(v, f.green_cr.low), 8)
+    // 9539 = 37 * 256 + 67, and 9538.63 * (128 - 16) + 4096 = 4189 * 256 + 39
+    let high5 = pix.simd.times(p, 37) + std.simd.i16x16.splat(4189 - 128 * 32)
+    let low5 = pix.simd.times(p, 67) + std.simd.i16x16.splat(39)
+    let b = high5 + pix.simd.times(u, f.blue.high) + shifted(low5 + pix.simd.times(u, f.blue.low), 8)
+    (bytes(r, 6), bytes(g, 6), bytes(b, 5))
+}
+
+/// YCgCo, whose first chroma plane is green.
+@inline(always) @overflow(wrap)
+priv fn lifted(y: simd<u8, 16>, cg: simd<u8, 16>, co: simd<u8, 16>) -> (simd<u8, 16>, simd<u8, 16>, simd<u8, 16>) {
+    let p = std.simd.i16x16.widen_i8(centred(y))
+    let u = std.simd.i16x16.widen_i8(centred(cg))
+    let v = std.simd.i16x16.widen_i8(centred(co))
+    (bytes(p - u + v, 0), bytes(p + u, 0), bytes(p - u - v, 0))
+}

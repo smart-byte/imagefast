@@ -1,0 +1,49 @@
+/// The six Huffman codes of compressed NEF files.
+///
+/// A symbol holds a bit count in its low four bits and, in the lossy codes used after the split row, the number of
+/// low bits that were dropped in its high four bits.
+namespace pix.raw.nikon
+
+/// Which code a run of rows uses.
+@derive(Eq, Show, Copy)
+priv enum Code { Lossy12, LossySplit12, Lossless12, Lossy14, LossySplit14, Lossless14 }
+
+/// How many codes have 1, 2, .. 16 bits, then their symbols, as in a JPEG DHT segment. The codes and their
+/// meaning come from dcraw; the first code has a word to spare, which reads as no difference.
+priv fn code_book(code: Code) -> ([u8; 16], Vec<u8>) {
+    match code {
+        .Lossy12 => ([0, 1, 5, 1, 1, 1, 1, 1, 1, 2, 0, 0, 0, 0, 0, 0], [5, 4, 3, 6, 2, 7, 1, 0, 8, 9, 11, 10, 12, 0]),
+        .LossySplit12 => (
+            [0, 1, 5, 1, 1, 1, 1, 1, 1, 2, 0, 0, 0, 0, 0, 0],
+            [0x39, 0x5a, 0x38, 0x27, 0x16, 5, 4, 3, 2, 1, 0, 11, 12, 12],
+        ),
+        .Lossless12 => ([0, 1, 4, 2, 3, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0], [5, 4, 6, 3, 7, 2, 8, 1, 9, 0, 10, 11, 12]),
+        .Lossy14 => (
+            [0, 1, 4, 3, 1, 1, 1, 1, 1, 2, 0, 0, 0, 0, 0, 0],
+            [5, 6, 4, 7, 8, 3, 9, 2, 1, 0, 10, 11, 12, 13, 14],
+        ),
+        .LossySplit14 => (
+            [0, 1, 5, 1, 1, 1, 1, 1, 1, 1, 2, 0, 0, 0, 0, 0],
+            [8, 0x5c, 0x4b, 0x3a, 0x29, 7, 6, 5, 4, 3, 2, 1, 0, 13, 14],
+        ),
+        .Lossless14 => (
+            [0, 1, 4, 2, 2, 3, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0],
+            [7, 6, 8, 5, 9, 4, 10, 3, 11, 12, 2, 0, 1, 13, 14],
+        ),
+    }
+}
+
+priv fn words_of(code: Code) -> Vec<pix.raw.stream.Word> {
+    let (counts, symbols) = code_book(code)
+    let out: Vec<pix.raw.stream.Word> = []
+    let next: u32 = 0
+    for len in 1..=16u32 {
+        next <<= 1
+        for _ in 0..counts[(len - 1).to_u64()] {
+            let symbol = symbols[out.len()].to_u32()
+            out.push(pix.raw.stream.Word { code: next, len, size: symbol & 15, dropped: symbol >> 4 })
+            next += 1
+        }
+    }
+    out
+}

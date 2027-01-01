@@ -1,0 +1,97 @@
+/// Turns luma and chroma planes into RGB, and any decoded image into packed RGBA.
+namespace pix.color
+
+/// Converts planes to packed RGBA of the same size.
+@overflow(wrap)
+pub fn yuv_to_rgba(yuv: pix.Yuv) -> pix.Raster needs { std.tasks.Tasks } {
+    if !yuv.full_range && (yuv.matrix == .Identity || yuv.matrix == .YCgCo) { return yuv_to_rgba(stretched(yuv)) }
+    let (w, h) = (yuv.w.to_u64(), yuv.h.to_u64())
+    let data = Vec.filled<u8>(w * h * 4, 0)
+    if data.is_empty() { return pix.Raster { w: yuv.w, h: yuv.h, layout: .Rgba, data: move data } }
+    let kind = Kind.of(yuv)
+    let f = Factors.of(yuv.matrix, yuv.full_range)
+    let opaque = if yuv.alpha is .None { Vec.filled<u8>(w, 255) } else { [] }
+    let each = pix.rows_per_task(w)
+    std.tasks.par_for_chunks_mut<u8>(mut data.view_of_mut(), w * 4 * each) { band, mut out =>
+        let first = band * each
+        let rows = out.len() / (w * 4)
+        let cb = Chroma.of(yuv.cb, w, h, first, rows)
+        let cr = Chroma.of(yuv.cr, w, h, first, rows)
+        for r in 0..rows {
+            let y = yuv.y.data[(first + r) * yuv.y.stride..(first + r) * yuv.y.stride + w]
+            let alpha = match yuv.alpha {
+                .Some(a) => a.data[(first + r) * a.stride..(first + r) * a.stride + w],
+                .None => opaque[0..w],
+            }
+            let at = r * w * 4
+            if !(cb.halved() && cr.halved()) {
+                convert_whole(y, cb.whole(yuv.cb, w, h, first, r), cr.whole(yuv.cr, w, h, first, r), alpha, kind, f, mut out[at..at + w * 4])
+                continue
+            }
+            cb.widen(r)
+            cr.widen(r)
+            if r % 2 == 1 { convert_halves(y, cb.upper, cr.upper, alpha, kind, f, mut out[at..at + w * 4]) }
+            else { convert_halves(y, cb.lower, cr.lower, alpha, kind, f, mut out[at..at + w * 4]) }
+        }
+    }
+    pix.Raster { w: yuv.w, h: yuv.h, layout: .Rgba, data: move data }
+}
+
+/// Limited range for the two matrices whose kernels have none, because files with that are rare.
+priv fn stretched(yuv: pix.Yuv) -> pix.Yuv {
+    let chroma: u32 = if yuv.matrix == .Identity { 219 } else { 224 }
+    pix.Yuv {
+        w: yuv.w, h: yuv.h, y: stretch(yuv.y, 219), cb: stretch(yuv.cb, chroma), cr: stretch(yuv.cr, chroma),
+        alpha: yuv.alpha.clone(), matrix: yuv.matrix, full_range: true,
+    }
+}
+
+/// Turns 16..=16 + `span` into 0..=255.
+priv fn stretch(p: pix.Plane, span: u32) -> pix.Plane {
+    let table: [u8; 256] = [0; 256]
+    for v in 0..256 { table[v] = (((std.num.clamp(v.to_u32(), 16, 16 + span) - 16) * 255 + span / 2) / span).to_u8() }
+    pix.Plane { w: p.w, h: p.h, stride: p.stride, data: [table[v.to_u64()] for v in p.data] }
+}
+
+/// Packs any decoded pixels as RGBA, reusing them when they already are.
+pub fn into_rgba(move pixels: pix.Pixels) -> pix.Raster needs { std.tasks.Tasks } {
+    match move pixels {
+        .Planar(yuv) => yuv_to_rgba(yuv),
+        .Packed(r) => if r.layout == .Rgba { move r } else { expand(r) },
+    }
+}
+
+/// Copies a gray, gray-alpha or RGB raster into a new RGBA one, four pixels at a time.
+@overflow(wrap)
+priv fn expand(r: pix.Raster) -> pix.Raster needs { std.tasks.Tasks } {
+    let row = r.w.to_u64() * 4
+    let step = r.layout.channels()
+    // Which byte goes where. There is none with number 16, which gives 0.
+    let order = std.simd.u8x16.from_array(match r.layout {
+        .Gray => [0u8, 0, 0, 16, 1, 1, 1, 16, 2, 2, 2, 16, 3, 3, 3, 16],
+        .GrayAlpha => [0u8, 0, 0, 1, 2, 2, 2, 3, 4, 4, 4, 5, 6, 6, 6, 7],
+        .Rgb => [0u8, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16],
+        .Rgba => [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    })
+    let a: u8 = if step % 2 == 0 { 0 } else { 255 }
+    let opaque = std.simd.u8x16.from_array([0, 0, 0, a, 0, 0, 0, a, 0, 0, 0, a, 0, 0, 0, a])
+    let data = Vec.filled<u8>(row * r.h.to_u64(), 0)
+    if data.is_empty() { return pix.Raster { w: r.w, h: r.h, layout: .Rgba, data: move data } }
+    let each = pix.rows_per_task(r.w.to_u64())
+    std.tasks.par_for_chunks_mut<u8>(mut data.view_of_mut(), row * each) { band, mut out =>
+        let from = band * each * r.stride()
+        let src = r.data[from..from + out.len() / 4 * step]
+        let blocks = out.len() / 16
+        for i in 0..blocks {
+            let at = i * 4 * step
+            let v = if at + 16 <= src.len() { std.simd.u8x16.load(src, at) } else { std.simd.u8x16.load_tail(src, at, 0) }
+            std.simd.u8x16.store(std.simd.u8x16.swizzle(v, order) | opaque, mut out, i * 16)
+        }
+        if blocks * 16 < out.len() {
+            let v = std.simd.u8x16.load_tail(src, blocks * 4 * step, 0)
+            let last = (std.simd.u8x16.swizzle(v, order) | opaque).to_array()
+            let _ = std.slice.copy_bytes(mut out[blocks * 16..], last)
+        }
+    }
+    pix.Raster { w: r.w, h: r.h, layout: .Rgba, data: move data }
+}

@@ -1,0 +1,115 @@
+/// Turns a table profile into the conversion that runs on pixels.
+namespace pix.icc
+
+/// Grid points per channel, as many as lcms2 takes.
+priv const RGB_POINTS: u64 = 33
+priv const CMYK_POINTS: u64 = 17
+
+/// The conversion for this table. Gray comes from the luminance of the colours.
+pub fn Lut.prepare(l: Lut) -> Kind needs { std.tasks.Tasks } fails { pix.Error } {
+    let srgb = xyz_to_srgb()?
+    if l.inputs == 1 {
+        let light: [f64; 256] = [0.0; 256]
+        for i in 0..256u64 {
+            let c = l.eval([i.to_f64() / 255.0, 0.0, 0.0, 0.0], srgb)
+            light[i] = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+        }
+        return .Gray(gray_codes(light))
+    }
+    if l.is_matrix() { return .Matrix(l.shaper(srgb)) }
+    .Table(l.sampled(srgb))
+}
+
+/// True if there are only curves and a matrix, in the order of a matrix profile.
+priv fn Lut.is_matrix(l: Lut) -> bool {
+    for c in l.output { if !(c is .Linear) { return false } }
+    l.dims.is_empty() && l.coding == .Xyz && l.before == IDENTITY
+}
+
+priv fn Lut.shaper(l: Lut, srgb: Mat3) -> Shaper {
+    let curves: [[f64; 256]; 3] = [[0.0; 256]; 3]
+    for v in 0..256u64 {
+        for c in 0..3u64 {
+            let light = v.to_f64() / 255.0
+            if l.input.len() == 3 { light = l.input[c].eval(light) }
+            if l.middle.len() == 3 { light = l.middle[c].eval(light) }
+            curves[c][v] = light
+        }
+    }
+    let scale = 65535.0 / 32768.0
+    let m = srgb.mul(l.matrix)
+    let offset = srgb.apply(l.offset)
+    for i in 0..9u64 { m.m[i] *= scale }
+    for i in 0..3u64 { offset[i] *= scale }
+    Shaper.new(curves, m, offset)
+}
+
+/// A grid of the table's colours. As in lcms2, the axes of RGB follow the tone curve, and white is made exact.
+priv fn Lut.sampled(l: Lut, srgb: Mat3) -> Grid needs { std.tasks.Tasks } {
+    let points = if l.inputs == 4 { CMYK_POINTS } else { RGB_POINTS }
+    let e = Encoder.new()
+    let ramps = if l.inputs == 3 { l.ramps(e, srgb) } else { [] }
+    let grid = Grid.new(l.inputs, points) { c, v => if ramps.len() == 3 { ramps[c].eval(v) } else { v } }
+    let values: Vec<f64> = []
+    for c in 0..l.inputs {
+        for i in 0..points {
+            let at = i.to_f64() / (points - 1).to_f64()
+            values.push(if ramps.len() == 3 { ramp_inverse(ramps[c], at) } else { at })
+        }
+    }
+    let count = if l.inputs == 4 { points * points * points * points } else { points * points * points }
+    std.tasks.par_for_chunks_mut<u8>(mut grid.nodes.slice_mut(0, count * 8), count / points * 8) { first, mut nodes =>
+        fill_slab(e, points, values, first, mut nodes) { v => l.eval(v, srgb) }
+    }
+    let white = if l.inputs == 4 { 0 } else { count - 1 }
+    for c in 0..3u64 { store_node(mut grid.nodes, white, c, 1.0) }
+    grid
+}
+
+/// Steps along the gray axis on which the tone curves are measured.
+priv const RAMP: u64 = 1024
+
+/// The encoded red, green and blue of device grays. Empty if one of them does not rise or stays at an end, because then it
+/// cannot serve as an axis.
+priv fn Lut.ramps(l: Lut, e: Encoder, srgb: Mat3) -> Vec<Curve> {
+    let samples: [Vec<f32>; 3] = [[], [], []]
+    for i in 0..RAMP {
+        let v = i.to_f64() / (RAMP - 1).to_f64()
+        let color = l.eval([v, v, v, 0.0], srgb)
+        for c in 0..3u64 { samples[c].push(e.encode(color[c]).to_f32()) }
+    }
+    let out: Vec<Curve> = []
+    for c in 0..3u64 {
+        let curve = samples[c].clone()
+        straighten_ends(mut curve)
+        let flat: u64 = 0
+        for i in 1..RAMP {
+            if curve[i] < curve[i - 1] - 0.00003 { return [] }
+            if curve[i] == curve[i - 1] { flat += 1 }
+        }
+        if flat > RAMP / 20 { return [] }
+        out.push(.Sampled(move curve))
+    }
+    out
+}
+
+/// Makes the first and last 2 percent straight lines to 0 and 1.
+priv fn straighten_ends(mut curve: Vec<f32>) {
+    let n = RAMP / 50
+    for i in 0..n {
+        let part = i.to_f32() / n.to_f32()
+        curve[i] = curve[n] * part
+        curve[RAMP - 1 - i] = 1.0 - (1.0 - curve[RAMP - 1 - n]) * part
+    }
+}
+
+/// Where a rising sampled curve reaches `y`.
+priv fn ramp_inverse(curve: Curve, y: f64) -> f64 {
+    let low = 0.0f64
+    let high = 1.0f64
+    for _ in 0..30 {
+        let middle = (low + high) / 2.0
+        if curve.eval(middle) < y { low = middle } else { high = middle }
+    }
+    (low + high) / 2.0
+}

@@ -1,0 +1,47 @@
+/// The geometry of a picture in blocks and MCUs.
+namespace pix.jpeg.encode
+
+/// Chroma is always one block per MCU; `hs` by `vs` luma blocks go with it.
+pub struct Layout {
+    pub w: u64,
+    pub h: u64,
+    pub hs: u64,
+    pub vs: u64,
+    pub colour: bool,
+    pub mcux: u64,
+    pub mcuy: u64,
+    /// Luma blocks that hold part of the picture. The ones beyond them only complete an MCU.
+    pub bw: u64,
+    pub bh: u64,
+}
+
+pub fn Layout.new(width: u32, height: u32, sampling: Sampling) -> Layout {
+    let (w, h) = (width.to_u64(), height.to_u64())
+    let (hs, vs) = match sampling {
+        .Y444 | .Gray => (1u64, 1u64),
+        .Y422 => (2u64, 1u64),
+        .Y420 => (2u64, 2u64),
+    }
+    Layout {
+        w, h, hs, vs,
+        colour: !(sampling is .Gray),
+        mcux: (w + 8 * hs - 1) / (8 * hs),
+        mcuy: (h + 8 * vs - 1) / (8 * vs),
+        bw: (w + 7) / 8,
+        bh: (h + 7) / 8,
+    }
+}
+
+/// Blocks in one MCU.
+pub fn Layout.blocks(l: Layout) -> u64 { l.hs * l.vs + (if l.colour { 2 } else { 0 }) }
+
+pub fn Layout.components(l: Layout) -> Vec<u64> { if l.colour { [0, 1, 2] } else { [0] } }
+
+/// Size of a chroma plane that covers the picture.
+pub fn Layout.chroma_size(l: Layout) -> (u64, u64) { ((l.w + l.hs - 1) / l.hs, (l.h + l.vs - 1) / l.vs) }
+
+/// Luma columns that are converted and transformed together. They fit the L1 cache with their coefficients.
+priv const STRIP_WIDTH: u64 = 512
+
+/// MCUs side by side in one strip.
+pub fn Layout.strip_mcus(l: Layout) -> u64 { STRIP_WIDTH / (8 * l.hs) }

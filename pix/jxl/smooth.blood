@@ -1,0 +1,435 @@
+/// The two smoothing filters that hide blocks and ringing: a small blur, and an edge-preserving filter of
+/// up to three passes. Follows libjxl's stage_gaborish.cc, stage_epf.cc and epf.cc (BSD-3), including where
+/// they round.
+///
+/// A picture goes through them in cells of a fixed width, row by row: every pass keeps only the few rows of the one
+/// before that it looks at, so that they stay in the nearest cache.
+namespace pix.jxl
+
+/// Size of a cell. Filters reach seven samples far in all, which the cell has around it if the picture goes on.
+priv const CELL_W: u64 = 256
+priv const CELL_H: u64 = 64
+priv const PAD: u64 = 8
+
+/// Where the first sample of a cell stands in a line. Before it there is a block of the cell to the left, and room for
+/// the kernels, which work on eight samples at a time.
+priv const LEAD: u64 = 16
+/// The most vectors of eight samples in a line, with one from each neighbour. They begin at column 8.
+priv const MOST_VECTORS: u64 = 34
+
+/// A row of the three planes in a cell, one after the other.
+pub struct Line { c: [f32; 888] }
+priv const LINE_STRIDE: u64 = 296
+
+/// Lines that the first pass finds, at least as many as a cell and what filters look at, and those that the others do.
+priv const FIRST_LINES: u64 = 128
+priv const PASS_LINES: u64 = 8
+
+/// The memory for a cell. Row `y` of the picture is at `y` modulo the number of lines, both before the first pass, in
+/// `lines[0]`, and after each one.
+pub struct Cell {
+    lines: Vec<Vec<Line>>,
+    /// For the middle pass, how much each sample of the last row differs from the one below, and which blocks have that.
+    down: [f32; 296],
+    has_down: [bool; 35],
+    /// For the first pass how much samples differ from others nearby: for each of the last rows a line for each of `STEPS`,
+    /// and the same for the plus-shaped surroundings and all planes, three steps in a line.
+    apart: Vec<Line>,
+    around: Vec<Line>,
+    /// The next row that these have not got.
+    apart_to: i64,
+    /// How many steps `advance` has done.
+    steps: u64,
+}
+
+pub fn Cell.new(passes: Vec<Pass>) -> Cell {
+    let c = Cell { lines: [], down: [0.0; 296], has_down: [false; 35], apart: [], around: [], apart_to: ANY_ROW, steps: 0 }
+    if passes.contains(.First) {
+        for _i in 0..APART_ROWS * 6 { c.apart.push(Line { c: [0.0; 888] }) }
+        for _i in 0..APART_ROWS * 2 { c.around.push(Line { c: [0.0; 888] }) }
+    }
+    for i in 0..passes.len() + 1 {
+        let n = if i == 0 { FIRST_LINES } else { PASS_LINES }
+        let some: Vec<Line> = Vec.with_capacity(n)
+        for _k in 0..n { some.push(Line { c: [0.0; 888] }) }
+        c.lines.push(move some)
+    }
+    c
+}
+
+/// The size of a picture, and how many blocks a row of filter strengths has.
+@derive(Copy)
+priv struct Extent { w: u64, h: u64, across: u64 }
+
+/// Reflects the samples at the borders of the picture.
+priv fn Line.close(mut l: Line, v: Window, w: u64) {
+    if v.x == 0 {
+        for c in 0..3 { for i in 1..4u64 { l.c[c * LINE_STRIDE + LEAD - i] = l.c[c * LINE_STRIDE + LEAD + mirror(-(i.to_i64()), w)] } }
+    }
+    // The border may also be within the block to the right.
+    if w < v.x + v.w + PAD {
+        for c in 0..3 { for i in 0..3u64 { l.c[c * LINE_STRIDE + LEAD + w - v.x + i] = l.c[c * LINE_STRIDE + LEAD + mirror((w + i).to_i64(), w) - v.x] } }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Pass { Blur, First, Middle, Last }
+
+/// How many samples away a pass looks.
+pub fn Pass.reach(p: Pass) -> u64 {
+    match p {
+        .Blur | .Last => 1,
+        .First => 3,
+        .Middle => 2,
+    }
+}
+
+priv fn passes_of(k: Filters) -> Vec<Pass> {
+    let passes: Vec<Pass> = []
+    if k.gaborish { passes.push(.Blur) }
+    if k.epf_iterations >= 3 { passes.push(.First) }
+    if k.epf_iterations >= 1 { passes.push(.Middle) }
+    if k.epf_iterations >= 2 { passes.push(.Last) }
+    passes
+}
+
+/// How far the passes from `first` on look together.
+priv fn reach_from(passes: Vec<Pass>, first: u64) -> u64 {
+    let sum: u64 = 0
+    for p in passes[first..] { sum += p.reach() }
+    sum
+}
+
+/// Reflects the samples at the borders of the rows that `passes` look at, before the first call of `advance`.
+pub fn Cell.begin(mut c: Cell, v: Window, s: Extent, passes: Vec<Pass>) {
+    c.steps = 0
+    c.has_down = [false; 35]
+    c.apart_to = ANY_ROW
+    let reach = reach_from(passes, 0)
+    for y in v.y - std.num.min(v.y, reach)..std.num.min(v.y + v.h + reach, s.h) { c.lines[0][y % FIRST_LINES].close(v, s.w) }
+}
+
+/// Runs the filters over the cell `v` of a picture until its row `y` has been through all of
+/// `passes`; it is then in the last ones of `lines`. Rows have to be asked for one after the other. `sigma` holds, for
+/// blocks of 8x8 samples in rows of `across`, the inverse strength as a negative number.
+pub fn Cell.advance(mut c: Cell, v: Window, s: Extent, passes: Vec<Pass>, k: Filters, sigma: Vec<f32>, y: u64) {
+    // All passes do a row in every step, each as many rows ahead as those after it look. The first steps are for rows
+    // above the cell that only other passes look at.
+    let lead = 2 * reach_from(passes, 0)
+    while c.steps <= y - v.y + lead {
+        for p in 0..passes.len() {
+            let after = reach_from(passes, p + 1)
+            let row = v.y + c.steps + after
+            if row < lead + v.y - std.num.min(v.y, after) || row >= lead + s.h { continue }
+            c.pass(v, s, passes, p, row - lead, k, sigma)
+        }
+        c.steps += 1
+    }
+}
+
+/// Does row `y` of pass `p`.
+priv fn Cell.pass(mut c: Cell, v: Window, s: Extent, passes: Vec<Pass>, p: u64, y: u64, k: Filters, sigma: Vec<f32>) {
+    let some = std.mem.replace(mut c.lines[p + 1], [])
+    let is_last = p + 1 == passes.len()
+    // Passes to come also look at the block on either side.
+    let from: u64 = if v.x > 0 && !is_last { 0 } else { 1 }
+    let to = std.num.min(1 + div_up(v.w, 8) + (if v.x + v.w < s.w && !is_last { 1 } else { 0 }), MOST_VECTORS)
+    let near: [u64; 7] = [0; 7]
+    let lines = if p == 0 { FIRST_LINES } else { PASS_LINES }
+    for i in 0..7 { near[i] = mirror(y.to_i64() + i.to_i64() - 3, s.h) % lines }
+    let l = c.lines[p]
+    let pass = passes[p]
+    let sigmas: [f32; 35] = [0.0; 35]
+    if pass != .Blur { for i in from..to { sigmas[i] = sigma[y / 8 * s.across + v.x / 8 + i - 1] } }
+    match pass {
+        .Blur => blur_line(l[near[2]], l[near[3]], l[near[4]], k, from, to, mut some[y % PASS_LINES]),
+        .First => {
+            let rows: [view Line; 7] = [l[near[0]], l[near[1]], l[near[2]], l[near[3]], l[near[4]], l[near[5]], l[near[6]]]
+            let low = y.to_i64()
+            // Which vectors are of use, seen from here to the fourth row below: those near a block that is smoothed.
+            let busy: [bool; 37] = [false; 37]
+            for row in [y / 8, std.num.min(y + 4, s.h - 1) / 8] {
+                for i in from..to { if !(sigma[row * s.across + v.x / 8 + i - 1] < NO_SMOOTHING) { for at in i..i + 3 { busy[at] = true } } }
+            }
+            // Those for row `at` are complete with the row after it.
+            for at in std.num.max(low - 3, std.num.min(c.apart_to, low + 1))..low + 2 {
+                note_apart(rows, (at - low + 3).to_u64(), busy, from, to, mut c.apart[apart_at(at)..apart_at(at) + 6])
+                if at < low - 1 { continue }
+                let (above, own, below) = (
+                    c.apart[apart_at(at - 2)..apart_at(at - 2) + 6], c.apart[apart_at(at - 1)..apart_at(at - 1) + 6],
+                    c.apart[apart_at(at)..apart_at(at) + 6],
+                )
+                note_around(above, own, below, k, busy, from, to, mut c.around[apart_at(at - 1) / 3..apart_at(at - 1) / 3 + 2])
+            }
+            c.apart_to = low + 2
+            epf_first(rows, c.around, k, sigmas, from, to, y, mut some[y % PASS_LINES])
+        }
+        .Middle => epf_middle(
+            [l[near[0]], l[near[1]], l[near[2]], l[near[3]], l[near[4]], l[near[5]]], k, sigmas, from, to, y, mut c.down, mut c.has_down,
+            mut some[y % PASS_LINES],
+        ),
+        .Last => epf_last(l[near[2]], l[near[3]], l[near[4]], k, sigmas, from, to, y, mut some[y % PASS_LINES]),
+    }
+    if !is_last { some[y % PASS_LINES].close(v, s.w) }
+    c.lines[p + 1] = move some
+}
+
+/// Runs the filters of a frame, whose rows of `sigma` are `across` wide, over its three colour planes.
+priv fn smooth(mut planes: Vec<Vec<f32>>, w: u64, h: u64, k: Filters, sigma: Vec<f32>, across: u64) needs { std.tasks.Tasks } {
+    let passes = passes_of(k)
+    let reach = reach_from(passes, 0)
+    let s = Extent { w, h, across }
+    let done: Vec<f32> = Vec.filled(w * h * 3, 0.0)
+    std.tasks.par_for_chunks_mut<f32>(mut done.view_of_mut(), CELL_H * w * 3) { band, mut out =>
+        let cell = Cell.new(passes)
+        for x in 0..div_up(w, CELL_W) {
+            let v = Window { x: x * CELL_W, y: band * CELL_H, w: std.num.min(CELL_W, w - x * CELL_W), h: out.len() / (w * 3) }
+            let (left, right) = (std.num.min(PAD, v.x), std.num.min(PAD, w - v.x - v.w))
+            for y in v.y - std.num.min(v.y, reach)..std.num.min(v.y + v.h + reach, h) {
+                let at = y * w + v.x - left
+                for c in 0..3 {
+                    let to = c * LINE_STRIDE + LEAD - left
+                    let n = left + v.w + right
+                    std.slice.copy_from(mut cell.lines[0][y % FIRST_LINES].c[to..to + n], planes[c][at..at + n])
+                }
+            }
+            cell.begin(v, s, passes)
+            for y in 0..v.h {
+                cell.advance(v, s, passes, k, sigma, v.y + y)
+                for c in 0..3 {
+                    let to = (y * 3 + c) * w + v.x
+                    let from = c * LINE_STRIDE + LEAD
+                    std.slice.copy_from(mut out[to..to + v.w], cell.lines[passes.len()][(v.y + y) % PASS_LINES].c[from..from + v.w])
+                }
+            }
+        }
+    }
+    for c in 0..3 {
+        std.tasks.par_for_chunks_mut<f32>(mut planes[c][0..], w) { y, mut out => let _ = std.slice.copy_from(mut out, done[(y * 3 + c) * w..(y * 3 + c + 1) * w]) }
+    }
+}
+
+/// Eight samples of plane `c` from the block at `i` on, `dx` to the right.
+@inline(always) @overflow(wrap)
+priv fn Line.get(l: Line, c: u64, i: u64, dx: i64) -> simd<f32, 8> { std.simd.f32x8.load_slice(l.c[0..], ((c * LINE_STRIDE + 8 + 8 * i).to_i64() + dx).to_u64()) }
+
+@inline(always) @overflow(wrap)
+priv fn Line.put(mut l: Line, c: u64, i: u64, v: simd<f32, 8>) { std.simd.f32x8.store_slice(v, mut l.c[0..], c * LINE_STRIDE + 8 + 8 * i) }
+
+@inline(always) @overflow(wrap)
+priv fn Line.triple(l: Line, i: u64, dx: i64) -> [simd<f32, 8>; 3] { [l.get(0, i, dx), l.get(1, i, dx), l.get(2, i, dx)] }
+
+@overflow(wrap)
+priv fn blur_line(top: Line, mid: Line, low: Line, k: Filters, from: u64, to: u64, mut out: Line) {
+    for c in 0..3 {
+        let (a, b) = (k.gaborish_weights[2 * c], k.gaborish_weights[2 * c + 1])
+        let scale = 1.0 / (1.0 + 4.0 * (a + b))
+        let (w0, w1, w2) = (std.simd.f32x8.splat(scale), std.simd.f32x8.splat(a * scale), std.simd.f32x8.splat(b * scale))
+        for i in from..std.num.min(to, MOST_VECTORS) {
+            let near = (mid.get(c, i, -1) + mid.get(c, i, 1)) + (top.get(c, i, 0) + low.get(c, i, 0))
+            let far = (top.get(c, i, -1) + top.get(c, i, 1)) + (low.get(c, i, -1) + low.get(c, i, 1))
+            out.put(c, i, pix.simd.mla(far, w2, pix.simd.mla(near, w1, mid.get(c, i, 0) * w0)))
+        }
+    }
+}
+
+/// Weakest strength that has an effect, as an inverse.
+priv const NO_SMOOTHING: f32 = -3.90524291751269967465540850526868
+
+/// The factor for the sums of differences in row `y`: less smoothing across the borders of blocks.
+priv fn border_scale(k: Filters, y: u64, pass_scale: f64) -> simd<f32, 8> {
+    let mid = (pass_scale * 1.65).to_f32()
+    let edge = mid * k.epf_border
+    if y % 8 == 0 || y % 8 == 7 { return std.simd.f32x8.splat(edge) }
+    std.simd.f32x8.from_array([edge, mid, mid, mid, mid, mid, mid, edge])
+}
+
+priv const SIGMA_SCALE: f32 = -1.1715728752538099024
+
+/// Weighted sums of the three planes, and of the weights.
+@derive(Copy)
+priv struct Blend { sums: [simd<f32, 8>; 3], weight: simd<f32, 8> }
+
+@inline(always)
+priv fn Blend.add(mut b: Blend, sad: simd<f32, 8>, strength: simd<f32, 8>, v: [simd<f32, 8>; 3]) {
+    let zero = std.simd.f32x8.splat(0.0)
+    let raw = pix.simd.mla(sad, strength, std.simd.f32x8.splat(1.0))
+    let weight = std.simd.f32x8.select(raw < zero, zero, raw)
+    b.weight = b.weight + weight
+    for c in 0..3 { b.sums[c] = pix.simd.mla(weight, v[c], b.sums[c]) }
+}
+
+@inline(always)
+priv fn Blend.store(b: Blend, i: u64, mut out: Line) {
+    let scale = std.simd.f32x8.splat(1.0) / b.weight
+    for c in 0..3 { out.put(c, i, b.sums[c] * scale) }
+}
+
+/// The neighbours that the first pass looks at, as steps down and to the right, less those that are the same the other
+/// way round.
+priv const STEPS: [(i64, i64); 6] = [(1, 0), (2, 0), (0, 1), (0, 2), (1, -1), (1, 1)]
+priv const APART_ROWS: u64 = 4
+priv const ANY_ROW: i64 = -100
+
+/// Where the lines for a row begin, which may be above the picture.
+@inline(always) @overflow(wrap)
+priv fn apart_at(row: i64) -> u64 { ((row + 8) & 3).to_u64() * 6 }
+
+/// Notes how much the samples of `rows[at]` differ from those one step away, with a few more on both sides.
+@overflow(wrap)
+priv fn note_apart(rows: [view Line; 7], at: u64, busy: [bool; 37], from: u64, to: u64, mut out: [Line]) {
+    note_step(rows, at, busy, from, to, 0, mut out[0])
+    note_step(rows, at, busy, from, to, 1, mut out[1])
+    note_step(rows, at, busy, from, to, 2, mut out[2])
+    note_step(rows, at, busy, from, to, 3, mut out[3])
+    note_step(rows, at, busy, from, to, 4, mut out[4])
+    note_step(rows, at, busy, from, to, 5, mut out[5])
+}
+
+@inline(always) @overflow(wrap)
+priv fn note_step(rows: [view Line; 7], at: u64, busy: [bool; 37], from: u64, to: u64, step: u64, mut out: Line) {
+    let (dy, dx) = STEPS[step]
+    let (here, there) = (rows[at], rows[std.num.min(at + dy.to_u64(), 6)])
+    for i in from..std.num.min(to, MOST_VECTORS) + 1 {
+        if !busy[i] { continue }
+        for c in 0..3 { std.simd.f32x8.store_slice(pix.simd.abs(here.get(c, i, -4) - there.get(c, i, dx - 4)), mut out.c[0..], c * LINE_STRIDE + 4 + 8 * i) }
+    }
+}
+
+/// Adds up what plus-shaped surroundings differ by, given the lines of `note_apart` for three rows.
+@overflow(wrap)
+priv fn note_around(above: [Line], own: [Line], below: [Line], k: Filters, busy: [bool; 37], from: u64, to: u64, mut out: [Line]) {
+    for step in 0..6 { add_step(above[step], own[step], below[step], k, busy, from, to, step % 3 * LINE_STRIDE + 6, mut out[step / 3]) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn add_step(above: Line, own: Line, below: Line, k: Filters, busy: [bool; 37], from: u64, to: u64, at: u64, mut out: Line) {
+    let (s0, s1, s2) = (std.simd.f32x8.splat(k.epf_scale[0]), std.simd.f32x8.splat(k.epf_scale[1]), std.simd.f32x8.splat(k.epf_scale[2]))
+    let scales = [s0, s1, s2]
+    for i in from..std.num.min(to, MOST_VECTORS) + 1 {
+        if !busy[i] { continue }
+        let total = std.simd.f32x8.splat(0.0)
+        for c in 0..3 {
+            // The order of the sums is the one that libjxl rounds in.
+            let sad = own.get(c, i, -2) + above.get(c, i, -2) + own.get(c, i, -3) + below.get(c, i, -2) + own.get(c, i, -1)
+            total = pix.simd.mla(sad, scales[c], total)
+        }
+        std.simd.f32x8.store_slice(total, mut out.c[0..], at + 8 * i)
+    }
+}
+
+/// Compares plus-shaped surroundings with those of twelve neighbours. The row itself is `rows[3]`. What a sample differs
+/// by from the one a step back is what that one differs by from this.
+@overflow(wrap)
+priv fn epf_first(rows: [view Line; 7], around: Vec<Line>, k: Filters, sigma: [f32; 35], from: u64, to: u64, y: u64, mut out: Line) {
+    let scale = border_scale(k, y, k.epf_pass0.to_f64())
+    let at = [apart_at(y.to_i64()) / 3, apart_at(y.to_i64() - 1) / 3, apart_at(y.to_i64() - 2) / 3]
+    let near = Sums { own: [around[at[0]], around[at[0] + 1]], above: [around[at[1]], around[at[1] + 1]], above2: [around[at[2]], around[at[2] + 1]] }
+    for i in from..std.num.min(to, MOST_VECTORS) {
+        let center = rows[3].triple(i, 0)
+        if sigma[i] < NO_SMOOTHING {
+            for c in 0..3 { out.put(c, i, center[c]) }
+            continue
+        }
+        let strength = std.simd.f32x8.splat(sigma[i]) * scale
+        let b = Blend { sums: center, weight: std.simd.f32x8.splat(1.0) }
+        b.add(near.above2[0].get(1, i, 0), strength, rows[1].triple(i, 0))
+        b.add(near.above[1].get(2, i, -1), strength, rows[2].triple(i, -1))
+        b.add(near.above[0].get(0, i, 0), strength, rows[2].triple(i, 0))
+        b.add(near.above[1].get(1, i, 1), strength, rows[2].triple(i, 1))
+        b.add(near.own[1].get(0, i, -2), strength, rows[3].triple(i, -2))
+        b.add(near.own[0].get(2, i, -1), strength, rows[3].triple(i, -1))
+        b.add(near.own[0].get(2, i, 0), strength, rows[3].triple(i, 1))
+        b.add(near.own[1].get(0, i, 0), strength, rows[3].triple(i, 2))
+        b.add(near.own[1].get(1, i, 0), strength, rows[4].triple(i, -1))
+        b.add(near.own[0].get(0, i, 0), strength, rows[4].triple(i, 0))
+        b.add(near.own[1].get(2, i, 0), strength, rows[4].triple(i, 1))
+        b.add(near.own[0].get(1, i, 0), strength, rows[5].triple(i, 0))
+        b.store(i, mut out)
+    }
+}
+
+/// The lines of `note_around` for a row and the two above it.
+@derive(Copy)
+priv struct Sums { own: [view Line; 2], above: [view Line; 2], above2: [view Line; 2] }
+
+/// How much the plus-shaped surroundings of samples differ from those one row below, given the rows from the one above
+/// them on. The order of the sums, here and in `differ_beside`, is the one that libjxl rounds in.
+@inline(always) @overflow(wrap)
+priv fn differ_below(r1: Line, r2: Line, r3: Line, r4: Line, k: Filters, i: u64) -> simd<f32, 8> {
+    let sum = std.simd.f32x8.splat(0.0)
+    for c in 0..3 {
+        let v = pix.simd.abs(r2.get(c, i, 0) - r1.get(c, i, 0)) + pix.simd.abs(r3.get(c, i, -1) - r2.get(c, i, -1)) + pix.simd.abs(r2.get(c, i, 0) - r3.get(c, i, 0))
+        v = v + pix.simd.abs(r3.get(c, i, 1) - r2.get(c, i, 1)) + pix.simd.abs(r4.get(c, i, 0) - r3.get(c, i, 0))
+        sum = pix.simd.mla(v, std.simd.f32x8.splat(k.epf_scale[c]), sum)
+    }
+    sum
+}
+
+/// The same for the ones to the left.
+@inline(always) @overflow(wrap)
+priv fn differ_beside(r1: Line, r2: Line, r3: Line, k: Filters, i: u64) -> simd<f32, 8> {
+    let sum = std.simd.f32x8.splat(0.0)
+    for c in 0..3 {
+        let v = pix.simd.abs(r1.get(c, i, -1) - r1.get(c, i, 0)) + pix.simd.abs(r2.get(c, i, -2) - r2.get(c, i, -1)) + pix.simd.abs(r2.get(c, i, -1) - r2.get(c, i, 0))
+        v = v + pix.simd.abs(r2.get(c, i, 0) - r2.get(c, i, 1)) + pix.simd.abs(r3.get(c, i, -1) - r3.get(c, i, 0))
+        sum = pix.simd.mla(v, std.simd.f32x8.splat(k.epf_scale[c]), sum)
+    }
+    sum
+}
+
+/// Compares plus-shaped surroundings with those of four neighbours. The row itself is `rows[3]`. The difference to the
+/// sample above is the one that the row above had to its sample below, which `down` keeps where `has_down` says so, and
+/// that to the right is the one that the next sample has to the left.
+@overflow(wrap)
+priv fn epf_middle(rows: [view Line; 6], k: Filters, sigma: [f32; 35], from: u64, to: u64, y: u64, mut down: [f32; 296], mut has_down: [bool; 35], mut out: Line) {
+    let scale = border_scale(k, y, 1.0)
+    let end = std.num.min(to, MOST_VECTORS)
+    let left: [f32; 296] = [0.0; 296]
+    for i in from..end + 1 {
+        if (i < end && !(sigma[i] < NO_SMOOTHING)) || (i > from && !(sigma[i - 1] < NO_SMOOTHING)) {
+            std.simd.f32x8.store_slice(differ_beside(rows[2], rows[3], rows[4], k, i), mut left[0..], 8 + 8 * i)
+        }
+    }
+    for i in from..end {
+        if sigma[i] < NO_SMOOTHING {
+            for c in 0..3 { out.put(c, i, rows[3].get(c, i, 0)) }
+            has_down[i] = false
+            continue
+        }
+        let at = 8 + 8 * i
+        let up = if has_down[i] { std.simd.f32x8.load_slice(down[0..], at) } else { differ_below(rows[1], rows[2], rows[3], rows[4], k, i) }
+        let low = differ_below(rows[2], rows[3], rows[4], rows[5], k, i)
+        std.simd.f32x8.store_slice(low, mut down[0..], at)
+        has_down[i] = true
+        let strength = std.simd.f32x8.splat(sigma[i]) * scale
+        let b = Blend { sums: rows[3].triple(i, 0), weight: std.simd.f32x8.splat(1.0) }
+        b.add(up, strength, rows[2].triple(i, 0))
+        b.add(std.simd.f32x8.load_slice(left[0..], at), strength, rows[3].triple(i, -1))
+        b.add(std.simd.f32x8.load_slice(left[0..], at + 1), strength, rows[3].triple(i, 1))
+        b.add(low, strength, rows[4].triple(i, 0))
+        b.store(i, mut out)
+    }
+}
+
+/// Compares single samples with four neighbours.
+@overflow(wrap)
+priv fn epf_last(top: Line, mid: Line, low: Line, k: Filters, sigma: [f32; 35], from: u64, to: u64, y: u64, mut out: Line) {
+    let scale = border_scale(k, y, k.epf_pass2.to_f64())
+    for i in from..std.num.min(to, MOST_VECTORS) {
+        let center = mid.triple(i, 0)
+        if sigma[i] < NO_SMOOTHING {
+            for c in 0..3 { out.put(c, i, center[c]) }
+            continue
+        }
+        let strength = std.simd.f32x8.splat(sigma[i]) * scale
+        let b = Blend { sums: center, weight: std.simd.f32x8.splat(1.0) }
+        for v in [top.triple(i, 0), mid.triple(i, -1), mid.triple(i, 1), low.triple(i, 0)] {
+            let sad = pix.simd.abs(v[0] - center[0]) * std.simd.f32x8.splat(k.epf_scale[0])
+            sad = pix.simd.mla(pix.simd.abs(v[1] - center[1]), std.simd.f32x8.splat(k.epf_scale[1]), sad)
+            sad = pix.simd.mla(pix.simd.abs(v[2] - center[2]), std.simd.f32x8.splat(k.epf_scale[2]), sad)
+            b.add(sad, strength, v)
+        }
+        b.store(i, mut out)
+    }
+}

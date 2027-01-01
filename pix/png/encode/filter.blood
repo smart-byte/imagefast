@@ -1,0 +1,101 @@
+// Kernel: filtered applies one of the five filters to 16 bytes at a time.
+// Reference: pix/png/encode/filter_tests.blood#filtered_by_byte
+// Test: pix/png/encode/filter_tests.blood#every filter gives what the format says
+
+/// Choosing a filter for each row and applying it.
+namespace pix.png.encode
+
+@inline(always) @overflow(wrap)
+priv fn filtered(kind: u64, x: simd<u8, 16>, a: simd<u8, 16>, b: simd<u8, 16>, c: simd<u8, 16>) -> simd<u8, 16> {
+    match kind {
+        0 => x,
+        1 => x - a,
+        2 => x - b,
+        3 => x - pix.simd.mean_down(a, b),
+        _ => x - pix.simd.paeth(a, b, c),
+    }
+}
+
+/// Writes the filtered row to `out`, up to 15 bytes more. `row` and `above` begin with `MARGIN` zeros and end with as many.
+priv fn apply_filter(kind: u64, row: [u8], above: [u8], step: u64, mut out: [u8]) {
+    match kind {
+        0 => { let _n = std.slice.copy_bytes(mut out, row[MARGIN..row.len() - MARGIN]) },
+        1 => apply_with(1, row, above, step, mut out),
+        2 => apply_with(2, row, above, step, mut out),
+        3 => apply_with(3, row, above, step, mut out),
+        _ => apply_with(4, row, above, step, mut out),
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn apply_with(kind: u64, row: [u8], above: [u8], step: u64, mut out: [u8]) {
+    let i = MARGIN
+    let o: u64 = 0
+    while i + MARGIN < row.len() {
+        let v = filtered(kind, std.simd.u8x16.load(row, i), std.simd.u8x16.load(row, i - step), std.simd.u8x16.load(above, i), std.simd.u8x16.load(above, i - step))
+        std.simd.u8x16.store(v, mut out, o)
+        i += 16
+        o += 16
+    }
+}
+
+/// The sums of the filtered bytes of a row, each taken as a signed number without its sign, for all filters. Only one of
+/// `every` vectors counts.
+@inline(never) @overflow(wrap)
+priv fn sums_of(row: [u8], above: [u8], step: u64, every: u64) -> [u32; 5] {
+    let ones = std.simd.u8x16.splat(1)
+    let zero = std.simd.u8x16.splat(0)
+    let sums = [std.simd.u32x4.splat(0); 5]
+    let i = MARGIN
+    while i + MARGIN < row.len() {
+        let (x, a) = (std.simd.u8x16.load(row, i), std.simd.u8x16.load(row, i - step))
+        let (b, c) = (std.simd.u8x16.load(above, i), std.simd.u8x16.load(above, i - step))
+        for k in 0..5u64 {
+            let v = filtered(k, x, a, b, c)
+            sums[k] = std.simd.u8x16.udot(sums[k], std.simd.u8x16.min(v, zero - v), ones)
+        }
+        i += 16 * every
+    }
+    [sums[0].reduce_add(), sums[1].reduce_add(), sums[2].reduce_add(), sums[3].reduce_add(), sums[4].reduce_add()]
+}
+
+/// How many different pairs of neighbouring bytes the filtered row has, for all filters. `trial` has room for the row.
+priv fn pairs_of(row: [u8], above: [u8], step: u64, mut trial: [u8]) -> [u32; 5] {
+    let out = [0u32; 5]
+    for k in 0..5u64 {
+        apply_filter(k, row, above, step, mut trial)
+        out[k] = count_pairs(trial[0..row.len() - 2 * MARGIN])
+    }
+    out
+}
+
+@inline(never) @overflow(wrap)
+priv fn count_pairs(bytes: [u8]) -> u32 {
+    // One bit for each pair, and every other pair in a second set, so that stores do not hold up the next load.
+    let (seen, more) = ([0u64; 1024], [0u64; 1024])
+    let i: u64 = 0
+    let before: u64 = 0
+    while i + 8 <= bytes.len() {
+        let v = std.bytes.load_u64_le(bytes, i)
+        i += 7
+        if v == before { continue }
+        before = v
+        seen[v >> 6 & 1023] |= 1 << (v & 63)
+        more[v >> 14 & 1023] |= 1 << (v >> 8 & 63)
+        seen[v >> 22 & 1023] |= 1 << (v >> 16 & 63)
+        more[v >> 30 & 1023] |= 1 << (v >> 24 & 63)
+        seen[v >> 38 & 1023] |= 1 << (v >> 32 & 63)
+        more[v >> 46 & 1023] |= 1 << (v >> 40 & 63)
+        seen[v >> 54] |= 1 << (v >> 48 & 63)
+    }
+    // Zeros at the start are not looked at above.
+    if bytes.len() >= 8 && std.bytes.load_u64_le(bytes, 0) == 0 { seen[0] |= 1 }
+    while i + 2 <= bytes.len() {
+        let pair = std.bytes.load_u16_le(bytes, i).to_u64()
+        seen[pair >> 6 & 1023] |= 1 << (pair & 63)
+        i += 1
+    }
+    let sum: u32 = 0
+    for k in 0..1024u64 { sum += (seen[k] | more[k]).popcount().to_u32() }
+    sum
+}

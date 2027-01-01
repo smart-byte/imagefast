@@ -1,0 +1,252 @@
+/// What a VarDCT frame stores at 1/8 of its size: the image of the lowest frequencies, the shapes and step
+/// sizes of the blocks, and how colour follows brightness. Follows libjxl's compressed_dc.cc, dec_modular.cc,
+/// quantizer.cc, chroma_from_luma.cc and epf.cc (BSD-3).
+namespace pix.jxl
+
+/// The parameters in the global section.
+priv struct Scales {
+    /// Step size that the blocks' own numbers divide.
+    pub step: f32,
+    /// Step sizes of the three planes at 1/8 of the size.
+    pub low_steps: [f32; 3],
+    pub kinds: BlockKinds,
+    /// How much of the second plane the others take on, without and per unit of the numbers of a tile, and at 1/8
+    /// of the size.
+    pub tint: [f32; 2],
+    pub tint_unit: f32,
+    pub low_tint: [f32; 2],
+}
+
+/// How a block's plane, shape, step size and lowest frequency choose its contexts.
+priv struct BlockKinds {
+    pub low_limits: [Vec<i32>; 3],
+    pub step_limits: Vec<u64>,
+    pub map: Vec<u8>,
+    pub count: u64,
+    /// How many classes `low_limits` make.
+    pub low_classes: u64,
+}
+
+priv const USUAL_KINDS: [u8; 39] = [
+    0, 1, 2, 2, 3, 3, 4, 5, 6, 6, 6, 6, 6, 7, 8, 9, 9, 10, 11, 12, 13, 14, 14, 14, 14, 14, 7, 8, 9, 9, 10, 11, 12, 13, 14, 14, 14, 14, 14,
+]
+
+priv fn read_kinds(mut r: Bits) -> BlockKinds fails { pix.Error } {
+    let k = BlockKinds { low_limits: [[], [], []], step_limits: [], map: [], count: 15, low_classes: 1 }
+    if r.flag()? {
+        for v in USUAL_KINDS { k.map.push(v) }
+        return k
+    }
+    for c in 0..3 {
+        let n = r.take(4)?
+        for _i in 0..n {
+            let v = r.u32(.Bits { n: 4, offset: 0 }, .Bits { n: 8, offset: 16 }, .Bits { n: 16, offset: 272 }, .Bits { n: 32, offset: 65808 })?
+            k.low_limits[c].push(unpack_signed(v.to_u32()))
+        }
+        k.low_classes *= n + 1
+    }
+    let n = r.take(4)?
+    for _i in 0..n { k.step_limits.push(r.u32(.Bits { n: 2, offset: 0 }, .Bits { n: 3, offset: 4 }, .Bits { n: 5, offset: 12 }, .Bits { n: 8, offset: 44 })? + 1) }
+    if k.low_classes * (n + 1) > 64 { fail .Malformed }
+    let (map, count) = read_context_map(mut r, 3 * ORDERS * k.low_classes * (n + 1))?
+    if count > 16 { fail .Malformed }
+    k.map = move map
+    k.count = count
+    k
+}
+
+priv fn read_scales(mut r: Bits, low_quant: [f32; 3]) -> Scales fails { pix.Error } {
+    let global = r.u32(.Bits { n: 11, offset: 1 }, .Bits { n: 11, offset: 2049 }, .Bits { n: 12, offset: 4097 }, .Bits { n: 16, offset: 8193 })?
+    let low = r.u32(.Const(16), .Bits { n: 5, offset: 1 }, .Bits { n: 8, offset: 1 }, .Bits { n: 16, offset: 1 })?
+    let step = 65536.0f32 / global.to_f32()
+    let low_step = step / low.to_f32()
+    let kinds = read_kinds(mut r)?
+    let s = Scales {
+        step,
+        low_steps: [low_step * low_quant[0], low_step * low_quant[1], low_step * low_quant[2]],
+        kinds,
+        tint: [0.0, 1.0],
+        tint_unit: 1.0 / 84.0,
+        low_tint: [0.0, 0.0],
+    }
+    if !r.flag()? {
+        let factor = r.u32(.Const(84), .Const(256), .Bits { n: 8, offset: 2 }, .Bits { n: 16, offset: 258 })?
+        s.tint_unit = 1.0 / factor.to_f32()
+        for i in 0..2 {
+            s.tint[i] = r.f16()?
+            if s.tint[i].abs() > 4.0 { fail .Malformed }
+        }
+        for i in 0..2 { s.low_tint[i] = (r.take(8)?.to_f32() - 128.0) * s.tint_unit }
+    }
+    for i in 0..2 { s.low_tint[i] += s.tint[i] }
+    s
+}
+
+/// The samples of a frame at 1/8 of its size, or those of one of its groups. All vectors but the tints hold a value
+/// for each block of 8x8 samples; the planes of subsampled images are smaller.
+priv struct Coarse {
+    pub w: u64 = 0,
+    pub h: u64 = 0,
+    pub low: [Vec<f32>; 3] = [[], [], []],
+    /// Class by the lowest frequency.
+    pub classes: Vec<u8> = [],
+    /// The number of the shape, with `START` at the block's first place.
+    pub shapes: Vec<u8> = [],
+    pub steps: Vec<u16> = [],
+    /// For the edge-preserving filter, see `smooth`.
+    pub sigma: Vec<f32> = [],
+    /// For each tile of 8x8 blocks what X and B take on from Y.
+    pub tints: [Vec<f32>; 2] = [[], []],
+}
+
+priv const START: u8 = 128
+priv const NO_SHAPE: u8 = 64
+
+/// Where a group with samples at 1/8 of the size lies, in blocks.
+@derive(Copy)
+priv struct Area { x: u64, y: u64, w: u64, h: u64 }
+
+priv fn coarse_area(f: Frame, g: u64) -> Area {
+    let (bw, bh) = f.blocks()
+    let across = f.dc_groups().0
+    let (x, y) = (g % across * 256, g / across * 256)
+    Area { x, y, w: std.num.min(256, bw - x), h: std.num.min(256, bh - y) }
+}
+
+/// Reads the image of the lowest frequencies of a group.
+priv fn read_low(mut r: Bits, f: Frame, s: Scales, spread: Spread, a: Area, g: u64) -> Coarse fails { pix.Error } {
+    let out = Coarse { w: a.w, h: a.h }
+    let finer = 1.0 / (1u64 << r.take(2)?).to_f32()
+    let m = Modular { bits: spread.image.bits }
+    for c in [1u64, 0, 2] {
+        let (sx, sy) = f.subsampling[c]
+        m.planes.push(Plane { w: a.w >> sx, h: a.h >> sy })
+    }
+    spread.read_image(mut m, mut r, 1 + g, ANY_SIZE)?
+    m.restore()?
+    if m.planes.len() != 3 { fail .Malformed }
+    let full = f.full_planes()
+    let ys = m.planes[0].data.view_of()
+    for c in 0..3 {
+        let data = m.planes[if c == 2 { 2 } else { c ^ 1 }].data.view_of()
+        let step = s.low_steps[c] * finer
+        let plane: Vec<f32> = Vec.with_capacity(data.len())
+        if c == 1 || !full {
+            for v in data { plane.push(v.to_f32() * step) }
+        } else {
+            let (y_step, tint) = (s.low_steps[1] * finer, s.low_tint[c / 2])
+            for i in 0..data.len() { plane.push(pix.simd.mla1(ys[i].to_f32() * y_step, tint, data[i].to_f32() * step)) }
+        }
+        out.low[c] = move plane
+    }
+    out.classes = low_classes(m, f, s.kinds, a)
+    out
+}
+
+/// The class of every block by how its lowest frequencies compare with the limits.
+priv fn low_classes(m: Modular, f: Frame, k: BlockKinds, a: Area) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(a.w * a.h, 0)
+    if k.low_classes == 1 { return out }
+    for c in [0u64, 2, 1] {
+        let p = m.planes[if c == 2 { 2 } else { c ^ 1 }]
+        let (sx, sy) = f.subsampling[c]
+        let limits = k.low_limits[c].view_of()
+        for y in 0..a.h {
+            for x in 0..a.w {
+                let v = p.data[(y >> sy) * p.w + (x >> sx)]
+                let class: u64 = 0
+                for t in limits { if v > t { class += 1 } }
+                out[y * a.w + x] = (out[y * a.w + x].to_u64() * (limits.len() + 1) + class).to_u8()
+            }
+        }
+    }
+    out
+}
+
+/// Reads the shapes, step sizes, tints and filter strengths of a group.
+priv fn read_layout(mut r: Bits, f: Frame, s: Scales, spread: Spread, a: Area, g: u64, mut out: Coarse) fails { pix.Error } {
+    let count = r.take(bit_width(a.w * a.h - 1))? + 1
+    let (dw, dh) = f.dc_groups()
+    let (tw, th) = (div_up(a.w, 8), div_up(a.h, 8))
+    let m = Modular { bits: spread.image.bits }
+    for _i in 0..2 { m.planes.push(Plane { w: tw, h: th, shift_x: 3, shift_y: 3 }) }
+    m.planes.push(Plane { w: count, h: 2 })
+    m.planes.push(Plane { w: a.w, h: a.h })
+    spread.read_image(mut m, mut r, 1 + 2 * dw * dh + g, ANY_SIZE)?
+    m.restore()?
+    if m.planes.len() != 4 { fail .Malformed }
+    for i in 0..2 {
+        let tints: Vec<f32> = Vec.with_capacity(tw * th)
+        for v in m.planes[i].data { tints.push(pix.simd.mla1(s.tint_unit, std.num.max(std.num.min(v, 127), -128).to_f32(), s.tint[i])) }
+        out.tints[i] = move tints
+    }
+    out.shapes = Vec.filled(a.w * a.h, NO_SHAPE)
+    out.steps = Vec.filled(a.w * a.h, 1)
+    if f.filters.epf_iterations > 0 { out.sigma = Vec.filled(a.w * a.h, 0.0) }
+    let full = f.full_planes()
+    let sharpness = m.planes[3].data.view_of()
+    for v in sharpness { if v < 0 || v > 7 { fail .Malformed } }
+    let codes = m.planes[2].data.view_of()
+    let next: u64 = 0
+    for y in 0..a.h {
+        for x in 0..a.w {
+            if out.shapes[y * a.w + x] != NO_SHAPE { continue }
+            if next == count { fail .Malformed }
+            let id = codes[next]
+            if id < 0 || id >= SHAPES.to_i32() { fail .Malformed }
+            let shape = Shape.of(id.to_u8())
+            if shape.area() > 1 && !full { fail .Malformed }
+            if x % 32 + shape.cols > 32 || y % 32 + shape.rows > 32 || x + shape.cols > a.w || y + shape.rows > a.h { fail .Malformed }
+            let step = 1 + std.num.max(std.num.min(codes[count + next], 255), 0)
+            let strength = f.filters.epf_quant / (1.0 / s.step * step.to_f32() * SIGMA_SCALE)
+            for iy in y..y + shape.rows {
+                for ix in x..x + shape.cols {
+                    let at = iy * a.w + ix
+                    if out.shapes[at] != NO_SHAPE { fail .Malformed }
+                    out.shapes[at] = id.to_u8()
+                    out.steps[at] = step.to_u16()
+                    if out.sigma.len() > 0 {
+                        out.sigma[at] = 1.0 / std.num.min(strength * f.filters.epf_sharp[sharpness[at].to_u64()], -0.0001)
+                    }
+                }
+            }
+            out.shapes[y * a.w + x] = id.to_u8() | START
+            next += 1
+        }
+    }
+}
+
+/// Puts the groups together.
+priv fn join_coarse(f: Frame, move parts: Vec<Coarse>) -> Coarse {
+    if parts.len() == 1 { return parts.pop() ?? Coarse {} }
+    let (w, h) = f.blocks()
+    let across = f.dc_groups().0
+    let out = Coarse { w, h, classes: Vec.filled(w * h, 0), shapes: Vec.filled(w * h, 0), steps: Vec.filled(w * h, 0) }
+    if f.filters.epf_iterations > 0 { out.sigma = Vec.filled(w * h, 0.0) }
+    let tw = div_up(w, 8)
+    for i in 0..2 { out.tints[i] = Vec.filled(tw * div_up(h, 8), 0.0) }
+    for c in 0..3 { out.low[c] = Vec.filled((w >> f.subsampling[c].0) * (h >> f.subsampling[c].1), 0.0) }
+    for g in 0..parts.len() {
+        let p = parts[g]
+        let (x, y) = (g % across * 256, g / across * 256)
+        put_rows(p.classes, p.w, x, y, mut out.classes, w)
+        put_rows(p.shapes, p.w, x, y, mut out.shapes, w)
+        put_rows(p.steps, p.w, x, y, mut out.steps, w)
+        if out.sigma.len() > 0 { put_rows(p.sigma, p.w, x, y, mut out.sigma, w) }
+        for i in 0..2 { put_rows(p.tints[i], div_up(p.w, 8), x / 8, y / 8, mut out.tints[i], tw) }
+        for c in 0..3 {
+            let (sx, sy) = f.subsampling[c]
+            put_rows(p.low[c], p.w >> sx, x >> sx, y >> sy, mut out.low[c], w >> sx)
+        }
+    }
+    out
+}
+
+/// Copies a picture `w` wide to `(x, y)` of one that is `to_w` wide.
+priv fn put_rows<T: Copy>(from: Vec<T>, w: u64, x: u64, y: u64, mut to: Vec<T>, to_w: u64) {
+    if w == 0 { return }
+    for i in 0..from.len() / w {
+        let at = (y + i) * to_w + x
+        std.slice.copy_from(mut to[at..at + w], from[i * w..(i + 1) * w])
+    }
+}

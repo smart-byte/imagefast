@@ -1,0 +1,138 @@
+/// Reduction by whole factors: squares of pixels become one pixel.
+namespace pix.resize
+
+/// The largest factor for `average_rows`. The sum of a square, weighted by alpha, has to fit in 32 bits.
+pub const MOST_REDUCTION: u64 = 256
+
+/// Makes one row of a smaller picture: averages the first `rows` rows of `src`, at most `k`, in squares of `k` pixels;
+/// those at the right edge are narrower. Colours count by their alpha. `src` has 16 bytes to spare at the end.
+pub fn average_rows(layout: pix.Layout, src: [u8], stride: u64, w: u64, rows: u64, k: u64, mut out: [u8]) {
+    let ch = layout.channels()
+    if k <= MOST_COLUMNS {
+        let done = match layout {
+            .Gray => average_opaque(src, stride, w, rows, k, 1, false, mut out),
+            .GrayAlpha => average_opaque(src, stride, w, rows, k, 2, true, mut out),
+            .Rgb => average_opaque(src, stride, w, rows, k, 3, false, mut out),
+            .Rgba => average_opaque(src, stride, w, rows, k, 4, true, mut out),
+        }
+        if done == w { return }
+        // From the first block that is not opaque.
+        let (from, size) = (done / k * ch, out.len())
+        average_any(layout, src[done * ch..src.len()], stride, w - done, rows, k, mut out[from..size])
+        return
+    }
+    average_any(layout, src, stride, w, rows, k, mut out)
+}
+
+priv fn average_any(layout: pix.Layout, src: [u8], stride: u64, w: u64, rows: u64, k: u64, mut out: [u8]) {
+    match layout {
+        .Gray => average_pixels(src, stride, w, rows, k, 1, false, mut out),
+        .GrayAlpha => average_pixels(src, stride, w, rows, k, 2, true, mut out),
+        .Rgb => average_pixels(src, stride, w, rows, k, 3, false, mut out),
+        .Rgba => average_pixels(src, stride, w, rows, k, 4, true, mut out),
+    }
+}
+
+/// Multiplied by this and shifted right by 40 bits, a sum of `n` bytes is divided by `n`.
+@inline(always) @overflow(wrap)
+priv fn scale_of(n: u64) -> u64 { ((1u64 << 40) + n - 1) / n }
+
+/// So many bytes add up in 16 bits with a sign.
+priv const MOST_COLUMNS: u64 = 128
+/// Bytes of a row that are added up at a time.
+priv const SUMS: u64 = 1024
+
+/// Adds up the columns first, which takes a quarter of the time, but works for opaque pixels only. Gives the number of
+/// pixels of a row that are done: `w`, or where a block begins that is not opaque.
+@inline(always) @overflow(wrap)
+priv fn average_opaque(src: [u8], stride: u64, w: u64, rows: u64, k: u64, ch: u64, alpha: bool, mut out: [u8]) -> u64 {
+    let each = (SUMS - 16) / (k * ch) * k
+    let sums = [0i16; 1024]
+    let scale = scale_of(k * rows)
+    let x: u64 = 0
+    while x < w {
+        let width = std.num.min(each, w - x)
+        let i: u64 = 0
+        while i < width * ch {
+            let sum = std.simd.i16x16.splat(0)
+            for y in 0..rows { sum = sum + std.simd.i16x16.widen_u8(std.simd.u8x16.load(src, y * stride + x * ch + i)) }
+            std.simd.i16x16.store_slice(sum, mut sums, i)
+            i += 16
+        }
+        if alpha {
+            let clear: i64 = 0
+            let full = (rows * 255).to_i64()
+            for p in 0..width { clear |= sums[p * ch + ch - 1].to_i64() ^ full }
+            if clear != 0 { return x }
+        }
+        let (p, to) = (0u64, x / k * ch)
+        while p < width {
+            let n = std.num.min(k, width - p)
+            let sum = std.simd.i32x8.splat(0)
+            for q in p..p + n { sum = sum + pix.simd.widen_i16(std.simd.i16x8.load_slice(sums, q * ch)) }
+            let total = sum.to_array()
+            let (m, factor) = if n == k { (k * rows, scale) } else { (n * rows, scale_of(n * rows)) }
+            for c in 0..ch { out[to + c] = ((total[c].to_u64() + m / 2) * factor >> 40).to_u8() }
+            p += k
+            to += ch
+        }
+        x += width
+    }
+    w
+}
+
+/// For `n` pixels of `ch` bytes: where the samples are that belong in the same lane of 32 bits, one channel to a lane, and
+/// where the factors for them are. 16 stands for no sample.
+priv fn lanes_of(n: u64, ch: u64) -> (simd<u8, 16>, simd<u8, 16>) {
+    let (samples, factors) = ([16u8; 16], [16u8; 16])
+    for c in 0..ch {
+        for i in 0..n {
+            samples[4 * c + i] = (i * ch + c).to_u8()
+            if c < ch - 1 { factors[4 * c + i] = (i * ch + ch - 1).to_u8() }
+        }
+    }
+    (std.simd.u8x16.from_array(samples), std.simd.u8x16.from_array(factors))
+}
+
+@inline(always) @overflow(wrap)
+priv fn average_pixels(src: [u8], stride: u64, w: u64, rows: u64, k: u64, ch: u64, alpha: bool, mut out: [u8]) {
+    let ones = [0u8; 16]
+    // With alpha, that channel and no other has a fixed factor.
+    for i in 0..16u64 { if !alpha || i / 4 == ch - 1 { ones[i] = 1 } }
+    let ones = std.simd.u8x16.from_array(ones)
+    let (all, all_factors) = lanes_of(4, ch)
+    let columns = (w + k - 1) / k
+    let (some, some_factors) = lanes_of(k % 4, ch)
+    for x in 0..columns {
+        let width = std.num.min(k, w - x * k)
+        if x + 1 == columns {
+            let (last, last_factors) = lanes_of(width % 4, ch)
+            some = last
+            some_factors = last_factors
+        }
+        let sum = std.simd.u32x4.splat(0)
+        for y in 0..rows {
+            let at = y * stride + x * k * ch
+            let i: u64 = 0
+            while i + 4 <= width {
+                let v = std.simd.u8x16.load(src, at + i * ch)
+                sum = std.simd.u8x16.udot(sum, v.swizzle(all), if alpha { v.swizzle(all_factors) | ones } else { ones })
+                i += 4
+            }
+            if i < width {
+                let v = std.simd.u8x16.load(src, at + i * ch)
+                sum = std.simd.u8x16.udot(sum, v.swizzle(some), if alpha { v.swizzle(some_factors) | ones } else { ones })
+            }
+        }
+        let total = sum.to_array()
+        let n = width * rows
+        let scale = scale_of(n)
+        if alpha {
+            let weight = total[ch - 1].to_u64()
+            for c in 0..ch - 1 { out[x * ch + c] = if weight == 0 { 0 } else { ((total[c].to_u64() + weight / 2) / weight).to_u8() } }
+            out[x * ch + ch - 1] = ((weight + n / 2) * scale >> 40).to_u8()
+        } else {
+            for c in 0..ch { out[x * ch + c] = ((total[c].to_u64() + n / 2) * scale >> 40).to_u8() }
+        }
+    }
+}

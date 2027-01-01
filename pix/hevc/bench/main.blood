@@ -1,0 +1,138 @@
+/// Works on the coded items of HEIC files, and on Annex B streams:
+///
+/// - `hevc LIB survey FILE..` reads the syntax of every item and says whether it stayed in step.
+/// - `hevc LIB surveystream FILE` does the same for the first picture of an Annex B stream.
+/// - `hevc LIB fuzz FILE ROUNDS` decodes damaged copies of an Annex B stream, which must never end the program.
+/// - `hevc LIB list FILE` prints the item ids.
+/// - `hevc LIB annexb FILE ID OUT` writes an item as an Annex B stream.
+/// - `hevc LIB planes FILE ID OUT` and `hevc LIB stream FILE OUT` write planes one after the other, as bytes, or as
+///   16-bit little-endian numbers when samples have more than 8 bits.
+/// - `hevc LIB decode FILE ID` and `hevc LIB parse FILE ID` measure the time.
+namespace pix.hevc.bench
+
+@derive(Copy)
+pub enum Failure { Usage }
+
+/// An item's decoder configuration and its bytes.
+priv struct Coded { hvcc: Vec<u8>, data: Vec<u8> }
+
+priv fn find_item(file: [u8], id: u32) -> Coded fails { Failure, pix.Error } {
+    for item in pix.heif.coded_items(file)? {
+        if item.id == id && item.config is .Some(.Hevc(r)) {
+            return Coded { hvcc: r.view(file)?.to_vec(), data: pix.heif.item_bytes(file, item)? }
+        }
+    }
+    fail Failure.Usage
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("${line}\n")? }
+
+/// The planes in the layout that the reference decoder writes.
+priv fn joined(move d: pix.hevc.Deep) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let wide = d.depth_y > 8 || d.depth_c > 8
+    for p in [d.y.data, d.cb.data, d.cr.data] {
+        for v in p {
+            out.push((v & 255).to_u8())
+            if wide { out.push((v >> 8).to_u8()) }
+        }
+    }
+    out
+}
+
+priv fn survey(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let file = std.sys.Fs.read(path)?
+    match try pix.heif.coded_items(file) {
+        .Err(e) => say("${path} no items: ${e}")?,
+        .Ok(items) => {
+            for item in items {
+                let .Some(.Hevc(r)) = item.config else { continue }
+                let .Ok(record) = try r.view(file) else { continue }
+                let .Ok(data) = try pix.heif.item_bytes(file, item) else {
+                    say("${path} ${item.id} FAILED no data")?
+                    continue
+                }
+                match try pix.hevc.survey_item(record, data, pix.Options {}) {
+                    .Err(e) => say("${path} ${item.id} FAILED ${e}")?,
+                    .Ok(s) => {
+                        let verdict = if s.exact && s.read == s.blocks { "ok" } else { "FAILED lost step" }
+                        let kind = "depth=${s.depth} chroma=${s.chroma_format} blocks=${s.read}/${s.blocks} inter=${s.inter}"
+                        say("${path} ${item.id} ${verdict} ${s.w}x${s.h} $kind edge_cells=${s.edges} sao_blocks=${s.offsets}")?
+                    },
+                }
+            }
+        },
+    }
+}
+
+priv fn fuzz(good: [u8], rounds: u32) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let seed: u64 = 1
+    let pictures: u32 = 0
+    let parsed: u32 = 0
+    for round in 0..rounds {
+        let bad = good.to_vec()
+        for _ in 0..1 + round % 5 {
+            seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f)
+            let span = if round % 2 == 0 { std.num.min(good.len(), 160) } else { good.len() }
+            bad[(seed >> 33) % span] ^= 1u8 << ((seed >> 29) & 7).to_u8()
+        }
+        if (try { pix.hevc.decode_stream(bad, pix.Options { max_pixels: 1_000_000 })? }) is .Ok(_) { pictures += 1 }
+        if (try { pix.hevc.survey_stream(bad, pix.Options { max_pixels: 1_000_000 })? }) is .Ok(_) { parsed += 1 }
+    }
+    say("${rounds} damaged streams, ${pictures} gave a picture, ${parsed} could be parsed")?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, pix.harness.Error, pix.Error, Failure }
+{
+    provide { std.tasks.PoolTasks } {
+        let job = pix.harness.Job.parse(std.os.args())?
+        if job.args.len() < 2 { fail Failure.Usage }
+        if job.args[0] == "survey" {
+            for path in job.args[1..] { survey(path)? }
+            return 0
+        }
+        let file = std.sys.Fs.read(job.args[1])?
+        if job.args[0] == "surveystream" {
+            let s = pix.hevc.survey_stream(file, pix.Options {})?
+            let verdict = if s.exact && s.read == s.blocks { "ok" } else { "FAILED lost step" }
+            say("${job.args[1]} ${verdict} blocks=${s.read}/${s.blocks} inter=${s.inter}")?
+            return 0
+        }
+        if job.args[0] == "fuzz" {
+            fuzz(file, job.number(2)?)?
+            return 0
+        }
+        if job.args[0] == "list" {
+            for item in pix.heif.coded_items(file)? { say("${item.id} ${item.w}x${item.h}")? }
+            return 0
+        }
+        if job.args.len() < 3 { fail Failure.Usage }
+        if job.args[0] == "stream" {
+            std.sys.Fs.write(job.args[2], joined(pix.hevc.decode_stream_deep(file, pix.Options {})?))?
+            return 0
+        }
+        let c = find_item(file, job.number(2)?)?
+        match job.args[0] {
+            "annexb" => std.sys.Fs.write(job.args[3], pix.hevc.to_annexb(c.hvcc, c.data)?)?,
+            "planes" => std.sys.Fs.write(job.args[3], joined(pix.hevc.decode_item_deep(c.hvcc, c.data, pix.Options {})?))?,
+            "decode" => {
+                pix.hevc.decode_item(c.hvcc, c.data, pix.Options {})?
+                pix.harness.run(job, "pix.hevc") {
+                    match try pix.hevc.decode_item(c.hvcc, c.data, pix.Options {}) {
+                        .Err(_) => pix.harness.Output { w: 0, h: 0, bytes: [] },
+                        .Ok(y) => pix.harness.Output { w: y.w, h: y.h, bytes: y.y.data.clone() },
+                    }
+                }?
+            },
+            "parse" => pix.harness.run(job, "pix.hevc") {
+                match try pix.hevc.survey_item(c.hvcc, c.data, pix.Options {}) {
+                    .Err(_) => pix.harness.Output { w: 0, h: 0, bytes: [] },
+                    .Ok(s) => pix.harness.Output { w: s.w, h: s.h, bytes: [] },
+                }
+            }?,
+            _ => fail Failure.Usage,
+        }
+        0
+    }
+}

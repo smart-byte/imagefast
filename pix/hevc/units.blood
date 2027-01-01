@@ -1,0 +1,232 @@
+/// Transform trees and units (H.265 sections 7.3.8.8 to 7.3.8.12), and the jobs that their samples are built from.
+namespace pix.hevc
+
+/// Which chroma blocks of a transform unit have coefficients: two bits per plane. Bit 0 is the block of the first plane,
+/// bit 1 the lower one that 4:2:2 has below it; the other plane follows.
+priv const CODED_ALL: u64 = 15
+
+/// What a transform unit asks of one of its blocks.
+@derive(Copy)
+priv struct Part {
+    /// Plane, and the block's luma position.
+    c: u64,
+    x: u64,
+    y: u64,
+    log2: u64,
+    mode: u64,
+    coded: bool,
+    /// The lower of two chroma blocks in 4:2:2.
+    lower: bool,
+    /// Chroma may follow the luma residual (4:4:4).
+    follows: bool,
+}
+
+/// Decodes a node of the transform tree. `bx` and `by` are the position of its parent, which is where the chroma of
+/// four 4x4 luma blocks lives; `part` is the node's number among its siblings, and `chroma` tells which chroma blocks the
+/// parent says are coded.
+@overflow(wrap)
+pub fn Walk.transform_tree(
+    mut w: Walk, mut o: Strip, s: Setup, h: Header, data: [u8], u: CodingUnit,
+    x: u64, y: u64, bx: u64, by: u64, log2: u64, depth: u64, part: u64, chroma: u64,
+) {
+    let split = if log2 <= s.sps.log2_max_tb.to_u64() && log2 > s.sps.log2_min_tb.to_u64() && depth < u.most_depth && !(u.implied_split && depth == 0) {
+        w.cabac.bin(data, mut w.ctx, CTX_SPLIT_TB + 5 - log2) == 1
+    } else {
+        log2 > s.sps.log2_max_tb.to_u64() || (u.implied_split && depth == 0)
+    }
+    let format = s.sps.chroma
+    let coded = if format == 0 { 0 } else { chroma }
+    // 4x4 luma blocks share the chroma of their parent, except in 4:4:4.
+    if format == 3 || (log2 > 2 && format != 0) {
+        coded = 0
+        let pair = format == 2 && (!split || log2 == 3)
+        for k in 0..2u64 {
+            if (chroma >> (2 * k)) & 3 == 0 { continue }
+            coded |= w.cabac.bin(data, mut w.ctx, CTX_CBF_CHROMA + depth) << (2 * k)
+            if pair { coded |= w.cabac.bin(data, mut w.ctx, CTX_CBF_CHROMA + depth) << (2 * k + 1) }
+        }
+    }
+    if split {
+        let half = 1u64 << (log2 - 1)
+        for i in 0..4u64 {
+            w.transform_tree(mut o, s, h, data, u, x + (i & 1) * half, y + (i >> 1) * half, x, y, log2 - 1, depth + 1, i, coded)
+        }
+        return
+    }
+    let luma = true
+    if u.intra || depth > 0 || coded != 0 {
+        luma = w.cabac.bin(data, mut w.ctx, CTX_CBF_LUMA + if depth == 0 { 1 } else { 0 }) == 1
+    }
+    if luma || coded != 0 { w.read_qp_changes(s, h, data, u, coded != 0) }
+
+    let quarter = if u.quarters { ((y - u.y) >> (u.log2 - 1)) * 2 + ((x - u.x) >> (u.log2 - 1)) } else { 0 }
+    w.block(mut o, s, data, u, Part { c: 0, x, y, log2, mode: u.luma_modes[quarter & 3], coded: luma, lower: false, follows: false })
+    w.mark(mut o, x, y, log2)
+    if format == 0 || (log2 == 2 && format != 3 && part != 3) { return }
+    let (cx, cy, size) = if log2 > 2 { (x, y, log2 - s.sps.shifts().0) } else if format == 3 { (x, y, 2u64) } else { (bx, by, 2u64) }
+    let k = if format == 3 { quarter } else { 0 }
+    let follows = luma && s.pps.cross_component && (!u.intra || u.chroma_derived[k & 3])
+    for c in 1..3u64 {
+        for i in 0..if format == 2 { 2u64 } else { 1 } {
+            w.block(mut o, s, data, u, Part {
+                c,
+                x: cx,
+                y: cy + (i << size),
+                log2: size,
+                mode: u.chroma_modes[k & 3],
+                coded: (coded >> (2 * c - 2 + i)) & 1 == 1,
+                lower: i == 1,
+                follows,
+            })
+        }
+    }
+}
+
+/// Reads the QP difference of a quantisation group and the chroma offsets, when they are due.
+priv fn Walk.read_qp_changes(mut w: Walk, s: Setup, h: Header, data: [u8], u: CodingUnit, chroma: bool) {
+    let changed = false
+    if s.pps.delta_qp_depth.is_some() && !w.qp_coded {
+        w.qp_coded = true
+        let v: u64 = 0
+        while v < 5 && w.cabac.bin(data, mut w.ctx, CTX_QP_DELTA + if v == 0 { 0 } else { 1 }) == 1 { v += 1 }
+        if v == 5 {
+            let k: u64 = 0
+            while k < 16 && w.cabac.bypass(data, 1) == 1 { k += 1 }
+            v += (1 << k) - 1 + w.cabac.bypass(data, k)
+        }
+        let delta = v.to_i32()
+        if v > 0 && w.cabac.bypass(data, 1) == 1 { delta = -delta }
+        let extra = 6 * (s.sps.depth_y.to_i32() - 8)
+        if delta < -(26 + extra / 2) || delta > 25 + extra / 2 {
+            w.broken = true
+            return
+        }
+        w.qp = (w.qp_predicted + delta + 52 + 2 * extra) % (52 + extra) - extra
+        changed = true
+    }
+    if h.chroma_offsets && chroma && !u.lossless && !w.chroma_coded {
+        w.chroma_coded = true
+        w.cb_extra = 0
+        w.cr_extra = 0
+        if w.cabac.bin(data, mut w.ctx, CTX_CHROMA_OFFSET) == 1 {
+            let i: u64 = 0
+            while i + 1 < s.pps.chroma_offsets.len() && w.cabac.bin(data, mut w.ctx, CTX_CHROMA_OFFSET_INDEX) == 1 { i += 1 }
+            w.cb_extra = s.pps.chroma_offsets[i].0
+            w.cr_extra = s.pps.chroma_offsets[i].1
+        }
+        changed = true
+    }
+    if changed { w.set_qp(s, h, w.qp) }
+}
+
+/// Reads one square block and notes how to build it.
+@overflow(wrap)
+priv fn Walk.block(mut w: Walk, mut o: Strip, s: Setup, data: [u8], u: CodingUnit, p: Part) {
+    let (log2, c) = (p.log2, p.c)
+    let (right, down) = if c == 0 { (0u64, 0u64) } else { s.sps.shifts() }
+    let full = c == 0 || s.sps.chroma == 3
+    let tools = s.sps.range
+    // Without a transform, blocks predicted straight from one side may code differences along that direction.
+    let run = if !u.intra || !tools.implicit_rdpcm { Run.None } else if p.mode == 10 { Run.Across } else if p.mode == 26 { Run.Down } else { Run.None }
+    let follow: i32 = if p.follows { w.cross_scale(data, c) } else { 0 }
+    let around = if u.intra { w.around(p, right, down) } else { Around { below: 0, sides: 0, right: 0 } }
+    let job = Job {
+        x: (p.x >> right).to_u32(),
+        y: ((p.y - o.top) >> down).to_u16(),
+        count: 0,
+        plane: c.to_u8(),
+        log2: log2.to_u8(),
+        mode: if u.intra { p.mode.to_u8() } else { NOT_PREDICTED },
+        sides: around.sides | if tools.implicit_rdpcm && u.lossless { SIDE_PLAIN } else { 0 },
+        below: around.below.to_u8(),
+        right: around.right.to_u8(),
+        residual: Residual.None,
+        run: Run.None,
+        cols: 0,
+        rows: 0,
+        follow: follow.to_i8(),
+    }
+    if p.coded {
+        let scan = SCAN_DIAGONAL
+        if u.intra && (log2 == 2 || (log2 == 3 && full)) {
+            if p.mode >= 6 && p.mode <= 14 { scan = SCAN_DOWN } else if p.mode >= 22 && p.mode <= 30 { scan = SCAN_ACROSS }
+        }
+        let matrix = c + if u.intra { 0 } else { 3 }
+        let b = Block {
+            log2,
+            chroma: c > 0,
+            scan,
+            hide_signs: s.pps.sign_hiding && !u.lossless,
+            may_skip: s.pps.transform_skip && !u.lossless && log2 <= s.pps.log2_max_skip.to_u64(),
+            lossless: u.lossless,
+            run,
+            run_coded: !u.intra && tools.explicit_rdpcm,
+            flat_contexts: tools.skip_context,
+            rice_adapts: tools.rice_adaptation,
+            aligned: tools.bypass_alignment,
+            depth: if c == 0 { s.sps.depth_y.to_u64() } else { s.sps.depth_c.to_u64() },
+            step: w.steps[c],
+            weights: if s.weights.len() == 0 { .None } else { .Some(WEIGHTS_AT[(log2 - 2) & 3] + (matrix << (2 * log2))) },
+        }
+        o.reserve()
+        let found = read_block(mut w.cabac, data, mut w.ctx, mut o.coefs[o.used..o.used + 1024], b, s.weights)
+        o.used += found.count
+        job.count = found.count.to_u16()
+        job.residual = if u.lossless { Residual.Lossless } else if found.skipped { Residual.Skipped }
+            else if u.intra && c == 0 && log2 == 2 { Residual.Sine } else { Residual.Cosine }
+        job.run = found.run
+        job.cols = found.cols.to_u8()
+        job.rows = found.rows.to_u8()
+    }
+    if u.intra || p.coded { o.jobs.push(job) }
+}
+
+/// Reads by how many eighths of the luma residual the residual of plane `c` grows.
+priv fn Walk.cross_scale(mut w: Walk, data: [u8], c: u64) -> i32 {
+    let first = CTX_CROSS + (c - 1) * 5
+    let k: u64 = 0
+    while k < 4 && w.cabac.bin(data, mut w.ctx, first + k) == 1 { k += 1 }
+    if k == 0 { return 0 }
+    let v = 1i32 << (k - 1).to_i32()
+    if w.cabac.bin(data, mut w.ctx, first + 4) == 1 { -v } else { v }
+}
+
+/// Reference samples that exist around a block. A 4x4 luma unit is `4 >> right` samples wide and `4 >> down` high.
+@inline(always) @overflow(wrap)
+priv fn Walk.around(w: Walk, p: Part, right: u64, down: u64) -> Around {
+    let col = (p.x - w.left) >> 2
+    let row = (p.y - w.top) >> 2
+    // Luma units that the block covers.
+    let wide = 1u64 << (p.log2 + right - 2)
+    let high = 1u64 << (p.log2 + down - 2)
+    let side = w.beside[col & 31] >> row
+    let below = (~(side >> (1 + high))).trailing_zeros()
+    // The lower of two blocks sees the upper one, and nothing beyond it on the right.
+    let over = if p.lower { 2 } else { w.above[row & 31] >> col }
+    let beyond = (~(over >> (1 + wide))).trailing_zeros()
+    Around {
+        below: std.num.min(below, high) << (2 - down),
+        sides: (if side & 2 != 0 { SIDE_LEFT } else { 0 }) | (if (over | side) & 1 != 0 { SIDE_CORNER } else { 0 }) | (if over & 2 != 0 { SIDE_TOP } else { 0 }),
+        right: std.num.min(beyond, wide) << (2 - right),
+    }
+}
+
+/// Notes that the square at `x`, `y` is there to predict from, and its left and top edge for the deblocking filter.
+@inline(always) @overflow(wrap)
+pub fn Walk.mark(mut w: Walk, mut o: Strip, x: u64, y: u64, log2: u64) {
+    let col = (x - w.left) >> 2
+    let row = (y - w.top) >> 2
+    let n = 1u64 << (log2 - 2)
+    let bits = (1u64 << n) - 1
+    w.above[(row + n) & 31] |= bits << (1 + col)
+    w.beside[(col + n) & 31] |= bits << (1 + row)
+    if !w.filter_inside { return }
+    let at = o.cell(x, y)
+    let cells = (n + 1) >> 1
+    if x & 7 == 0 && (x > w.left || w.filter_left) {
+        for i in 0..cells { o.marks[at + i * o.cells] |= MARK_LEFT }
+    }
+    if y & 7 == 0 && (y > w.top || w.filter_top) {
+        for i in 0..cells { o.marks[at + i] |= MARK_TOP }
+    }
+}

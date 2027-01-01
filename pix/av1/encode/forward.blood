@@ -1,0 +1,74 @@
+/// Two-dimensional forward transforms, in the order that AV1 stores coefficients: column by column, at most 32 by 32.
+namespace pix.av1.encode
+
+/// Room to work in. It lives on the heap, because the threads of a host program may have little stack.
+pub struct Bench {
+    columns: [simd<f32, 8>; 64],
+    /// Four groups of eight rows
+    rows: [[simd<f32, 8>; 64]; 4],
+}
+
+pub fn Bench.zero() -> Box<Bench> { Box.new(Bench { columns: [all(0.0); 64], rows: [[all(0.0); 64]; 4] }) }
+
+/// Side of a transform as a power of two, to the factor that makes it orthonormal.
+priv const NORM: [f32; 8] = [0.0, 0.0, 0.707106781, 0.5, 0.353553391, 0.25, 0.176776695, 0.0]
+
+/// Transforms the difference of two squares of samples with a side of `1 << log2`, of which the first starts at sample `at`. The
+/// coefficients are eight times the orthonormal ones, in the units of the quantiser table. Bit 0 of `kind` asks for the sine
+/// transform down the columns, bit 1 along the rows; the others are DCTs. Up to eight entries more are written.
+@overflow(wrap)
+pub fn Bench.forward(mut b: Bench, from: [i16; 4104], at: u64, less: [i16; 4104], log2: u64, kind: u8, mut out: [f32; 1040]) {
+    let side = 1u64 << (log2 & 7)
+    let coded = std.num.min(side, 32)
+    let norm = all(NORM[log2 & 7] * NORM[log2 & 7] * 8.0)
+    let x: u64 = 0
+    while x < side {
+        for y in 0..side {
+            let v = std.simd.i16x8.load_slice(from, in_square(at, x, y)) - std.simd.i16x8.load_slice(less, in_square(0, x, y))
+            b.columns[y & 63] = std.simd.i32x8.to_f32(pix.simd.widen_i16(v)) * norm
+        }
+        wave(mut b.columns, log2, kind & 1 != 0)
+        let y: u64 = 0
+        while y < coded {
+            let i = y & 24
+            let t = pix.simd.turn8([
+                b.columns[i], b.columns[i + 1], b.columns[i + 2], b.columns[i + 3], b.columns[i + 4], b.columns[i + 5], b.columns[i + 6],
+                b.columns[i + 7],
+            ])
+            for k in 0..8 { b.rows[i >> 3][(x & 56) + k] = t[k] }
+            y += 8
+        }
+        x += 8
+    }
+    let y: u64 = 0
+    while y < coded {
+        wave(mut b.rows[y >> 3 & 3], log2, kind & 2 != 0)
+        // Four rows take eight lanes, whose upper half the next column writes over.
+        for x in 0..coded { std.simd.f32x8.store_slice(b.rows[y >> 3 & 3][x & 63], mut out, (x * coded + y) & 1023) }
+        y += 8
+    }
+}
+
+/// Transforms the difference of two squares of 8 by 8 samples as four DCTs of 4 by 4. Eight coefficients in a row are a column of
+/// the left transform and the same one of the right transform; the lower two come after the upper two.
+@overflow(wrap)
+pub fn Bench.forward_quarters(mut b: Bench, from: [i16; 4104], at: u64, less: [i16; 4104], mut out: [f32; 1040]) {
+    for half in 0..2u64 {
+        for y in 0..4u64 {
+            let v = std.simd.i16x8.load_slice(from, in_square(at, 0, half * 4 + y)) - std.simd.i16x8.load_slice(less, in_square(0, 0, half * 4 + y))
+            b.rows[half][y] = std.simd.i32x8.to_f32(pix.simd.widen_i16(v)) * all(4.0)
+        }
+        wave(mut b.rows[half], 2, false)
+    }
+    // Turning all of it brings the two on the left together, and the two on the right.
+    let t = pix.simd.turn8([b.rows[0][0], b.rows[0][1], b.rows[0][2], b.rows[0][3], b.rows[1][0], b.rows[1][1], b.rows[1][2], b.rows[1][3]])
+    for side in 0..2u64 {
+        for x in 0..4u64 { b.rows[side][x] = t[side * 4 + x] }
+        wave(mut b.rows[side], 2, false)
+    }
+    for x in 0..4u64 {
+        let (l, r) = (b.rows[0][x].to_array(), b.rows[1][x].to_array())
+        std.simd.f32x8.store_slice(std.simd.f32x8.from_array([l[0], l[1], l[2], l[3], r[0], r[1], r[2], r[3]]), mut out, x * 8)
+        std.simd.f32x8.store_slice(std.simd.f32x8.from_array([l[4], l[5], l[6], l[7], r[4], r[5], r[6], r[7]]), mut out, 32 + x * 8)
+    }
+}

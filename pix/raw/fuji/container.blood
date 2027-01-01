@@ -1,0 +1,125 @@
+/// The RAF container: a table of sections, the tags of the CFA header and the directory of the raw block.
+namespace pix.raw.fuji
+
+priv const MAGIC: str = "FUJIFILMCCD-RAW "
+
+/// Where the camera's own JPEG is. None for other files.
+pub fn previews(bytes: [u8]) -> Vec<(u64, u64)> {
+    if !sniff(bytes) { return [] }
+    let (.Ok(from), .Ok(size)) = (try be32(bytes, 0x54), try be32(bytes, 0x58)) else { return [] }
+    [(from, from + size)]
+}
+
+/// The directory that names the camera, which is in that JPEG. `.None` for other files.
+pub fn main_directory(bytes: [u8]) -> Option<pix.ifd.Directory> {
+    let .Ok(s) = try sections(bytes) else { return .None }
+    pix.ifd.Directory.first(pix.ifd.exif(s.jpeg)?)
+}
+
+/// The three sections of a file and what its table says about the raw one.
+priv struct Sections {
+    jpeg: [u8],
+    tags: [u8],
+    raw: [u8],
+    /// 0 for plain samples, 2 for lossless and 3 for lossy compression.
+    compression: u32,
+    /// Bytes per run of samples and distance between runs; 0 when the samples are contiguous.
+    run_bytes: u64,
+    run_pitch: u64,
+}
+
+pub fn sniff(bytes: [u8]) -> bool {
+    if bytes.len() < MAGIC.len() { return false }
+    for i in 0..MAGIC.len() {
+        if bytes[i] != MAGIC.byte(i) { return false }
+    }
+    true
+}
+
+priv fn be16(b: [u8], at: u64) -> u32 fails { pix.Error } {
+    if at > b.len() || b.len() - at < 2 { fail .Malformed }
+    std.bytes.load_u16_be(b, at).to_u32()
+}
+
+priv fn be32(b: [u8], at: u64) -> u64 fails { pix.Error } {
+    if at > b.len() || b.len() - at < 4 { fail .Malformed }
+    std.bytes.load_u32_be(b, at).to_u64()
+}
+
+/// The section whose offset and length are at `at` in the table.
+priv fn section(bytes: [u8], at: u64) -> [u8] fails { pix.Error } {
+    let from = be32(bytes, at)?
+    let len = be32(bytes, at + 4)?
+    if from > bytes.len() || len > bytes.len() - from { fail .Malformed }
+    bytes[from..from + len]
+}
+
+/// Reads the table at 0x54. Only its first three entries are in every version; the rest exists when
+/// the first section starts behind it.
+priv fn sections(bytes: [u8]) -> Sections fails { pix.Error } {
+    if !sniff(bytes) { fail .Malformed }
+    let jpeg = section(bytes, 0x54)?
+    let tags = section(bytes, 0x5c)?
+    let extended = be32(bytes, 0x54)? >= 0x94
+    let pitch = if extended { be32(bytes, 0x74)? } else { 0 }
+    if pitch != 0 {
+        // The length counts the samples of this picture only, not what lies between its runs.
+        let from = be32(bytes, 0x64)?
+        if from > bytes.len() { fail .Malformed }
+        return Sections { jpeg, tags, raw: bytes[from..], compression: 0, run_bytes: be32(bytes, 0x70)?, run_pitch: pitch }
+    }
+    let compression = if extended { be32(bytes, 0x6c)?.to_u32() } else { 0 }
+    // `read` finds out whether all samples are there. Size and preview do not need them.
+    let from = be32(bytes, 0x64)?
+    if from > bytes.len() { fail .Malformed }
+    let raw = bytes[from..std.num.min(from + be32(bytes, 0x68)?, bytes.len())]
+    Sections { jpeg, tags, raw, compression, run_bytes: 0, run_pitch: 0 }
+}
+
+/// The bytes of a tag of the CFA header: a count, then tag, length and data of each, all big-endian.
+priv fn tag(tags: [u8], wanted: u32) -> Option<[u8]> {
+    if tags.len() < 4 { return .None }
+    let count = std.bytes.load_u32_be(tags, 0)
+    let at: u64 = 4
+    for _ in 0..count {
+        if tags.len() - at < 4 { return .None }
+        let id = std.bytes.load_u16_be(tags, at)
+        let len = std.bytes.load_u16_be(tags, at + 2).to_u64()
+        at += 4
+        if tags.len() - at < len { return .None }
+        if id == wanted { return .Some(tags[at..at + len]) }
+        at += len
+    }
+    .None
+}
+
+/// Two 16-bit values of a tag, in file order: vertical first.
+priv fn pair(tags: [u8], wanted: u32) -> Option<(u32, u32)> {
+    let data = tag(tags, wanted)?
+    if data.len() < 4 { return .None }
+    .Some((std.bytes.load_u16_be(data, 0).to_u32(), std.bytes.load_u16_be(data, 2).to_u32()))
+}
+
+/// Four 16-bit values of a tag, one per photosite of a 2x2 tile: green, red, green, blue.
+priv fn grgb(tags: [u8], wanted: u32) -> Option<[u16; 4]> {
+    let data = tag(tags, wanted)?
+    if data.len() < 8 { return .None }
+    .Some([
+        std.bytes.load_u16_be(data, 0), std.bytes.load_u16_be(data, 2),
+        std.bytes.load_u16_be(data, 4), std.bytes.load_u16_be(data, 6),
+    ])
+}
+
+/// The body's name from the file header.
+priv fn body_name(bytes: [u8]) -> str {
+    let end: u64 = 0x1c
+    while end < 0x3c && end < bytes.len() && bytes[end] != 0 { end += 1 }
+    if end == 0x1c { return "" }
+    std.text.from_utf8_lossy(bytes[0x1c..end]).trim()
+}
+
+/// The directory that describes the samples. Bodies before the X100 have none.
+priv fn raw_directory(raw: [u8]) -> Option<pix.ifd.Directory> {
+    let first = pix.ifd.Directory.first(raw)?
+    if first.tiff.magic == 42 { first.child(0xf000) } else { .None }
+}

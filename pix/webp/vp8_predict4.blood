@@ -1,0 +1,79 @@
+// Kernel: vp8_predict4 predicts a 4x4 block for all ten modes with the same instructions, from table look-ups.
+// Reference: pix/webp/vp8_kernel_tests.blood#ref_predict4
+// Test: pix/webp/vp8_kernel_tests.blood#sub-block prediction equals the reference for every mode
+/// Sub-block prediction (RFC 6386 section 12.3). The mode of a block is hard to foresee, so a jump for each
+/// mode costs more than computing every filtered edge and picking samples by index.
+namespace pix.webp
+
+/// For each mode, which lanes of the 3-tap (`VP8_PICK3`) and of the 2-tap edge (`VP8_PICK2`) make up the
+/// block. 255 picks nothing. Lane 15 of the 2-tap edge holds the mean for mode 0.
+priv const VP8_PICK3: [u8; 256] = [
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    6, 7, 8, 9, 6, 7, 8, 9, 6, 7, 8, 9, 6, 7, 8, 9,
+    4, 4, 4, 4, 3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1,
+    5, 6, 7, 8, 4, 5, 6, 7, 3, 4, 5, 6, 2, 3, 4, 5,
+    255, 255, 255, 255, 5, 6, 7, 8, 4, 255, 255, 255, 3, 5, 6, 7,
+    7, 8, 9, 10, 8, 9, 10, 11, 9, 10, 11, 12, 10, 11, 12, 13,
+    255, 255, 255, 255, 7, 8, 9, 10, 255, 255, 255, 11, 8, 9, 10, 12,
+    255, 5, 6, 7, 255, 4, 255, 5, 255, 3, 255, 4, 255, 2, 255, 3,
+    255, 3, 255, 2, 255, 2, 255, 1, 255, 1, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+]
+
+priv const VP8_PICK2: [u8; 256] = [
+    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    5, 6, 7, 8, 255, 255, 255, 255, 255, 5, 6, 7, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    6, 7, 8, 9, 255, 255, 255, 255, 7, 8, 9, 255, 255, 255, 255, 255,
+    4, 255, 255, 255, 3, 255, 4, 255, 2, 255, 3, 255, 1, 255, 2, 255,
+    3, 255, 2, 255, 2, 255, 1, 255, 1, 255, 0, 0, 0, 0, 0, 0,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+]
+
+/// `left + above - corner`, saturated: the TM predictor.
+@inline(always)
+priv fn true_motion(left: simd<u8, 16>, above: simd<u8, 16>, corner: simd<u8, 16>) -> simd<u8, 16> {
+    let up = std.simd.u8x16.sat_add(left, std.simd.u8x16.sat_sub(above, corner))
+    std.simd.u8x16.sat_sub(up, std.simd.u8x16.sat_sub(corner, above))
+}
+
+/// Predicts a block from its edge, given as `[l3, l3, l2, l1, l0, corner, a0 .. a7, a7, a7]`, in raster order.
+@inline(always) @overflow(wrap)
+priv fn vp8_predict4(mode: u64, edge: simd<u8, 16>) -> simd<u8, 16> {
+    let before = std.simd.u8x16.alignr(edge, edge, 15)
+    let after = std.simd.u8x16.alignr(edge, edge, 1)
+    let edge3 = pix.simd.mean_up(edge, pix.simd.mean_down(before, after))
+    let edge2 = pix.simd.mean_up(edge, after)
+    let sum = std.simd.u32x4.reduce_add(std.simd.u8x16.udot(
+        std.simd.u32x4.splat(0),
+        edge,
+        std.simd.u8x16.from_array([0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0]),
+    ))
+    let mean = std.simd.u8x16.splat(((sum + 4) >> 3).to_u8())
+    let last = std.simd.u8x16.from_array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255])
+    let edge2_mean = (edge2 & ~last) | (mean & last)
+    let at = (mode & 15) * 16
+    let picked = std.simd.u8x16.swizzle(edge3, std.simd.u8x16.load(VP8_PICK3, at))
+        | std.simd.u8x16.swizzle(edge2_mean, std.simd.u8x16.load(VP8_PICK2, at))
+    let motion = true_motion(
+        std.simd.u8x16.swizzle(edge, std.simd.u8x16.from_array([4, 4, 4, 4, 3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1])),
+        std.simd.u8x16.swizzle(edge, std.simd.u8x16.from_array([6, 7, 8, 9, 6, 7, 8, 9, 6, 7, 8, 9, 6, 7, 8, 9])),
+        std.simd.u8x16.swizzle(edge, std.simd.u8x16.splat(5)),
+    )
+    std.simd.u8x16.select(std.simd.u8x16.splat(mode.to_u8()) == std.simd.u8x16.splat(1), motion, picked)
+}

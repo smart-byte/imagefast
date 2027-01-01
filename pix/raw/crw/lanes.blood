@@ -1,0 +1,114 @@
+/// Reads the blocks of a part of the stream, several at once.
+namespace pix.raw.crw
+
+/// Bits that an idle lane takes over from another one, if that has twice as many.
+priv const WORTH: u64 = 16384
+/// Numbers that a lane has room for whenever it starts.
+priv const ROOM: u64 = 4096
+
+/// The pieces of a unit.
+priv struct Shares {
+    pieces: Vec<Piece>,
+    /// Pieces of an earlier unit, for their buffers.
+    old: Vec<Piece>,
+    /// Numbers that make up the unit if its blocks are like those of the rest, for each bit.
+    per_bit: f64,
+    /// Numbers for which the pieces may still take memory.
+    left: u64,
+}
+
+priv fn none_piece() -> Piece { Piece { start: 0, pos: 0, end: 0, found: [], ends: [] } }
+
+/// Leaves only the first pieces and keeps the buffers of the others.
+priv fn retire(mut s: Shares, keep: u64) {
+    while s.pieces.len() > keep { if (try s.pieces.pop()).ok() is .Some(p) { s.old.push(move p) } }
+}
+
+/// Adds a piece and returns its index.
+priv fn Shares.open(mut s: Shares, start: u64, end: u64) -> u64 {
+    let p = (try s.old.pop()).ok() ?? none_piece()
+    std.slice.fill(mut p.found.slice_mut(0, p.at), 0)
+    let fresh = Piece { start, pos: start, end, found: std.mem.take(mut p.found), ends: std.mem.take(mut p.ends) }
+    let _ = grow(mut fresh, ROOM + ((end - start).to_f64() * s.per_bit * 1.125).to_u64() / BLOCK * BLOCK, mut s.left)
+    s.pieces.push(move fresh)
+    s.pieces.len() - 1
+}
+
+/// Whether a piece has bits for another turn and room for some.
+priv fn Shares.is_ready(mut s: Shares, i: u64) -> bool {
+    if s.pieces[i].pos + TURN * LONGEST > s.pieces[i].end { return false }
+    grow(mut s.pieces[i], ROOM, mut s.left)
+}
+
+/// Takes half of what is left of the longest of these pieces. `.None` if it is not worth it.
+priv fn Shares.split(mut s: Shares, among: [u64]) -> Option<u64> {
+    let (most, from) = (0u64, 0u64)
+    for i in among {
+        let rest = s.pieces[i].end.saturating_sub(s.pieces[i].pos)
+        if rest > most {
+            most = rest
+            from = i
+        }
+    }
+    if most < 2 * WORTH { return .None }
+    let (half, end) = (s.pieces[from].pos + most / 2, s.pieces[from].end)
+    s.pieces[from].end = half
+    .Some(s.open(half, end))
+}
+
+/// Puts another piece in place of piece `i`.
+priv fn Shares.swap(mut s: Shares, i: u64, mut p: Piece) { std.mem.swap(mut s.pieces[i], mut p) }
+
+/// Reads the bits from `first` to `end` and joins the pieces. The last one may be full; then the rest is missing.
+priv fn read_bits(mut s: Shares, c: Codes, data: [u8], first: u64, end: u64, alone: bool) {
+    if alone || end < first + LANES * WORTH {
+        let _ = s.open(first, end)
+    } else {
+        let size = (end - first) / LANES
+        let now: [u64; 6] = [0; 6]
+        for i in 0..LANES { now[i] = s.open(first + i * size, if i + 1 == LANES { end } else { first + (i + 1) * size }) }
+        let l = Lanes { a: none_piece(), b: none_piece(), c: none_piece(), d: none_piece(), e: none_piece(), f: none_piece() }
+        loop {
+            let idle = false
+            for i in 0..LANES {
+                while !idle && !s.is_ready(now[i]) {
+                    if s.split(now) is .Some(k) { now[i] = k } else { idle = true }
+                }
+            }
+            if idle { break }
+            s.swap(now[0], mut l.a)
+            s.swap(now[1], mut l.b)
+            s.swap(now[2], mut l.c)
+            s.swap(now[3], mut l.d)
+            s.swap(now[4], mut l.e)
+            s.swap(now[5], mut l.f)
+            run_lanes(c, data, mut l)
+            s.swap(now[0], mut l.a)
+            s.swap(now[1], mut l.b)
+            s.swap(now[2], mut l.c)
+            s.swap(now[3], mut l.d)
+            s.swap(now[4], mut l.e)
+            s.swap(now[5], mut l.f)
+        }
+        s.pieces.sort_by { a, b => a.start.cmp(b.start) }
+    }
+    for p in mut s.pieces { finish(c, data, mut p, mut s.left) }
+    s.join_all(c, data, end)
+}
+
+/// Leaves out what the pieces have twice, and lets the last one that follows from the others go on to `end`. The ones
+/// behind it go.
+priv fn Shares.join_all(mut s: Shares, c: Codes, data: [u8], end: u64) {
+    let last: u64 = 0
+    for i in 1..s.pieces.len() {
+        if s.pieces[last].full { break }
+        let next = none_piece()
+        s.swap(i, mut next)
+        let limit = next.pos
+        if join(c, data, mut s.pieces[last], mut next, limit, mut s.left) { last = i } else { next.skip = blocks_of(next) }
+        s.swap(i, mut next)
+    }
+    s.pieces[last].end = end
+    finish(c, data, mut s.pieces[last], mut s.left)
+    retire(mut s, last + 1)
+}

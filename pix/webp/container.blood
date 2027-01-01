@@ -1,0 +1,74 @@
+/// The RIFF container of WebP (the file layout of the WebP container specification): chunk walking,
+/// and the extended header's feature flags.
+namespace pix.webp
+
+/// One chunk of a RIFF file: its four-character id and its payload, without the padding byte.
+@derive(Copy)
+priv struct Chunk {
+    id: u32,
+    data: [u8],
+}
+
+priv const CHUNK_VP8: u32 = 0x20385056
+priv const CHUNK_VP8L: u32 = 0x4c385056
+priv const CHUNK_VP8X: u32 = 0x58385056
+priv const CHUNK_ALPH: u32 = 0x48504c41
+priv const CHUNK_ICCP: u32 = 0x50434349
+priv const CHUNK_EXIF: u32 = 0x46495845
+priv const CHUNK_ANIM: u32 = 0x4d494e41
+priv const CHUNK_ANMF: u32 = 0x464d4e41
+
+priv fn le32(data: [u8], at: u64) -> u32 {
+    data[at].to_u32() | (data[at + 1].to_u32() << 8) | (data[at + 2].to_u32() << 16) | (data[at + 3].to_u32() << 24)
+}
+
+priv fn le24(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() | (data[at + 1].to_u64() << 8) | (data[at + 2].to_u64() << 16)
+}
+
+/// Lists the chunks between `from` and `to`. A chunk that runs past `to` ends the list: whoever needs it will miss it, and
+/// other decoders do not mind such a rest behind the picture either. With `cut` it is listed as far as it goes.
+priv fn chunks_in(bytes: [u8], from: u64, to: u64, cut: bool) -> Vec<Chunk> {
+    let out: Vec<Chunk> = Vec.new()
+    let at = from
+    while at + 8 <= to {
+        let size = le32(bytes, at + 4).to_u64()
+        let body = at + 8
+        if body + size > to {
+            if cut { out.push(Chunk { id: le32(bytes, at), data: bytes[body..to] }) }
+            break
+        }
+        out.push(Chunk { id: le32(bytes, at), data: bytes[body..body + size] })
+        at = body + size + (size & 1)
+    }
+    out
+}
+
+/// The chunks of a file. Bytes beyond the RIFF size are ignored; a file shorter than its RIFF size is malformed, unless it may
+/// be `cut`.
+priv fn webp_chunks(bytes: [u8], cut: bool) -> Vec<Chunk> fails { pix.Error } {
+    if !sniff(bytes) { fail .Malformed }
+    let riff_end = 8 + le32(bytes, 4).to_u64()
+    if riff_end < 12 || (riff_end > bytes.len() && !cut) { fail .Malformed }
+    chunks_in(bytes, 12, std.num.min(riff_end, bytes.len()), cut)
+}
+
+/// The feature flags and canvas size of an extended header.
+@derive(Copy)
+priv struct Extended {
+    alpha: bool,
+    animated: bool,
+    width: u32,
+    height: u32,
+}
+
+priv fn extended_header(data: [u8]) -> Extended fails { pix.Error } {
+    if data.len() < 10 { fail .Malformed }
+    let flags = data[0].to_u32()
+    Extended {
+        alpha: flags & 0x10 != 0,
+        animated: flags & 0x02 != 0,
+        width: le24(data, 4).to_u32() + 1,
+        height: le24(data, 7).to_u32() + 1,
+    }
+}

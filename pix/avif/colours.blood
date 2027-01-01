@@ -1,0 +1,29 @@
+/// Which colours the samples of a picture stand for.
+namespace pix.avif
+
+/// The planes with what their samples stand for. `stated` is what the file says about their colours, which counts more than what
+/// the stream says. `render_with` sees to the range.
+priv fn yuv_of(move s: pix.av1.Shown, stated: Option<pix.heif.Nclx>) -> pix.Yuv fails { pix.Error } {
+    let pix.av1.Shown { y, cb, cr, color } = move s
+    let matrix = if cb.w == 0 { pix.Matrix.Bt601 } else { (stated ?? colours_of(color)).weights()? }
+    pix.Yuv { w: y.w, h: y.h, y, cb, cr, matrix, full_range: color.full_range }
+}
+
+/// The colour description in the sequence header, which is among the first units of an item.
+priv fn stream_colours(item: pix.heif.Item, file: [u8]) -> Option<pix.heif.Nclx> fails { pix.Error } {
+    let start = item.start(file, 0x1000)?
+    let rest = start.view_of()
+    for _ in 0..4 {
+        let .Ok((obu, after)) = try pix.av1.Obu.next(rest) else { return .None }
+        if obu.kind == .SequenceHeader {
+            let .Ok(seq) = try pix.av1.Sequence.parse(obu.payload) else { return .None }
+            return .Some(colours_of(seq.color))
+        }
+        rest = after
+    }
+    .None
+}
+
+priv fn colours_of(c: pix.av1.Color) -> pix.heif.Nclx {
+    pix.heif.Nclx { primaries: c.primaries.to_u32(), transfer: c.transfer.to_u32(), matrix: c.matrix.to_u32(), full_range: c.full_range }
+}

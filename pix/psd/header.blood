@@ -1,0 +1,183 @@
+/// The sections in front of the merged image: header, colour mode data, image resources, layers.
+namespace pix.psd
+
+priv const MODE_BITMAP: u64 = 0
+priv const MODE_GRAY: u64 = 1
+priv const MODE_INDEXED: u64 = 2
+priv const MODE_RGB: u64 = 3
+priv const MODE_CMYK: u64 = 4
+priv const MODE_MULTICHANNEL: u64 = 7
+priv const MODE_DUOTONE: u64 = 8
+priv const MODE_LAB: u64 = 9
+
+priv const RESOURCE_NAMES: u64 = 1006
+priv const RESOURCE_THUMBNAIL: u64 = 1036
+priv const RESOURCE_ICC: u64 = 1039
+priv const RESOURCE_CLEAR_INDEX: u64 = 1047
+priv const RESOURCE_ALPHA_IDS: u64 = 1053
+priv const RESOURCE_VERSION: u64 = 1057
+
+/// Part of the file.
+@derive(Copy)
+priv struct Span { pub at: u64 = 0, pub len: u64 = 0 }
+
+pub struct Header {
+    pub big: bool,
+    pub w: u64,
+    pub h: u64,
+    pub channels: u64,
+    pub depth: u64,
+    pub mode: u64,
+    /// 256 reds, greens and blues of an indexed picture.
+    pub palette: Vec<u8> = [],
+    /// The palette entry that means transparent.
+    pub clear_index: Option<u64> = .None,
+    /// The channel that holds the transparency of the merged image. Other channels beyond the colours are masks and inks.
+    pub alpha: Option<u64> = .None,
+    pub icc: Vec<u8> = [],
+    pub thumbnail: Span = Span {},
+    /// Channels beyond the colours have names, as masks and spot inks do.
+    priv has_names: bool = false,
+    /// Some programs save layers only, and leave the merged image blank.
+    pub is_merged: bool = true,
+    pub data_at: u64 = 0,
+}
+
+/// Channels that make up the colour.
+pub fn Header.colours(h: Header) -> u64 {
+    match h.mode {
+        MODE_RGB | MODE_LAB => 3,
+        MODE_CMYK => 4,
+        _ => 1,
+    }
+}
+
+pub fn Header.has_alpha(h: Header) -> bool { h.alpha.is_some() || h.clear_index.is_some() }
+
+/// What the first 26 bytes say.
+pub fn Header.start(bytes: [u8]) -> Header fails { pix.Error } {
+    if bytes.len() < 26 || !sniff(bytes) { fail .Malformed }
+    let version = number(bytes, 4, 2)
+    let h = Header {
+        big: version == 2, channels: number(bytes, 12, 2), h: number(bytes, 14, 4), w: number(bytes, 18, 4),
+        depth: number(bytes, 22, 2), mode: number(bytes, 24, 2),
+    }
+    let most: u64 = if h.big { 300_000 } else { 30_000 }
+    if version != 1 && version != 2 || h.w == 0 || h.h == 0 || h.w > most || h.h > most { fail .Malformed }
+    match h.mode {
+        MODE_BITMAP => if h.depth != 1 { fail .Unsupported },
+        MODE_INDEXED => if h.depth != 8 { fail .Unsupported },
+        MODE_GRAY | MODE_RGB | MODE_CMYK | MODE_MULTICHANNEL | MODE_DUOTONE | MODE_LAB => {
+            if h.depth != 8 && h.depth != 16 && h.depth != 32 { fail .Unsupported }
+        },
+        _ => fail .Unsupported,
+    }
+    if h.channels < h.colours() || h.channels > 56 { fail .Malformed }
+    h
+}
+
+pub fn Header.read(bytes: [u8]) -> Header fails { pix.Error } {
+    let h = Header.start(bytes)?
+    let (at, end) = section(bytes, 26, 4)?
+    if h.mode == MODE_INDEXED {
+        if end - at < 768 { fail .Malformed }
+        h.palette = bytes[at..at + 768].to_vec()
+    }
+    let (at, end) = section(bytes, end, 4)?
+    let ids = h.read_resources(bytes, at, end)
+    let (at, end) = section(bytes, end, if h.big { 8 } else { 4 })?
+    if h.channels > h.colours() && h.mode != MODE_MULTICHANNEL { h.alpha = h.find_alpha(bytes[at..end], ids) }
+    h.data_at = end
+    h
+}
+
+/// The place of a section behind its length of `width` bytes.
+priv fn section(bytes: [u8], at: u64, width: u64) -> (u64, u64) fails { pix.Error } {
+    if bytes.len() - at < width { fail .Malformed }
+    let (from, len) = (at + width, number(bytes, at, width))
+    if len > bytes.len() - from { fail .Malformed }
+    (from, from + len)
+}
+
+/// Big-endian; bytes beyond the end count as 0.
+priv fn number(bytes: [u8], at: u64, width: u64) -> u64 {
+    let v: u64 = 0
+    for i in at..at + width { v = v << 8 | (if i < bytes.len() { bytes[i].to_u64() } else { 0 }) }
+    v
+}
+
+/// Takes what decoding needs, and returns the identifiers of the channels beyond the colours.
+priv fn Header.read_resources(mut h: Header, bytes: [u8], from: u64, end: u64) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    let at = from
+    while at + 12 <= end {
+        let id = number(bytes, at + 4, 2)
+        // A name and its length, together of even size.
+        at += 6 + (number(bytes, at + 6, 1) + 2) / 2 * 2
+        let len = number(bytes, at, 4)
+        at += 4
+        if at > end || len > end - at { break }
+        match id {
+            RESOURCE_NAMES => h.has_names = len > 0,
+            RESOURCE_ICC => h.icc = bytes[at..at + len].to_vec(),
+            RESOURCE_THUMBNAIL => h.thumbnail = Span { at, len },
+            RESOURCE_CLEAR_INDEX => {
+                let index = number(bytes, at, 2)
+                if h.mode == MODE_INDEXED && len >= 2 && index < 256 { h.clear_index = .Some(index) }
+            },
+            RESOURCE_ALPHA_IDS => ids = [number(bytes, at + i * 4, 4) for i in 0..std.num.min(len / 4, 56)],
+            RESOURCE_VERSION => if len >= 5 { h.is_merged = bytes[at + 4] != 0 },
+            _ => {},
+        }
+        at += (len + 1) / 2 * 2
+    }
+    ids
+}
+
+/// Which channel is transparency: named by a layer count below zero, a tag, or the identifier 0. A file with neither
+/// layers nor names comes from a program that writes channels beyond the colours for transparency only.
+priv fn Header.find_alpha(h: Header, layers: [u8], ids: [u64]) -> Option<u64> {
+    let first = h.colours()
+    let width: u64 = if h.big { 8 } else { 4 }
+    let info = number(layers, 0, width)
+    let count = if info >= 2 { number(layers, width, 2) } else { 0 }
+    if count >= 0x8000 { return .Some(first) }
+    if info < layers.len() && layers.len() - info >= width + 4 {
+        let at = width + info
+        let mask = number(layers, at, 4)
+        at += 4 + mask
+        while at + 12 <= layers.len() {
+            // Tags start at multiples of 2 or 4, depending on the program.
+            if layers[at] != '8' || layers[at + 1] != 'B' {
+                at += 1
+                continue
+            }
+            let key = number(layers, at + 4, 4)
+            let wide = h.big && is_long_tag(key)
+            let len = number(layers, at + 8, if wide { 8 } else { 4 })
+            at += if wide { 16 } else { 12 }
+            if key == 0x4d74_726e || key == 0x4d74_3136 || key == 0x4d74_3332 { return .Some(first) }
+            if (key == 0x4c61_7972 || key == 0x4c72_3136 || key == 0x4c72_3332) && len >= 2 {
+                count = number(layers, at, 2)
+                if count >= 0x8000 { return .Some(first) }
+            }
+            if at > layers.len() || len > layers.len() - at { break }
+            at += len
+        }
+    }
+    for i in 0..ids.len() {
+        if ids[i] == 0 && ids.len() + first <= h.channels { return .Some(h.channels - ids.len() + i) }
+    }
+    if ids.is_empty() && count == 0 && !h.has_names { .Some(first) } else { .None }
+}
+
+priv fn is_long_tag(key: u64) -> bool {
+    for t in LONG_TAGS { if t == key { return true } }
+    false
+}
+
+/// Tags whose length has 8 bytes in large documents: LMsk Lr16 Lr32 Layr Mt16 Mt32 Mtrn Alph FMsk lnk2 FEid FXid PxSD.
+priv const LONG_TAGS: [u64; 13] = [
+    0x4c4d_736b, 0x4c72_3136, 0x4c72_3332, 0x4c61_7972, 0x4d74_3136, 0x4d74_3332, 0x4d74_726e, 0x416c_7068, 0x464d_736b, 0x6c6e_6b32,
+    0x4645_6964, 0x4658_6964, 0x5078_5344,
+]

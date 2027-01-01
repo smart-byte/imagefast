@@ -1,0 +1,67 @@
+/// Matrix conversions on 8-bit pixels: curves, matrix and sRGB encoding.
+//
+// Kernel: `Shaper` adds one table row of three products per channel and looks up the bytes for the sums.
+// Reference: pix/icc/kernel_tests.blood#exact_matrix
+// Test: pix/icc/kernel_tests.blood#matrix conversion matches exact arithmetic in every layout and width
+namespace pix.icc
+
+/// Linear light runs from -32768 to 32767, so that narrowing to 16 bits clamps it.
+/// The tables are on the heap, because the threads of a host program may have little stack.
+pub struct Shaper {
+    /// By channel, for each byte value its share of linear red, green and blue, and an unused fourth number.
+    shares: Box<[[i32; 1024]; 3]>,
+    /// Bytes for the upper 14 bits of the sums, taken as unsigned numbers.
+    codes: Box<[u8; 16384]>,
+}
+
+/// `curves` give the three channels' light, `m` and `offset` take it to linear sRGB.
+pub fn Shaper.new(curves: [[f64; 256]; 3], m: Mat3, offset: [f64; 3]) -> Shaper {
+    let s = Shaper { shares: Box.new([[0; 1024]; 3]), codes: encode_table() }
+    let shares = s.shares.view_of_mut()
+    for v in 0..256u64 {
+        for c in 0..3u64 {
+            let row = m.m[c * 3..c * 3 + 3]
+            shares[0][0][v * 4 + c] = share(curves[0][v] * row[0] + offset[c], 0.0)
+            shares[0][1][v * 4 + c] = share(curves[1][v] * row[1], 0.0)
+            shares[0][2][v * 4 + c] = share(curves[2][v] * row[2], 32768.0)
+        }
+    }
+    s
+}
+
+/// Three shares add up without overflow, whatever the profile says.
+priv fn share(light: f64, less: f64) -> i32 { std.f64.clamp((light * 65535.0 - less).round(), -5e8, 5e8).to_i32() }
+
+impl Pairs for Shaper {
+    @inline(always) @overflow(wrap)
+    fn pair(k: Shaper, pixels: [u8], second: u64) -> u64 {
+        let (shares, codes) = (k.shares.view(), k.codes.view())
+        let w = std.bytes.load_u64_le(pixels, 0)
+        let t: [u8; 16] = [0; 16]
+        std.simd.i16x8.store(narrow(sum(shares, w), sum(shares, w >> (second * 8))), mut t, 0)
+        encode(codes, std.bytes.load_u64_le(t, 0)) | encode(codes, std.bytes.load_u64_le(t, 8)) << 32
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn sum(shares: [[i32; 1024]; 3], pixel: u64) -> simd<i32, 4> {
+    std.simd.i32x4.load_slice(shares[0], (pixel & 255) * 4) + std.simd.i32x4.load_slice(shares[1], (pixel >> 8 & 255) * 4)
+        + std.simd.i32x4.load_slice(shares[2], (pixel >> 16 & 255) * 4)
+}
+
+@inline(always)
+priv fn encode(codes: [u8; 16384], sums: u64) -> u64 {
+    codes[sums >> 2 & 16383].to_u64() | codes[sums >> 18 & 16383].to_u64() << 8 | codes[sums >> 34 & 16383].to_u64() << 16
+}
+
+/// Saturates to 16 bits.
+@inline(always)
+priv fn narrow(a: simd<i32, 4>, b: simd<i32, 4>) -> simd<i16, 8> {
+    let (x, y) = (a.to_array(), b.to_array())
+    std.simd.i16x8.from_array([
+        clip(x[0]), clip(x[1]), clip(x[2]), clip(x[3]), clip(y[0]), clip(y[1]), clip(y[2]), clip(y[3]),
+    ])
+}
+
+@inline(always)
+priv fn clip(x: i32) -> i16 { if x < -32768 { -32768 } else if x > 32767 { 32767 } else { x.to_i16() } }

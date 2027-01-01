@@ -1,0 +1,118 @@
+/// How finely a picture is coded: from the quality to the numbers in the headers, and to the factors that turn
+/// transformed samples into levels. The weights and the rules are those of libjxl's quant_weights.cc,
+/// enc_adaptive_quantization.cc and enc_frame.cc (BSD-3).
+namespace pix.jxl.encode
+
+/// The number that all blocks get, which their steps are divided by. The steps for the whole picture are as much larger.
+priv const FINENESS: u64 = 16
+
+/// Sizes of blocks: 64, 128 and 256 coefficients. Tables for all three have the smaller ones first.
+@inline(always) @overflow(wrap)
+priv fn table_at(size: u64) -> u64 { (64 << size) - 64 }
+
+@derive(Copy)
+priv struct Finish { pub global: u64, pub low: u64, pub red: u64, pub smooth: u64 }
+
+pub struct Steps {
+    pub finish: Finish,
+    /// Levels per unit of the means of 8 by 8 samples.
+    pub low_units: [f32; 3],
+    /// Levels per unit of a transformed sample. Zero for those that the means stand for.
+    pub units: [[f32; 448]; 3],
+    /// Those of the brightness of wide blocks with rows and columns swapped.
+    pub turned: [f32; 128],
+    /// How many levels of a channel a level of brightness is.
+    pub ratios: [[f32; 448]; 3],
+}
+
+/// The largest difference to the original, in units of what can just be seen, that libjxl aims at.
+priv fn distance_of(quality: u32) -> f64 {
+    let q = std.num.min(quality, 100).to_f64()
+    if q >= 30.0 { 0.1 + (100.0 - q) * 0.09 } else { 53.0 / 3000.0 * q * q - 23.0 / 20.0 * q + 25.0 }
+}
+
+priv fn limit_count(v: f64, limits: [f64; 3]) -> u64 {
+    let n: u64 = 0
+    for l in limits { if v > l { n += 1 } }
+    n
+}
+
+/// How much finer than libjxl's the steps of the means are: skies stay smoother, and files get smaller at equal quality.
+priv const FINER_MEANS: f64 = 1.2
+
+/// Blue is coded one step finer than usual, or thin gray lines turn blue next to strong colours.
+priv const FINER_BLUE: u64 = 3
+
+pub fn Steps.new(quality: u32) -> Box<Steps> {
+    let d = distance_of(quality)
+    let fine = 0.765 / d
+    let global = std.num.clamp((65536.0 * fine / FINENESS.to_f64()).round(), 1.0, 65535.0)
+    let low_distance = std.num.max(0.5 * d, std.num.min(d, 0.3 * std.f64.pow(d / 0.3, 0.83)))
+    let low = std.num.clamp((FINER_MEANS * 1.095924047623553 / low_distance * 65536.0 / global).round(), 1.0, 65536.0)
+    let red = 3 + limit_count(d, [2.5, 5.5, 9.5])
+    let made = Box.new(Steps {
+        finish: Finish { global: 0, low: 0, red: 0, smooth: 0 }, low_units: [0.0; 3], units: [[0.0; 448]; 3], turned: [0.0; 128],
+        ratios: [[0.0; 448]; 3],
+    })
+    let s = made.view_of_mut()
+    s[0].finish = Finish { global: global.to_u64(), low: low.to_u64(), red, smooth: limit_count(d, [0.7, 1.5, 4.0]) }
+    let low_weights = [4096.0f64, 512.0, 256.0]
+    for c in 0..3 {
+        s[0].low_units[c] = (low_weights[c] * low * global / 65536.0).to_f32()
+        let more = std.f64.pow(1.25, [red, 2, FINER_BLUE][c].to_f64() - 2.0)
+        for size in 0..3u64 {
+            let cols = 8 * (1u64 << size) / (if size == 2 { 2 } else { 1 })
+            let rows = (64u64 << size) / cols
+            for y in 0..rows {
+                for x in 0..cols {
+                    let at = table_at(size) + y * cols + x
+                    // The means of the blocks that are covered stand for the lowest of them.
+                    if y < rows / 8 && x < cols / 8 { continue }
+                    let gain = (if rows == 8 { gain8(y) } else { gain16(y) }) * (if cols == 8 { gain8(x) } else { gain16(x) })
+                    let weight = weight_of(RINGS[size], c, y.to_f64() / (rows - 1).to_f64(), x.to_f64() / (cols - 1).to_f64())
+                    s[0].units[c][at] = (weight * more * global * FINENESS.to_f64() / 65536.0 / gain).to_f32()
+                }
+            }
+        }
+    }
+    for i in 0..448 { for c in [0u64, 2] { if s[0].units[1][i] > 0.0 { s[0].ratios[c][i] = s[0].units[c][i] / s[0].units[1][i] } } }
+    for i in 0..128 { s[0].turned[i] = s[0].units[1][64 + i % 8 * 16 + i / 8] }
+    made
+}
+
+/// Rings of weights around the lowest frequency: for each channel the first weight, then the step from ring to ring.
+priv struct Rings { count: u64, first: [f64; 3], steps: [[f64; 6]; 3] }
+
+priv const RINGS: [Rings; 3] = [
+    Rings {
+        count: 6, first: [3150.0, 560.0, 512.0],
+        steps: [[0.0, -0.4, -0.4, -0.4, -2.0, 0.0], [0.0, -0.3, -0.3, -0.3, -0.3, 0.0], [-2.0, -1.0, 0.0, -1.0, -2.0, 0.0]],
+    },
+    Rings {
+        count: 7, first: [7240.7734393502, 1448.15468787004, 506.854140754517],
+        steps: [[-0.7, -0.7, -0.2, -0.2, -0.2, -0.5], [-0.5, -0.5, -0.5, -0.2, -0.2, -0.2], [-1.4, -0.2, -0.5, -0.5, -1.5, -3.6]],
+    },
+    Rings {
+        count: 7, first: [8996.872571181411, 3191.4836629684423, 1157.504081454872],
+        steps: [
+            [-1.3000777393353804, -0.49424529824571223, -0.43909377445710346, -0.6350101832695744, -0.9017726405082761, -1.6162099239887413],
+            [-0.6742458210419435, -0.80745813428471, -0.4492583748484344, -0.35865440981033403, -0.313223891118773, -0.3761502531572548],
+            [-2.053142316580441, -1.4, -0.5068713003337839, -0.42708730624733904, -1.4856834539296244, -4.92091428844016],
+        ],
+    },
+]
+
+/// The weight at a place between the rings; `y` and `x` go from 0 to 1.
+priv fn weight_of(k: Rings, c: u64, y: f64, x: f64) -> f64 {
+    let at = std.f64.sqrt(x * x + y * y) * (k.count - 1).to_f64() / (ROOT_2 + 0.000001)
+    let ring = at.to_u64()
+    let v = k.first[c]
+    let step: f64 = 1.0
+    for i in 0..ring + 1 {
+        if i >= k.count - 1 { break }
+        let s = k.steps[c][i]
+        step = if s > 0.0 { 1.0 + s } else { 1.0 / (1.0 - s) }
+        if i < ring { v *= step }
+    }
+    v * std.f64.pow(step, at - ring.to_f64())
+}

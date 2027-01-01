@@ -1,0 +1,10 @@
+/// Runs and times pix.icc on raw pixels.
+Package {
+    name: "pix.icc.bench"
+    entry: "pix.icc.bench.main"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.icc", caps: [.Scheduler] }
+    ]
+}

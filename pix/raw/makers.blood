@@ -1,0 +1,90 @@
+/// Which package reads a file.
+namespace pix.raw
+
+@derive(Eq, Show, Copy)
+priv enum Maker {
+    Canon,
+    /// Canon's files before CR2.
+    Crw,
+    Dng,
+    Fuji,
+    Misc,
+    Nikon,
+    Sigma,
+    Sony,
+    /// A camera's file, by what its directories say, that no package knows.
+    Unknown,
+}
+
+/// The maker's package for a RAW file, `.None` for any other file.
+priv fn maker_of(bytes: [u8]) -> Option<Maker> {
+    if pix.raw.fuji.sniff(bytes) { return .Some(.Fuji) }
+    if pix.raw.crw.sniff(bytes) { return .Some(.Crw) }
+    if pix.raw.sigma.sniff(bytes) { return .Some(.Sigma) }
+    // MRW and CR3 files are no TIFF files either.
+    let t = pix.ifd.Tiff.open(bytes) ?? {
+        return if pix.raw.canon.sniff(bytes) { .Some(.Canon) } else if pix.raw.misc.sniff(bytes) { .Some(.Misc) } else { .None }
+    }
+    // Some of these files lack the tags that mark a sensor, but they are told apart by more than the maker's name.
+    if pix.raw.misc.sniff(bytes) { return .Some(.Misc) }
+    // A program may have saved the file and left the camera's name in it.
+    if (t.magic != 42 && t.magic != 43) || !has_sensor(t) { return .None }
+    // Converted files keep the name of the camera's maker, so they come first.
+    if pix.raw.dng.sniff(bytes) { return .Some(.Dng) }
+    if pix.raw.canon.sniff(bytes) { return .Some(.Canon) }
+    if pix.raw.nikon.sniff(bytes) { return .Some(.Nikon) }
+    if pix.raw.sony.sniff(bytes) { return .Some(.Sony) }
+    .Some(.Unknown)
+}
+
+/// Where Sony files keep what only the maker reads.
+priv const TAG_SONY_PRIVATE: u16 = 50740
+
+/// Whether a TIFF file holds the samples of a sensor.
+priv fn has_sensor(t: pix.ifd.Tiff) -> bool {
+    // CR2 files say so in their header, in front of a first directory at 16. Bytes 8 and 9 alone may be a pixel of any file.
+    if t.first == 16 && t.data.len() >= 12 && t.data[8..12] == b"CR\x02\x00" { return true }
+    for d in t.directories() {
+        // Private camera data also rides along in converted pictures, but an RGB picture is for the eye.
+        if d.find(TAG_MOSAIC).is_some() || holds_samples(d) || (d.find(TAG_SONY_PRIVATE).is_some() && d.number(TAG_PHOTOMETRIC) != .Some(2)) { return true }
+        // Compression methods that only cameras use.
+        if d.number(TAG_COMPRESSION) is .Some(32766 | 32767 | 32769 | 32770 | 32772 | 34713 | 65535) { return true }
+        // Sony's DSC-F828 names a size and 14 bits, but no place. A picture for others has strips or tiles.
+        if d.number(TAG_BITS) == .Some(14) && d.find(TAG_STRIP).is_none() && d.find(TAG_TILES).is_none() { return true }
+    }
+    false
+}
+
+/// Size, picture and orientation, from headers alone. Fails with `Unsupported` where the reader is known to.
+priv fn frame_of(maker: Maker, bytes: [u8]) -> pix.raw.sensor.Frame fails { pix.Error } {
+    match maker {
+        .Canon => pix.raw.canon.probe(bytes)?,
+        .Crw => pix.raw.crw.probe(bytes)?,
+        .Dng => pix.raw.dng.probe(bytes)?,
+        .Fuji => pix.raw.fuji.probe(bytes)?,
+        .Misc => pix.raw.misc.probe(bytes)?,
+        .Nikon => pix.raw.nikon.probe(bytes)?,
+        .Sigma => pix.raw.sigma.probe(bytes)?,
+        .Sony => pix.raw.sony.probe(bytes)?,
+        .Unknown => fail .Unsupported,
+    }
+}
+
+/// The samples of the sensor, undeveloped.
+pub fn read(bytes: [u8]) -> pix.raw.sensor.Sensor needs { std.tasks.Tasks } fails { pix.Error } {
+    read_as(maker_of(bytes) ?? { fail .Malformed }, bytes)?
+}
+
+priv fn read_as(maker: Maker, bytes: [u8]) -> pix.raw.sensor.Sensor needs { std.tasks.Tasks } fails { pix.Error } {
+    match maker {
+        .Canon => pix.raw.canon.read(bytes)?,
+        .Crw => pix.raw.crw.read(bytes)?,
+        .Dng => pix.raw.dng.read(bytes)?,
+        .Fuji => pix.raw.fuji.read(bytes)?,
+        .Misc => pix.raw.misc.read(bytes)?,
+        .Nikon => pix.raw.nikon.read(bytes)?,
+        .Sigma => pix.raw.sigma.read(bytes)?,
+        .Sony => pix.raw.sony.read(bytes)?,
+        .Unknown => fail .Unsupported,
+    }
+}

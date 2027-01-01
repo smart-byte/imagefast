@@ -1,0 +1,77 @@
+/// JPEG XL encoder: cosine waves of blocks for lossy files, and differences to a gradient predictor for lossless ones, both
+/// with codes made for the picture and in groups of 256 by 256 pixels that are coded at the same time.
+namespace pix.jxl.encode
+
+/// What to encode and how.
+pub struct Options {
+    /// From 0 to 100, on libjxl's scale.
+    pub quality: u32 = 75,
+    /// Keeps every pixel, whatever the quality.
+    pub lossless: bool = false,
+    /// Embedded ICC profile; empty stands for sRGB.
+    pub icc: Vec<u8> = [],
+    /// Goes into the header. The pixels are not turned.
+    pub orientation: pix.Orientation = pix.Orientation.Up,
+}
+
+/// Decoders take no more sections in a frame than this: two for the whole picture, one for each square of 2048 by 2048
+/// pixels and one for each group.
+priv const MOST_SECTIONS: u64 = 65536
+
+/// Decoders take no larger profile, which has some bytes more in the file.
+priv const MOST_PROFILE: u64 = (1 << 28) - 64
+
+/// How many pieces of a size cover a length.
+priv fn ceil_div(length: u64, size: u64) -> u64 { (length + size - 1) / size }
+
+/// How many squares of a side it takes to cover a picture.
+priv fn squares(w: u64, h: u64, side: u64) -> u64 { ceil_div(w, side) * ceil_div(h, side) }
+
+/// Encodes pixels as a JPEG XL file. An opaque alpha channel is left out.
+pub fn encode(pixels: pix.Pixels, options: Options) -> Vec<u8> needs { std.tasks.Tasks } fails { pix.Error } {
+    let (w, h) = match pixels { .Packed(r) => (r.w, r.h), .Planar(yuv) => (yuv.w, yuv.h) }
+    let (wide, high) = (w.to_u64(), h.to_u64())
+    if 2 + squares(wide, high, GROUPS_PER_SECTION * GROUP) + squares(wide, high, GROUP) > MOST_SECTIONS { fail .TooLarge { w, h } }
+    if options.icc.len() > MOST_PROFILE { fail .Unsupported }
+    let _ = pixels.size()?
+    if !options.lossless { return encode_lossy(pixels, options) }
+    match pixels {
+        .Packed(r) => encode_lossless(r, options),
+        .Planar(yuv) => encode_lossless(pix.color.yuv_to_rgba(yuv), options),
+    }
+}
+
+priv fn encode_lossless(r: pix.Raster, options: Options) -> Vec<u8> needs { std.tasks.Tasks } {
+    let s = Source.of(r)
+    let gray = r.layout == .Gray || r.layout == .GrayAlpha
+    let b = Bits {}
+    let head = Head { w: s.w, h: s.h, gray, alpha: s.channels % 2 == 0, own_space: false, orientation: options.orientation, icc: options.icc }
+    head.write(mut b)
+    write_frame(mut b, head.alpha)
+    join(mut b, head, write_sections(s))
+}
+
+/// The file: what `b` has, the sizes of the sections and these.
+priv fn join(mut b: Bits, head: Head, sections: [Vec<u8>]) -> Vec<u8> {
+    write_contents(mut b, [p.len() for p in sections])
+    let size = b.out.len()
+    for p in sections { size += p.len() }
+    let out: Vec<u8> = Vec.with_capacity(size + 64)
+    if head.is_large() { write_boxes(mut out) }
+    out.append_copy(b.out)
+    for p in sections { out.append_copy(p) }
+    out
+}
+
+/// The container up to the codestream, which takes the rest of the file. It is the only place to say that a file needs a
+/// decoder of level 10.
+priv fn write_boxes(mut out: Vec<u8>) {
+    out.append_copy([0, 0, 0, 12])
+    out.append_copy(b"JXL \r\n\x87\n")
+    out.append_copy([0, 0, 0, 20])
+    out.append_copy(b"ftypjxl \0\0\0\0jxl ")
+    out.append_copy([0, 0, 0, 9])
+    out.append_copy(b"jxll\n")
+    out.append_copy([0, 0, 0, 0])
+    out.append_copy(b"jxlc")
+}

@@ -1,0 +1,163 @@
+/// Every frame of an animation. The frames of a batch are unpacked side by side. Then the screen is cut into bands,
+/// and each task draws all frames of the batch in its band, one after the other as the disposal of each asks for.
+namespace pix.gif
+
+/// The whole screen after drawing one frame, and how long to show it.
+pub struct Frame { pub pixels: pix.Raster, pub delay_ms: u32 }
+
+/// Pixels that one call of `frames` works on, in multiples of `max_pixels`.
+priv const WORK_PER_LIMIT: u64 = 16
+
+/// Every composed frame. All frames together may have at most `options.max_pixels` pixels. Each is unpacked and composed at
+/// full size however small it comes out, so at full size, each as large as the screen or the stored frame, whichever has
+/// more pixels, they may have at most 16 times as many together. `play` has no such limits.
+pub fn frames(bytes: [u8], options: pix.Options) -> Vec<Frame> needs { std.tasks.Tasks } fails { pix.Error } {
+    let m = movie(bytes, false)?
+    let step = step_of(m, options)
+    let each = ((m.w.to_u64() + step - 1) / step) * ((m.h.to_u64() + step - 1) / step)
+    let work: u64 = 0
+    for p in m.pieces { work += std.num.max(m.w.to_u64() * m.h.to_u64(), p.w * p.h) }
+    if each * m.pieces.len() > options.max_pixels || work > options.max_pixels.saturating_mul(WORK_PER_LIMIT) { fail .TooLarge { w: m.w, h: m.h } }
+    let all = Vec.with_capacity<Frame>(m.pieces.len())
+    show_all(bytes, m, options) { move frame => all.push(move frame) }?
+    all
+}
+
+/// Hands every composed frame to `show`, in order, and keeps only a few in memory.
+pub fn play(bytes: [u8], options: pix.Options, show: (move Frame) -> () from {}) needs { std.tasks.Tasks } fails { pix.Error } {
+    show_all(bytes, movie(bytes, false)?, options, show)?
+}
+
+/// Pixels of indices and of screens in one batch, unless a single frame has more.
+priv const BATCH_PIXELS: u64 = 16_777_216
+/// Smaller batches are drawn by one thread.
+priv const ALONE_PIXELS: u64 = 262_144
+
+/// The place of a band in the picture and in a task's memory, which holds the screen, what a frame may have to
+/// restore, and the finished rows of each frame in the batch. There are no `slots` for them if the screen itself will do.
+@derive(Copy)
+priv struct Stage { wide: u64, high: u64, step: u64, rows: u64, bands: u64, slots: u64 }
+
+priv fn Stage.screen_bytes(s: Stage) -> u64 { s.rows * s.wide * 4 }
+priv fn Stage.slot_bytes(s: Stage) -> u64 { s.rows / s.step * ((s.wide + s.step - 1) / s.step) * 4 }
+priv fn Stage.slot_at(s: Stage, slot: u64) -> u64 { if s.slots == 0 { 0 } else { 2 * s.screen_bytes() + slot * s.slot_bytes() } }
+priv fn Stage.share(s: Stage) -> u64 { 2 * s.screen_bytes() + s.slots * s.slot_bytes() }
+
+priv fn show_all(bytes: [u8], m: Movie, options: pix.Options, show: (move Frame) -> () from {}) needs { std.tasks.Tasks } fails { pix.Error } {
+    let (wide, high) = (m.w.to_u64(), m.h.to_u64())
+    let area = options.admit(m.w, m.h)?
+    for p in m.pieces { options.admit(p.w.to_u32(), p.h.to_u32())? }
+    let step = step_of(m, options)
+    let count = m.pieces.len()
+    let batch = std.num.clamp(BATCH_PIXELS / area, 1, std.num.max(16, 2 * std.tasks.Tasks.width()))
+    let alone = std.tasks.Tasks.width() == 1 || std.num.min(batch, count) * area < ALONE_PIXELS
+    let bands = if alone { 1 } else { std.num.min(2 * std.tasks.Tasks.width(), (high + step - 1) / step) }
+    // With one band, each frame is copied from the screen before the next one is drawn.
+    let slots = if bands > 1 { std.num.min(batch, count) } else if step > 1 { 1 } else { 0 }
+    let stage = Stage { wide, high, step, bands, slots, rows: ((high + step - 1) / step + bands - 1) / bands * step }
+    let share = stage.share()
+    let memory = Vec.filled<u8>(bands * share, 0)
+    let from: u64 = 0
+    while from < count {
+        let end = pick_batch(m.pieces, from, batch)
+        let strands = std.tasks.par_map_dynamic(m.pieces.view_of()[from..end], 1) { p => unpack(gather(bytes, p), p.min_code, p.w * p.h) }
+        if bands == 1 {
+            for i in from..end {
+                draw(mut memory.view_of_mut(), stage, 0, bytes, m.pieces, i, strands[i - from], 0)
+                show(collect(memory, stage, 0, m.pieces[i].delay_ms))
+            }
+        } else {
+            std.tasks.par_for_chunks_mut<u8>(mut memory.view_of_mut(), share) { band, mut mine =>
+                for i in from..end { draw(mut mine, stage, band, bytes, m.pieces, i, strands[i - from], i - from) }
+            }
+            let slots: Vec<u64> = [i for i in 0..end - from]
+            let done = std.tasks.par_map_dynamic(slots, 1) { i => collect(memory, stage, i, m.pieces[from + i].delay_ms) }
+            for frame in move done { show(move frame) }
+        }
+        from = end
+    }
+}
+
+/// The end of the batch that starts at `from`: at most `most` frames, and no more indices than a batch may hold.
+priv fn pick_batch(pieces: [Piece], from: u64, most: u64) -> u64 {
+    let end = from
+    let total: u64 = 0
+    while end < pieces.len() && end - from < most {
+        total += pieces[end].w * pieces[end].h
+        if end > from && total > BATCH_PIXELS { break }
+        end += 1
+    }
+    end
+}
+
+/// Draws frame `i` in one band and leaves the finished rows in slot `slot`.
+priv fn draw(mut mine: [u8], stage: Stage, band: u64, bytes: [u8], pieces: [Piece], i: u64, strand: Strand, slot: u64) {
+    let size = stage.screen_bytes()
+    let top = band * stage.rows
+    if top >= stage.high { return }
+    let rows = std.num.min(stage.rows, stage.high - top)
+    if i > 0 {
+        let gone = pieces[i - 1]
+        match gone.disposal {
+            .Keep => {},
+            .Clear => wipe(mut mine[0..size], stage.wide, top, rows, gone),
+            .Restore => copy_rect(mut mine, stage, top, rows, gone, size, 0),
+        }
+    }
+    let p = pieces[i]
+    if p.disposal is .Restore { copy_rect(mut mine, stage, top, rows, p, 0, size) }
+    paint(mut mine[0..size], stage.wide, top, rows, p, strand, inks_of(bytes, p), false)
+    if stage.slots == 0 { return }
+    let to = stage.slot_at(slot)
+    if stage.step == 1 {
+        copy_inside(mut mine, 0, to, rows * stage.wide * 4)
+        return
+    }
+    let sums = sums_for(stage.wide, stage.step)
+    let out_row = (stage.wide + stage.step - 1) / stage.step * 4
+    let line = Vec.filled<u8>(out_row, 0)
+    let done: u64 = 0
+    while done < rows {
+        let n = std.num.min(stage.step, rows - done)
+        for y in done..done + n { add_row(mut sums, mine[y * stage.wide * 4..(y + 1) * stage.wide * 4]) }
+        finish(mut sums, n, mut line.view_of_mut())
+        let at = to + done / stage.step * out_row
+        std.slice.copy_bytes(mut mine[at..at + out_row], line)
+        done += n
+    }
+}
+
+/// Copies the rectangle of a frame between the screen and its copy, which start at `from` and `to`.
+priv fn copy_rect(mut mine: [u8], stage: Stage, top: u64, rows: u64, p: Piece, from: u64, to: u64) {
+    let (x0, x1) = (std.num.min(p.x, stage.wide), std.num.min(p.x + p.w, stage.wide))
+    for y in std.num.max(top, p.y)..std.num.min(top + rows, p.y + p.h) {
+        let at = ((y - top) * stage.wide + x0) * 4
+        copy_inside(mut mine, from + at, to + at, (x1 - x0) * 4)
+    }
+}
+
+/// Copies `n` bytes to a place that does not overlap them. `std.slice.copy_within` goes byte by byte.
+@inline(never) @overflow(wrap)
+priv fn copy_inside(mut bytes: [u8], from: u64, to: u64, n: u64) {
+    let i: u64 = 0
+    while i + 32 <= n {
+        std.simd.u8x32.store(std.simd.u8x32.load(bytes, from + i), mut bytes, to + i)
+        i += 32
+    }
+    while i < n {
+        bytes[to + i] = bytes[from + i]
+        i += 1
+    }
+}
+
+/// Joins the bands of a finished frame.
+priv fn collect(memory: [u8], stage: Stage, slot: u64, delay_ms: u32) -> Frame {
+    let (w, h) = ((stage.wide + stage.step - 1) / stage.step, (stage.high + stage.step - 1) / stage.step)
+    let data = Vec.with_capacity<u8>(w * h * 4)
+    for band in 0..stage.bands {
+        let left = w * h * 4 - data.len()
+        let at = band * stage.share() + stage.slot_at(slot)
+        data.push_bytes(memory[at..at + std.num.min(left, stage.slot_bytes())])
+    }
+    Frame { pixels: pix.Raster { w: w.to_u32(), h: h.to_u32(), layout: .Rgba, data: move data }, delay_ms }
+}

@@ -1,0 +1,53 @@
+/// One benchmark run. `decode` times the first frame; `frames` times the whole animation, and with `--dump` writes
+/// every composed frame, one after another. `fuzz` puts damaged copies of a file through both, `cuts` every beginning
+/// of a file. A file that does not decode prints w 0.
+namespace pix.gif.bench
+
+priv fn joined(move frames: Vec<pix.gif.Frame>, all: bool) -> pix.harness.Output {
+    let bytes: Vec<u8> = []
+    let w: u32 = 0
+    let h: u32 = 0
+    for f in move frames {
+        let pix.gif.Frame { pixels, .. } = move f
+        w = pixels.w
+        h = pixels.h
+        if all { bytes.push_bytes(pixels.data) } else { bytes = move pixels.data }
+    }
+    pix.harness.Output { w, h, bytes: move bytes }
+}
+
+/// All frames, then the first one alone.
+priv fn both(data: [u8], options: pix.Options) -> pix.Image needs { std.tasks.Tasks } fails { pix.Error } {
+    let _ = pix.gif.probe(data)?
+    match try pix.gif.frames(data, options) {
+        // An animation may be too large where its first frame is not.
+        .Err(.TooLarge) | .Ok(_) => pix.gif.decode(data, options)?,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, pix.harness.Error } {
+    provide { std.tasks.PoolTasks } {
+        let job = pix.harness.Job.parse(std.os.args())?
+        if job.args[0] == "frames" {
+            let data = std.sys.Fs.read(job.args[1])?
+            let options = pix.Options { long_edge: job.want, max_pixels: 1_000_000_000 }
+            pix.harness.run(job, "pix.gif.frames") {
+                match try pix.gif.frames(data, options) {
+                    .Ok(list) => joined(move list, job.dump.len() > 0),
+                    .Err(_) => pix.harness.Output { w: 0, h: 0, bytes: [] },
+                }
+            }?
+        } else if job.args[0] == "cuts" {
+            let data = std.sys.Fs.read(job.args[1])?
+            let good: u64 = 0
+            for len in 0..data.len() { if (try both(data[0..len], pix.Options {})) is .Ok(_) { good += 1 } }
+            std.sys.Stdio.write_out("$good of ${data.len()} beginnings gave a picture, none a trap\n")?
+        } else if job.args[0] == "fuzz" {
+            pix.harness.decode(job, "pix.gif") { data, options => try both(data, options) }?
+        } else {
+            pix.harness.decode(job, "pix.gif") { data, options => try pix.gif.decode(data, options) }?
+        }
+        0
+    }
+}

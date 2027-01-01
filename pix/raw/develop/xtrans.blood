@@ -1,0 +1,157 @@
+/// Full-size X-Trans demosaic, along the lines of the Bayer one: green along rows and along columns,
+/// mixed by how even each estimate is nearby, then red and blue from the differences to green, averaged
+/// over 5x5 photosites. The tile has six kinds of rows and columns, so what differs between photosites
+/// comes from tables of 24 columns.
+namespace pix.raw.develop
+
+/// Rows of context on each side of a band, and columns before the first.
+priv const XTRANS_MARGIN: u64 = 6
+
+/// Columns that a table describes; every row of 16-bit values is a multiple of it.
+priv const TURN: u64 = 24
+
+/// What the kernels need to know about one kind of row. Masks are 0 or -1 per column; the first column
+/// is `XTRANS_MARGIN` places before the crop, which is a whole tile.
+pub struct Kind {
+    green: [i16; 24],
+    red: [i16; 24],
+    blue: [i16; 24],
+    /// Along the row: greens on both sides, and a green to the left.
+    lone_h: [i16; 24],
+    left: [i16; 24],
+    /// Along the column.
+    lone_v: [i16; 24],
+    above: [i16; 24],
+    black: [u16; 16],
+    /// Counts to squared roots.
+    scale: [f32; 24],
+    /// One over the weights of the red and blue photosites in reach; 0 at a photosite of that colour.
+    red_part: [f32; 24],
+    blue_part: [f32; 24],
+}
+
+priv fn mask(on: bool) -> i16 { if on { -1 } else { 0 } }
+
+/// Tables for crop rows `y`, `y + 6`, ...
+pub fn Kind.of(j: Job, y: u64) -> Kind {
+    let k = Kind {
+        green: [0; 24], red: [0; 24], blue: [0; 24], lone_h: [0; 24], left: [0; 24], lone_v: [0; 24], above: [0; 24],
+        black: [0; 16], scale: [0.0; 24], red_part: [0.0; 24], blue_part: [0.0; 24],
+    }
+    for i in 0..16u64 { k.black[i] = j.black_at(y, i) }
+    for i in 0..TURN {
+        // A whole number of tiles further on, so that nothing goes below zero.
+        let (r, c) = (y + 6, i + 6)
+        let color = j.color(r, c)
+        k.green[i] = mask(color == 1)
+        k.red[i] = mask(color == 0)
+        k.blue[i] = mask(color == 2)
+        let (left, right) = (j.color(r, c - 1) == 1, j.color(r, c + 1) == 1)
+        let (above, below) = (j.color(r - 1, c) == 1, j.color(r + 1, c) == 1)
+        k.lone_h[i] = mask(left && right)
+        k.left[i] = mask(left)
+        k.lone_v[i] = mask(above && below)
+        k.above[i] = mask(above)
+        k.scale[i] = j.scale[color] * ROOT_ONE * ROOT_ONE
+        let sum: [f32; 3] = [0.0; 3]
+        for a in 0..5u64 {
+            for b in 0..5u64 { sum[j.color(r + a - 2, c + b - 2)] += (TENT[a] * TENT[b]).to_f32() }
+        }
+        // The kernels sum eighths of the differences.
+        k.red_part[i] = if color == 0 { 0.0 } else { 8.0 / std.num.max(sum[0], 1.0) }
+        k.blue_part[i] = if color == 2 { 0.0 } else { 8.0 / std.num.max(sum[2], 1.0) }
+    }
+    k
+}
+
+priv const TENT: [u16; 5] = [1, 2, 3, 2, 1]
+
+/// The rings of one band, rows numbered from the band's first context row.
+priv struct XTransRings {
+    /// Square roots of the balanced samples.
+    x: Ring,
+    /// Green estimated along rows and along columns, and how uneven both are.
+    gh: Ring,
+    gv: Ring,
+    eh: Ring,
+    ev: Ring,
+    /// Green, and what it is above red and blue where those were measured.
+    g: Ring,
+    dr: Ring,
+    db: Ring,
+}
+
+/// Crop position for one that may lie outside: whole tiles further in, where the colours are the same.
+priv fn inside(at: i64, n: u64) -> u64 {
+    let v = at
+    while v < 0 { v += 6 }
+    while v >= n.to_i64() { v -= 6 }
+    v.to_u64()
+}
+
+/// Roots of a row, with whole tiles repeated on both sides of it. `line` is scratch of the same length.
+priv fn read_row(row: [u16], k: Kind, mut line: [u16], mut out: [i16]) requires line.len == out.len {
+    let lead = SPARE + XTRANS_MARGIN
+    for i in 0..row.len { line[lead + i] = row[i] }
+    for i in 0..lead { line[i] = row[inside(i.to_i64() - lead.to_i64(), row.len)] }
+    for i in lead + row.len..line.len { line[i] = row[inside((i - lead).to_i64(), row.len)] }
+    root_row(line[SPARE..], k, mut out[SPARE..])
+    // The tables start behind the spare columns and end before the last ones, which lie in the tile next to them.
+    for i in 0..SPARE { out[i] = out[i + 6] }
+    for i in out.len - SPARE..out.len { out[i] = out[i - 6] }
+}
+
+/// Develops the crop rows from `y0` on that fill `out`. The crop is at least 16 photosites wide and high.
+priv fn xtrans_band<T: Output>(s: pix.raw.sensor.Sensor, j: Job, f: Finish, y0: u64, mut out: [T]) {
+    let w = j.w
+    let row_len = T.stride(w)
+    let rows = out.len / row_len
+    // `SPARE` columns before the first of the tables', and as many after the last.
+    let n = (w + 2 * XTRANS_MARGIN + TURN - 1) / TURN * TURN
+    let stride = n + 16
+    let r = XTransRings {
+        x: Ring.new(stride), gh: Ring.new(stride), gv: Ring.new(stride), eh: Ring.new(stride), ev: Ring.new(stride),
+        g: Ring.new(stride), dr: Ring.new(stride), db: Ring.new(stride),
+    }
+    let kinds: Vec<Kind> = [Kind.of(j, y) for y in 0..6]
+    let th = Vec.filled<i16>(stride, 0)
+    let tv = Vec.filled<i16>(stride, 0)
+    let line = Vec.filled<u16>(stride, 0)
+    let light = Light.new(n)
+    let roots = f.counting(ROOT_ONE * ROOT_ONE)
+    let base: u64 = 2 * RING
+    for k in 0..rows + 2 * XTRANS_MARGIN {
+        let t = base + k
+        // The margin is a whole tile, so ring row t is of this kind too.
+        let kind = (y0 + k) % 6
+        let from = r.x.at(t)
+        let y = inside((y0 + k).to_i64() - XTRANS_MARGIN.to_i64(), j.h)
+        read_row(j.row(s.samples.view_of(), y), kinds[kind], mut line[0..], mut r.x.data[from..from + stride])
+        green_in_row(r.x, t, kinds[kind], mut r.gh.data[from + SPARE..from + SPARE + n])
+        uneven_in_row(r.gh, t, mut r.eh.data[from + SPARE..from + SPARE + n])
+        if k >= 4 {
+            let at = r.gv.at(t - 2) + SPARE
+            green_in_column(r.x, t - 2, kinds[(kind + 4) % 6], mut r.gv.data[at..at + n])
+        }
+        if k >= 6 {
+            let at = r.ev.at(t - 3) + SPARE
+            uneven_in_column(r.gv, t - 3, mut r.ev.data[at..at + n])
+        }
+        if k >= 8 {
+            add3(r.eh, t - 4, mut th[SPARE..SPARE + n])
+            add3(r.ev, t - 4, mut tv[SPARE..SPARE + n])
+            let at = r.g.at(t - 4) + SPARE
+            mix_green(
+                r.x, r.gh, r.gv, t - 4, kinds[(kind + 2) % 6], th.view_of(), tv.view_of(),
+                mut r.g.data[at..at + n], mut r.dr.data[at..at + n], mut r.db.data[at..at + n],
+            )
+        }
+        if k >= 12 {
+            down5(r.dr, t - 6, mut th[SPARE..SPARE + n])
+            down5(r.db, t - 6, mut tv[SPARE..SPARE + n])
+            let row = k - 12
+            color_row(r.x, r.g, t - 6, kinds[kind], th.view_of(), tv.view_of(), mut light)
+            T.put_light(mut light, roots, y0 + row, w, mut out[row * row_len..(row + 1) * row_len])
+        }
+    }
+}

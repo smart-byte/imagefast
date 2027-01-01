@@ -1,0 +1,177 @@
+namespace pix.raw.canon
+
+/// Reads a file from the plain coder on all cores and on one, and compares every photosite.
+priv fn right(p: Plan, seed: u64) -> bool needs { std.tasks.Tasks } fails { pix.Error } {
+    let f = plain_file(p, seed)
+    let s = read(f.bytes)?
+    let one = provide { std.tasks.Tasks.Deterministic } {
+        assert std.tasks.Tasks.width() == 1
+        read(f.bytes)?
+    }
+    s.w.to_u64() == p.w && s.h.to_u64() == p.h && s.samples == f.samples && one.samples == f.samples
+}
+
+test "lossless files give the samples that a plain encoder saw" {
+    provide { std.tasks.PoolTasks } {
+        for seed in 0..6u64 {
+            assert right(Plan { w: 38 + 2 * seed, h: 22, tile_w: 38 + 2 * seed, tile_h: 22, levels: 0, mixed: false, later: seed % 2 == 1, colors: seed % 4 }, seed)?
+        }
+        // Two tiles beside each other, and four.
+        assert right(Plan { w: 72, h: 20, tile_w: 36, tile_h: 20, levels: 0, mixed: false, later: false }, 7)?
+        assert right(Plan { w: 70, h: 32, tile_w: 36, tile_h: 16, levels: 0, mixed: false, later: false }, 8)?
+    }
+}
+
+test "wavelet files give the samples that a plain encoder saw" {
+    provide { std.tasks.PoolTasks } {
+        for seed in 0..16u64 {
+            let (w, h) = (40 + 2 * (seed % 9), 36 + 2 * (seed % 7))
+            assert right(Plan { w, h, tile_w: w, tile_h: h, levels: 1 + seed % 3, mixed: seed % 4 < 2, later: seed % 2 == 1, colors: seed / 4 }, seed)?
+        }
+        // Rows of several workers.
+        assert right(Plan { w: 48, h: 612, tile_w: 48, tile_h: 612, levels: 3, mixed: true, later: true }, 20)?
+        for half in 9..13u64 {
+            assert right(Plan { w: 8 * half, h: 40, tile_w: 4 * half, tile_h: 40, levels: 3, mixed: true, later: half % 2 == 1 }, half)?
+        }
+    }
+}
+
+test "mixed planes are white at the depth they have, which may be another than that of the samples" {
+    provide { std.tasks.PoolTasks } {
+        let p = Plan { w: 40, h: 24, tile_w: 40, tile_h: 24, levels: 1, mixed: true, later: false, deeper: true }
+        assert right(p, 1)?
+        assert read(plain_file(p, 1).bytes)?.white == 16383
+        // Others are white at the depth of the samples.
+        assert read(plain_file(Plan { mixed: false, ..p }, 1).bytes)?.white == 4095
+    }
+}
+
+test "bands of a tile next to another are as long as in the files of cameras" {
+    for (n, low, high) in [(1782u64, [893u64, 447, 224], [892u64, 447, 224]), (1722, [863, 433, 217], [862, 432, 217]),
+        (1596, [799, 401, 201], [799, 400, 201]), (1572, [787, 395, 198], [787, 394, 198]), (1408, [705, 353, 177], [705, 353, 177])] {
+        let left = splits(n, 3, false, true)
+        let right = splits(n, 3, true, false)
+        for k in 0..3u64 { assert left[k].low == low[k] && left[k].high == high[k] && left[k].lead == 0 && right[k].lead == 1 }
+        // Bands at the edge of the picture hold every coefficient once.
+        assert right[0].low + right[0].high == n + 1
+    }
+}
+
+test "the boxes tell levels, balance, picture and previews" {
+    provide { std.tasks.PoolTasks } {
+        let bytes = plain_file(Plan { w: 40, h: 24, tile_w: 40, tile_h: 24, levels: 0, mixed: false, later: false }, 1).bytes
+        assert sniff(bytes)
+        let s = read(bytes)?
+        assert s.mosaic == .Bayer([0u8, 1, 1, 2])
+        assert s.crop == pix.raw.sensor.Area { x: 4, y: 2, w: 32, h: 20 }
+        assert s.black == [511u16, 512, 513, 514]
+        assert s.white == 16383
+        assert s.gains == [2.0f32, 1.0, 1.5]
+        assert s.orientation == pix.Orientation.from_exif(8)
+        // The matrix of the listed model whose name begins this one's.
+        assert s.from_xyz[0] == 0.8532
+        assert probe(bytes)? == pix.raw.sensor.Frame { w: 40, h: 24, crop: s.crop, orientation: s.orientation }
+        let found = previews(bytes)
+        assert found.len() == 1 && bytes[found[0].0] == 0xFF && found[0].1 - found[0].0 == 4
+        assert previews(bytes[0..8]).is_empty()
+        let mixed = plain_file(Plan { w: 40, h: 24, tile_w: 40, tile_h: 24, levels: 0, mixed: true, later: false }, 1).bytes
+        assert (try read(mixed)).is_err()
+        // No columns.
+        let format: u64 = 0
+        while bytes[format..format + 4] != b"CMP1" { format += 1 }
+        let empty = bytes.clone()
+        for i in 0..4u64 { empty[format + 12 + i] = 0 }
+        assert (try probe(empty)).is_err()
+        // A file that was cut off tells its size, but gives neither samples nor a JPEG that is not all there.
+        let cut = bytes.len() - 900
+        assert probe(bytes[0..cut])?.w == 40 && (try read(bytes[0..cut])).is_err()
+        let jpeg = bytes.clone()
+        std.slice.copy_from(mut jpeg[format..format + 4], b"JPEG")
+        assert previews(jpeg).len() == 2 && previews(jpeg[0..cut]).len() == 1
+    }
+}
+
+test "cut and damaged CR3 files end in samples or an error" {
+    provide { std.tasks.PoolTasks } {
+        let sources = [
+            plain_file(Plan { w: 32, h: 20, tile_w: 32, tile_h: 20, levels: 0, mixed: false, later: false }, 1).bytes,
+            plain_file(Plan { w: 72, h: 20, tile_w: 36, tile_h: 20, levels: 3, mixed: true, later: false }, 2).bytes,
+            plain_file(Plan { w: 40, h: 36, tile_w: 40, tile_h: 36, levels: 3, mixed: true, later: true }, 3).bytes,
+        ]
+        for src in sources {
+            // The notes at the end may be missing.
+            for k in 0..src.len() / 3 { assert (try read(src[0..3 * k])).is_err() || 3 * k >= src.len() - 860 }
+        }
+        let s: u64 = 20261225
+        let read_well: u64 = 0
+        for i in 0..500u64 {
+            let bytes = sources[i % 3].clone()
+            for _ in 0..1 + (s >> 62) {
+                s = step(s)
+                let at = (s >> 16) % bytes.len()
+                bytes[at] = if s >> 63 == 0 { (s >> 48).to_u8() } else { bytes[at] ^ (1u8 << (s >> 48 & 7).to_u8()) }
+            }
+            if (try read(bytes)) is .Ok(sensor) {
+                assert sensor.samples.len() == sensor.w.to_u64() * sensor.h.to_u64()
+                assert sensor.crop.x + sensor.crop.w <= sensor.w && sensor.crop.y + sensor.crop.h <= sensor.h
+                read_well += 1
+            }
+        }
+        assert read_well > 30
+    }
+}
+
+/// Whether a file is read on all cores, and on one.
+priv fn read_both(bytes: [u8]) -> (bool, bool) needs { std.tasks.Tasks } {
+    let all = try read(bytes)
+    let one = provide { std.tasks.Tasks.Deterministic } { try read(bytes) }
+    (all.is_ok(), one.is_ok())
+}
+
+test "lossless files are judged alike on any number of cores" {
+    provide { std.tasks.PoolTasks } {
+        let bytes = plain_file(Plan { w: 40, h: 24, tile_w: 40, tile_h: 24, levels: 0, mixed: false, later: true }, 1).bytes
+        let tile: u64 = 0
+        while std.bytes.load_u16_be(bytes, tile) != TILE_MARK + LATER { tile += 1 }
+        let band = tile
+        while std.bytes.load_u16_be(bytes, band) != BAND_MARK + LATER { band += 1 }
+        // Bytes between the tile's start and its planes, of which the first ones are its steps.
+        let before = word(bytes, tile + 12) + std.bytes.load_u16_be(bytes, tile + 16).to_u64()
+        // Steps mean nothing to lossless planes, so broken ones do not matter.
+        let short = bytes.clone()
+        short[tile + 15] = 1
+        short[tile + 17] = (before - 1).to_u8()
+        short[tile + 16] = ((before - 1) >> 8).to_u8()
+        assert read_both(short) == (true, true)
+        // A band that asks for steps in a tile without any.
+        for i in 12..16u64 { short[tile + i] = 0 }
+        short[tile + 17] = before.to_u8()
+        short[tile + 16] = (before >> 8).to_u8()
+        short[band + 11] = 1
+        assert read_both(short) == (false, false)
+    }
+}
+
+/// Two rows whose second one lifts the parameter to 16 by codes with escapes and lets it fall again, which
+/// no samples do. The row above is all zeros, so every place with zeros around it starts with a bit for a run.
+priv fn steep_stream() -> Vec<u8> {
+    let c = plain_coder()
+    for _ in 0..15 { put(mut c, 1, 2) }
+    put(mut c, 1, 1)
+    for i in 0..16u64 {
+        // Numbers come in pairs that add up to nothing, so the flat places are the even ones.
+        let v: u64 = if i < 8 { (1 << 20) - (i & 1) } else { 0 }
+        if i < 15 && i % 2 == 0 || i >= 8 && i < 15 { put(mut c, 0, 1) }
+        put_number(mut c, v, ESCAPE, WIDE)
+        c.k = if i < 8 { c.k + 2 } else { c.k.saturating_sub(1) }
+    }
+    for _ in 0..8 { c.bytes.push(0) }
+    c.bytes.clone()
+}
+
+test "two planes at a time refuse what one plane refuses" {
+    let src = steep_stream()
+    let band = Band { from: 0, to: src.len(), w: 16, h: 2, lead: 0, level: 0, base: 1, factor: 0, predicted: true }
+    assert (try lossless_plane(src, band, 14)).is_err()
+    assert (try lossless_pair(src, band, band, 14)).is_err()
+}

@@ -1,0 +1,100 @@
+/// Syntax of coding units predicted from other pictures (H.265 sections 7.3.8.5, 7.3.8.6 and 7.3.8.9). It is read to
+/// stay in step with the stream; motion is not kept, because these units are not reconstructed.
+namespace pix.hevc
+
+/// Reads a skipped unit, which has a merge index and no residual.
+pub fn Walk.merge_only(mut w: Walk, h: Header, data: [u8]) -> bool {
+    w.merge_index(h, data)
+    false
+}
+
+priv fn Walk.merge_index(mut w: Walk, h: Header, data: [u8]) {
+    if h.merge_candidates < 2 || w.cabac.bin(data, mut w.ctx, CTX_MERGE_INDEX) == 0 { return }
+    let i: u32 = 1
+    while i < h.merge_candidates - 1 && w.cabac.bypass(data, 1) == 1 { i += 1 }
+}
+
+/// Reads the partitions of an inter unit and returns whether a residual follows.
+pub fn Walk.inter_unit(mut w: Walk, s: Setup, h: Header, data: [u8], mut u: CodingUnit, depth: u64) -> bool {
+    let n = 1u64 << u.log2
+    let least = u.log2 == s.sps.log2_min_cb.to_u64()
+    // Sizes of the partitions; only the count and the smallest size matter to the syntax.
+    let parts: Vec<(u64, u64)> = if w.cabac.bin(data, mut w.ctx, CTX_PART_MODE) == 1 {
+        [(n, n)]
+    } else if w.cabac.bin(data, mut w.ctx, CTX_PART_MODE + 1) == 1 {
+        w.halves(s, data, n, least, true)
+    } else if least && u.log2 > 3 && w.cabac.bin(data, mut w.ctx, CTX_PART_MODE + 2) == 0 {
+        [(n / 2, n / 2), (n / 2, n / 2), (n / 2, n / 2), (n / 2, n / 2)]
+    } else {
+        w.halves(s, data, n, least, false)
+    }
+    let merged = false
+    for p in parts { merged = w.prediction_unit(h, data, p.0 + p.1, depth) }
+    u.most_depth = s.sps.inter_split_depth.to_u64()
+    u.implied_split = u.most_depth == 0 && parts.len() > 1
+    if parts.len() == 1 && merged { return true }
+    w.cabac.bin(data, mut w.ctx, CTX_ROOT_CBF) == 1
+}
+
+/// Two partitions one above the other (`stacked`) or side by side, equal or one to three.
+priv fn Walk.halves(mut w: Walk, s: Setup, data: [u8], n: u64, least: bool, stacked: bool) -> Vec<(u64, u64)> {
+    let first = n / 2
+    if !least && s.sps.asymmetric && w.cabac.bin(data, mut w.ctx, CTX_PART_MODE + 3) == 0 {
+        first = if w.cabac.bypass(data, 1) == 0 { n / 4 } else { n - n / 4 }
+    }
+    if stacked { [(n, first), (n, n - first)] } else { [(first, n), (n - first, n)] }
+}
+
+/// Reads one prediction unit and returns whether it is merged. `perimeter` is its width plus its height.
+priv fn Walk.prediction_unit(mut w: Walk, h: Header, data: [u8], perimeter: u64, depth: u64) -> bool {
+    if w.cabac.bin(data, mut w.ctx, CTX_MERGE_FLAG) == 1 {
+        w.merge_index(h, data)
+        return true
+    }
+    let first = true
+    let second = false
+    if h.kind == SliceKind.B {
+        if perimeter != 12 && w.cabac.bin(data, mut w.ctx, CTX_INTER_DIR + depth) == 1 {
+            second = true
+        } else {
+            second = w.cabac.bin(data, mut w.ctx, CTX_INTER_DIR + 4) == 1
+            first = !second
+        }
+    }
+    if first {
+        w.reference_index(data, h.refs_l0)
+        w.motion_delta(data)
+        w.cabac.bin(data, mut w.ctx, CTX_MV_PREDICTOR)
+    }
+    if second {
+        w.reference_index(data, h.refs_l1)
+        if !(h.mvd_l1_zero && first) { w.motion_delta(data) }
+        w.cabac.bin(data, mut w.ctx, CTX_MV_PREDICTOR)
+    }
+    false
+}
+
+priv fn Walk.reference_index(mut w: Walk, data: [u8], count: u32) {
+    let i: u32 = 0
+    while i + 1 < count {
+        let bin = if i < 2 { w.cabac.bin(data, mut w.ctx, CTX_REF_INDEX + i.to_u64()) } else { w.cabac.bypass(data, 1) }
+        if bin == 0 { return }
+        i += 1
+    }
+}
+
+priv fn Walk.motion_delta(mut w: Walk, data: [u8]) {
+    let some = [false; 2]
+    let more = [false; 2]
+    for i in 0..2 { some[i] = w.cabac.bin(data, mut w.ctx, CTX_MV_DELTA) == 1 }
+    for i in 0..2 { more[i] = some[i] && w.cabac.bin(data, mut w.ctx, CTX_MV_DELTA + 1) == 1 }
+    for i in 0..2 {
+        if more[i] {
+            // First order Exp-Golomb.
+            let k: u64 = 1
+            while k < 17 && w.cabac.bypass(data, 1) == 1 { k += 1 }
+            w.cabac.bypass(data, k)
+        }
+        if some[i] { w.cabac.bypass(data, 1) }
+    }
+}

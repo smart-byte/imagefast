@@ -1,0 +1,249 @@
+/// A lossy frame: brightness and colours as cosine waves of blocks, at the precision that the quality asks for. Follows
+/// libjxl's enc_frame.cc and libjxl-tiny's (BSD-3).
+namespace pix.jxl.encode
+
+/// The coded groups, and how often each symbol occurs in them.
+priv struct Coded { groups: Vec<(u64, Piece)>, counts: Vec<u32>, alpha_counts: Vec<u32> }
+
+priv fn write_lossy_frame(mut b: Bits, f: Finish, alpha: bool) {
+    // Not all the defaults; a regular frame, made of waves, without flags, not upsampled.
+    b.put(0, 1 + 2 + 1 + 2 + 2)
+    if alpha { b.put(0, 2) }
+    b.put(f.red, 3)
+    b.put(FINER_BLUE, 3)
+    // One pass, not cropped, in place of what is there; the last frame, without a name.
+    b.put(0, 5)
+    if alpha { b.put(0, 2) }
+    b.put(1, 3)
+    // No blur, but the edge-preserving filter with its usual settings; no extensions of this or of the frame.
+    b.put(0, 2)
+    b.put(f.smooth, 2)
+    if f.smooth > 0 { b.put(0, 3) }
+    b.put(0, 4)
+}
+
+/// The parameters that hold for the whole picture, and the tree with its codes.
+priv fn write_global(mut b: Bits, f: Finish, t: Tree, codes: Codes) {
+    // The usual steps for the means.
+    b.flag(true)
+    b.choose(f.global, [Field { offset: 1, n: 11 }, Field { offset: 2049, n: 11 }, Field { offset: 4097, n: 12 }, Field { offset: 8193, n: 16 }])
+    b.choose(f.low, [Field { offset: 16, n: 0 }, Field { offset: 1, n: 5 }, Field { offset: 1, n: 8 }, Field { offset: 1, n: 16 }])
+    // Kinds of blocks that do not depend on the means or the fineness.
+    b.put(0, 1 + 4 * 4)
+    write_map(mut b, block_kinds(), KINDS)
+    // The usual rule for how colours follow brightness; then the tree.
+    b.put(0b11, 2)
+    t.write(mut b, codes)
+}
+
+/// A picture of `w` by `h` pixels. `alpha` tells whether its alpha channel counts.
+@derive(Copy)
+priv struct Picture { w: u64, h: u64, alpha: bool }
+
+/// The rows and columns around a group of planes that go into its colours, too.
+priv const MARGIN: u64 = 2
+
+/// The part of a plane from column `x` and row `y` on that has `w` by `h` pixels of the picture, or fewer at its end.
+priv fn cut(p: pix.Plane, of: (u64, u64), x: u64, y: u64, w: u64, h: u64) -> pix.Plane {
+    let (sx, sy) = (if p.w.to_u64() < of.0 { 2u64 } else { 1 }, if p.h.to_u64() < of.1 { 2u64 } else { 1 })
+    let (cols, rows) = (ceil_div(w, sx), ceil_div(h, sy))
+    let data: Vec<u8> = Vec.with_capacity(cols * rows)
+    for r in 0..rows {
+        let from = (y / sy + r) * p.stride + x / sx
+        data.push_bytes(p.data[from..from + cols])
+    }
+    pix.Plane { w: cols.to_u32(), h: rows.to_u32(), stride: cols, data }
+}
+
+/// The pixels of a group of planes as RGBA, with a margin, and where the group begins among them.
+priv fn convert(yuv: pix.Yuv, x: u64, y: u64, w: u64, h: u64) -> (pix.Raster, u64) {
+    let of = (yuv.w.to_u64(), yuv.h.to_u64())
+    let (left, top) = (std.num.min(x, MARGIN), std.num.min(y, MARGIN))
+    let (cols, rows) = (std.num.min(w + left + MARGIN, of.0 - x + left), std.num.min(h + top + MARGIN, of.1 - y + top))
+    let part = pix.Yuv {
+        w: cols.to_u32(), h: rows.to_u32(), matrix: yuv.matrix, full_range: yuv.full_range,
+        y: cut(yuv.y, of, x - left, y - top, cols, rows), cb: cut(yuv.cb, of, x - left, y - top, cols, rows), cr: cut(yuv.cr, of, x - left, y - top, cols, rows),
+        alpha: if yuv.alpha is .Some(a) { .Some(cut(a, of, x - left, y - top, cols, rows)) } else { .None },
+    }
+    let r = provide { std.tasks.Tasks.Deterministic } { pix.color.yuv_to_rgba(part) }
+    (r, 4 * (top * cols + left))
+}
+
+/// Codes group `i`.
+priv fn Coded.code(mut c: Coded, v: View, l: Light, s: Steps, scans: Scans, alpha: bool, i: u64, mut desk: Desk) {
+    let piece = code_group(v, l, s, scans, mut desk, mut c.counts)
+    if alpha {
+        piece.alpha = Vec.filled(v.w * v.h, 0)
+        channel_symbols(v.data[v.step - 1..], v.step, v.stride, v.w, v.h, mut piece.alpha, mut c.alpha_counts)
+    }
+    c.groups.push((i, move piece))
+}
+
+/// Codes the groups of a picture. Returns also how often the symbols of the waves and those of the alpha channel occur.
+priv fn code_groups(pixels: pix.Pixels, p: Picture, l: Light, s: Steps) -> (Vec<Piece>, Vec<u32>, Vec<u32>) needs { std.tasks.Tasks } {
+    let across = ceil_div(p.w, GROUP)
+    let n = across * ceil_div(p.h, GROUP)
+    let next = std.sync.Atomic.new(0u64)
+    let made = Scans.new()
+    let scans = made.view()
+    // A worker has its own scratch and counts, which a narrow strip of small groups does not pay for.
+    let workers = std.num.min(ceil_div(p.w * p.h, GROUP * GROUP), std.tasks.Tasks.width())
+    let coded = std.tasks.run_workers<Coded>(workers) { _ =>
+        let own = Coded { groups: [], counts: Vec.filled(SYMBOLS, 0), alpha_counts: Vec.filled(SYMBOLS, 0) }
+        let room = Desk.new()
+        let desk = room.view_of_mut()
+        let i = next.fetch_add(1, .Relaxed)
+        while i < n {
+            let (x, y) = (i % across * GROUP, i / across * GROUP)
+            let (w, h) = (std.num.min(GROUP, p.w - x), std.num.min(GROUP, p.h - y))
+            match pixels {
+                .Packed(r) => {
+                    let step = r.layout.channels()
+                    let v = View { data: r.data[(y * p.w + x) * step..], stride: p.w * step, step, w, h }
+                    own.code(v, l, s, scans, p.alpha, i, mut desk[0])
+                },
+                .Planar(yuv) => {
+                    let (r, from) = convert(yuv, x, y, w, h)
+                    let v = View { data: r.data[from..], stride: r.stride(), step: 4, w, h }
+                    own.code(v, l, s, scans, p.alpha, i, mut desk[0])
+                },
+            }
+            i = next.fetch_add(1, .Relaxed)
+        }
+        own
+    }
+    let pieces: Vec<Piece> = Vec.from_fn(n) { _ => Piece { low: [], shapes: [], tints: [[], []] } }
+    let (counts, alpha_counts): (Vec<u32>, Vec<u32>) = (Vec.filled(SYMBOLS, 0), Vec.filled(SYMBOLS, 0))
+    for k in 0..coded.len() {
+        for i in 0..SYMBOLS { counts[i] += coded[k].counts[i] }
+        if p.alpha { for i in 0..SYMBOLS { alpha_counts[i] += coded[k].alpha_counts[i] } }
+        for i in 0..coded[k].groups.len() { std.mem.swap(mut pieces[coded[k].groups[i].0], mut coded[k].groups[i].1) }
+    }
+    (pieces, counts, alpha_counts)
+}
+
+/// Codes a picture as a file.
+priv fn encode_lossy(pixels: pix.Pixels, options: Options) -> Vec<u8> needs { std.tasks.Tasks } {
+    let gray = match pixels { .Packed(r) => r.layout.channels() < 3, .Planar(_) => false }
+    let light = if options.icc.is_empty() { Option.Some(Light.srgb()) } else { (try Light.of_profile(options.icc, gray)).ok() }
+    if light is .Some(l) {
+        let by_group = match pixels { .Packed(_) => true, .Planar(yuv) => is_usual(yuv) }
+        if by_group { return encode_waves(pixels, l.view(), options) }
+    }
+    let r = match pixels { .Packed(r) => r.clone(), .Planar(yuv) => pix.color.yuv_to_rgba(yuv) }
+    if light is .Some(l) { return encode_waves(.Packed(move r), l.view(), options) }
+    // The profile is more than a formula. If it makes no sense at all, the pixels are taken for sRGB.
+    let _changed = (try pix.icc.to_srgb(mut r, options.icc)).is_ok()
+    encode_waves(.Packed(move r), Light.srgb().view(), Options { icc: [], ..options })
+}
+
+/// Whether the chroma planes have all or half of the rows and columns, so that they can be converted group by group.
+priv fn is_usual(yuv: pix.Yuv) -> bool {
+    let (w, h) = (yuv.w.to_u64(), yuv.h.to_u64())
+    pix.color.Ratio.of(yuv.cb, w, h) != .Other && pix.color.Ratio.of(yuv.cr, w, h) != .Other
+}
+
+priv fn encode_waves(pixels: pix.Pixels, light: Light, options: Options) -> Vec<u8> needs { std.tasks.Tasks } {
+    let (w, h, gray, alpha) = match pixels {
+        .Packed(r) => (r.w, r.h, r.layout.channels() < 3, r.layout.channels() % 2 == 0 && !is_opaque(r)),
+        .Planar(yuv) => (yuv.w, yuv.h, false, if yuv.alpha is .Some(a) { !is_full(a) } else { false }),
+    }
+    let p = Picture { w: w.to_u64(), h: h.to_u64(), alpha }
+    let made = Steps.new(options.quality)
+    let s = made.view()
+    let b = Bits {}
+    let head = Head { w: p.w, h: p.h, gray, alpha, own_space: true, orientation: options.orientation, icc: options.icc }
+    head.write(mut b)
+    write_lossy_frame(mut b, s.finish, alpha)
+    let (pieces, counts, alpha_counts) = code_groups(pixels, p, light, s)
+    join(mut b, head, write_lossy_sections(p, s.finish, mut pieces, counts, alpha_counts))
+}
+
+/// Whether all samples of a plane are 255.
+priv fn is_full(p: pix.Plane) -> bool {
+    for y in 0..p.h.to_u64() { if !ends_opaque(p.data[y * p.stride..y * p.stride + p.w.to_u64()], 1) { return false } }
+    true
+}
+
+/// The sections of a frame, or a single one with everything if there is only one group.
+priv fn write_lossy_sections(p: Picture, f: Finish, mut pieces: Vec<Piece>, counts: [u32], alpha_counts: [u32]) -> Vec<Vec<u8>> needs { std.tasks.Tasks } {
+    let (blocks_w, blocks_h) = (ceil_div(p.w, 8), ceil_div(p.h, 8))
+    let parts = squares(blocks_w, blocks_h, PART_BLOCKS)
+    let alone = pieces.len() == 1
+    let (contexts, tree_parts) = contexts_of(parts, p.alpha, alone)
+    let coarse = std.tasks.par_map_dynamic<u64, Coarse>([i for i in 0..parts], 1) { i => code_part(pieces, blocks_w, blocks_h, i, contexts) }
+    let low_counts = alpha_counts.to_vec()
+    for c in coarse {
+        count(c.low, mut low_counts)
+        count(c.layout, mut low_counts)
+    }
+    let tree = Tree.new(low_counts, tree_parts)
+    let codes = Codes.new(low_counts, tree.map)
+    let b = Bits {}
+    write_global(mut b, f, tree, codes)
+    // The alpha channel begins here, but only that of a single group has its samples here, too.
+    if p.alpha { b.put(STREAM_HEAD.0, STREAM_HEAD.1) }
+    if p.alpha && alone { codes.append(mut b, pieces[0].alpha) }
+    let out: Vec<Vec<u8>> = []
+    for i in 0..parts {
+        if !alone { out.push(finish_section(mut b)) }
+        // No more precision for the means than usual.
+        b.put(0, 2)
+        b.put(STREAM_HEAD.0, STREAM_HEAD.1)
+        codes.append(mut b, coarse[i].low)
+        b.put(coarse[i].blocks - 1, bits_for(blocks_of(blocks_w, blocks_h, i)))
+        b.put(STREAM_HEAD.0, STREAM_HEAD.1)
+        codes.append(mut b, coarse[i].layout)
+    }
+    if !alone { out.push(finish_section(mut b)) }
+    let fine = write_wave_codes(mut b, pieces.len(), counts)
+    if alone { fine.append(mut b, pieces[0].symbols) }
+    out.push(finish_section(mut b))
+    if !alone { out.append_move(write_groups(mut pieces, fine, if p.alpha { .Some(codes) } else { .None })) }
+    out
+}
+
+/// Makes the codes for the coefficients of all groups and describes them.
+priv fn write_wave_codes(mut b: Bits, groups: u64, counts: [u32]) -> Codes {
+    let map = cluster(counts, JOINED)
+    let codes = Codes.new(counts, map)
+    // The usual weights, one set of codes, the usual order of coefficients.
+    b.flag(true)
+    b.put(0, bits_for(groups))
+    b.put(3, 2)
+    b.put(0, 13)
+    codes.write(mut b, [map[c.to_u64()] for c in all_contexts()])
+    codes
+}
+
+/// A section for each group: the coefficients, and the alpha channel if there are codes for one.
+priv fn write_groups(mut pieces: Vec<Piece>, codes: Codes, alpha: Option<view Codes>) -> Vec<Vec<u8>> needs { std.tasks.Tasks } {
+    let lists: Vec<Vec<u16>> = Vec.from_fn(pieces.len()) { i => std.mem.take(mut pieces[i].symbols) }
+    let next = std.sync.Atomic.new(0u64)
+    // Four lists at a time take a worker little longer than one.
+    let workers = std.num.min(ceil_div(lists.len(), 4), std.tasks.Tasks.width())
+    let done = std.tasks.run_workers<Vec<(u64, Bits)>>(workers) { _ =>
+        let own = codes.code_lists(lists, (0, 0), next, 4)
+        if alpha is .Some(a) {
+            for d in mut own {
+                d.1.put(STREAM_HEAD.0, STREAM_HEAD.1)
+                a.append(mut d.1, pieces[d.0].alpha)
+            }
+        }
+        own
+    }
+    let out: Vec<Vec<u8>> = [[] for _l in lists]
+    for i in 0..done.len() { for k in 0..done[i].len() { out[done[i][k].0] = finish_section(mut done[i][k].1) } }
+    out
+}
+
+/// How many of `w` by `h` blocks part `i` covers.
+priv fn blocks_of(w: u64, h: u64, i: u64) -> u64 {
+    let across = ceil_div(w, PART_BLOCKS)
+    std.num.min(PART_BLOCKS, w - i % across * PART_BLOCKS) * std.num.min(PART_BLOCKS, h - i / across * PART_BLOCKS)
+}
+
+priv fn finish_section(mut b: Bits) -> Vec<u8> {
+    b.align()
+    std.mem.take(mut b.out)
+}

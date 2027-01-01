@@ -1,0 +1,208 @@
+/// Loops over rows of values, plain enough for the compiler to turn them into vectors. A comparison takes the place of
+/// `std.num.max` there, which also puts numbers that are none in order.
+namespace pix.raw.sigma
+
+/// Rows of numbers with one more column on each side, which repeats the one beside it.
+pub struct Rows { w: u64, at: Vec<f32> }
+
+pub fn Rows.new(count: u64, w: u64) -> Rows { Rows { w, at: Vec.filled<f32>(count * (w + 2), 0.0) } }
+pub fn Rows.row(r: Rows, i: u64) -> [f32] { r.at[i * (r.w + 2)..(i + 1) * (r.w + 2)] }
+/// Row `i` without the columns added to it.
+pub fn Rows.inner(r: Rows, i: u64) -> [f32] { r.at[r.place(i)..r.place(i) + r.w] }
+pub fn Rows.place(r: Rows, i: u64) -> u64 { i * (r.w + 2) + 1 }
+pub fn Rows.close(mut r: Rows, i: u64) {
+    let from = r.place(i)
+    r.at[from - 1] = r.at[from]
+    r.at[from + r.w] = r.at[from + r.w - 1]
+}
+
+/// `count` rows of layer `c` from row `from` on, and beyond the layer the row at its edge. Of the top layer the means of the
+/// samples that lie on one of the others.
+priv fn rows_of(parts: [Vec<u16>], c: u64, s: Shape, scale: Scale, from: i64, count: u64) -> Rows {
+    let out = Rows.new(count, s.w)
+    for k in 0..count {
+        let y = std.num.clamp(from + k.to_i64(), 0, s.h.to_i64() - 1).to_u64()
+        let to = out.place(k)
+        if c == 2 {
+            let at = y * 2 * s.top_w
+            halve(parts[2][at..at + s.w * 2], parts[2][at + s.top_w..at + s.top_w + s.w * 2], scale.black[2], scale.times[2], mut out.at[to..to + s.w])
+        } else {
+            level(parts[c][y * s.w..(y + 1) * s.w], scale.black[c], scale.times[c], mut out.at[to..to + s.w])
+        }
+        out.close(k)
+    }
+    out
+}
+
+/// Samples as values, black being 0 and full 1.
+@inline(never) @overflow(wrap)
+priv fn level(row: [u16], black: f32, times: f32, mut out: [f32]) requires row.len == out.len {
+    for x in 0..out.len { out[x] = (row[x].to_f32() - black) * times }
+}
+
+/// The same for sample `c` of every three.
+@inline(never) @overflow(wrap)
+priv fn level_third(row: [u16], c: u64, black: f32, times: f32, mut out: [f32]) requires row.len == out.len * 3 && c < 3 {
+    for x in 0..out.len { out[x] = (row[x * 3 + c].to_f32() - black) * times }
+}
+
+/// The means of the four samples that lie on one of the lower layers.
+@inline(never) @overflow(wrap)
+priv fn halve(a: [u16], b: [u16], black: f32, times: f32, mut out: [f32]) requires a.len == out.len * 2 && b.len == a.len {
+    let (less, more) = (black * 4.0, times * 0.25)
+    for x in 0..out.len {
+        let sum = a[x * 2].to_u32() + a[x * 2 + 1].to_u32() + b[x * 2].to_u32() + b[x * 2 + 1].to_u32()
+        out[x] = (sum.to_f32() - less) * more
+    }
+}
+
+/// `part` of the way from `a` to `b`.
+@inline(never) @overflow(wrap)
+priv fn between(a: [f32], b: [f32], part: f32, mut out: [f32]) requires a.len == out.len && b.len == out.len {
+    for x in 0..out.len { out[x] = a[x] + part * (b[x] - a[x]) }
+}
+
+@inline(never) @overflow(wrap)
+priv fn product(gains: [f32], mut row: [f32]) requires gains.len == row.len { for x in 0..row.len { row[x] = row[x] * gains[x] } }
+
+@inline(never) @overflow(wrap)
+priv fn add3(a: [f32], b: [f32], c: [f32], mut out: [f32]) requires a.len == out.len && b.len == out.len && c.len == out.len {
+    for x in 0..out.len { out[x] = a[x] + b[x] + c[x] }
+}
+
+/// The sum in each column of the products of three rows with those of the top layer.
+@inline(never) @overflow(wrap)
+priv fn products(a: [f32], b: [f32], c: [f32], d: [f32], e: [f32], f: [f32], mut out: [f32])
+    requires a.len == out.len && b.len == out.len && c.len == out.len && d.len == out.len && e.len == out.len && f.len == out.len {
+    for x in 0..out.len { out[x] = a[x] * d[x] + b[x] * e[x] + c[x] * f[x] }
+}
+
+/// What the columns of three rows add up to: the values of the top layer, their squares, the values of a lower layer and
+/// their products with those of the top one.
+priv struct Sums { light: Vec<f32>, squares: Vec<f32>, values: Vec<f32>, products: Vec<f32> }
+
+priv fn sums_for(w: u64) -> Sums {
+    let none = Vec.filled<f32>(w + 2, 0.0)
+    Sums { light: none.clone(), squares: none.clone(), values: none.clone(), products: none }
+}
+
+/// For rows `k` to `k + 2`.
+priv fn sum_up(mut s: Sums, own: Rows, top: Rows, k: u64) {
+    add3(top.row(k), top.row(k + 1), top.row(k + 2), mut s.light)
+    products(top.row(k), top.row(k + 1), top.row(k + 2), top.row(k), top.row(k + 1), top.row(k + 2), mut s.squares)
+    add3(own.row(k), own.row(k + 1), own.row(k + 2), mut s.values)
+    products(own.row(k), own.row(k + 1), own.row(k + 2), top.row(k), top.row(k + 1), top.row(k + 2), mut s.products)
+}
+
+/// The slope of the line through the three by three points around each column. Detail no larger than the noise counts as grey.
+@inline(never) @overflow(wrap)
+priv fn slopes_of(light: [f32], squares: [f32], values: [f32], products: [f32], grey: f32, noise: f32, mut out: [f32])
+    requires light.len == out.len + 2 && squares.len == out.len + 2 && values.len == out.len + 2 && products.len == out.len + 2 {
+    let steepest = STEEPEST * grey
+    for x in 0..out.len {
+        let t = (light[x] + light[x + 1] + light[x + 2]) * NINTH
+        let v = (values[x] + values[x + 1] + values[x + 2]) * NINTH
+        let spread = (squares[x] + squares[x + 1] + squares[x + 2]) * NINTH - t * t
+        let common = (products[x] + products[x + 1] + products[x + 2]) * NINTH - t * v
+        let least = 4.0 * noise * lit(t)
+        let slope = (common + least * grey) / (above(spread, 0.0) + least + 1e-12)
+        let some = above(slope, 0.0)
+        out[x] = if some < steepest { some } else { steepest }
+    }
+}
+
+/// The height of the line through the mean of the three by three points around each column.
+@inline(never) @overflow(wrap)
+priv fn heights_of(light: [f32], values: [f32], slope: [f32], mut out: [f32]) requires light.len == out.len + 2 && values.len == out.len + 2 && slope.len == out.len {
+    for x in 0..out.len { out[x] = (values[x] + values[x + 1] + values[x + 2] - slope[x] * (light[x] + light[x + 1] + light[x + 2])) * NINTH }
+}
+
+/// The height of the line that goes through the samples themselves.
+@inline(never) @overflow(wrap)
+priv fn heights_at(row: [f32], top: [f32], slope: [f32], mut out: [f32]) requires row.len == out.len && top.len == out.len && slope.len == out.len {
+    for x in 0..out.len { out[x] = row[x] - slope[x] * top[x] }
+}
+
+/// The variance that means nothing: that of the noise, and at edges what comes from the layers not being equally sharp.
+@inline(never) @overflow(wrap)
+priv fn doubt(light: [f32], squares: [f32], grey: f32, noise: f32, mut out: [f32]) requires light.len == out.len + 2 && squares.len == out.len + 2 {
+    let share = UNEQUAL * grey * grey
+    for x in 0..out.len {
+        let t = (light[x] + light[x + 1] + light[x + 2]) * NINTH
+        let spread = (squares[x] + squares[x + 1] + squares[x + 2]) * NINTH - t * t
+        out[x] = noise * lit(t) + share * above(spread, 0.0)
+    }
+}
+
+/// What the lines of the nine neighbourhoods that each sample is in make of it. `slope` and `height` are sums of three rows.
+@inline(never) @overflow(wrap)
+priv fn expect(top: [f32], slope: [f32], height: [f32], mut out: [f32]) requires top.len == out.len && slope.len == out.len + 2 && height.len == out.len + 2 {
+    for x in 0..out.len {
+        out[x] = ((slope[x] + slope[x + 1] + slope[x + 2]) * top[x] + height[x] + height[x + 1] + height[x + 2]) * NINTH
+    }
+}
+
+@inline(never) @overflow(wrap)
+priv fn distances(a: [f32], b: [f32], mut out: [f32]) requires a.len == out.len && b.len == out.len {
+    for x in 0..out.len { out[x] = (a[x] - b[x]) * (a[x] - b[x]) }
+}
+
+/// Samples between what is expected and what they are, the nearer to that the less doubt there is. `off` are sums of three
+/// rows of squared distances.
+@inline(never) @overflow(wrap)
+priv fn settle(row: [f32], expected: [f32], off: [f32], doubts: [f32], black: f32, step: f32, mut out: [u16])
+    requires row.len == out.len && expected.len == out.len && doubts.len == out.len && off.len == out.len + 2 {
+    for x in 0..out.len {
+        let much = (off[x] + off[x + 1] + off[x + 2]) * NINTH
+        let kept = above(1.0 - CERTAIN * doubts[x] / (much + 1e-12), 0.0)
+        out[x] = whole((expected[x] + kept * (row[x] - expected[x])) * step + black)
+    }
+}
+
+/// A row with twice as many columns, at a quarter of the way from row `near` to row `far`.
+@inline(never) @overflow(wrap)
+priv fn widen(near: [f32], far: [f32], mut out: [f32]) requires near.len * 2 == out.len + 4 && far.len == near.len {
+    for x in 0..out.len / 2 {
+        let a = 0.75 * near[x] + 0.25 * far[x]
+        let b = 0.75 * near[x + 1] + 0.25 * far[x + 1]
+        let c = 0.75 * near[x + 2] + 0.25 * far[x + 2]
+        out[x * 2] = 0.25 * a + 0.75 * b
+        out[x * 2 + 1] = 0.75 * b + 0.25 * c
+    }
+}
+
+/// The line at every sample of the top layer.
+@inline(never) @overflow(wrap)
+priv fn follow(top: [f32], slope: [f32], height: [f32], mut out: [f32]) requires top.len == out.len && slope.len == out.len && height.len == out.len {
+    for x in 0..out.len { out[x] = top[x] * slope[x] + height[x] }
+}
+
+/// Whether any value is above `limit`.
+@inline(never) @overflow(wrap)
+priv fn exceeds(row: [f32], limit: f32) -> bool {
+    let count: u32 = 0
+    for x in 0..row.len { count += if row[x] > limit { 1 } else { 0 } }
+    count != 0
+}
+
+/// The finished samples, pixel by pixel.
+@inline(never) @overflow(wrap)
+priv fn weave(a: [f32], b: [f32], c: [f32], mut out: [u16]) requires a.len * 3 == out.len && b.len == a.len && c.len == a.len {
+    let (one, black) = ((WHITE - BLACK).to_f32(), BLACK.to_f32())
+    for x in 0..a.len {
+        out[x * 3] = whole(a[x] * one + black)
+        out[x * 3 + 1] = whole(b[x] * one + black)
+        out[x * 3 + 2] = whole(c[x] * one + black)
+    }
+}
+
+priv const NINTH: f32 = 1.0 / 9.0
+
+@inline(always)
+priv fn above(v: f32, least: f32) -> f32 { if v > least { v } else { least } }
+
+@inline(always) @overflow(wrap)
+priv fn whole(v: f32) -> u16 {
+    let some = above(v + 0.5, 0.0)
+    (if some < 65535.0 { some } else { 65535.0 }).to_i32().to_u16()
+}

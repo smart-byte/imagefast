@@ -1,0 +1,138 @@
+namespace pix.flate
+
+test "a stream cut into pieces decodes to the same bytes" {
+    provide { std.tasks.PoolTasks } { in_pieces()? }
+}
+
+priv fn in_pieces() needs { std.tasks.Tasks } fails { pix.Error } {
+    let data = sample(3000000, 77)
+    let packed = zlib(data, 6)
+    let body = zlib_body(packed)?
+    let out = Vec.zeroed_u8(data.len())
+    let starts = piece_starts(body, body.len() / 9, 9)
+    let n = starts.len()
+    assert n > 4
+    let pieces = decode_pieces(body, starts, out.len())
+    for i in 1..n { assert pieces[i - 1].end == starts[i] }
+    assert pieces[n - 1].last
+    assert join_pieces(body, move pieces, mut out.view_of_mut())? == data.len()
+    assert out == data
+}
+
+test "a wrong guess, a gap and a short output leave the serial result" {
+    provide { std.tasks.PoolTasks } { wrong_pieces()? }
+}
+
+priv fn wrong_pieces() needs { std.tasks.Tasks } fails { pix.Error } {
+    let data = sample(1500000, 78)
+    let packed = zlib(data, 6)
+    let body = zlib_body(packed)?
+    let starts = piece_starts(body, body.len() / 5, 5)
+    assert starts.len() > 2
+    for k in 1..starts.len() {
+        let wrong = starts.clone()
+        wrong[k] = wrong[k] + 1 + k
+        let out = Vec.zeroed_u8(data.len())
+        assert join_pieces(body, decode_pieces(body, wrong, out.len()), mut out.view_of_mut())? == data.len()
+        assert out == data
+        let pieces = decode_pieces(body, starts, data.len())
+        let some: Vec<Piece> = [pieces[0].clone(), pieces[2].clone()]
+        let out = Vec.zeroed_u8(data.len())
+        assert join_pieces(body, move some, mut out.view_of_mut())? == data.len()
+        assert out == data
+        let short = Vec.zeroed_u8(data.len() - k)
+        assert (try join_pieces(body, move pieces, mut short.view_of_mut())).is_err()
+    }
+}
+
+test "damaged long streams give the same result on one core and on all" {
+    provide { std.tasks.PoolTasks } { damaged() }
+}
+
+priv fn damaged() needs { std.tasks.Tasks } {
+    let data = sample(1200000, 79)
+    let packed = zlib(data, 6)
+    let x: u64 = 17
+    for _k in 0..30 {
+        x = (x * 1103515245 + 12345) % 2147483648
+        let victim = packed.clone()
+        let at = (x >> 4) % victim.len()
+        victim[at] = victim[at] ^ (1 << ((x >> 20) % 8).to_u8())
+        let a = Vec.zeroed_u8(data.len())
+        let b = Vec.zeroed_u8(data.len())
+        let one = try unzlib_into(victim, mut a.view_of_mut())
+        let all = try unzlib_parallel_into(victim, mut b.view_of_mut())
+        assert one == all
+        if one.is_ok() { assert a == b }
+    }
+}
+
+test "pieces with thousands of empty blocks decode to the same bytes" {
+    provide { std.tasks.PoolTasks } { empty_blocks()? }
+}
+
+/// Empty blocks behind 32000 bytes, which is just too few to leave the symbols: none of them may search all of these again.
+priv fn empty_blocks() needs { std.tasks.Tasks } fails { pix.Error } {
+    let data = sample(384000, 80)
+    let body = Vec.new<u8>()
+    for unit in 0..12u64 {
+        let from = unit * 32000
+        body.push_bytes(deflate_rest(data[from..from + 32000], 0, 6, 3, false))
+        // Four empty blocks with the fixed codes take five bytes.
+        for _k in 0..26000u64 { body.push_bytes([0x02, 0x08, 0x20, 0x80, 0x00]) }
+    }
+    body.push_bytes([0x03, 0x00])
+    let packed = Vec.new<u8>()
+    packed.push_bytes([0x78, 0x9c])
+    packed.push_bytes(body)
+    packed.push_u32_le(adler32(data).swap_bytes())
+    let out = Vec.zeroed_u8(data.len())
+    assert unzlib_parallel_into(packed, mut out.view_of_mut())? == data.len()
+    assert out == data
+}
+
+test "a budget grants no more than it has, however many ask at once" {
+    provide { std.tasks.PoolTasks } { spend() }
+}
+
+priv fn spend() needs { std.tasks.Tasks } {
+    let budget = std.sync.Atomic.new<u64>(1000)
+    let all: Vec<u64> = [i for i in 0..16]
+    let granted = std.tasks.par_map_dynamic(all, 1) { i =>
+        let sum: u64 = 0
+        for _ in 0..5000 { if allow(budget, 90 + i) { sum += 90 + i } }
+        sum
+    }
+    let total: u64 = 0
+    for n in granted { total += n }
+    assert total > 0 && total <= 1000
+}
+
+test "a strand gives any range of the output" {
+    provide { std.tasks.PoolTasks } { ranges()? }
+}
+
+priv fn ranges() needs { std.tasks.Tasks } fails { pix.Error } {
+    let data = sample(2000000, 81)
+    let packed = zlib(data, 6)
+    let body = zlib_body(packed)?
+    let starts = piece_starts(body, body.len() / 7, 7)
+    assert starts.len() > 3
+    for k in 0..4u64 {
+        let some = starts.clone()
+        // From the changed place on, the strand has to be extended.
+        if k > 0 { some[k] += 1 }
+        let want = data.len() - k * 1000
+        let s = assemble(decode_pieces(body, some, want), want, true)
+        if s.len < want { go_on(mut s, body, want)? }
+        assert s.len == want
+        let x: u64 = 5 + k
+        for _n in 0..50 {
+            x = (x * 1103515245 + 12345) % 2147483648
+            let from = x % want
+            let part = Vec.zeroed_u8(std.num.min(want - from, 1 + (x >> 7) % 90000))
+            s.fill(from, mut part.view_of_mut())
+            assert part == data[from..from + part.len()]
+        }
+    }
+}

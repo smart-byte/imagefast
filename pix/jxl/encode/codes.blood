@@ -1,0 +1,174 @@
+/// The codes of one entropy-coded section. A symbol is a number below 1024 with the context it is coded in below it:
+/// `value << 6 | context`. That way the table entries of small numbers, which are most of them, lie next to each other in
+/// the cache. Contexts with similar numbers share a cluster, which has a code.
+///
+/// Larger numbers take two or three symbols: `wide_symbol` for the token, and then one or two for its bits, which are the
+/// numbers from `1 << n` on, for `n` bits, in the context `PLAIN`.
+namespace pix.jxl.encode
+
+priv const CONTEXT_BITS: u64 = 6
+priv const VALUES: u64 = 1024
+priv const SYMBOLS: u64 = 65536
+
+/// How many contexts there can be. The two behind them hold the tokens of large numbers.
+priv const CONTEXTS: u64 = 61
+priv const PLAIN: u64 = 63
+priv const PLAIN_BITS: u64 = 9
+/// The first token of numbers from 1024 on.
+priv const WIDE_TOKEN: u64 = 40
+
+@inline(always) @overflow(wrap)
+priv fn wide_symbol(token: u64, context: u64) -> u64 {
+    let at = (token - WIDE_TOKEN) * CONTEXTS + context
+    ((at % VALUES) << CONTEXT_BITS) | (CONTEXTS + at / VALUES)
+}
+
+/// Appends the symbols of a number below 65536.
+@inline(always) @overflow(wrap)
+priv fn push_number_in(mut out: Vec<u16>, value: u64, context: u64) {
+    if value < VALUES { out.push(((value << CONTEXT_BITS) | context).to_u16()) } else { push_wide(mut out, value, context) }
+}
+
+@inline(never) @overflow(wrap)
+priv fn push_wide(mut out: Vec<u16>, value: u64, context: u64) {
+    let (token, n) = token_of(value)
+    out.push(wide_symbol(token, context).to_u16())
+    let (rest, left) = (value & ((1 << n) - 1), n)
+    while left > 0 {
+        let some = std.num.min(left, PLAIN_BITS)
+        out.push(((((1 << some) | (rest & ((1 << some) - 1))) << CONTEXT_BITS) | PLAIN).to_u16())
+        rest = rest >> some
+        left -= some
+    }
+}
+
+/// What coding a symbol takes. `word` has in bits 0..8 how many bits follow the token and from 48 on these; in 8..24 how
+/// many states the token has, and in 24..48 where they begin in `Tables.states`. `inverse` is 2^44 divided by the number of
+/// states.
+@derive(Copy)
+priv struct Step { pub word: u64, pub inverse: u64 }
+
+/// The steps of all symbols and the states of the clusters.
+priv struct Tables { pub steps: [Step; 65536], pub states: [u16; 262144] }
+
+pub struct Codes { shares: Vec<Shares>, pub tables: Box<Tables> }
+
+/// Makes the codes for symbols that occur as often as `counts` says. `map` has the cluster of each context.
+@overflow(wrap)
+pub fn Codes.new(counts: [u32], map: [u8]) -> Codes {
+    let clusters: u64 = 0
+    for m in map { clusters = std.num.max(clusters, m.to_u64() + 1) }
+    let c = Codes { shares: Vec.with_capacity(clusters), tables: Box.new(Tables { steps: [Step { word: 0, inverse: 0 }; 65536], states: [0; 262144] }) }
+    let t = c.tables.view_of_mut()
+    let tokens = tokens_of(counts)
+    for k in 0..clusters {
+        let sum: [u32; 64] = [0; 64]
+        for i in 0..map.len() { if map[i].to_u64() == k { add_tokens(tokens, i, mut sum) } }
+        let s = Shares.new(sum)
+        s.states(mut t[0].states[k * RANGE..(k + 1) * RANGE])
+        for i in 0..map.len() { if map[i].to_u64() == k { note_steps(s, k * RANGE, i, mut t[0].steps) } }
+        c.shares.push(s)
+    }
+    note_plain(mut t[0])
+    c
+}
+
+/// Plain bits are what a token brings along that has all the states, so that the state stays as it is.
+@overflow(wrap)
+priv fn note_plain(mut t: Tables) {
+    let from = PLAIN * RANGE
+    for i in 0..RANGE { t.states[from + i] = i.to_u16() }
+    for n in 1..PLAIN_BITS + 1 {
+        for v in 0..1u64 << n { t.steps[(((1 << n) | v) << CONTEXT_BITS) | PLAIN] = Step { word: n | (RANGE << 8) | (from << 24) | (v << 48), inverse: 1 << 32 } }
+    }
+}
+
+/// How often each token occurs in each context, by the counts of the symbols: a row of 64 contexts for each token.
+@overflow(wrap)
+priv fn tokens_of(counts: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(64 * TOKENS, 0)
+    for i in 0..VALUES {
+        let to = 64 * token_of(i).0
+        add_row(counts[64 * i..64 * i + 64], mut out[to..to + 64])
+    }
+    for token in WIDE_TOKEN..TOKENS { for c in 0..CONTEXTS { out[64 * token + c] += counts[wide_symbol(token, c)] } }
+    out
+}
+
+@inline(always) @overflow(wrap)
+priv fn add_row(from: [u32], mut to: [u32]) requires from.len == 64 && to.len == 64 { for i in 0..64 { to[i] += from[i] } }
+
+/// Adds the tokens of a context to those of others.
+@overflow(wrap)
+priv fn add_tokens(tokens: [u32], context: u64, mut sum: [u32; 64]) { for i in 0..TOKENS { sum[i] += tokens[64 * i + context] } }
+
+@overflow(wrap)
+priv fn note_steps(s: Shares, from: u64, context: u64, mut steps: [Step; 65536]) {
+    let start = from
+    for token in 0..TOKENS {
+        let share = s.of[token].to_u64()
+        if share == 0 { continue }
+        let first = first_of(token)
+        let n = token_of(first).1
+        let inverse = ((1 << 44) + share - 1) / share
+        if token >= WIDE_TOKEN {
+            steps[wide_symbol(token, context) & 65535] = Step { word: (share << 8) | (start << 24), inverse }
+            start += share
+            continue
+        }
+        for extra in 0..1u64 << n { steps[((first + extra) << CONTEXT_BITS) + context] = Step { word: n | (share << 8) | (start << 24) | (extra << 48), inverse } }
+        start += share
+    }
+}
+
+/// Describes the codes. `map` has the cluster of each context as the file counts them.
+pub fn Codes.write(c: Codes, mut b: Bits, map: [u8]) {
+    // No copies.
+    b.flag(false)
+    if map.len() > 1 { write_map(mut b, map, c.shares.len()) }
+    // Not prefix codes; then the binary logarithm of `TOKENS`, less 5.
+    b.flag(false)
+    b.put(LOG_TOKENS - 5, 2)
+    // Numbers from 1 << 4 on have two of the bits below the leading one in their token, and none of the lowest ones.
+    for _s in c.shares { b.put(4 | (2 << 3), 3 + 3 + 2) }
+    for s in c.shares { s.write(mut b) }
+}
+
+/// The cluster of each context, as its place in the list of those that were used last.
+priv fn write_map(mut b: Bits, map: [u8], clusters: u64) {
+    let n = bits_for(clusters)
+    if clusters == 1 || clusters <= 8 && map.len() * n < 64 {
+        b.flag(true)
+        b.put(n, 2)
+        for m in map { b.put(m.to_u64(), n) }
+        return
+    }
+    b.put(2, 2)
+    let recent: Vec<u8> = [i.to_u8() for i in 0..clusters]
+    let symbols: Vec<u16> = Vec.with_capacity(map.len())
+    for m in map {
+        let at: u64 = 0
+        while recent[at] != m { at += 1 }
+        symbols.push((at << CONTEXT_BITS).to_u16())
+        for k in 0..at { recent[at - k] = recent[at - k - 1] }
+        recent[0] = m
+    }
+    write_symbols(mut b, symbols, [0])
+}
+
+/// A section of its own: codes, then the symbols, which have a cluster in place of a context. `map` has the cluster of
+/// each context that the format knows.
+priv fn write_symbols(mut b: Bits, symbols: [u16], map: [u8]) {
+    let counts: Vec<u32> = Vec.filled(SYMBOLS, 0)
+    count(symbols, mut counts)
+    write_counted(mut b, symbols, counts, map)
+}
+
+/// The same with codes for symbols that occur as often as `counts` says.
+priv fn write_counted(mut b: Bits, symbols: [u16], counts: [u32], map: [u8]) {
+    let clusters: u64 = 0
+    for m in map { clusters = std.num.max(clusters, m.to_u64() + 1) }
+    let c = Codes.new(counts, [i.to_u8() for i in 0..clusters])
+    c.write(mut b, map)
+    c.append(mut b, symbols)
+}

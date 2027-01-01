@@ -1,0 +1,257 @@
+/// Any pixels as the samples of a stream: planes as they are, RGB as BT.601 in full range with chroma at half size. Every row of
+/// superblocks takes its part when it is coded, so no converted picture is ever kept as a whole.
+namespace pix.av1.encode
+
+@derive(Copy, Eq, Show)
+priv enum Part { Color, Alpha }
+
+/// What one stream shows: the colours of a picture, or its alpha channel as gray.
+@derive(Copy)
+pub struct Source {
+    part: Part,
+    w: u64,
+    h: u64,
+    mono: bool,
+}
+
+pub fn Source.of(pixels: pix.Pixels, part: Part) -> Source {
+    let (w, h, gray) = match pixels {
+        .Planar(yuv) => (yuv.w, yuv.h, false),
+        .Packed(r) => (r.w, r.h, r.layout.channels() < 3),
+    }
+    Source { part, w: w.to_u64(), h: h.to_u64(), mono: gray || part == .Alpha }
+}
+
+/// How the sequence header describes the samples: sRGB unless a profile says otherwise. Alpha has no colours.
+pub fn Source.color(s: Source, pixels: pix.Pixels, has_profile: bool) -> pix.av1.Color {
+    let c = pix.av1.Color { mono: s.mono, full_range: true }
+    if s.part == .Alpha { return c }
+    c.matrix = 6
+    if pixels is .Planar(yuv) {
+        c.full_range = yuv.full_range
+        c.matrix = match yuv.matrix {
+            .Bt709 => 1,
+            .Bt2020 => 9,
+            .YCgCo => 8,
+            _ => 6,
+        }
+    }
+    if !has_profile {
+        c.primaries = 1
+        c.transfer = 13
+    }
+    c
+}
+
+/// Which rows of a plane to fill: those from `first` on. Its first row is row `y` of the picture, wrapped around above it.
+@derive(Copy)
+priv struct Rows { y: u64, first: u64 }
+
+/// Fills the planes with the part of `pixels` from `x`, `y` on and, unless that is at the top, with the rows above it for which
+/// they have room: two of luma and one of chroma. Beyond the edges of the picture the last samples are repeated.
+@overflow(wrap)
+pub fn Source.load(s: Source, pixels: pix.Pixels, x: u64, y: u64, mut planes: Vec<pix.av1.Plane>) {
+    let luma = Rows { y: y - 2, first: if y == 0 { 2 } else { 0 } }
+    match pixels {
+        .Planar(yuv) => {
+            if s.part == .Alpha {
+                if yuv.alpha is .Some(a) { load_plane(mut planes[0], a, x, luma) }
+                return
+            }
+            load_plane(mut planes[0], yuv.y, x, luma)
+            let chroma = Rows { y: y / 2 - 1, first: luma.first / 2 }
+            load_chroma(mut planes[1], yuv.cb, s, x / 2, chroma)
+            load_chroma(mut planes[2], yuv.cr, s, x / 2, chroma)
+        },
+        .Packed(r) => {
+            let ch = r.layout.channels()
+            if s.part == .Alpha { load_channel(mut planes[0], r, x, luma, ch - 1) }
+                else if s.mono { load_channel(mut planes[0], r, x, luma, 0) }
+                else { load_colors(mut planes, r, x, luma) }
+        },
+    }
+}
+
+/// Eight bits to sixteen; `from` may end early.
+@inline(never)
+priv fn widen_row(mut to: [i16], from: [u8]) {
+    let n = std.num.min(to.len(), from.len())
+    for x in 0..n { to[x] = from[x].to_i16() }
+    let last = to[n - 1]
+    std.slice.fill(mut to[n..], last)
+}
+
+@overflow(wrap)
+priv fn load_plane(mut to: pix.av1.Plane, from: pix.Plane, x: u64, rows: Rows) {
+    for r in rows.first..to.height {
+        let at = std.num.min(rows.y + r, from.h.to_u64() - 1) * from.stride
+        let start = r * to.stride
+        widen_row(mut to.data[start..start + to.width], from.data[at + x..at + from.w.to_u64()])
+    }
+}
+
+/// Chroma of half the size as it is, of the whole width or height as means of two samples.
+@overflow(wrap)
+priv fn load_chroma(mut to: pix.av1.Plane, from: pix.Plane, s: Source, x: u64, rows: Rows) {
+    let (w, h) = (from.w.to_u64(), from.h.to_u64())
+    let kx: u64 = if w == (s.w + 1) / 2 { 1 } else { 2 }
+    let ky: u64 = if h == (s.h + 1) / 2 { 1 } else { 2 }
+    if kx * ky == 1 { return load_plane(mut to, from, x, rows) }
+    for r in rows.first..to.height {
+        let upper = std.num.min((rows.y + r) * ky, h - 1) * from.stride
+        let lower = std.num.min((rows.y + r) * ky + ky - 1, h - 1) * from.stride
+        for c in 0..to.width {
+            let (a, b) = (std.num.min((x + c) * kx, w - 1), std.num.min((x + c) * kx + kx - 1, w - 1))
+            let sum = from.data[upper + a].to_i16() + from.data[upper + b].to_i16() + from.data[lower + a].to_i16() + from.data[lower + b].to_i16()
+            to.data[r * to.stride + c] = (sum + 2) >> 2
+        }
+    }
+}
+
+/// One channel of packed pixels.
+@overflow(wrap)
+priv fn load_channel(mut to: pix.av1.Plane, r: pix.Raster, x: u64, rows: Rows, channel: u64) {
+    let (ch, stride) = (r.layout.channels(), r.stride())
+    let n = std.num.min(to.width, r.w.to_u64() - x)
+    for k in rows.first..to.height {
+        let at = std.num.min(rows.y + k, r.h.to_u64() - 1) * stride + x * ch
+        let from = r.data[at..at + n * ch]
+        let start = k * to.stride
+        for i in 0..n { to.data[start + i] = from[i * ch + channel].to_i16() }
+        let last = to.data[start + n - 1]
+        std.slice.fill(mut to.data[start + n..start + to.width], last)
+    }
+}
+
+/// Colours of packed pixels, two rows at a time.
+@overflow(wrap)
+priv fn load_colors(mut planes: Vec<pix.av1.Plane>, r: pix.Raster, x: u64, rows: Rows) {
+    let (w, h) = (planes[0].width, planes[0].height)
+    let spare: Vec<u8> = Vec.filled(w * 8, 255)
+    for k in rows.first / 2..h / 2 {
+        for i in 0..2u64 { rgba_row(r, x, std.num.min(rows.y + 2 * k + i, r.h.to_u64() - 1), mut spare[i * w * 4..(i + 1) * w * 4]) }
+        let (upper, lower) = (spare[..w * 4], spare[w * 4..])
+        for i in 0..2u64 {
+            let at = (2 * k + i) * planes[0].stride
+            luma_row(if i == 0 { upper } else { lower }, mut planes[0].data[at..at + w])
+        }
+        for p in 1..3u64 {
+            let at = k * planes[p].stride
+            chroma_row(upper, lower, if p == 1 { [-2765, -5427, 8192] } else { [8192, -6860, -1332] }, mut planes[p].data[at..at + w / 2])
+        }
+    }
+}
+
+/// Pixels of row `y` from `x` on with four channels. Alpha does not matter here.
+@inline(never)
+priv fn rgba_row(r: pix.Raster, x: u64, y: u64, mut to: [u8]) {
+    let ch = r.layout.channels()
+    let at = y * r.stride()
+    let from = r.data[at + x * ch..at + r.stride()]
+    let n = std.num.min(to.len() / 4, from.len() / ch)
+    if ch == 4 { std.slice.copy_bytes(mut to[..n * 4], from[..n * 4]) } else {
+        for i in 0..n {
+            to[4 * i] = from[3 * i]
+            to[4 * i + 1] = from[3 * i + 1]
+            to[4 * i + 2] = from[3 * i + 2]
+        }
+    }
+    let last = std.bytes.load_u32_le(to, n * 4 - 4)
+    for i in n..to.len() / 4 { std.bytes.store_u32_le_slice(mut to, i * 4, last) }
+}
+
+// Kernel: RGBA rows to BT.601 luma, with weights in 32768ths split into seven high and seven low bits for `udot`.
+// Reference: the weighted sum in the test
+// Test: "colours follow BT.601"
+@inline(never) @overflow(wrap)
+priv fn luma_row(from: [u8], mut to: [i16]) {
+    let high = std.simd.u8x16.from_array([76, 150, 29, 0, 76, 150, 29, 0, 76, 150, 29, 0, 76, 150, 29, 0])
+    let low = std.simd.u8x16.from_array([70, 35, 23, 0, 70, 35, 23, 0, 70, 35, 23, 0, 70, 35, 23, 0])
+    let zero = std.simd.u32x4.splat(0)
+    let round = std.simd.u32x4.splat(1 << 14)
+    for i in 0..to.len() / 8 {
+        let (a, b) = (std.simd.u8x16.load(from, 32 * i), std.simd.u8x16.load(from, 32 * i + 16))
+        let top_a = std.simd.u8x16.udot(zero, a, high) << std.simd.u32x4.splat(7)
+        let top_b = std.simd.u8x16.udot(zero, b, high) << std.simd.u32x4.splat(7)
+        let x = ((std.simd.u8x16.udot(round, a, low) + top_a) >> std.simd.u32x4.splat(15)).to_array()
+        let y = ((std.simd.u8x16.udot(round, b, low) + top_b) >> std.simd.u32x4.splat(15)).to_array()
+        std.simd.i16x8.store_slice(std.simd.i16x8.from_array([
+            x[0].to_i16(), x[1].to_i16(), x[2].to_i16(), x[3].to_i16(), y[0].to_i16(), y[1].to_i16(), y[2].to_i16(), y[3].to_i16(),
+        ]), mut to, 8 * i)
+    }
+}
+
+// Kernel: one chroma sample from the mean colour of four pixels. The weights in 16384ths add up to zero, so 128 less for
+// every sample, which makes them signed, changes nothing.
+// Reference: the weighted sum in the test
+// Test: "colours follow BT.601"
+@inline(never) @overflow(wrap)
+priv fn chroma_row(upper: [u8], lower: [u8], weights: [i32; 3], mut to: [i16]) {
+    let (h, l): ([i8; 16], [i8; 16]) = ([0; 16], [0; 16])
+    for i in 0..12 {
+        let c = weights[i % 3]
+        h[i / 3 * 4 + i % 3] = ((c + 64) >> 7).to_i8()
+        l[i / 3 * 4 + i % 3] = (c - (((c + 64) >> 7) << 7)).to_i8()
+    }
+    let (high, low) = (std.simd.i8x16.from_array(h), std.simd.i8x16.from_array(l))
+    let flip = std.simd.i8x16.splat(-128)
+    let zero = std.simd.i32x4.splat(0)
+    let round = std.simd.i32x8.splat((128 << 16) + (1 << 15))
+    for i in 0..to.len() / 8 {
+        let v: [i32; 16] = [0; 16]
+        for k in 0..4u64 {
+            let (a, b) = (std.simd.i8x16.load(upper, 64 * i + 16 * k) ^ flip, std.simd.i8x16.load(lower, 64 * i + 16 * k) ^ flip)
+            let top = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, a, high), b, high)
+            let rest = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, a, low), b, low)
+            std.simd.i32x4.store_slice((top << std.simd.i32x4.splat(7)) + rest, mut v, 4 * k)
+        }
+        let even = std.simd.i32x8.from_array([v[0], v[2], v[4], v[6], v[8], v[10], v[12], v[14]])
+        let odd = std.simd.i32x8.from_array([v[1], v[3], v[5], v[7], v[9], v[11], v[13], v[15]])
+        let sum = pix.simd.narrow_i16((even + odd + round) >> std.simd.i32x8.splat(16))
+        // Pure blue and pure red round up to 256.
+        std.simd.i16x8.store_slice(std.simd.i16x8.min(sum, std.simd.i16x8.splat(255)), mut to, 8 * i)
+    }
+}
+
+/// Whether an alpha channel hides anything.
+priv fn has_alpha(pixels: pix.Pixels) -> bool needs { std.tasks.Tasks } {
+    let (data, stride, step, w, h) = match pixels {
+        .Planar(yuv) => match yuv.alpha {
+            .Some(a) => (a.data[..], a.stride, 1u64, a.w.to_u64(), a.h.to_u64()),
+            .None => return false,
+        },
+        .Packed(r) => {
+            let ch = r.layout.channels()
+            if ch % 2 == 1 { return false }
+            (r.data[..], r.stride(), ch, r.w.to_u64(), r.h.to_u64())
+        },
+    }
+    let rows = pix.rows_per_task(w)
+    let parts: Vec<u64> = [i * rows for i in 0..(h + rows - 1) / rows]
+    let clear = std.tasks.par_map(parts) { from =>
+        let all: u8 = 255
+        for y in from..std.num.min(from + rows, h) {
+            let row = data[y * stride..y * stride + w * step]
+            for x in 0..w { all &= row[x * step + step - 1] }
+        }
+        all != 255
+    }
+    clear.any(|c| c)
+}
+
+/// The size fields of the sequence header have 16 bits.
+priv const MAX_SIDE: u32 = 65536
+
+/// Fails unless all samples of a picture are there and the format can hold it.
+priv fn check(pixels: pix.Pixels) fails { pix.Error } {
+    let (w, h) = pixels.size()?
+    if pixels is .Planar(yuv) && (yuv.cb.w != yuv.cr.w || yuv.cb.h != yuv.cr.h) { fail .Malformed }
+    if w > MAX_SIDE || h > MAX_SIDE { fail .TooLarge { w, h } }
+}
+
+/// Whether the planes can go into the stream: chroma of half or of the whole size along each axis.
+priv fn keeps_planes(yuv: pix.Yuv) -> bool {
+    let across = yuv.cb.w == (yuv.w + 1) / 2 || yuv.cb.w == yuv.w
+    let down = yuv.cb.h == (yuv.h + 1) / 2 || yuv.cb.h == yuv.h
+    across && down && yuv.matrix != .Identity
+}

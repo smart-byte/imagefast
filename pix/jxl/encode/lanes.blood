@@ -1,0 +1,206 @@
+// Kernel: codes symbols with ANS, from the last to the first, four streams at a time.
+// Reference: pix/jxl/encode/lanes.blood#reference_code
+// Test: pix/jxl/encode/lanes.blood#four streams at a time equal one bit at a time
+namespace pix.jxl.encode
+
+/// Bytes that the code of `n` symbols can take, with those that `Bits.append` needs behind them: 12 bits of state and 8
+/// that follow for each symbol.
+priv fn room_for(n: u64) -> u64 { n * 5 / 2 + 32 }
+
+/// Codes one stream towards the front of a buffer. Its bits begin at bit `at` so far; the last ones, which may not be in
+/// the buffer yet, are the lowest of `acc`.
+@derive(Copy)
+priv struct Lane { state: u64, acc: u64 = 0, at: u64 }
+
+/// The state in which a reader has to end.
+priv const LAST_STATE: u64 = 0x130000
+
+/// A lane whose bits end 8 bytes before `end`.
+priv fn Lane.new(end: u64) -> Lane { Lane { state: LAST_STATE, at: 8 * (end - 8) } }
+
+@inline(always) @overflow(wrap)
+priv fn Lane.push(mut l: Lane, t: Tables, symbol: u16) {
+    let step = t.steps[symbol.to_u64()]
+    let share = (step.word >> 8) & 0xFFFF
+    l.acc = (l.acc << (step.word & 63)) | (step.word >> 48)
+    // Nothing here may branch: whether the state gets too large is a coin toss.
+    let large = l.state >> 20 >= share
+    let spilled = (l.acc << 16) | (l.state & 0xFFFF)
+    let spill: u64 = if large { 16 } else { 0 }
+    l.acc = if large { spilled } else { l.acc }
+    l.at -= (step.word & 0xFF) + spill
+    let state = l.state >> spill
+    let whole = (state * step.inverse) >> 44
+    l.state = (whole << 12) | t.states[(((step.word >> 24) & 0xFFFFFF) + (state - whole * share)) & 262143].to_u64()
+}
+
+/// Puts all bits since `before`, up to 57 and those that share a byte with them, into the buffer.
+@inline(always) @overflow(wrap)
+priv fn Lane.flush(l: Lane, before: u64, mut out: [u8]) {
+    let end = (before + 7) >> 3
+    std.bytes.store_u64_le_slice(mut out, end - 8, l.acc << ((l.at - 8 * end) & 63))
+}
+
+@overflow(wrap)
+priv fn Lane.go_on(mut l: Lane, t: Tables, symbols: [u16], mut out: [u8]) {
+    let (own, i) = (l, symbols.len())
+    while i > 0 {
+        let before = own.at
+        i -= 1
+        own.push(t, symbols[i])
+        if i > 0 {
+            i -= 1
+            own.push(t, symbols[i])
+        }
+        own.flush(before, mut out)
+    }
+    l = own
+}
+
+/// Puts the state in front, with which reading begins, and returns the first bit.
+@overflow(wrap)
+priv fn Lane.finish(mut l: Lane, mut out: [u8]) -> u64 {
+    let before = l.at
+    l.acc = (l.acc << 32) | l.state
+    l.at -= 32
+    l.flush(before, mut out)
+    l.at
+}
+
+/// Appends the code of some symbols.
+pub fn Codes.append(c: Codes, mut b: Bits, symbols: [u16]) {
+    let out: Vec<u8> = Vec.filled(room_for(symbols.len()), 0)
+    let l = Lane.new(out.len())
+    l.go_on(c.tables.view(), symbols, mut out)
+    let start = l.finish(mut out)
+    b.append(out, start, 8 * (out.len() - 8))
+}
+
+/// Continues four lanes with an even number of symbols, the same for all.
+@inline(never) @overflow(wrap)
+priv fn go_on_four(t: Tables, first: [u16], second: [u16], third: [u16], fourth: [u16], mut lanes: [Lane; 4], mut out: [u8]) {
+    let (l0, l1, l2, l3) = (lanes[0], lanes[1], lanes[2], lanes[3])
+    let i = first.len()
+    let (s0, s1, s2, s3) = (first[0..i], second[0..i], third[0..i], fourth[0..i])
+    while i >= 2 {
+        i -= 2
+        let (b0, b1, b2, b3) = (l0.at, l1.at, l2.at, l3.at)
+        l0.push(t, s0[i + 1])
+        l1.push(t, s1[i + 1])
+        l2.push(t, s2[i + 1])
+        l3.push(t, s3[i + 1])
+        l0.push(t, s0[i])
+        l1.push(t, s1[i])
+        l2.push(t, s2[i])
+        l3.push(t, s3[i])
+        l0.flush(b0, mut out)
+        l1.flush(b1, mut out)
+        l2.flush(b2, mut out)
+        l3.flush(b3, mut out)
+    }
+    lanes = [l0, l1, l2, l3]
+}
+
+/// Codes lists of symbols, each after a field `ahead` with its size in bits, in up to `width` lanes that take the next list
+/// when they are done with one. Several workers can share `next`. Returns the numbers of the lists that this one did, and
+/// their codes.
+pub fn Codes.code_lists(c: Codes, lists: [Vec<u16>], ahead: (u64, u64), next: std.sync.Atomic<u64>, width: u64) -> Vec<(u64, Bits)> {
+    let t = c.tables.view()
+    let done: Vec<(u64, Bits)> = []
+    let most: u64 = 0
+    for l in lists { most = std.num.max(most, l.len()) }
+    let room = room_for(most)
+    let out: Vec<u8> = Vec.filled(width * room, 0)
+    let lanes = [Lane.new(room); 4]
+    // The list of each lane, and how many of its symbols are left.
+    let (which, left): ([u64; 4], [u64; 4]) = ([lists.len(); 4], [0; 4])
+    while true {
+        let busy: u64 = 0
+        for i in 0..width {
+            if which[i] == lists.len() {
+                which[i] = std.num.min(next.fetch_add(1, .Relaxed), lists.len())
+                if which[i] == lists.len() { continue }
+                left[i] = lists[which[i]].len()
+                lanes[i] = Lane.new((i + 1) * room)
+            }
+            busy += 1
+        }
+        if busy == 0 { return done }
+        let n: u64 = 0
+        if busy == 4 {
+            n = std.num.min(std.num.min(left[0], left[1]), std.num.min(left[2], left[3])) & ~1
+            let (a, b, d, e) = (left[0], left[1], left[2], left[3])
+            go_on_four(t, lists[which[0]][a - n..a], lists[which[1]][b - n..b], lists[which[2]][d - n..d], lists[which[3]][e - n..e], mut lanes, mut out)
+        }
+        for i in 0..width {
+            if which[i] == lists.len() { continue }
+            left[i] -= n
+            if busy == 4 && left[i] > 1 { continue }
+            lanes[i].go_on(t, lists[which[i]][0..left[i]], mut out)
+            let start = lanes[i].finish(mut out)
+            let end = 8 * ((i + 1) * room - 8)
+            let b = Bits {}
+            b.out.reserve((end - start) / 8 + 32)
+            b.put(ahead.0, ahead.1)
+            b.append(out, start, end)
+            done.push((which[i], move b))
+            which[i] = lists.len()
+        }
+    }
+    done
+}
+
+/// Bit by bit, as the format describes it.
+priv fn reference_code(c: Codes, symbols: [u16]) -> Vec<bool> {
+    let out: Vec<bool> = []
+    let state = LAST_STATE
+    for i in 0..symbols.len() {
+        let step = c.tables.view().steps[symbols[symbols.len() - 1 - i].to_u64()].word
+        let (n, share, extra) = (step & 0xFF, (step >> 8) & 0xFFFF, step >> 48)
+        for k in 0..n { out.push((extra >> (n - 1 - k)) & 1 == 1) }
+        if state >= share << 20 {
+            for k in 0..16u64 { out.push((state >> (15 - k)) & 1 == 1) }
+            state = state >> 16
+        }
+        state = (state / share * RANGE) + c.tables.view().states[((step >> 24) & 0xFFFFFF) + state % share].to_u64()
+    }
+    for k in 0..32u64 { out.push((state >> (31 - k)) & 1 == 1) }
+    out
+}
+
+@overflow(wrap)
+priv fn next_random(seed: u64) -> u64 {
+    let s = seed ^ (seed << 13)
+    let t = s ^ (s >> 7)
+    t ^ (t << 17)
+}
+
+test "four streams at a time equal one bit at a time" {
+    let seed: u64 = 7
+    let (lists, counts): (Vec<Vec<u16>>, Vec<u32>) = ([], Vec.filled(SYMBOLS, 0))
+    for len in [3000u64, 1, 0, 2999, 4000, 5, 2, 700, 701] {
+        let list: Vec<u16> = []
+        for _i in 0..len {
+            seed = next_random(seed)
+            let symbol = (seed & 1) | (((seed >> 40) & (1023 >> ((seed >> 10) & 7))) << CONTEXT_BITS)
+            counts[symbol] += 1
+            list.push(symbol.to_u16())
+        }
+        lists.push(list)
+    }
+    let c = Codes.new(counts, [0, 1])
+    for width in [1u64, 4] {
+        let done = c.code_lists(lists, (2, 3), std.sync.Atomic.new(0u64), width)
+        assert done.len() == lists.len()
+        for d in mut done {
+            d.1.align()
+            let expected = reference_code(c, lists[d.0])
+            assert d.1.out.len() == (expected.len() + 3 + 7) / 8
+            for i in 0..expected.len() {
+                let at = expected.len() - 1 - i + 3
+                assert ((d.1.out[at / 8] >> (at % 8).to_u8()) & 1 == 1) == expected[i]
+            }
+            assert d.1.out[0] & 7 == 2
+        }
+    }
+}

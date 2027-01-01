@@ -1,0 +1,10 @@
+/// What both programs for the shell do, with and without HEIC.
+Package {
+    name: "imagefast.shell"
+    caps: [.Fs, .Stdio, .Scheduler]
+    deps: [
+        Dep { name: "imagefast", caps: [.Scheduler] }
+        Dep { name: "pix" }
+        Dep { name: "pix.raw", caps: [.Scheduler] }
+    ]
+}

@@ -1,0 +1,178 @@
+/// The way of a finished band to its place in the picture: the filters after the one for edges, which work on stripes of 64
+/// rows, film grain, and the form in which samples leave.
+namespace pix.av1
+
+/// How the samples of a picture leave.
+@derive(Copy)
+priv struct Aim {
+    stages: Stages = Stages {},
+    /// As 16-bit numbers instead of bytes.
+    deep: bool = false,
+    grain: bool = true,
+    /// Squares of `1 << shrink` luma samples become one.
+    shrink: u64 = 0,
+    /// Luma samples beyond these do not count when it shrinks.
+    most_w: u64 = 0xffff_ffff,
+    most_h: u64 = 0xffff_ffff,
+}
+
+/// Rows of all planes, in one of two forms.
+pub struct Piece {
+    bytes: [Vec<u8>; 3] = [[], [], []],
+    deep: [Vec<i16>; 3] = [[], [], []],
+    /// Samples of each plane that are there.
+    used: [u64; 3] = [0; 3],
+}
+
+/// Stripes begin so many rows of luma above the superblocks: the filter for edges still changes those rows with the next band.
+priv const STRIPE_OFFSET: u64 = 8
+
+/// A worker's planes for one stripe on its way through the filters.
+priv struct Scratch {
+    directed: Vec<Plane> = [],
+    wide: Vec<Plane> = [],
+    /// The stretched stripe without the directional filter.
+    wide_before: Vec<Plane> = [],
+    restored: Vec<Plane> = [],
+}
+
+/// Planes `width` samples wide with room for a stripe and the rows next to it. Uses the old ones again if they fit.
+@overflow(wrap)
+priv fn ready(mut planes: Vec<Plane>, f: Frame, width: u64, from: u64) {
+    let count: u64 = if f.layout == 0 { 1 } else { 3 }
+    let height = f.header.height
+    if planes.len() != count || planes[0].width != width || planes[0].height != height || count > 1 && planes[1].height != (height + f.ss_y) >> f.ss_y
+        || count > 1 && planes[1].width != (width + f.ss_x) >> f.ss_x {
+        planes.clear()
+        planes.push(Plane.part(width, height, 0, 80))
+        for _ in 1..count { planes.push(Plane.part((width + f.ss_x) >> f.ss_x, (height + f.ss_y) >> f.ss_y, 0, 80 >> f.ss_y)) }
+    }
+    for i in 0..count { planes[i].top = (from.to_i64() - 8 >> (if i > 0 { f.ss_y.to_i64() } else { 0 })).to_u64() }
+}
+
+/// Rows of a plane that belong to rows `from..to` of luma.
+@inline(always)
+priv fn rows_of(f: Frame, plane: u64, from: u64, to: u64) -> (u64, u64) {
+    if plane == 0 { (from, to) } else { (from >> f.ss_y, (to + f.ss_y) >> f.ss_y) }
+}
+
+priv fn copy_rows(mut out: [Plane], from: [Plane], f: Frame, y: u64, end: u64) {
+    for i in 0..from.len() {
+        let (a, b) = rows_of(f, i, y, end)
+        out[i].take_rows(from[i], a, b)
+    }
+}
+
+/// Takes the rows of a band that no later band changes through the remaining stages.
+pub fn Desk.finish(mut d: Desk, b: Board, mut band: Band) -> Piece {
+    let f = b.f
+    let height = f.header.height
+    let offset = if b.uses.neighbours { STRIPE_OFFSET } else { 0 }
+    let from = if band.index == 0 { 0 } else { band.top - offset }
+    let to = if band.index + 1 == b.bands { height } else { band.top + band.tall - offset }
+    let piece = Piece {}
+    for i in 0..band.planes.len() {
+        let (first, last) = rows_of(f, i, from, to)
+        b.reserve(mut piece, i, last - first)
+    }
+    let y = from
+    while y < to {
+        let end = std.num.min(((y + offset) / 64 + 1) * 64 - offset, to)
+        d.stripe(b, mut band, y, end, mut piece)
+        y = end
+    }
+    piece
+}
+
+priv fn Desk.stripe(mut d: Desk, b: Board, mut band: Band, y: u64, end: u64, mut piece: Piece) {
+    let f = b.f
+    let h = f.header
+    if b.uses.cdef {
+        ready(mut d.scratch.directed, f, h.width, y)
+        copy_rows(mut d.scratch.directed, band.planes, f, y, end)
+        band.direct(f, mut d.scratch.directed, y / 8, (end + 7) / 8)
+    }
+    if b.uses.stretch {
+        ready(mut d.scratch.wide, f, h.upscaled_width, y)
+        if b.uses.cdef { stretch(d.scratch.directed, mut d.scratch.wide, f, y, end) } else { stretch(band.planes, mut d.scratch.wide, f, y, end) }
+        if b.uses.restore {
+            ready(mut d.scratch.wide_before, f, h.upscaled_width, y)
+            // Rows count in luma, of which two rows of chroma can take four.
+            stretch(band.planes, mut d.scratch.wide_before, f, y.saturating_sub(4), std.num.min(end + 4, h.height))
+        }
+    }
+    if b.uses.restore {
+        ready(mut d.scratch.restored, f, h.upscaled_width, y)
+        let patch = d.patch.view_of_mut()
+        for i in 0..band.planes.len() {
+            let (first, last) = rows_of(f, i, y, end)
+            if b.uses.stretch {
+                patch[0].restore(mut d.scratch.restored[i], d.scratch.wide[i], d.scratch.wide_before[i], b, i, first, last)
+            } else if b.uses.cdef {
+                patch[0].restore(mut d.scratch.restored[i], d.scratch.directed[i], band.planes[i], b, i, first, last)
+            } else {
+                patch[0].restore(mut d.scratch.restored[i], band.planes[i], band.planes[i], b, i, first, last)
+            }
+        }
+        return b.leave(mut d.scratch.restored, y, end, mut piece)
+    }
+    if b.uses.stretch { return b.leave(mut d.scratch.wide, y, end, mut piece) }
+    if b.uses.cdef { return b.leave(mut d.scratch.directed, y, end, mut piece) }
+    b.leave(mut band.planes, y, end, mut piece)
+}
+
+priv fn Patch.restore(mut p: Patch, mut out: Plane, from: Plane, before: Plane, b: Board, plane: u64, y: u64, end: u64) {
+    out.take_rows(from, y, end)
+    if b.grids[plane].cols > 0 { p.stripe(mut out, from, before, b.grids[plane], b.units.view_of(), if plane == 0 { 0 } else { b.f.ss_y }, y, end) }
+}
+
+/// The last step for a stripe: grain, and the samples in the form that is wanted.
+priv fn Board.leave(b: Board, mut planes: [Plane], y: u64, end: u64, mut piece: Piece) {
+    let f = b.f
+    if b.layers.len() > 0 { if f.header.grain is .Some(g) { add_grain(mut planes, b.layers, g, f.format(), y, end) } }
+    for i in 0..planes.len() {
+        let p = planes[i]
+        let (first, last) = rows_of(f, i, y, end)
+        if b.aim.shrink > 0 {
+            b.shrink_rows(p, i, first, last, mut piece.bytes[i])
+            continue
+        }
+        for row in first..last {
+            let line = p.data[p.at(0, row)..p.at(p.width, row)]
+            if b.aim.deep {
+                std.slice.copy_from(mut piece.deep[i][piece.used[i]..piece.used[i] + p.width], line)
+                piece.used[i] += p.width
+                continue
+            }
+            round_onto(mut piece.bytes[i], line, f.seq.color.bit_depth.to_u64() - 8)
+        }
+    }
+}
+
+/// Makes room for `rows` rows of a plane.
+priv fn Board.reserve(b: Board, mut piece: Piece, plane: u64, rows: u64) {
+    let (w, _) = b.f.plane_size(plane)
+    let (across, along) = b.squares(plane)
+    if b.aim.deep {
+        piece.deep[plane] = Vec.filled(w * rows, 0)
+    } else {
+        piece.bytes[plane] = Vec.with_capacity(pix.resize.shrunk(w, across) * pix.resize.shrunk(rows, along))
+    }
+}
+
+pub fn Frame.format(f: Frame) -> Format {
+    let c = f.seq.color
+    Format { depth: c.bit_depth.to_u64(), planes: if f.layout == 0 { 1 } else { 3 }, ss_x: f.ss_x, ss_y: f.ss_y, matrix: c.matrix }
+}
+
+/// Size of a plane as shown.
+pub fn Frame.plane_size(f: Frame, plane: u64) -> (u64, u64) {
+    let h = f.header
+    if plane == 0 { return (h.upscaled_width, h.height) }
+    ((h.upscaled_width + f.ss_x) >> f.ss_x, (h.height + f.ss_y) >> f.ss_y)
+}
+
+/// Appends samples with `extra` bits more than 8 as bytes.
+priv fn round_onto(mut out: Vec<u8>, src: [i16], extra: u64) {
+    let _ = out.write_zeroed_u8(src.len()) { mut end => pix.resize.round_samples(src, extra, mut end); src.len() }
+}

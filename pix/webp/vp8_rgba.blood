@@ -1,0 +1,135 @@
+// Kernel: convert_blocks converts 32 pixels at a time.
+// Reference: pix/webp/anim_tests.blood#ref_chroma
+// Test: pix/webp/anim_tests.blood#the conversion to RGBA equals the reference
+/// YCbCr planes of a VP8 frame to RGBA, with the numbers of libwebp: chroma is widened with weights 9, 3, 3 and 1,
+/// rounded to nearest, and converted with factors of 16 bits. Frames of an animation have to be blended in RGBA, so there
+/// the conversion is a part of the format.
+namespace pix.webp
+
+/// Pixels that one task converts.
+priv const CONVERT_PIXELS: u64 = 65536
+
+/// The visible part of the planes, which must have chroma of half the size.
+priv fn vp8_rgba(yuv: pix.Yuv, workers: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let (w, h) = (yuv.w.to_u64(), yuv.h.to_u64())
+    let out = Vec.zeroed_u8(w * h * 4)
+    if workers == 1 || w * h < 2 * CONVERT_PIXELS {
+        convert_rows(yuv, 0, h, mut out[..])
+        return out
+    }
+    let rows = CONVERT_PIXELS / w + 1
+    std.tasks.par_for_chunks_mut(mut out[..], rows * w * 4) { i, mut chunk =>
+        convert_rows(yuv, i * rows, std.num.min((i + 1) * rows, h), mut chunk)
+    }
+    out
+}
+
+/// Rows `from..to` into `out`.
+priv fn convert_rows(yuv: pix.Yuv, from: u64, to: u64, mut out: [u8]) {
+    let w = yuv.w.to_u64()
+    let half = (w + 1) / 2
+    // One sample more on each side, and whole blocks.
+    let (cb, cr) = (Vec.filled<u16>(half + 34, 0), Vec.filled<u16>(half + 34, 0))
+    let opaque: Vec<u8> = Vec.filled(if yuv.alpha is .None { w } else { 0 }, 255)
+    for y in from..to {
+        let near = y / 2
+        let far = if y % 2 == 1 { std.num.min(near + 1, yuv.cb.h.to_u64() - 1) } else if near > 0 { near - 1 } else { 0 }
+        mix_rows(plane_row(yuv.cb, near), plane_row(yuv.cb, far), mut cb[1..half + 1])
+        mix_rows(plane_row(yuv.cr, near), plane_row(yuv.cr, far), mut cr[1..half + 1])
+        cb[0] = cb[1]
+        cb[half + 1] = cb[half]
+        cr[0] = cr[1]
+        cr[half + 1] = cr[half]
+        let line = plane_row(yuv.y, y)
+        let whole = w / 32 * 32
+        let at = (y - from) * w * 4
+        match yuv.alpha {
+            .Some(a) => convert_line(line, cb, cr, plane_row(a, y), whole, mut out[at..at + w * 4]),
+            .None => convert_line(line, cb, cr, opaque, whole, mut out[at..at + w * 4]),
+        }
+    }
+}
+
+priv fn plane_row(p: pix.Plane, y: u64) -> [u8] { p.data[y * p.stride..y * p.stride + p.w.to_u64()] }
+
+/// Three parts of the nearer row and one of the other.
+@inline(never) @overflow(wrap)
+priv fn mix_rows(near: [u8], far: [u8], mut out: [u16]) requires far.len == near.len && out.len == near.len {
+    for i in 0..out.len() { out[i] = near[i].to_u16() * 3 + far[i].to_u16() }
+}
+
+priv fn convert_line(y: [u8], cb: [u16], cr: [u16], alpha: [u8], whole: u64, mut out: [u8]) {
+    convert_blocks(y[0..whole], cb, cr, alpha[0..whole], mut out[0..whole * 4])
+    if whole == y.len() { return }
+    let (ys, als): ([u8; 32], [u8; 32]) = ([0; 32], [0; 32])
+    let rgba: [u8; 128] = [0; 128]
+    let left = y.len() - whole
+    for i in 0..left {
+        ys[i] = y[whole + i]
+        als[i] = alpha[whole + i]
+    }
+    convert_blocks(ys, cb[whole / 2..], cr[whole / 2..], als, mut rgba[..])
+    for i in 0..left * 4 { out[whole * 4 + i] = rgba[i] }
+}
+
+/// `(v * (high * 256 + low)) >> 8` for bytes `v`.
+@inline(always) @overflow(wrap)
+priv fn part(v: simd<u16, 16>, high: u16, low: u16) -> simd<u16, 16> {
+    v * std.simd.u16x16.splat(high) + ((v * std.simd.u16x16.splat(low)) >> std.simd.u16x16.splat(8))
+}
+
+/// The value in the upper byte of each lane: `v / 64`, at most 255.
+@inline(always)
+priv fn top_byte(v: simd<u16, 16>) -> simd<u16, 16> {
+    let twice = std.simd.u16x16.sat_add(v, v)
+    std.simd.u16x16.sat_add(twice, twice)
+}
+
+/// Red, green and blue of 16 pixels, each in the upper byte.
+@inline(always) @overflow(wrap)
+priv fn vp8_colors(y: simd<u16, 16>, cb: simd<u16, 16>, cr: simd<u16, 16>) -> (simd<u16, 16>, simd<u16, 16>, simd<u16, 16>) {
+    let l = part(y, 74, 133)
+    (
+        top_byte(std.simd.u16x16.sat_sub(l + part(cr, 102, 37), std.simd.u16x16.splat(14234))),
+        top_byte(std.simd.u16x16.sat_sub(l + std.simd.u16x16.splat(8708), part(cb, 25, 19) + part(cr, 52, 8))),
+        top_byte(std.simd.u16x16.sat_sub(l + part(cb, 129, 26), std.simd.u16x16.splat(17685))),
+    )
+}
+
+/// The samples of the even and the odd columns out of 16 mixed ones, whose left neighbour is at `i`.
+@inline(always) @overflow(wrap)
+priv fn vp8_widen(row: [u16], i: u64) -> (simd<u16, 16>, simd<u16, 16>) {
+    let own = std.simd.u16x16.load_slice(row, i + 1) * std.simd.u16x16.splat(3) + std.simd.u16x16.splat(8)
+    let shift = std.simd.u16x16.splat(4)
+    ((own + std.simd.u16x16.load_slice(row, i)) >> shift, (own + std.simd.u16x16.load_slice(row, i + 2)) >> shift)
+}
+
+/// The bytes of the even and the odd columns, in order.
+@inline(always)
+priv fn vp8_weave(even: simd<u16, 16>, odd: simd<u16, 16>) -> (simd<u8, 16>, simd<u8, 16>) {
+    let t: [u8; 32] = [0; 32]
+    std.simd.u16x16.store((even >> std.simd.u16x16.splat(8)) | (odd & std.simd.u16x16.splat(0xff00)), mut t, 0)
+    (std.simd.u8x16.load(t, 0), std.simd.u8x16.load(t, 16))
+}
+
+@inline(never) @overflow(wrap)
+priv fn convert_blocks(y: [u8], cb: [u16], cr: [u16], alpha: [u8], mut out: [u8]) requires alpha.len == y.len && out.len == y.len * 4 {
+    let low = std.simd.u16x16.splat(255)
+    let eight = std.simd.u16x16.splat(8)
+    for i in 0..y.len() / 32 {
+        let line = std.simd.u16x16.load(y, i * 32)
+        let (cb0, cb1) = vp8_widen(cb, i * 16)
+        let (cr0, cr1) = vp8_widen(cr, i * 16)
+        let (r0, g0, b0) = vp8_colors(line & low, cb0, cr0)
+        let (r1, g1, b1) = vp8_colors(line >> eight, cb1, cr1)
+        let (r, r_) = vp8_weave(r0, r1)
+        let (g, g_) = vp8_weave(g0, g1)
+        let (b, b_) = vp8_weave(b0, b1)
+        let (p0, p1) = pix.simd.interleave4(r, g, b, std.simd.u8x16.load(alpha, i * 32))
+        let (p2, p3) = pix.simd.interleave4(r_, g_, b_, std.simd.u8x16.load(alpha, i * 32 + 16))
+        std.simd.i16x16.store(p0, mut out, i * 128)
+        std.simd.i16x16.store(p1, mut out, i * 128 + 32)
+        std.simd.i16x16.store(p2, mut out, i * 128 + 64)
+        std.simd.i16x16.store(p3, mut out, i * 128 + 96)
+    }
+}

@@ -1,0 +1,81 @@
+namespace pix.jpeg.encode
+
+/// Joins bands bit by bit: one bits before every end, a zero after every 0xFF, markers after cuts.
+priv fn reference_join(bands: [Bits]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(4096)
+    let byte: u32 = 0
+    let held: u64 = 0
+    let restarts: u64 = 0
+    for band in bands {
+        for i in 0..band.len + 1 {
+            let cut = band.cuts.contains(i)
+            if cut || (i == band.len && band.ends) {
+                if held > 0 {
+                    byte = (byte << (8 - held).to_u32()) | ((1u32 << (8 - held).to_u32()) - 1)
+                    out.push(byte.to_u8())
+                    if byte == 255 { out.push(0) }
+                }
+                byte = 0
+                held = 0
+            }
+            if cut {
+                out.push(255)
+                out.push(0xD0 + (restarts % 8).to_u8())
+                restarts += 1
+            }
+            if i == band.len { break }
+            byte = (byte << 1) | ((band.bytes[i / 8] >> (7 - (i % 8).to_u8())) & 1).to_u32()
+            held += 1
+            if held == 8 {
+                out.push(byte.to_u8())
+                if byte == 255 { out.push(0) }
+                byte = 0
+                held = 0
+            }
+        }
+    }
+    out
+}
+
+test "bands of any length join like one bit string" {
+    provide { std.tasks.PoolTasks } {
+        let seed: u64 = 5
+        for round in 0u64..200 {
+            let bands = Vec.with_capacity<Bits>(8)
+            let count = 1 + round % 8
+            for b in 0..count {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+                // Mostly short ones, which leave less than a byte, and some that are longer than the stage.
+                let len = if (seed >> 40) % 4 == 0 { (seed >> 50) % 12000 } else { (seed >> 50) % 20 }
+                let bytes = Vec.with_capacity<u8>(len / 8 + 1)
+                for i in 0..(len + 7) / 8 {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+                    bytes.push(if (seed >> 40) % (round % 5 + 1) == 0 { 255 } else { (seed >> 48).to_u8() })
+                }
+                let cuts: Vec<u64> = []
+                if round % 3 == 0 && len > 0 {
+                    cuts.push(len / 3)
+                    if len > 2 { cuts.push(len / 3 + 1) }
+                }
+                bands.push(Bits { bytes, len, cuts, ends: b + 1 == count })
+            }
+            let joined = Vec.with_capacity<u8>(4096)
+            for part in join_bits(bands) { joined.push_bytes(part) }
+            assert joined == reference_join(bands)
+        }
+    }
+}
+
+test "long runs of one bits join like one bit string" {
+    provide { std.tasks.PoolTasks } {
+        for round in 0u64..1100 {
+            let len = 8 * (900 + round) + round % 8
+            let bytes = Vec.filled<u8>((len + 7) / 8, 255)
+            let bands = Vec.with_capacity<Bits>(1)
+            bands.push(Bits { bytes, len, cuts: Vec.with_capacity<u64>(0), ends: true })
+            let joined = Vec.with_capacity<u8>(4096)
+            for part in join_bits(bands) { joined.push_bytes(part) }
+            assert joined == reference_join(bands)
+        }
+    }
+}

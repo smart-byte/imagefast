@@ -1,0 +1,260 @@
+/// The embedded ICC profile: entropy-coded bytes that hold a command stream and a data stream, from which
+/// the profile is rebuilt by prediction. Follows libjxl's icc_codec.cc and icc_codec_common.cc (BSD-3).
+namespace pix.jxl
+
+priv const ICC_LIMIT: u64 = 268435456
+priv const ICC_CONTEXTS: u64 = 41
+priv const ICC_HEADER: u64 = 128
+priv const TAG_NAMES: [u32; 17] = [
+    0x63707274, 0x77747074, 0x626B7074, 0x7258595A, 0x6758595A, 0x6258595A, 0x6B58595A, 0x72545243, 0x67545243,
+    0x62545243, 0x6B545243, 0x63686164, 0x64657363, 0x6368726D, 0x646D6E64, 0x646D6464, 0x6C756D69,
+]
+priv const TYPE_NAMES: [u32; 8] = [
+    0x58595A20, 0x64657363, 0x74657874, 0x6D6C7563, 0x70617261, 0x63757276, 0x73663332, 0x67626420,
+]
+priv const TAG_RXYZ: u32 = 0x7258595A
+priv const TAG_RTRC: u32 = 0x72545243
+
+/// Reads the profile from the codestream.
+priv fn read_icc(mut r: Bits) -> Vec<u8> fails { pix.Error } {
+    let size = r.u64()?
+    if size > ICC_LIMIT { fail .Malformed }
+    let codes = read_codes(mut r, ICC_CONTEXTS)?
+    let from = r.at()
+    let s = Source.open(codes, r, 0)?
+    let coded: Vec<u8> = []
+    let (b1, b2): (u8, u8) = (0, 0)
+    for i in 0..size {
+        if i & 0xFFFF == 0 {
+            if s.bits.overrun() { fail .Malformed }
+            s.justify(from, i)?
+        }
+        let context = if i <= 128 { 0u64 } else { 1 + first_kind(b1) + 8 * second_kind(b2) }
+        let v = s.next(codes, context).to_u8()
+        coded.push(v)
+        b2 = b1
+        b1 = v
+    }
+    s.close()?
+    r.skip(s.bits.at() - r.at())?
+    rebuild(coded.view_of())?
+}
+
+priv fn is_letter(b: u8) -> bool { let c = b | 32; c >= 97 && c <= 122 }
+
+priv fn is_number(b: u8) -> bool { b >= 48 && b <= 57 || b == 46 || b == 44 }
+
+priv fn first_kind(b: u8) -> u64 {
+    if is_letter(b) { return 0 }
+    if is_number(b) { return 1 }
+    if b == 0 { 2 } else if b == 1 { 3 } else if b < 16 { 4 } else if b == 255 { 6 } else if b > 240 { 5 } else { 7 }
+}
+
+priv fn second_kind(b: u8) -> u64 {
+    if is_letter(b) { return 0 }
+    if is_number(b) { return 1 }
+    if b < 16 { 2 } else if b > 240 { 3 } else { 4 }
+}
+
+/// A stream of bytes inside the decoded data.
+@derive(Copy)
+priv struct Part { data: [u8], at: u64 = 0 }
+
+priv fn Part.done(p: Part) -> bool { p.at == p.data.len() }
+
+priv fn Part.byte(mut p: Part) -> u8 fails { pix.Error } {
+    if p.done() { fail .Malformed }
+    p.at += 1
+    p.data[p.at - 1]
+}
+
+priv fn Part.word(mut p: Part) -> u32 fails { pix.Error } {
+    let v: u32 = 0
+    for _i in 0..4 { v = (v << 8) | p.byte()?.to_u32() }
+    v
+}
+
+/// A number in groups of seven bits, lowest first. Every number in the format fits 32 bits.
+priv fn Part.number(mut p: Part) -> u64 fails { pix.Error } {
+    let v: u64 = 0
+    for i in 0..5 {
+        let b = p.byte()?.to_u64()
+        v = v | ((b & 127) << (7 * i))
+        if b < 128 { return if v >> 32 == 0 { v } else { fail .Malformed } }
+    }
+    fail .Malformed
+}
+
+/// The next `n` bytes, laid out as a matrix of `width` rows and read by columns.
+priv fn Part.woven(mut p: Part, n: u64, width: u64) -> Vec<u8> fails { pix.Error } {
+    if n > p.data.len() - p.at { fail .Malformed }
+    let from = p.data[p.at..p.at + n]
+    p.at += n
+    if width == 1 { return from.to_vec() }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let height = (n + width - 1) / width
+    let start: u64 = 0
+    let j: u64 = 0
+    for _i in 0..n {
+        out.push(from[j])
+        j += height
+        if j >= n {
+            start += 1
+            j = start
+        }
+    }
+    out
+}
+
+priv fn push_word(mut out: Vec<u8>, v: u64) {
+    out.push((v >> 24).to_u8())
+    out.push((v >> 16).to_u8())
+    out.push((v >> 8).to_u8())
+    out.push(v.to_u8())
+}
+
+priv fn rebuild(coded: [u8]) -> Vec<u8> fails { pix.Error } {
+    if coded.len() == 0 { fail .Malformed }
+    let all = Part { data: coded }
+    let size = all.number()?
+    let commands_len = all.number()?
+    if size > ICC_LIMIT || commands_len > coded.len() - all.at { fail .Malformed }
+    let commands = Part { data: coded[all.at..all.at + commands_len] }
+    let data = Part { data: coded[all.at + commands_len..] }
+    let out: Vec<u8> = []
+    rebuild_header(size, mut data, mut out)?
+    if out.len() < size {
+        rebuild_tags(size, mut commands, mut data, mut out)?
+        while !commands.done() {
+            if out.len() > size { fail .Malformed }
+            rebuild_piece(mut commands, mut data, mut out)?
+        }
+    }
+    if !commands.done() || !data.done() || out.len() != size { fail .Malformed }
+    out
+}
+
+@overflow(wrap)
+priv fn rebuild_header(size: u64, mut data: Part, mut out: Vec<u8>) fails { pix.Error } {
+    let guess: [u8; 128] = [0; 128]
+    for i in 0..4 { guess[i] = (size >> (24 - 8 * i)).to_u8() }
+    guess[8] = 4
+    let names = b"mntrRGB XYZ "
+    for i in 0..12 { guess[12 + i] = names[i] }
+    let magic = b"acsp"
+    for i in 0..4 { guess[36 + i] = magic[i] }
+    guess[70] = 246
+    guess[71] = 214
+    guess[73] = 1
+    guess[78] = 211
+    guess[79] = 45
+    for i in 0..std.num.min(size, ICC_HEADER) {
+        if i == 8 { for k in 0..4 { guess[80 + k] = out[4 + k] } }
+        if i == 41 || i == 42 {
+            let maker = match (out[40], if i == 42 { out[41] } else { 0 }) {
+                (65, 0) => b"APPL",
+                (77, 0) => b"MSFT",
+                (83, 71) => b"SGI ",
+                (83, 85) => b"SUNW",
+                _ => [guess[40], guess[41], guess[42], guess[43]],
+            }
+            let keep = [maker[1], maker[2], maker[3]]
+            for k in i - 41..3 { guess[41 + k] = keep[k] }
+        }
+        out.push(data.byte()? + guess[i])
+    }
+}
+
+priv fn rebuild_tags(size: u64, mut commands: Part, mut data: Part, mut out: Vec<u8>) fails { pix.Error } {
+    let count = commands.number()?
+    if count == 0 { return }
+    push_word(mut out, count - 1)
+    let start = ICC_HEADER + (count - 1) * 12
+    let length: u64 = 0
+    while !commands.done() {
+        if out.len() > size { fail .Malformed }
+        let command = commands.byte()?.to_u64()
+        let code = command & 63
+        if code == 0 { return }
+        if code > 20 { fail .Malformed }
+        let name = match code {
+            1 => data.word()?,
+            2 => TAG_RTRC,
+            3 => TAG_RXYZ,
+            _ => TAG_NAMES[code - 4],
+        }
+        start = if command & 64 != 0 { commands.number()? } else { start + length }
+        if is_xyz(name) { length = 20 }
+        if command & 128 != 0 { length = commands.number()? }
+        if (start + length * 2) >> 32 != 0 { fail .Malformed }
+        push_tag(mut out, name, start, length)
+        if code == 2 {
+            push_tag(mut out, TAG_NAMES[8], start, length)
+            push_tag(mut out, TAG_NAMES[9], start, length)
+        }
+        if code == 3 {
+            push_tag(mut out, TAG_NAMES[4], start + length, length)
+            push_tag(mut out, TAG_NAMES[5], start + length * 2, length)
+        }
+    }
+}
+
+/// Whether the tag holds one XYZ triple: the colorants, white, black and luminance.
+priv fn is_xyz(name: u32) -> bool {
+    for i in 1..7 { if TAG_NAMES[i] == name { return true } }
+    name == TAG_NAMES[16]
+}
+
+priv fn push_tag(mut out: Vec<u8>, name: u32, start: u64, length: u64) {
+    push_word(mut out, name.to_u64())
+    push_word(mut out, start)
+    push_word(mut out, length)
+}
+
+/// Carries out one command of the main content.
+priv fn rebuild_piece(mut commands: Part, mut data: Part, mut out: Vec<u8>) fails { pix.Error } {
+    let command = commands.byte()?.to_u64()
+    if command >= 1 && command <= 3 {
+        let n = commands.number()?
+        out.append_copy(data.woven(n, [1u64, 2, 4][command - 1])?)
+    } else if command == 4 {
+        rebuild_predicted(mut commands, mut data, mut out)?
+    } else if command == 10 {
+        push_word(mut out, TYPE_NAMES[0].to_u64())
+        push_word(mut out, 0)
+        out.append_copy(data.woven(12, 1)?)
+    } else if command >= 16 && command < 24 {
+        push_word(mut out, TYPE_NAMES[command - 16].to_u64())
+        push_word(mut out, 0)
+    } else {
+        fail .Malformed
+    }
+}
+
+/// Numbers of one, two or four bytes, coded as differences to a prediction from the three before them.
+@overflow(wrap)
+priv fn rebuild_predicted(mut commands: Part, mut data: Part, mut out: Vec<u8>) fails { pix.Error } {
+    let flags = commands.byte()?.to_u64()
+    let width = (flags & 3) + 1
+    let order = (flags >> 2) & 3
+    if width == 3 || order == 3 { fail .Malformed }
+    let stride = if flags & 16 != 0 { commands.number()? } else { width }
+    if stride < width || stride * 4 >= out.len() { fail .Malformed }
+    let n = commands.number()?
+    let differences = data.woven(n, width)?
+    let start = out.len()
+    for i in 0..n {
+        let at = start + (i - i % width)
+        let p: [u32; 3] = [0; 3]
+        for k in 0..3 {
+            for b in 0..width { p[k] = (p[k] << 8) | out[at - stride * (k + 1) + b].to_u32() }
+        }
+        let guess = match order {
+            0 => p[0],
+            1 => 2 * p[0] - p[1],
+            _ => 3 * p[0] - 3 * p[1] + p[2],
+        }
+        let shift = 8 * (width - 1 - i % width)
+        out.push((guess >> shift.to_u32()).to_u8() + differences[i])
+    }
+}

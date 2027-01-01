@@ -1,0 +1,11 @@
+/// Times the TIFF decoder against the reference tools: `tiff LIB decode FILE --want N`.
+Package {
+    name: "pix.tiff.bench"
+    entry: "pix.tiff.bench.main"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.tiff", caps: [.Scheduler] }
+        Dep { name: "pix.harness", caps: [.Fs, .Stdio, .Scheduler] }
+    ]
+}

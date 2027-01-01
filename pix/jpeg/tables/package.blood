@@ -1,0 +1,5 @@
+/// The Huffman tables that the JPEG decoder and the encoder both know by heart.
+Package {
+    name: "pix.jpeg.tables"
+    caps: []
+}

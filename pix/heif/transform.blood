@@ -1,0 +1,112 @@
+/// Folds `irot`, `imir` and `clap` into one orientation and one crop, in the order they are listed.
+namespace pix.heif
+
+/// A rectangle of the stored picture.
+@derive(Eq, Show, Copy)
+pub struct Rect { pub x: u32, pub y: u32, pub w: u32, pub h: u32 }
+
+/// What is left to do to the stored pixels: crop, then rotate or mirror.
+@derive(Eq, Show, Copy)
+pub struct Transform {
+    pub orientation: pix.Orientation = pix.Orientation.Up,
+    /// `None` when the whole picture is kept.
+    pub crop: Option<Rect> = .None,
+}
+
+/// The orientation whose matrix over (x, y) equals `[a b; c d]`, with x and y counted from the
+/// top-left corner of the stored picture.
+priv fn orientation_of(a: i64, b: i64, c: i64, d: i64) -> pix.Orientation {
+    if a == 1 && b == 0 && c == 0 && d == 1 { return .Up }
+    if a == -1 && b == 0 && c == 0 && d == 1 { return .FlipX }
+    if a == -1 && b == 0 && c == 0 && d == -1 { return .Rotate180 }
+    if a == 1 && b == 0 && c == 0 && d == -1 { return .FlipY }
+    if a == 0 && b == 1 && c == 1 && d == 0 { return .Transpose }
+    if a == 0 && b == -1 && c == 1 && d == 0 { return .Rotate90 }
+    if a == 0 && b == -1 && c == -1 && d == 0 { return .Transverse }
+    .Rotate270
+}
+
+/// Floor of `v`, which is the clean-aperture origin; a negative origin means the crop leaves the picture. Rounding can leave
+/// an origin that is a whole number a little below it.
+priv fn origin(v: f64) -> i64 fails { pix.Error } {
+    if v < -1e-9 { fail .Malformed }
+    (v + 1e-9).to_i64()
+}
+
+/// Applies the transform properties of one item to a picture of `w` by `h` stored pixels.
+pub fn fold(props: [Prop], w: u32, h: u32) -> Transform fails { pix.Error } {
+    let fw = w.to_i64()
+    let fh = h.to_i64()
+    let a: i64 = 1
+    let b: i64 = 0
+    let c: i64 = 0
+    let d: i64 = 1
+    // The window is the part of the oriented picture that is kept, in its own coordinates.
+    let wx: i64 = 0
+    let wy: i64 = 0
+    let ww = fw
+    let wh = fh
+    for p in props {
+        match p {
+            .Irot { turns } => {
+                for _ in 0..turns {
+                    // (x, y) -> (y, fw - 1 - x) on the whole frame, so the window moves the same way.
+                    let nx = wy
+                    let ny = fw - (wx + ww)
+                    let nw = wh
+                    let nh = ww
+                    wx = nx
+                    wy = ny
+                    ww = nw
+                    wh = nh
+                    let t = fw
+                    fw = fh
+                    fh = t
+                    let oa = c
+                    let ob = d
+                    c = -a
+                    d = -b
+                    a = oa
+                    b = ob
+                }
+            },
+            .Imir { axis } => {
+                if axis == 1 {
+                    wx = fw - (wx + ww)
+                    a = -a
+                    b = -b
+                } else {
+                    wy = fh - (wy + wh)
+                    c = -c
+                    d = -d
+                }
+            },
+            .Clap { wn, wd, hn, hd, hon, hod, von, vod } => {
+                if wd == 0 || hd == 0 || hod == 0 || vod == 0 { fail .Malformed }
+                let cw = wn.to_f64() / wd.to_f64()
+                let ch = hn.to_f64() / hd.to_f64()
+                let x0 = origin((ww.to_f64() - cw) / 2.0 + hon.to_f64() / hod.to_f64())?
+                let y0 = origin((wh.to_f64() - ch) / 2.0 + von.to_f64() / vod.to_f64())?
+                let nw = cw.round().to_i64()
+                let nh = ch.round().to_i64()
+                if nw <= 0 || nh <= 0 || x0 + nw > ww || y0 + nh > wh { fail .Malformed }
+                wx += x0
+                wy += y0
+                ww = nw
+                wh = nh
+            },
+            _ => {},
+        }
+    }
+    let crop: Option<Rect> = if wx == 0 && wy == 0 && ww == fw && wh == fh {
+        .None
+    } else {
+        // The transpose leads back to stored pixels. Where it turns an axis round, the window starts from the far end.
+        let (sw, sh) = if a == 0 { (wh, ww) } else { (ww, wh) }
+        let (px, py) = (if a == 0 { c * wy } else { a * wx }, if a == 0 { b * wx } else { d * wy })
+        let x = if a + c > 0 { px } else { w.to_i64() + px - sw }
+        let y = if b + d > 0 { py } else { h.to_i64() + py - sh }
+        .Some(Rect { x: x.to_u32(), y: y.to_u32(), w: sw.to_u32(), h: sh.to_u32() })
+    }
+    Transform { orientation: orientation_of(a, b, c, d), crop }
+}

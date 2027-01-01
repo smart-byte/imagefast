@@ -1,0 +1,48 @@
+/// Numbers of block sizes, transforms and prediction modes, in the order that all tables use.
+namespace pix.av1
+
+pub const BS_128X128: u8 = 0
+pub const BS_64X64: u8 = 3
+pub const BS_32X32: u8 = 7
+pub const BS_4X4: u8 = 21
+
+/// Square transforms from 4x4 to 64x64, then the rectangular ones.
+pub const TX_4X4: u8 = 0
+pub const TX_64X64: u8 = 4
+pub const TX_4X8: u8 = 5
+
+pub const DC_PRED: u8 = 0
+pub const VERT_PRED: u8 = 1
+pub const HOR_PRED: u8 = 2
+/// Last of the modes with an angle.
+pub const VERT_LEFT_PRED: u8 = 8
+pub const SMOOTH_PRED: u8 = 9
+pub const SMOOTH_V_PRED: u8 = 10
+pub const SMOOTH_H_PRED: u8 = 11
+pub const PAETH_PRED: u8 = 12
+/// Chroma only: scaled luma detail over a DC prediction.
+pub const CFL_PRED: u8 = 13
+/// Luma only: recursive filter; `Block.y_angle` holds the filter set.
+pub const FILTER_PRED: u8 = 13
+
+/// Transform types up to 8 combine DCT, ADST and flipped ADST; higher ones have an identity in one or both directions.
+pub const DCT_DCT: u8 = 0
+pub const IDTX: u8 = 9
+/// The lossless Walsh-Hadamard transform.
+pub const WHT_WHT: u8 = 16
+
+pub const PART_NONE: u8 = 0
+pub const PART_H: u8 = 1
+pub const PART_V: u8 = 2
+pub const PART_SPLIT: u8 = 3
+pub const PART_TOP_SPLIT: u8 = 4
+pub const PART_BOTTOM_SPLIT: u8 = 5
+pub const PART_LEFT_SPLIT: u8 = 6
+pub const PART_RIGHT_SPLIT: u8 = 7
+pub const PART_H4: u8 = 8
+pub const PART_V4: u8 = 9
+
+/// Which neighbours of a block are decoded before it: the row above beyond its right end, for 4:4:4, 4:2:2 and 4:2:0
+/// (bits 0 to 2), and the column to the left below its bottom (bits 3 to 5).
+pub const EDGE_TOP_RIGHT: u8 = 7
+pub const EDGE_BOTTOM_LEFT: u8 = 56

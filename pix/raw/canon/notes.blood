@@ -1,0 +1,115 @@
+/// The maker notes: in CR2 a TIFF directory whose offsets count from the file's start, in CR3 one with a TIFF
+/// header of its own.
+namespace pix.raw.canon
+
+priv const NOTE_SHOT: u16 = 0x0004
+priv const NOTE_FIRMWARE: u16 = 0x0007
+priv const NOTE_MODEL: u16 = 0x0010
+/// White balances of the older compacts.
+priv const NOTE_COMPACT_BALANCE: u16 = 0x0029
+priv const NOTE_SENSOR: u16 = 0x00E0
+priv const NOTE_COLOR: u16 = 0x4001
+/// Tells that the camera has applied the white balance to the samples.
+priv const NOTE_BALANCED: u16 = 0x4021
+
+priv struct Notes {
+    id: u32,
+    /// Version a.b.c as a * 1,000,000 + b * 1,000 + c.
+    firmware: u64,
+    /// Size of the stored samples, 0 when unknown.
+    w: u64,
+    h: u64,
+    picture: pix.raw.sensor.Area,
+    /// As-shot gains of red, green and blue.
+    gains: [f32; 3],
+    /// Factors for the RGB of reduced files, 1,024 being 1.
+    reduced: [u32; 3],
+}
+
+/// What the maker notes in `d` say.
+priv fn read_notes(d: Option<pix.ifd.Directory>) -> Notes {
+    let n = Notes {
+        id: 0, firmware: 0, w: 0, h: 0, picture: pix.raw.sensor.Area { x: 0, y: 0, w: 0, h: 0 },
+        gains: [1.0, 1.0, 1.0], reduced: [1024, 1024, 1024],
+    }
+    let dir = d ?? { return n }
+    n.id = (dir.number(NOTE_MODEL) ?? 0).to_u32()
+    n.firmware = version_of(dir.text(NOTE_FIRMWARE))
+    n.w = dir.number_at(NOTE_SENSOR, 1) ?? 0
+    n.h = dir.number_at(NOTE_SENSOR, 2) ?? 0
+    // Left, top, right and bottom of the picture, all inside it.
+    let (left, top) = (dir.number_at(NOTE_SENSOR, 5) ?? 0, dir.number_at(NOTE_SENSOR, 6) ?? 0)
+    let (right, bottom) = (dir.number_at(NOTE_SENSOR, 7) ?? 0, dir.number_at(NOTE_SENSOR, 8) ?? 0)
+    if right > left && bottom > top && right < 65535 && bottom < 65535 {
+        n.picture = pix.raw.sensor.Area { x: left.to_u32(), y: top.to_u32(), w: (right - left + 1).to_u32(), h: (bottom - top + 1).to_u32() }
+    }
+    n.balance(dir)
+    n
+}
+
+/// The maker notes of a CR2.
+priv fn notes_directory(main: pix.ifd.Directory) -> Option<pix.ifd.Directory> { main.tiff.directory(main.maker_note()?.at) }
+
+/// The first three numbers of a text such as "Firmware Version 2.0.3".
+priv fn version_of(s: str) -> u64 {
+    let part: u64 = 0
+    let parts: [u64; 3] = [0; 3]
+    let inside = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 48 && c <= 57 {
+            inside = true
+            parts[part] = std.num.min(parts[part] * 10 + (c - 48).to_u64(), 999)
+        } else if inside {
+            part += 1
+            if c != 46 || part == 3 { break }
+        }
+    }
+    (parts[0] * 1000 + parts[1]) * 1000 + parts[2]
+}
+
+/// Fills the as-shot gains and the factors of reduced files.
+priv fn Notes.balance(mut n: Notes, dir: pix.ifd.Directory) {
+    let t = dir.tiff
+    if dir.find(NOTE_COLOR) is .Some(e) {
+        // The place of the as-shot balance depends on the version, which the length identifies.
+        let at: u64 = match e.count { 582 => 25, 653 => 34, 5120 => 71, _ => 63 }
+        n.gains = gains_of(short(t, e, at), short(t, e, at + 1), short(t, e, at + 3))
+        // A list of balances with their colour temperature follows. The one with green 1,170 is
+        // what the camera scaled reduced files with.
+        let bytes = if e.kind == 3 { 2 * e.count } else { e.count }
+        let k = at + 4
+        while 2 * k + 10 <= bytes {
+            let r = short(t, e, k + 1) ?? { break }
+            let g = short(t, e, k + 2) ?? { break }
+            let b = short(t, e, k + 4) ?? { break }
+            n.reduced = [r.to_u32(), g.to_u32(), b.to_u32()]
+            if g == 1170 {
+                // Without this the samples would not fill the range up to 16,383.
+                for c in 0..3u64 { n.reduced[c] = n.reduced[c] * 1170 >> 10 }
+                break
+            }
+            k += 5
+        }
+    } else if dir.find(NOTE_COMPACT_BALANCE) is .Some(e) {
+        // The records are ordered differently than the settings that choose one.
+        let order: [u64; 18] = [0, 1, 2, 3, 4, 7, 8, 0, 0, 0, 0, 0, 0, 0, 5, 8, 9, 6]
+        let setting = dir.number_at(NOTE_SHOT, 7) ?? 0
+        let at = e.at + 8 + 32 * (if setting < 18 { order[setting] } else { 0 })
+        if e.kind == 1 || e.kind == 7 { n.gains = gains_of(wide(t, at + 4), wide(t, at), wide(t, at + 8)) }
+    }
+    if (dir.number(NOTE_BALANCED) ?? 0) != 0 && (dir.number_at(NOTE_BALANCED, 1) ?? 0) != 0 { n.gains = [1.0, 1.0, 1.0] }
+}
+
+/// Compacts declare the 16-bit numbers of this field as bytes.
+priv fn short(t: pix.ifd.Tiff, e: pix.ifd.Entry, i: u64) -> Option<u64> { .Some(t.u16_at(e.at + i * 2)?.to_u64()) }
+
+priv fn wide(t: pix.ifd.Tiff, at: u64) -> Option<u64> { .Some(t.u32_at(at)?.to_u64()) }
+
+priv fn gains_of(r: Option<u64>, g: Option<u64>, b: Option<u64>) -> [f32; 3] {
+    let red = r ?? 0
+    let green = g ?? 0
+    let blue = b ?? 0
+    if red == 0 || green == 0 || blue == 0 { return [1.0, 1.0, 1.0] }
+    [red.to_f32() / green.to_f32(), 1.0, blue.to_f32() / green.to_f32()]
+}

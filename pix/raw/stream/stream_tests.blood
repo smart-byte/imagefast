@@ -1,0 +1,179 @@
+namespace pix.raw.stream
+
+/// Repeatable random numbers.
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn Dice.roll(mut d: Dice, below: u64) -> u64 {
+    d.state ^= d.state << 13
+    d.state ^= d.state >> 7
+    d.state ^= d.state << 17
+    (d.state >> 20) % below
+}
+
+priv fn noise(n: u64, seed: u64) -> Vec<u8> {
+    let d = Dice { state: seed }
+    [d.roll(256).to_u8() for _ in 0..n]
+}
+
+/// The symbol at the top of `bits` as the definition words it: how many bits it takes and its difference.
+@overflow(wrap)
+priv fn plain_symbol(words: [Word], bits: u64) -> (u64, i64) {
+    for w in words {
+        if bits >> (64 - w.len.to_u64()) != w.code.to_u64() { continue }
+        let (size, dropped) = (w.size.to_i64(), w.dropped.to_i64())
+        if size == 0 { return (w.len.to_u64(), 0) }
+        let read = (size - dropped).to_u64()
+        let v = (bits << w.len.to_u64() >> (64 - read)).to_i64()
+        let d = ((v << 1) + 1) << dropped >> 1
+        if d >> (size - 1) == 0 { d += (if dropped == 0 { 1i64 } else { 0 }) - (1i64 << size) }
+        return (w.len.to_u64() + read, d)
+    }
+    (0, 0)
+}
+
+/// The samples of a stream symbol by symbol, row by row. From row `at` on the codes are `later`.
+@overflow(wrap)
+priv fn one_by_one(s: Stream, words: [Word], at: u64, later: [Word]) -> Vec<u16> {
+    let reach = reach(s.chain)
+    let up = if reach == 2 { 2u64 } else { 1 }
+    let pos: u64 = 0
+    // Values before they become samples.
+    let values: Vec<u16> = []
+    for i in 0..s.w * s.h {
+        let (row, col) = (i / s.w, i % s.w)
+        let (used, d) = plain_symbol(if row < at { words } else { later }, bits_at(s.data, pos))
+        pos += used
+        let apart = if reach == 4 { 4u64 } else { 2 }
+        let before = if col >= apart { values[i - apart] } else if reach > 0 && row >= up { values[i - up * s.w] } else { s.start[row % up][col] }
+        let v = before.to_i64() + d
+        values.push(if s.chain is .Four { std.num.clamp(v, 0, 65535).to_u16() } else { v.to_u16() })
+    }
+    let out: Vec<u16> = []
+    for v in values {
+        out.push(match s.chain {
+            .Limited => std.num.clamp(v.to_i16(), 0, 0x3fff).to_u16(),
+            .Curved(curve) => curve[v.to_u64()],
+            _ => v,
+        })
+    }
+    for _ in 0..s.w * s.missing { out.push(0) }
+    out
+}
+
+/// A complete set of codes for 0 to 16 bits of difference.
+priv fn all_sizes() -> Vec<Word> {
+    let lens: [u32; 17] = [5, 5, 4, 3, 3, 2, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11, 11]
+    let codes: [u32; 17] = [30, 28, 12, 4, 2, 0, 3, 5, 13, 29, 62, 126, 254, 510, 1022, 2046, 2047]
+    [Word { code: codes[i], len: lens[i], size: i.to_u32() } for i in 0..17u64]
+}
+
+/// Codes of three bits for differences some of whose bits are left out.
+priv fn dropping() -> Vec<Word> {
+    let kinds: [(u32, u32); 8] = [(0, 0), (1, 0), (4, 1), (9, 5), (10, 5), (14, 0), (15, 7), (8, 7)]
+    [Word { code: i.to_u32(), len: 3, size: kinds[i].0, dropped: kinds[i].1 } for i in 0..8u64]
+}
+
+/// Every bit pattern is a valid stream, so noise tests all symbols, and equal bytes test streams whose pieces never fall
+/// into step on their own.
+test "streams give back their samples" {
+    provide { std.tasks.PoolTasks } {
+        let curve = [(i * 7 + 3).to_u16() for i in 0..65536u64]
+        let words = all_sizes()
+        for chain in [Chain.Two, .Limited, .Curved(curve), .Alike, .Four] {
+            for (w, h) in [(1u64, 9u64), (4, 9), (6, 2), (37, 50), (640, 350)] {
+                for kind in 0..4u64 {
+                    let n = w * h * 2 + 64
+                    let data = if kind == 0 { noise(n, w * 77 + 1) } else { Vec.filled<u8>(n, (kind * 85).to_u8()) }
+                    let s = Stream { data, claimed: n, w, h, chain, start: [[500, 510, 520, 530], [600, 610, 620, 630]] }
+                    let r = try s.decode([(h, Table.of(words)?)])
+                    // Some of the patterns take more bits than there are.
+                    if r is .Ok(samples) { assert samples == one_by_one(s, words, h, []) }
+                    if kind == 0 { assert r.is_ok() }
+                }
+            }
+        }
+    }
+}
+
+test "the code can change at a row, and rows can be missing" {
+    provide { std.tasks.PoolTasks } {
+        let (words, later) = (all_sizes(), dropping())
+        for (at, h) in [(1u64, 2u64), (211, 600), (599, 600)] {
+            let data = noise(500 * h * 2 + 64, at)
+            let s = Stream { data, claimed: data.len(), w: 500, h, missing: 3, chain: .Two, start: [[0; 4]; 2] }
+            assert s.decode([(at, Table.of(words)?), (h, Table.of(later)?)])? == one_by_one(s, words, at, later)
+        }
+    }
+}
+
+test "a lookup gives the bits and the difference of a symbol" {
+    for words in [all_sizes(), dropping()] {
+        let t = Table.of(words)?
+        let d = Dice { state: 5 }
+        for _ in 0..20_000 {
+            let bits = d.roll(1 << 32) << 32 | d.roll(1 << 32)
+            let (used, difference) = symbol_at(t.at.view(), bits)
+            let (plain_used, plain) = plain_symbol(words, bits)
+            assert used == plain_used
+            assert difference == (if used >= 27 { ESCAPE } else { (plain & 0xffff).to_u32() })
+        }
+    }
+}
+
+test "a table keeps the first of overlapping codes and refuses impossible ones" {
+    let t = Table.of([Word { code: 1, len: 2, size: 3 }, Word { code: 0, len: 1, size: 1 }])?
+    assert symbol_at(t.at.view(), 0x7000_0000_0000_0000) == (5, 6)
+    assert symbol_at(t.at.view(), 0x2000_0000_0000_0000) == (2, 0xffff)
+    let refused = [
+        Word { code: 4, len: 2, size: 3 }, Word { code: 0, len: 15, size: 3 }, Word { code: 0, len: 1, size: 17 },
+        Word { code: 0, len: 1, size: 3, dropped: 3 }, Word { code: 0, len: 1, size: 16, dropped: 1 }, Word { code: 0, len: 0, size: 3 },
+    ]
+    for w in refused { assert (try Table.of([w])).is_err() }
+}
+
+test "codes of a later table may be shorter than those of the first" {
+    provide { std.tasks.PoolTasks } {
+        let a = [Word { code: 0, len: 1, size: 7 }, Word { code: 1, len: 1, size: 8 }]
+        let b = [Word { code: 0, len: 1, size: 0 }, Word { code: 1, len: 1, size: 1 }]
+        let data = [0x40u8, 0x40, 0]
+        let s = Stream { data, w: 2, h: 5, claimed: 3, start: [[0; 4]; 2], chain: .Two }
+        let tables = [(1u64, Table.of(a)?), (5u64, Table.of(b)?)]
+        assert s.decode(tables)? == one_by_one(s, a, 1, b)
+    }
+}
+
+test "tables that end before the last row are refused" {
+    provide { std.tasks.PoolTasks } {
+        let a = [Word { code: 0, len: 1, size: 0 }, Word { code: 1, len: 1, size: 1 }]
+        let s = Stream { data: [0u8], w: 2, h: 3, claimed: 1, start: [[1; 4]; 2], chain: .Two }
+        assert (try s.decode([(1u64, Table.of(a)?)])) is .Err(.Malformed)
+        assert s.decode([(3u64, Table.of(a)?)])? == [1, 1, 1, 1, 1, 1]
+    }
+}
+
+test "a stream that ends too early is refused" {
+    provide { std.tasks.PoolTasks } {
+        let words = all_sizes()
+        let tables: Vec<(u64, Table)> = [(std.u64.MAX, Table.of(words)?)]
+        let data = noise(300_000, 3)
+        let ends: Vec<u64> = [0]
+        let pos: u64 = 0
+        while pos < data.len() * 8 {
+            pos += plain_symbol(words, bits_at(data, pos)).0
+            ends.push(pos)
+        }
+        let s = Stream { data, claimed: data.len(), w: 1, h: 1, chain: .Two, start: [[0; 4]; 2] }
+        for bytes in [7u64, 900, 200_001] {
+            let whole: u64 = 0
+            while ends[whole + 1] <= bytes * 8 { whole += 1 }
+            for more in [0u64, 1, 40, 3000] {
+                let cut = Stream { data: data[..bytes], h: whole + more, ..s }
+                assert (try cut.decode(tables)).is_ok() == (more == 0)
+            }
+        }
+        assert (try (Stream { w: 0, ..s }).decode(tables)).is_err()
+        assert (try (Stream { w: 100, h: std.u32.MAX.to_u64(), ..s }).decode(tables)).is_err()
+    }
+}

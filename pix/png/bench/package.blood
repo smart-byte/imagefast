@@ -1,0 +1,13 @@
+/// Times PNG decoding and encoding against the reference tools:
+/// `png LIB decode FILE [--want N]` and `png LIB encode png|once IN.rgba W H [--quality LEVEL]`.
+Package {
+    name: "pix.png.bench"
+    entry: "pix.png.bench.main"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.png", caps: [.Scheduler] }
+        Dep { name: "pix.png.encode", caps: [.Scheduler] }
+        Dep { name: "pix.harness", caps: [.Fs, .Stdio, .Scheduler] }
+    ]
+}

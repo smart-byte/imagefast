@@ -1,0 +1,288 @@
+/// Turning bytes into literals and matches, one block at a time, and deciding where a block ends. The greedy and the
+/// lazy way, their limits and the rule for splitting blocks are those of libdeflate.
+namespace pix.flate
+
+/// A match and the literals before it: `literals | length << 32 | distance << 41 | distance slot << 57`. The last
+/// entry of a block has only literals.
+priv const RUN_MASK: u64 = 0xffff_ffff
+priv const MOST_SEQUENCES: u64 = 50000
+priv const MOST_BYTES: u64 = 300000
+/// No block is shorter, except for the only one of a short stream.
+priv const LEAST_BYTES: u64 = 5000
+
+/// What a block has so far: symbol counts, the matches, where the open run of literals began (its length once the
+/// block is over), and for splitting the counts at the last check, by class of symbol.
+priv struct Block {
+    lits: [u32; 288],
+    dists: [u32; 32],
+    sequences: Vec<u64>,
+    count: u64,
+    run_from: u64,
+    run: u64,
+    seen: [u32; 16],
+    fresh_total: u64,
+    seen_total: u64,
+    /// No match is shorter; the same for all blocks.
+    shortest: u64,
+}
+
+priv fn new_block(shortest: u64) -> Block {
+    Block {
+        lits: [0; 288], dists: [0; 32], sequences: Vec.filled<u64>(MOST_SEQUENCES + 8, 0), count: 0, run_from: 0, run: 0,
+        seen: [0; 16], fresh_total: 0, seen_total: 0, shortest,
+    }
+}
+
+priv fn restart(mut b: Block, from: u64) {
+    b.lits = [0; 288]
+    b.dists = [0; 32]
+    b.seen = [0; 16]
+    b.count = 0
+    b.run_from = from
+    b.run = 0
+    b.fresh_total = 0
+    b.seen_total = 0
+}
+
+/// Slot of a match length, 0 to 28.
+priv const LEN_SLOT: [u8; 512] = len_slots()
+
+priv fn len_slots() -> [u8; 512] {
+    let out: [u8; 512] = [0; 512]
+    for c in 0..29u64 {
+        for k in 0..1u64 << LEN_EXTRA[c].to_u64() { out[LEN_BASE[c].to_u64() + k] = c.to_u8() }
+    }
+    out[258] = 28
+    out
+}
+
+/// Slot of a match distance, 0 to 29.
+@inline(always) @overflow(wrap)
+priv fn dist_slot(distance: u64) -> u64 {
+    let x = distance - 1
+    let k = 63 - (x | 1).leading_zeros()
+    if x < 2 { x } else { 2 * k + ((x >> (k - 1)) & 1) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn add_literal(mut b: Block, byte: u8) {
+    b.lits[byte.to_u64()] += 1
+    b.fresh_total += 1
+}
+
+/// Adds the match at `i`, which ends the open run of literals.
+@inline(always) @overflow(wrap)
+priv fn add_match(mut b: Block, i: u64, length: u64, distance: u64) {
+    let slot = dist_slot(distance)
+    b.lits[257 + (LEN_SLOT[length & 511] & 31).to_u64()] += 1
+    b.dists[slot & 31] += 1
+    b.fresh_total += 1
+    if b.count < b.sequences.len() { b.sequences[b.count] = (i - b.run_from) | length << 32 | distance << 41 | slot << 57 }
+    b.count += 1
+    b.run_from = i + length
+}
+
+/// Counts by class: literals by their two upper bits and the lowest one, matches by whether they are longer than 8.
+@inline @overflow(wrap)
+priv fn classes(b: Block) -> [u32; 16] {
+    let out: [u32; 16] = [0; 16]
+    for q in 0..4u64 {
+        let (even, odd) = (0u32, 0u32)
+        for k in 0..32u64 {
+            even += b.lits[64 * q + 2 * k]
+            odd += b.lits[64 * q + 2 * k + 1]
+        }
+        out[2 * q] = even
+        out[2 * q + 1] = odd
+    }
+    for s in 257..286u64 { out[if s < 263 { 8 } else { 9 }] += b.lits[s] }
+    out
+}
+
+/// Whether the block should end here, because the latest 512 symbols differ from the ones before. The longer a
+/// block is, the less it takes.
+@inline(never) @overflow(wrap)
+priv fn has_changed(mut b: Block, length: u64) -> bool {
+    let now = classes(b)
+    if b.seen_total > 0 {
+        let delta: u64 = 0
+        for i in 0..10u64 {
+            let expected = b.seen[i].to_u64() * b.fresh_total
+            let actual = (now[i] - b.seen[i]).to_u64() * b.seen_total
+            delta += std.num.max(expected, actual) - std.num.min(expected, actual)
+        }
+        let limit = b.fresh_total * 200 / 512 * b.seen_total
+        let symbols = b.seen_total + b.fresh_total
+        if length < 10000 && symbols < 8192 { limit += limit * (8192 - symbols) / 8192 }
+        if delta + length / 4096 * b.seen_total >= limit { return true }
+    }
+    b.seen = now
+    b.seen_total += b.fresh_total
+    b.fresh_total = 0
+    false
+}
+
+/// Whether the block that began at `from` goes on at `i`.
+@inline(always) @overflow(wrap)
+priv fn goes_on(mut b: Block, end: u64, from: u64, i: u64, stop: u64) -> bool {
+    if i >= stop || b.count >= MOST_SEQUENCES { return false }
+    if b.fresh_total < 512 || i - from < LEAST_BYTES || end - i < LEAST_BYTES { return true }
+    !has_changed(mut b, i - from)
+}
+
+/// The index where a block that begins at `from` has to end.
+priv fn block_stop(end: u64, from: u64, most: u64) -> u64 {
+    if end - from < most + LEAST_BYTES { end } else { from + most }
+}
+
+/// The shortest match worth taking when `kinds` different literals occur: with few, literals are cheap.
+priv fn least_match(kinds: u64, depth: u64) -> u64 {
+    let least: u64 = if kinds < 6 { 9 } else if kinds < 8 { 8 } else if kinds < 10 { 7 } else if kinds < 16 { 6 }
+        else if kinds < 45 { 5 } else if kinds < 80 { 4 } else { 3 }
+    let cap: u64 = if depth < 5 { 4 } else if depth < 10 { 5 } else if depth < 16 { 7 } else { 9 }
+    std.num.min(least, cap)
+}
+
+priv fn least_match_of(bytes: [u8], depth: u64) -> u64 {
+    if bytes.len() < 512 { return 3 }
+    let used: [u8; 256] = [0; 256]
+    for v in bytes[0..std.num.min(bytes.len(), 4096)] { used[v.to_u64()] = 1 }
+    let kinds: u64 = 0
+    for u in used { kinds += u.to_u64() }
+    least_match(kinds, depth)
+}
+
+priv fn least_match_after(b: Block, depth: u64) -> u64 {
+    let total: u64 = 0
+    for f in b.lits[0..256] { total += f.to_u64() }
+    let kinds: u64 = 0
+    for f in b.lits[0..256] { if f.to_u64() > total >> 10 { kinds += 1 } }
+    least_match(kinds, depth)
+}
+
+/// Parses the block at `from` of the text that ends at `end`, always taking the longest match, and returns where the
+/// block ends. That must be `PAD` bytes before the end of `data`.
+@inline(never) @overflow(wrap)
+priv fn parse_greedy(
+    data: [u8], end: u64, from: u64, depth: u64, nice: u64, mut b: Block,
+    mut cursor: Cursor, mut m: Matcher,
+) -> u64 {
+    if data.len() < PAD || data.len() > 1 << 60 { return from }
+    let safe = data.len() - PAD
+    let c = cursor
+    let stop = block_stop(end, from, MOST_BYTES)
+    let least = std.num.max(least_match_of(data[from..stop], depth), b.shortest)
+    let i = from
+    while i <= safe {
+        let most = std.num.min(end - i, MAX_MATCH)
+        let (length, distance) = longest(data, i, least - 1, most, std.num.min(nice, most), depth, false, false,
+            mut c, mut m)
+        if length >= least && (length > 3 || distance <= 4096) {
+            add_match(mut b, i, length, distance)
+            skip(data, end, i + 1, length - 1, false, false, mut c, mut m)
+            i += length
+        } else {
+            add_literal(mut b, data[i])
+            i += 1
+        }
+        if !goes_on(mut b, end, from, i, stop) { break }
+    }
+    cursor = c
+    b.run = i - b.run_from
+    i
+}
+
+/// Takes a match only if the next position, or with `far` one of the next two, has none that is clearly better.
+@inline(always) @overflow(wrap)
+priv fn parse_lazy(
+    data: [u8], end: u64, from: u64, depth: u64, nice: u64, far: bool, mut b: Block,
+    mut cursor: Cursor, mut m: Matcher,
+) -> u64 {
+    if data.len() < PAD || data.len() > 1 << 60 { return from }
+    let safe = data.len() - PAD
+    let c = cursor
+    let stop = block_stop(end, from, MOST_BYTES)
+    let least = std.num.max(least_match_of(data[from..stop], depth), b.shortest)
+    let review = from + std.num.min(end - from, 10000)
+    let i = from
+    while i <= safe {
+        if i >= review {
+            least = std.num.max(least_match_after(b, depth), b.shortest)
+            review += std.num.max(std.num.min(end - review, i - from), 1)
+        }
+        let most = std.num.min(end - i, MAX_MATCH)
+        let (length, distance) = longest(data, i, least - 1, most, std.num.min(nice, most), depth, true, far,
+            mut c, mut m)
+        if length < least || (length == 3 && distance > 8192) {
+            add_literal(mut b, data[i])
+            i += 1
+            if goes_on(mut b, end, from, i, stop) { continue }
+            break
+        }
+        // `i` stays where the match at hand begins.
+        while i <= safe {
+            let most = std.num.min(end - i, MAX_MATCH)
+            if length >= std.num.min(nice, most) {
+                add_match(mut b, i, length, distance)
+                skip(data, end, i + 1, length - 1, true, far, mut c, mut m)
+                break
+            }
+            let ahead = std.num.min(end - i - 1, MAX_MATCH)
+            let (len1, dist1) = longest(data, i + 1, length - 1, ahead, std.num.min(nice, ahead), depth >> 1, true, far,
+                mut c, mut m)
+            if len1 >= length && gain(length, distance, len1, dist1) > 2 {
+                add_literal(mut b, data[i])
+                i += 1
+                length = len1
+                distance = dist1
+                continue
+            }
+            if !far {
+                add_match(mut b, i, length, distance)
+                skip(data, end, i + 2, length - 2, true, far, mut c, mut m)
+                break
+            }
+            let ahead = std.num.min(end - i - 2, MAX_MATCH)
+            let (len2, dist2) = longest(data, i + 2, length - 1, ahead, std.num.min(nice, ahead), depth >> 2, true, far,
+                mut c, mut m)
+            if len2 >= length && gain(length, distance, len2, dist2) > 6 {
+                add_literal(mut b, data[i])
+                add_literal(mut b, data[i + 1])
+                i += 2
+                length = len2
+                distance = dist2
+                continue
+            }
+            add_match(mut b, i, length, distance)
+            if length > 3 { skip(data, end, i + 3, length - 3, true, far, mut c, mut m) }
+            break
+        }
+        i += length
+        if !goes_on(mut b, end, from, i, stop) { break }
+    }
+    cursor = c
+    b.run = i - b.run_from
+    i
+}
+
+/// How much better a later match is, in rough bits: four for each byte and one for each halving of the distance.
+@inline(always) @overflow(wrap)
+priv fn gain(length: u64, distance: u64, later: u64, later_distance: u64) -> i64 {
+    (4 * (later - length) + later_distance.leading_zeros() - distance.leading_zeros()).cast_signed()
+}
+
+@inline(never)
+priv fn parse_lazy_near(
+    data: [u8], end: u64, from: u64, depth: u64, nice: u64, mut b: Block,
+    mut c: Cursor, mut m: Matcher,
+) -> u64 {
+    parse_lazy(data, end, from, depth, nice, false, mut b, mut c, mut m)
+}
+
+@inline(never)
+priv fn parse_lazy_far(
+    data: [u8], end: u64, from: u64, depth: u64, nice: u64, mut b: Block,
+    mut c: Cursor, mut m: Matcher,
+) -> u64 {
+    parse_lazy(data, end, from, depth, nice, true, mut b, mut c, mut m)
+}

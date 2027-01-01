@@ -1,0 +1,89 @@
+/// Canon CRW: the files of the PowerShot and EOS cameras from 2000 to 2004.
+///
+/// The PowerShot 600 and the first compacts after it wrote the same container with samples of other forms, which are left
+/// out here.
+namespace pix.raw.crw
+
+/// A file with the form of a CRW, unless its records are in order and tell nothing of a sensor or its code.
+pub fn sniff(bytes: [u8]) -> bool {
+    if !bytes.starts_with(HEADER) { return false }
+    let records = records_of(bytes) ?? { return true }
+    bytes_of(records, SENSOR).len() > 0 && bytes_of(records, CODING).len() > 0
+}
+
+/// Size, picture and orientation, from headers alone.
+pub fn probe(bytes: [u8]) -> pix.raw.sensor.Frame fails { pix.Error } { frame_of(records_of(bytes) ?? { fail .Malformed })? }
+
+/// Photosites of a sensor, more than any of these cameras has.
+priv const PHOTOSITES_MAX: u64 = 1 << 24
+
+priv fn frame_of(records: Vec<Record>) -> pix.raw.sensor.Frame fails { pix.Error } {
+    let sensor = bytes_of(records, SENSOR)
+    if sensor.is_empty() || bytes_of(records, CODING).is_empty() { fail .Unsupported }
+    let (w, h) = (short(sensor, 1), short(sensor, 2))
+    if w == 0 || h == 0 { fail .Malformed }
+    // Whole blocks have to make whole rows, eight at a time.
+    if w % 8 != 0 || w * h % BLOCK != 0 || w * h > PHOTOSITES_MAX { fail .Unsupported }
+    let (x, y, right, bottom) = (short(sensor, 5), short(sensor, 6), short(sensor, 7), short(sensor, 8))
+    if right < x || bottom < y { fail .Malformed }
+    let crop = pix.raw.sensor.Area.inside(w, h, x, y, right + 1 - x, bottom + 1 - y) ?? { fail .Malformed }
+    let orientation = match wide(bytes_of(records, PICTURE), 3) {
+        90 => pix.Orientation.Rotate90,
+        180 => pix.Orientation.Rotate180,
+        270 => pix.Orientation.Rotate270,
+        _ => pix.Orientation.Up,
+    }
+    pix.raw.sensor.Frame { w, h, crop, orientation }
+}
+
+pub fn read(bytes: [u8]) -> pix.raw.sensor.Sensor needs { std.tasks.Tasks } fails { pix.Error } {
+    let records = records_of(bytes) ?? { fail .Malformed }
+    let f = frame_of(records)?
+    let s = stream_of(bytes_of(records, SAMPLES), f.w, f.h)?
+    let samples = samples_of(s, wide(bytes_of(records, CODING), 0))?
+    let (maker, model) = names_of(records)
+    let camera = pix.raw.matrix.find("$maker $model") ?? pix.raw.matrix.typical()
+    let black = black_of(samples, f.w, f.h)
+    let white: u16 = if s.low.is_empty() { 1023 } else if camera.white > 0 { camera.white } else { 4095 }
+    let out = pix.raw.sensor.Sensor {
+        w: f.w.to_u32(), h: f.h.to_u32(), samples, mosaic: .Bayer([0, 1, 1, 2]), crop: f.crop, black, white, gains: [1.0; 3],
+        from_xyz: camera.from_xyz, orientation: f.orientation,
+    }
+    if four_colors_of(records, black, white) is .Some(colors) {
+        out.samples = convert_four(out.samples, f.w, f.h, colors)
+        out.mosaic = .Full
+        out.black = [FLOOR; 4]
+        out.white = FULL
+        out.from_xyz = pix.raw.matrix.srgb().from_xyz
+    } else {
+        out.gains = recorded_gains(records) ?? (grey_gains(out.samples, f, black, white) ?? daylight_gains(camera.from_xyz))
+    }
+    out
+}
+
+/// Where every embedded JPEG begins and ends.
+pub fn previews(bytes: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for r in records_of(bytes) ?? [] {
+        if (r.kind == JPEG || r.kind == THUMBNAIL) && r.data.starts_with([0xff, 0xd8]) { out.push((r.at, r.at + r.data.len())) }
+    }
+    out
+}
+
+/// Maker and model as the file names them, empty where it does not.
+pub fn camera(bytes: [u8]) -> (str, str) { names_of(records_of(bytes) ?? []) }
+
+priv fn names_of(records: Vec<Record>) -> (str, str) {
+    let names = bytes_of(records, NAMES)
+    let maker = word(names)
+    let model = if maker.len() < names.len() { word(names[maker.len() + 1..]) } else { "" }
+    (maker, model)
+}
+
+/// The text up to the first zero, empty if it is not ASCII.
+priv fn word(data: [u8]) -> str {
+    let end: u64 = 0
+    while end < data.len() && data[end] >= 0x20 && data[end] < 0x7f { end += 1 }
+    if end == data.len() || data[end] != 0 { return "" }
+    std.text.from_utf8_lossy(data[..end])
+}

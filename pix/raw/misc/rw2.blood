@@ -1,0 +1,132 @@
+/// Panasonic and Leica files: RW2, RWL and the older ones named RAW. A TIFF with tags of its own.
+namespace pix.raw.misc
+
+priv const TAG_RW2_WIDTH: u16 = 2
+priv const TAG_RW2_HEIGHT: u16 = 3
+/// Top, left, bottom and right of the picture.
+priv const TAG_RW2_BORDERS: u16 = 4
+priv const TAG_RW2_TILE: u16 = 9
+priv const TAG_RW2_BITS: u16 = 10
+/// Gains of red and blue in 1/256, in the first of these cameras only.
+priv const TAG_RW2_EARLY_GAINS: u16 = 0x11
+priv const TAG_RW2_BLACK: u16 = 0x1c
+priv const TAG_RW2_GAINS: u16 = 0x24
+priv const TAG_RW2_FORMAT: u16 = 0x2d
+/// The same as `TAG_RW2_BORDERS`, for the aspect ratio that the user chose. 0 where the camera has no such choice.
+priv const TAG_RW2_ASPECT: u16 = 0x2f
+priv const TAG_RW2_DATA: u16 = 0x118
+/// The preview is the content of this field.
+priv const TAG_RW2_PREVIEW: u16 = 0x2e
+/// Another JPEG of the picture, larger than the preview.
+priv const TAG_RW2_JPEG: u16 = 0x127
+
+priv fn rw2_sniff(b: [u8]) -> bool { b.starts_with(b"IIU\0") }
+
+/// The colours from the first sample on, by the value of `TAG_RW2_TILE`.
+priv const RW2_TILES: [[u8; 4]; 4] = [[0, 1, 1, 2], [1, 0, 2, 1], [1, 2, 0, 1], [2, 1, 1, 0]]
+
+@derive(Copy)
+priv enum Rw2Coding {
+    Packed(pix.raw.packed.Rows),
+    /// The second value tells whether blocks of them are split.
+    Packets(Packet, bool),
+    Strips,
+}
+
+/// What the numbers for format and depth say about the samples.
+@derive(Copy)
+priv struct Rw2Format {
+    number: u64,
+    coding: Rw2Coding,
+    /// Added to the black levels of the file.
+    lift: u64,
+    white: u16,
+}
+
+/// Fails with `Unsupported` for formats that are not known and for rows that they cannot have.
+priv fn rw2_format(d: pix.ifd.Directory, w: u64) -> Rw2Format fails { pix.Error } {
+    let (number, bits) = (d.number(TAG_RW2_FORMAT) ?? 0, d.number(TAG_RW2_BITS) ?? 12)
+    let (coding, lift, white): (Rw2Coding, u64, u16) = match (number, bits) {
+        // The oldest files give bits that their samples do not have.
+        (0 | 1, _) => (.Packed(fitted(.Little(4), w)?), 0, 4095),
+        (2, _) => (.Packed(fitted(.Low12Filled, w)?), 0, 4095),
+        // The packets of formats 3 and 4 add 15 to every sample, as do those of format 6, whose reader takes it off again.
+        (3 | 4, 12) => (.Packets(.Predicted12, number == 4), 15, 4095),
+        (5, 14) => (.Packets(.Plain14, true), 0, 16383),
+        (5, 12) => (.Packets(.Plain12, true), 0, 4095),
+        (6, 14) => (.Packets(.Paired14, false), 0, 16319),
+        (6, 12) => (.Packets(.Paired12, false), 0, 4079),
+        (7, 14) => (.Packets(.Plain14, false), 0, 16319),
+        (7, 12) => (.Packets(.Plain12, false), 0, 4079),
+        (8, 16) => (.Strips, 0, 65535),
+        (8, 14) => (.Strips, 0, 16319),
+        (8, 12) => (.Strips, 0, 4079),
+        _ => fail .Unsupported,
+    }
+    if coding is .Packets(p, _) && w % samples_of(p) != 0 { fail .Unsupported }
+    Rw2Format { number, coding, lift, white }
+}
+
+priv fn rw2_tile(d: pix.ifd.Directory) -> [u8; 4] fails { pix.Error } {
+    let number = d.number(TAG_RW2_TILE) ?? 0
+    if number < 1 || number > 4 { fail .Unsupported }
+    RW2_TILES[number - 1]
+}
+
+priv fn rw2_samples(d: pix.ifd.Directory, coding: Rw2Coding, w: u64, h: u64) -> Vec<u16> needs { std.tasks.Tasks } fails { pix.Error } {
+    let at = d.number(TAG_RW2_DATA) ?? d.number(TAG_STRIP) ?? 0
+    match coding {
+        .Packed(p) => pix.raw.packed.unpack(samples_from(d.tiff.data, at)?, p, w, h)?,
+        .Packets(p, split) => unpack_packets(samples_from(d.tiff.data, at)?, p, split, w, h)?,
+        .Strips => unpack_strips(d, w, h)?,
+    }
+}
+
+priv fn rw2_frame(bytes: [u8]) -> pix.raw.sensor.Frame fails { pix.Error } {
+    let d = pix.ifd.Directory.first(bytes) ?? { fail .Malformed }
+    let (w, h) = sides(d.number(TAG_RW2_WIDTH), d.number(TAG_RW2_HEIGHT))?
+    let _ = rw2_tile(d)?
+    if rw2_format(d, w)?.coding is .Strips {
+        let _ = strip_words(d)?
+        let _ = strip_places(d, w, h)?
+    }
+    let crop: Option<pix.raw.sensor.Area> = if rw2_borders(d, TAG_RW2_ASPECT, w, h) is .Some(chosen) { .Some(chosen) } else { rw2_borders(d, TAG_RW2_BORDERS, w, h) }
+    framed_by(crop, w, h, d.orientation())
+}
+
+/// The picture by the four tags that start at `tag`.
+priv fn rw2_borders(d: pix.ifd.Directory, tag: u16, w: u64, h: u64) -> Option<pix.raw.sensor.Area> {
+    let (top, left, bottom, right) = (d.number(tag)?, d.number(tag + 1)?, d.number(tag + 2)?, d.number(tag + 3)?)
+    pix.raw.sensor.Area.inside(w, h, left, top, right.saturating_sub(left), bottom.saturating_sub(top))
+}
+
+/// Red, green and blue of a kind of value that has a tag for each.
+priv fn three_from(d: pix.ifd.Directory, tag: u16) -> [u64; 3] { [d.number(tag) ?? 0, d.number(tag + 1) ?? 0, d.number(tag + 2) ?? 0] }
+
+priv fn rw2_read(bytes: [u8], f: pix.raw.sensor.Frame) -> pix.raw.sensor.Sensor needs { std.tasks.Tasks } fails { pix.Error } {
+    let d = pix.ifd.Directory.first(bytes) ?? { fail .Malformed }
+    let format = rw2_format(d, f.w)?
+    let samples = rw2_samples(d, format.coding, f.w, f.h)?
+    let camera = camera_of(d.text(TAG_MAKE), d.text(TAG_MODEL))
+    let tile = rw2_tile(d)?
+    let black = three_from(d, TAG_RW2_BLACK)
+    for v in mut black { v = v + format.lift }
+    let gains = if d.find(TAG_RW2_GAINS).is_some() {
+        three_from(d, TAG_RW2_GAINS)
+    } else {
+        [d.number(TAG_RW2_EARLY_GAINS) ?? 256, 256, d.number(TAG_RW2_EARLY_GAINS + 1) ?? 256]
+    }
+    pix.raw.sensor.Sensor {
+        w: f.w.to_u32(),
+        h: f.h.to_u32(),
+        samples,
+        mosaic: .Bayer(tile),
+        crop: f.crop,
+        black: placed(tile, [black[0], black[1], black[1], black[2]]),
+        // The first of these cameras do not reach the highest number.
+        white: if format.number < 5 && camera.white != 0 { camera.white } else { format.white },
+        gains: gains_of(gains[0].to_f64(), gains[1].to_f64(), gains[2].to_f64()),
+        from_xyz: camera.from_xyz,
+        orientation: f.orientation,
+    }
+}

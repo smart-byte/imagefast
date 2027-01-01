@@ -1,0 +1,154 @@
+/// Reduced X-Trans pictures. The tile consists of four 3x3 cells with green in the middle and at the
+/// corners, one other colour above and below the middle and the third left and right of it. Every
+/// colour is centred in such a cell, so plain sums of whole cells have no coloured edges.
+namespace pix.raw.develop
+
+/// Where the cells of a crop begin, and which colour lies above and below the middle of the first.
+@derive(Copy)
+priv struct Cells { x: u64, y: u64, first: u64 }
+
+/// Finds the cells; `.None` when the tile is not an X-Trans one.
+priv fn cell_shift(j: Job) -> Option<Cells> {
+    if j.period != 6 { return .None }
+    for shift in 0..9u64 {
+        let (y, x) = (shift / 3, shift % 3)
+        let first = j.color(y, x + 1)
+        if first == 1 { continue }
+        let fits = true
+        for k in 0..36u64 {
+            let (r, c) = (k / 6, k % 6)
+            let vertical = if (r / 3 + c / 3) % 2 == 0 { first } else { 2 - first }
+            let want = if (r % 3 + c % 3) % 2 == 0 { 1 } else if c % 3 == 1 { vertical } else { 2 - vertical }
+            if j.color(y + r, x + c) != want { fits = false }
+        }
+        if fits { return .Some(Cells { x, y, first }) }
+    }
+    .None
+}
+
+/// Samples after which the limits of a row repeat: whole tiles, whole pixels of three samples and whole vectors.
+priv const REPEAT: u64 = 48
+
+/// Adds a row to the sums, with no sample above its limit in `most`.
+@inline(never) @overflow(wrap)
+priv fn add_row(row: [u16], most: [u16], mut sum: [u32]) requires sum.len == row.len && most.len == REPEAT {
+    let i: u64 = 0
+    while i < row.len {
+        let n = std.num.min(row.len - i, REPEAT)
+        if n == REPEAT { add_limited(row[i..i + REPEAT], most, mut sum[i..i + REPEAT]) } else { add_limited(row[i..], most[..n], mut sum[i..]) }
+        i += REPEAT
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn add_limited(row: [u16], most: [u16], mut sum: [u32]) requires sum.len == row.len && most.len == row.len {
+    for i in 0..row.len { sum[i] = sum[i] + std.num.min(row[i], most[i]).to_u32() }
+}
+
+/// Sums per cell of one kind of cell rows: green, the colour above and below it, and the one beside it.
+priv struct CellSums { green: Vec<u32>, above: Vec<u32>, beside: Vec<u32> }
+
+/// Adds up the columns of each cell: `outer` holds the sums of the cells' first and last rows, `middle` those
+/// of the middle ones.
+@inline(never) @overflow(wrap)
+priv fn add_columns(outer: [u32], middle: [u32], mut green: [u32], mut above: [u32], mut beside: [u32])
+    requires outer.len == green.len * 3 && middle.len == outer.len && above.len == green.len && beside.len == green.len {
+    for i in 0..green.len {
+        green[i] = outer[i * 3] + outer[i * 3 + 2] + middle[i * 3 + 1]
+        above[i] = outer[i * 3 + 1]
+        beside[i] = middle[i * 3] + middle[i * 3 + 2]
+    }
+}
+
+/// A band of an X-Trans picture reduced by `n`, a multiple of 3; `at` is its first output row.
+priv fn xtrans_reduced<T: Output>(s: pix.raw.sensor.Sensor, j: Job, place: Cells, f: Finish, n: u64, at: u64, mut out: [T]) {
+    let w = (j.w - place.x) / n
+    let line = T.stride(w)
+    let used = w * n
+    let m = n / 3
+    let light = Light.new(w)
+    let samples = s.samples.view_of()
+    let (outer, middle) = (Vec.filled<u32>(used, 0), Vec.filled<u32>(used, 0))
+    let cells = w * m
+    let part = CellSums { green: Vec.filled<u32>(cells, 0), above: Vec.filled<u32>(cells, 0), beside: Vec.filled<u32>(cells, 0) }
+    let black = j.mean_black()
+    let share = 1.0 / (m * m * 2).to_f32()
+    // `Job.ceiling` for the six kinds of rows.
+    let most: Vec<u16> = [j.ceiling(place.y + i / REPEAT, place.x + i % REPEAT) for i in 0..REPEAT * 6]
+    for i in 0..out.len / line {
+        // Rows of cells of the same kind are added up before their columns.
+        for kind in 0..std.num.min(m, 2) {
+            for v in mut outer { v = 0 }
+            for v in mut middle { v = 0 }
+            let cell = kind
+            while cell < m {
+                let top = place.y + ((at + i) * m + cell) * 3
+                for k in 0..3u64 {
+                    let row = j.row(samples, top + k)[place.x..place.x + used]
+                    let from = (top + k - place.y) % 6 * REPEAT
+                    let limits = most.view_of()[from..from + REPEAT]
+                    if k == 1 { add_row(row, limits, mut middle[0..]) } else { add_row(row, limits, mut outer[0..]) }
+                }
+                cell += 2
+            }
+            add_columns(outer, middle, mut part.green[0..], mut part.above[0..], mut part.beside[0..])
+            // In every other cell, across and down, red and blue change places.
+            let turned = ((at + i) * m + kind + (if place.first == 0 { 1 } else { 0 })) % 2
+            swap_cells(mut part.above[0..], mut part.beside[0..], turned)
+            sum_light(part.green, m, kind > 0, mut light.g[0..w])
+            sum_light(part.above, m, kind > 0, mut light.r[0..w])
+            sum_light(part.beside, m, kind > 0, mut light.b[0..w])
+        }
+        level(mut light.r[0..], share, black, j.scale[0])
+        level(mut light.g[0..], share * 0.4, black, j.scale[1])
+        level(mut light.b[0..], share, black, j.scale[2])
+        T.put_light(mut light, f, at + i, w, mut out[i * line..(i + 1) * line])
+    }
+}
+
+/// Exchanges the values of cells `from`, `from + 2`, ...
+@inline(never) @overflow(wrap)
+priv fn swap_cells(mut a: [u32], mut b: [u32], from: u64) requires b.len == a.len {
+    let all: u32 = 0xFFFFFFFF
+    let mask = std.simd.u32x8.from_array(if from == 0 { [all, 0, all, 0, all, 0, all, 0] } else { [0, all, 0, all, 0, all, 0, all] })
+    let i: u64 = 0
+    while i + 8 <= a.len {
+        let (x, y) = (std.simd.u32x8.load_slice(a, i), std.simd.u32x8.load_slice(b, i))
+        let d = (x ^ y) & mask
+        std.simd.u32x8.store_slice(x ^ d, mut a, i)
+        std.simd.u32x8.store_slice(y ^ d, mut b, i)
+        i += 8
+    }
+    while i < a.len {
+        if i % 2 == from {
+            let x = a[i]
+            a[i] = b[i]
+            b[i] = x
+        }
+        i += 1
+    }
+}
+
+/// Sums of `m` cells each, added to what is there if `add`.
+@inline(never) @overflow(wrap)
+priv fn sum_light(cells: [u32], m: u64, add: bool, mut out: [f32]) requires cells.len == out.len * m {
+    if m == 1 {
+        for x in 0..out.len { out[x] = cells[x].to_f32() }
+        return
+    }
+    for x in 0..out.len {
+        let sum: u64 = 0
+        for v in cells[x * m..x * m + m] { sum += v.to_u64() }
+        out[x] = if add { out[x] + sum.to_f32() } else { sum.to_f32() }
+    }
+}
+
+/// Sums to balanced light: times `share`, less `black`, times `scale`.
+@inline(never)
+priv fn level(mut sums: [f32], share: f32, black: f32, scale: f32) {
+    let i: u64 = 0
+    while i + 8 <= sums.len {
+        savef(std.simd.f32x8.max(pix.simd.mla(loadf(sums, i), all8(share * scale), all8(-black * scale)), all8(0.0)), mut sums, i)
+        i += 8
+    }
+}

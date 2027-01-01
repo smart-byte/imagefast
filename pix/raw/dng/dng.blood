@@ -1,0 +1,110 @@
+/// Adobe DNG: the raw format of many makers, and the container that converters write.
+///
+/// Reads strips and tiles that are uncompressed, deflated, lossless or lossy JPEG, or JPEG XL, with integer
+/// or floating point samples: Bayer and X-Trans mosaics (patterns that repeat over 2x2 or 6x6 photosites),
+/// monochrome and linear RGB.
+namespace pix.raw.dng
+
+/// Directories with more entries hold no image. Each look-up reads a whole directory, and links can
+/// lead to one many times.
+priv const ENTRIES_MAX: u64 = 4096
+
+/// What a file says about its samples.
+priv struct Dng {
+    /// The first directory, and the one of the samples.
+    main: pix.ifd.Directory,
+    raw: pix.ifd.Directory,
+    layout: Layout,
+    lit: Lit,
+    mosaic: pix.raw.sensor.Mosaic,
+    frame: pix.raw.sensor.Frame,
+}
+
+/// True for a TIFF file whose first directory carries a DNGVersion tag.
+pub fn sniff(bytes: [u8]) -> bool {
+    if pix.ifd.Directory.first(bytes) is .Some(d) { d.find(TAG_VERSION).is_some() } else { false }
+}
+
+/// Size, picture and orientation, from headers alone.
+pub fn probe(bytes: [u8]) -> pix.raw.sensor.Frame fails { pix.Error } { open(bytes)?.frame }
+
+/// Reads all headers. Fails with `Unsupported` where nothing here can read the samples.
+priv fn open(bytes: [u8]) -> Dng fails { pix.Error } {
+    let main = pix.ifd.Directory.first(bytes) ?? { fail .Malformed }
+    let raw = raw_directory(main.tiff) ?? { fail .Unsupported }
+    let layout = layout_of(main, raw)?
+    let (w, h) = (layout.w, layout.h)
+    let lit = lit_of(raw, w, h)
+    let mosaic = mosaic_of(raw, layout, lit)?
+    let frame = pix.raw.sensor.Frame { w, h, crop: crop_of(raw, lit), orientation: main.orientation() }
+    Dng { main, raw, layout, lit, mosaic, frame }
+}
+
+/// The raw directory: of the first directory, its sub-directories and the chain, the full-size one
+/// with a mosaic or linear samples. Previews may be linear too, so the subfile type decides first.
+priv fn raw_directory(t: pix.ifd.Tiff) -> Option<pix.ifd.Directory> {
+    let best: Option<pix.ifd.Directory> = .None
+    let best_rank: u64 = 0
+    for dir in t.directories() {
+        if dir.count > ENTRIES_MAX { continue }
+        let photometric = dir.number(TAG_PHOTOMETRIC) ?? 0
+        let pixels = std.num.min(dir.number(TAG_WIDTH) ?? 0, 1 << 30) * std.num.min(dir.number(TAG_HEIGHT) ?? 0, 1 << 30)
+        let rank = if (dir.number(TAG_SUBFILE_TYPE) ?? 0) == 0 { pixels + (1 << 61) } else { pixels }
+        if (photometric == PHOTOMETRIC_CFA || photometric == PHOTOMETRIC_LINEAR) && pixels > 0 && rank > best_rank {
+            best_rank = rank
+            best = .Some(dir)
+        }
+    }
+    best
+}
+
+/// How many stops brighter than the samples say the maker wants the picture: BaselineExposure.
+pub fn baseline_exposure(bytes: [u8]) -> f32 { if pix.ifd.Directory.first(bytes) is .Some(d) { exposure_of(d) } else { 0.0 } }
+
+priv fn exposure_of(dir: pix.ifd.Directory) -> f32 {
+    let e = dir.find(TAG_BASELINE_EXPOSURE) ?? { return 0.0 }
+    let stops = dir.tiff.real(e, 0) ?? 0.0
+    if stops > -10.0 && stops < 10.0 { stops.to_f32() } else { 0.0 }
+}
+
+/// Reads the raw image: samples, levels, mosaic, crop, as-shot gains and the colour matrix for the
+/// light of the shot.
+pub fn read(bytes: [u8]) -> pix.raw.sensor.Sensor needs { std.tasks.Tasks } fails { pix.Error } {
+    let d = open(bytes)?
+    let (dir, lit, f) = (d.raw, d.lit, d.frame)
+    let tones = tones_of(d)
+    pix.raw.sensor.admit(f.w, f.h)?
+    let l = move d.layout
+    add_blocks(mut l, dir)?
+    let levels = black_tags(dir, l)?
+    let white = white_of(dir, l)
+    if l.float && (white < 256.0 || white > 65535.0) {
+        // Floats from 0 to about 1 would round to nothing, and larger ones than 65535 have no place.
+        l.scale = 65535.0 / white
+        for v in mut levels.values { v = v * l.scale }
+        for v in mut levels.per_column { v = v * l.scale }
+        for v in mut levels.per_row { v = v * l.scale }
+        for v in mut levels.whites { v = v * l.scale }
+        white = 65535.0
+    }
+    let samples = read_samples(bytes, l)?
+    repair(dir, l, mut samples)
+    if l.table_late { linearise_all(l, mut samples) }
+    let black = even_black(levels, lit, l, white, mut samples)
+    let top = white.round().to_u16()
+    // What follows spreads the numbers between the two, and would turn the picture into its negative.
+    if black.any({ b => b >= top }) { fail .Malformed }
+    if tone(dir, l, lit, black, top, mut samples) {
+        black = [0; 4]
+        top = 65535
+    }
+    if lighten(dir, l, lit, d.mosaic, black, top, mut samples) {
+        black = [PEDESTAL; 4]
+        top = 65535
+    }
+    let color = color_of(d.main)
+    pix.raw.sensor.Sensor {
+        w: f.w.to_u32(), h: f.h.to_u32(), samples, mosaic: d.mosaic, crop: f.crop, black, white: top,
+        gains: color.gains, from_xyz: color.from_xyz, orientation: f.orientation, bend: bend_of(dir, lit), tones,
+    }
+}

@@ -1,0 +1,118 @@
+namespace pix.jpeg.encode
+
+/// libjpeg's fixed-point conversion of one pixel.
+priv fn reference_ycc(red: u8, green: u8, blue: u8) -> [i64; 3] {
+    let (r, g, b) = (red.to_i64(), green.to_i64(), blue.to_i64())
+    [
+        (19595 * r + 38470 * g + 7471 * b + 32768) >> 16,
+        (32768 * b - 11059 * r - 21709 * g + 8421375) >> 16,
+        (32768 * r - 27439 * g - 5329 * b + 8421375) >> 16,
+    ]
+}
+
+/// Component `c` of the pixels that chroma sample `x` covers, averaged with libjpeg's alternating bias.
+priv fn reference_average(rows: [Vec<u8>; 2], c: u64, x: u64, hs: u64, vs: u64) -> u8 {
+    let sum: i64 = 0
+    for v in 0..vs {
+        for h in 0..hs {
+            let at = (x * hs + h) * 4
+            sum += reference_ycc(rows[v][at], rows[v][at + 1], rows[v][at + 2])[c]
+        }
+    }
+    let odd = (x % 2).to_i64()
+    (if vs == 2 { (sum + 1 + odd) >> 2 } else if hs == 2 { (sum + odd) >> 1 } else { sum }).to_u8()
+}
+
+/// Two rows of 48 pixels that go through all combinations of extreme and arbitrary samples.
+priv fn test_rows(mut seed: u64) -> [Vec<u8>; 2] {
+    let rows = [Vec.filled<u8>(192, 255), Vec.filled<u8>(192, 255)]
+    for v in 0..2 {
+        for i in 0..192 {
+            if i % 4 == 3 { continue }
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let noise = seed >> 40
+            rows[v][i] = if noise & 0x300 == 0 { 0 } else if noise & 0x300 == 0x100 { 255 } else { (noise & 255).to_u8() }
+        }
+    }
+    rows
+}
+
+test "the colour kernels equal libjpeg's formulas for every chroma layout" {
+    let seed: u64 = 7
+    for _ in 0..400 {
+        let rows = test_rows(mut seed)
+        let y = [0u8; 160]
+        let cb = [0u8; 64]
+        let cr = [0u8; 64]
+        for layout in [(2u64, 2u64), (2, 1), (1, 1)] {
+            let (hs, vs) = layout
+            assert if vs == 2 {
+                convert_420(rows[0], rows[1], mut y, 80, mut cb, mut cr, 3)
+            } else if hs == 2 {
+                convert_422(rows[0], mut y, mut cb, mut cr, 3)
+            } else {
+                convert_444(rows[0], mut y, mut cb, mut cr, 3)
+            }
+            for x in 0..48 {
+                for v in 0..vs {
+                    assert y[v * 80 + x].to_i64() == reference_ycc(rows[v][4 * x], rows[v][4 * x + 1], rows[v][4 * x + 2])[0]
+                }
+            }
+            for x in 0..48 / hs {
+                assert cb[x] == reference_average(rows, 1, x, hs, vs)
+                assert cr[x] == reference_average(rows, 2, x, hs, vs)
+            }
+        }
+    }
+}
+
+test "one transparent pixel anywhere is noticed and laid over white" {
+    let seed: u64 = 3
+    let out = [0u8; 192]
+    let y = [0u8; 160]
+    let c = [0u8; 64]
+    let d = [0u8; 64]
+    for i in 0..48 {
+        let rows = test_rows(mut seed)
+        rows[1][4 * i + 3] = 254
+        assert !convert_420(rows[0], rows[1], mut y, 80, mut c, mut d, 3)
+        assert !convert_422(rows[1], mut y, mut c, mut d, 3)
+        assert !convert_444(rows[1], mut y, mut c, mut d, 3)
+        assert !convert_luma(rows[1], mut y, 3)
+        rows[1][4 * i + 3] = 0
+        opaque_pixels(rows[1], 4, mut out)
+        assert out[4 * i..4 * i + 4] == [255u8, 255, 255, 255]
+        assert out[4 * ((i + 1) % 48)] == rows[1][4 * ((i + 1) % 48)]
+        assert convert_luma(out, mut y, 3)
+    }
+}
+
+test "every channel count expands to pixels and repeats the last one" {
+    let row: [u8; 24] = [10, 128, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170, 180, 190, 200, 210, 220, 230, 255]
+    let out = [0u8; 40]
+    opaque_pixels(row, 3, mut out)
+    for i in 0..10 {
+        let from = std.num.min(i, 7) * 3
+        assert out[4 * i..4 * i + 4] == [row[from], row[from + 1], row[from + 2], 255]
+    }
+    opaque_pixels(row[..2], 2, mut out)
+    // 10 at half opacity: (10 * 128 + 255 * 127 + 127) / 255.
+    assert out[0..8] == [132u8, 132, 132, 255, 132, 132, 132, 255]
+}
+
+test "pixels over white are rounded to the nearest value for every sample and alpha" {
+    let row = Vec.filled<u8>(256 * 4, 0)
+    let out = Vec.filled<u8>(256 * 4, 0)
+    for a in 0..256 {
+        for v in 0..256 {
+            for c in 0..3 { row[4 * v + c] = v.to_u8() }
+            row[4 * v + 3] = a.to_u8()
+        }
+        // An odd count takes the path for the last pixels too.
+        opaque_pixels(row[..255 * 4], 4, mut out)
+        for v in 0..255 {
+            for c in 0..3 { assert out[4 * v + c].to_u64() == (v * a + 255 * (255 - a) + 127) / 255 }
+            assert out[4 * v + 3] == 255
+        }
+    }
+}

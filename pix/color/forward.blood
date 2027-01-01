@@ -1,0 +1,133 @@
+/// Packed pixels to luma and chroma planes, the inverse of `yuv_to_rgba`.
+namespace pix.color
+
+/// Chroma subsampling of an encoded picture: 4:4:4, 4:2:2 or 4:2:0.
+@derive(Eq, Show, Copy)
+pub enum Subsampling { S444, S422, S420 }
+
+/// Luma and chroma as weighted sums of R, G and B, in 16.16 fixed point, with the offsets that
+/// go after them. Identity and YCgCo are the same kind of sum with other weights.
+@derive(Eq, Show, Copy)
+priv struct Forward {
+    luma: [i32; 3],
+    luma_offset: i32,
+    cb: [i32; 3],
+    cr: [i32; 3],
+    chroma_offset: i32,
+}
+
+priv fn fixed(w: [f64; 3], scale: f64) -> [i32; 3] {
+    [(w[0] * scale * 65536.0).round().to_i32(), (w[1] * scale * 65536.0).round().to_i32(), (w[2] * scale * 65536.0).round().to_i32()]
+}
+
+priv fn Forward.of(matrix: pix.Matrix, full_range: bool) -> Forward {
+    let (kr, kb) = luma_shares(matrix)
+    let kg = 1.0 - kr - kb
+    let (luma, cb, cr): ([f64; 3], [f64; 3], [f64; 3]) = match matrix {
+        .Bt601 | .Bt709 | .Bt2020 => (
+            [kr, kg, kb],
+            [-kr / (2.0 * (1.0 - kb)), -kg / (2.0 * (1.0 - kb)), 0.5],
+            [0.5, -kg / (2.0 * (1.0 - kr)), -kb / (2.0 * (1.0 - kr))],
+        ),
+        .YCgCo => ([0.25, 0.5, 0.25], [-0.25, 0.5, -0.25], [0.5, 0.0, -0.5]),
+        .Identity => ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+    }
+    let (luma_scale, luma_offset): (f64, i32) = if full_range { (1.0, 0) } else { (219.0 / 255.0, 16) }
+    // The planes of RGB are all of one kind.
+    let (chroma_scale, chroma_offset): (f64, i32) = if matrix == .Identity { (luma_scale, luma_offset) }
+        else if full_range { (1.0, 128) }
+        else { (224.0 / 255.0, 128) }
+    Forward {
+        luma: fixed(luma, luma_scale), luma_offset,
+        cb: fixed(cb, chroma_scale), cr: fixed(cr, chroma_scale), chroma_offset,
+    }
+}
+
+/// Subsampling factors along x and y.
+pub fn Subsampling.steps(s: Subsampling) -> (u64, u64) {
+    match s {
+        .S444 => (1, 1),
+        .S422 => (2, 1),
+        .S420 => (2, 2),
+    }
+}
+
+/// Weighted sum of one colour triple, rounded, plus an offset, clamped to a sample.
+@inline
+priv fn weigh(w: [i32; 3], r: i32, g: i32, b: i32, offset: i32) -> u8 {
+    std.num.clamp(((w[0] * r + w[1] * g + w[2] * b + 32768) >> 16) + offset, 0, 255).to_u8()
+}
+
+/// Red, green and blue of pixel `i`; gray and gray-alpha repeat their one value.
+@inline
+priv fn rgb_at(data: [u8], ch: u64, i: u64) -> (i32, i32, i32) {
+    if ch < 3 {
+        let v = data[i * ch].to_i32()
+        (v, v, v)
+    } else {
+        (data[i * ch].to_i32(), data[i * ch + 1].to_i32(), data[i * ch + 2].to_i32())
+    }
+}
+
+/// A plane of `w` by `h` samples, each from its column and row.
+priv fn plane_of(w: u64, h: u64, sample: (u64, u64) -> u8 from {}) -> pix.Plane {
+    let data = Vec.with_capacity<u8>(w * h)
+    for y in 0..h { for x in 0..w { data.push(sample(x, y)) } }
+    pix.Plane { w: w.to_u32(), h: h.to_u32(), stride: w, data }
+}
+
+/// Converts packed pixels to planes. Chroma is the average of each subsampling block's colour,
+/// converted once. An alpha channel, when present, becomes a full-size alpha plane.
+pub fn rgba_to_yuv(raster: pix.Raster, subsampling: Subsampling, matrix: pix.Matrix, full_range: bool) -> pix.Yuv {
+    let w = raster.w.to_u64()
+    let h = raster.h.to_u64()
+    let ch = raster.layout.channels()
+    let (sx, sy) = subsampling.steps()
+    let cw = (w + sx - 1) / sx
+    let chh = (h + sy - 1) / sy
+    let f = Forward.of(matrix, full_range)
+    let data = raster.data.view_of()
+    let y = plane_of(w, h) { x, y =>
+        let (r, g, b) = rgb_at(data, ch, y * w + x)
+        weigh(f.luma, r, g, b, f.luma_offset)
+    }
+    let cb = plane_of(cw, chh) { x, y =>
+        let (r, g, b) = block_mean(data, ch, w, h, sx, sy, x, y)
+        weigh(f.cb, r, g, b, f.chroma_offset)
+    }
+    let cr = plane_of(cw, chh) { x, y =>
+        let (r, g, b) = block_mean(data, ch, w, h, sx, sy, x, y)
+        weigh(f.cr, r, g, b, f.chroma_offset)
+    }
+    pix.Yuv {
+        w: raster.w,
+        h: raster.h,
+        y: move y,
+        cb: move cb,
+        cr: move cr,
+        alpha: if ch == 2 || ch == 4 { .Some(pix.Plane { w: raster.w, h: raster.h, stride: w, data: alpha_of(data, ch) }) } else { .None },
+        matrix,
+        full_range,
+    }
+}
+
+/// Mean red, green and blue over the pixels of one subsampling block.
+priv fn block_mean(data: [u8], ch: u64, w: u64, h: u64, sx: u64, sy: u64, cx: u64, cy: u64) -> (i32, i32, i32) {
+    let x1 = std.num.min((cx + 1) * sx, w)
+    let y1 = std.num.min((cy + 1) * sy, h)
+    let n = ((x1 - cx * sx) * (y1 - cy * sy)).to_i32()
+    let r: i32 = 0
+    let g: i32 = 0
+    let b: i32 = 0
+    for y in cy * sy..y1 {
+        for x in cx * sx..x1 {
+            let (pr, pg, pb) = rgb_at(data, ch, y * w + x)
+            r += pr
+            g += pg
+            b += pb
+        }
+    }
+    ((r + n / 2) / n, (g + n / 2) / n, (b + n / 2) / n)
+}
+
+priv fn alpha_of(data: [u8], ch: u64) -> Vec<u8> { [data[i * ch + ch - 1] for i in 0..data.len() / ch] }

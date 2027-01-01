@@ -1,0 +1,45 @@
+/// The ALPH chunk: an alpha plane stored raw or as a headerless VP8L stream, with an optional
+/// prediction filter (WebP container specification, "Alpha").
+namespace pix.webp
+
+/// Undoes the prediction filter in place: 1 horizontal, 2 vertical, 3 gradient. Row 0 always
+/// predicts horizontally, and the first sample of each row predicts from the sample above.
+priv fn alpha_unfilter(mut a: [u8], w: u64, h: u64, filter: u32) {
+    if filter == 0 { return }
+    for y in 0..h {
+        let row = y * w
+        if y == 0 || filter == 1 {
+            let pred: u32 = if y == 0 { 0 } else { a[row - w].to_u32() }
+            for x in 0..w {
+                pred = (pred + a[row + x].to_u32()) & 0xff
+                a[row + x] = pred.to_u8()
+            }
+        } else if filter == 2 {
+            for x in 0..w { a[row + x] = (a[row + x].to_u32() + a[row - w + x].to_u32()).to_u8() }
+        } else {
+            let top_left = a[row - w].to_i32()
+            let left = top_left
+            for x in 0..w {
+                let top = a[row - w + x].to_i32()
+                let pred = std.num.clamp(left + top - top_left, 0, 255)
+                left = (a[row + x].to_i32() + pred) & 0xff
+                a[row + x] = left.to_u8()
+                top_left = top
+            }
+        }
+    }
+}
+
+/// Decodes an ALPH payload for a `w` by `h` image into one alpha byte per pixel.
+priv fn alpha_plane(payload: [u8], w: u64, h: u64, workers: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { pix.Error } {
+    if payload.len() < 1 { fail .Malformed }
+    let head = payload[0].to_u32()
+    let method = head & 3
+    let filter = (head >> 2) & 3
+    let preprocessing = (head >> 4) & 3
+    if method > 1 || preprocessing > 1 { fail .Malformed }
+    if method == 0 && payload.len() - 1 < w * h { fail .Malformed }
+    let out = if method == 0 { payload[1..1 + w * h].to_vec() } else { vp8l_plane(payload[1..], w, h, workers)? }
+    alpha_unfilter(mut out.view_of_mut(), w, h, filter)
+    out
+}

@@ -1,0 +1,158 @@
+/// Full-size Bayer demosaic. Green is estimated along rows and along columns; the two estimates are
+/// mixed by how much their colour differences (green minus the row's or column's other colour) vary
+/// nearby, and red and blue follow the differences. The estimates with a second-difference correction
+/// and the weighting by gradients of colour differences (gradient based threshold-free demosaicing,
+/// 2010) are published methods; everything runs on square roots of light, where edges and noise look
+/// alike in bright and dark.
+///
+/// Each mosaic row splits into its chroma photosites (red or blue) and its green ones: two rows of
+/// half the width. `p` is the column, 0 or 1, of a row's first chroma photosite; it alternates from
+/// row to row. The green photosite `i` of a row lies in the same column as chroma photosite `i` of
+/// the rows above and below.
+namespace pix.raw.develop
+
+/// Rows of context on each side of a band.
+priv const BAYER_MARGIN: u64 = 6
+
+/// A few rows of 16-bit values, addressed by row number.
+pub struct Ring { data: Vec<i16>, stride: u64 }
+
+/// Rows a ring holds; a power of two above the seven that the slowest reader needs.
+priv const RING: u64 = 8
+
+pub fn Ring.new(stride: u64) -> Ring { Ring { data: Vec.filled<i16>(stride * RING, 0), stride } }
+
+/// Where row `y` begins.
+@inline
+pub fn Ring.at(r: Ring, y: u64) -> u64 { (y % RING) * r.stride }
+
+/// `n` values of row `y` from position `at`.
+@inline
+pub fn Ring.row(r: Ring, y: u64, at: u64, n: u64) -> [i16] {
+    let from = r.at(y) + at
+    r.data.view_of()[from..from + n]
+}
+
+/// Values before the first photosite of a row and after the last.
+priv const PAD: u64 = 8
+
+/// The rings of one band. Rows are numbered from the band's first context row.
+pub struct BayerRings {
+    /// Square roots of the balanced samples: chroma and green photosites.
+    c: Ring,
+    g: Ring,
+    /// Green minus chroma along the row (h) and the column (v), at either kind of photosite.
+    hc: Ring,
+    hg: Ring,
+    vc: Ring,
+    vg: Ring,
+    /// How much `h` varies along the row, summed over five columns.
+    ec: Ring,
+    eg: Ring,
+    /// How much `v` varies along the column, for one row.
+    fc: Ring,
+    fg: Ring,
+    /// Green minus chroma at the chroma photosites, final.
+    d: Ring,
+}
+
+pub fn BayerRings.new(stride: u64) -> BayerRings {
+    BayerRings {
+        c: Ring.new(stride), g: Ring.new(stride), hc: Ring.new(stride), hg: Ring.new(stride), vc: Ring.new(stride),
+        vg: Ring.new(stride), ec: Ring.new(stride), eg: Ring.new(stride), fc: Ring.new(stride), fg: Ring.new(stride),
+        d: Ring.new(stride),
+    }
+}
+
+/// `n` rounded up to whole vectors.
+priv fn whole8(n: u64) -> u64 { (n + 7) / 8 * 8 }
+
+/// Fills the places before and after a split row by reflection about its first and last photosite, which
+/// keeps every colour in its column.
+priv fn reflect(mut even: [i16], mut odd: [i16], w: u64) requires w >= 2 * PAD {
+    for k in 1..2 * PAD - 1 {
+        if k % 2 == 0 { even[PAD - k / 2] = even[PAD + k / 2] } else { odd[PAD - (k + 1) / 2] = odd[PAD + k / 2] }
+        let (from, to) = (w - 1 - k, w - 1 + k)
+        if from % 2 == 0 { even[PAD + to / 2] = even[PAD + from / 2] } else { odd[PAD + to / 2] = odd[PAD + from / 2] }
+    }
+}
+
+/// Column of the first chroma photosite of crop row `y`, and whether that chroma is blue.
+pub fn Job.chroma(j: Job, y: u64) -> (u64, bool) {
+    let a = j.color(y, 0)
+    if a == 1 { (1, j.color(y, 1) == 2) } else { (0, a == 2) }
+}
+
+/// Reads crop row `y`, reflected into the crop, as row `at` of the rings.
+pub fn BayerRings.read(mut r: BayerRings, samples: [u16], j: Job, y: i64, at: u64) {
+    let last = j.h.to_i64() - 1
+    let row = (if y < 0 { -y } else if y > last { 2 * last - y } else { y }).to_u64()
+    let (p, _) = j.chroma(row)
+    let from = (j.y + row) * j.stride + j.x
+    let raw = samples[from..from + j.w]
+    let black: [u16; 2] = [j.black_at(row, 0), j.black_at(row, 1)]
+    let scale: [f32; 2] = [j.scale[j.color(row, 0)], j.scale[j.color(row, 1)]]
+    let (cs, gs) = (r.c.at(at), r.g.at(at))
+    let stride = r.c.stride
+    if p == 0 {
+        split_row(raw, black, scale, mut r.c.data[cs + PAD..cs + stride], mut r.g.data[gs + PAD..gs + stride])
+        reflect(mut r.c.data[cs..cs + stride], mut r.g.data[gs..gs + stride], j.w)
+    } else {
+        split_row(raw, black, scale, mut r.g.data[gs + PAD..gs + stride], mut r.c.data[cs + PAD..cs + stride])
+        reflect(mut r.g.data[gs..gs + stride], mut r.c.data[cs..cs + stride], j.w)
+    }
+}
+
+/// Develops the crop rows from `y0` on that fill `out`. The crop is at least 2 * PAD photosites wide
+/// and high.
+priv fn bayer_band<T: Output>(samples: [u16], j: Job, f: Finish, y0: u64, mut out: [T]) {
+    let w = j.w
+    let line = T.stride(w)
+    let rows = out.len / line
+    let half = (w + 1) / 2
+    let stride = whole8(half + 2 * PAD + 16)
+    let r = BayerRings.new(stride)
+    let roots = f.counting(ROOT_ONE * ROOT_ONE)
+    let tc = Vec.filled<i16>(stride, 0)
+    let tg = Vec.filled<i16>(stride, 0)
+    let light = Light.new(if f.tones.is_some() { w } else { 0 })
+    // Ring row t holds crop row y0 + k - BAYER_MARGIN. Every stage runs as soon as the rows below it
+    // are there; row numbers start high enough for `t - 7`.
+    let base: u64 = 2 * RING
+    for k in 0..rows + 2 * BAYER_MARGIN {
+        let t = base + k
+        r.read(samples, j, (y0 + k).to_i64() - BAYER_MARGIN.to_i64(), t)
+        // The chroma column of row t - n, whose crop row may lie outside: parity is all that counts.
+        let (p0, blue0) = j.chroma((y0 + k + BAYER_MARGIN) % 2)
+        let odd = j.chroma((y0 + k + BAYER_MARGIN + 1) % 2).0
+        if k >= 4 {
+            let n = whole8(half + 8)
+            let y = t - 2
+            let at = r.hc.at(y) + PAD - 4
+            along_row(r.c, r.g, y, p0, 4, mut r.hc.data[at..at + n], mut r.hg.data[at..at + n])
+            along_column(r.c, r.g, y, 4, mut r.vc.data[at..at + n], mut r.vg.data[at..at + n])
+        }
+        if k >= 6 {
+            let y = t - 3
+            let n = whole8(half + 6)
+            let m = whole8(half + 4)
+            change_in_row(r.hc, r.hg, y, odd, 3, mut tc[0..n], mut tg[0..n])
+            let at = r.ec.at(y) + PAD - 2
+            sum_in_row(tc.view_of()[0..n + 2], tg.view_of()[0..n + 2], odd, mut r.ec.data[at..at + m], mut r.eg.data[at..at + m])
+            let to = r.fc.at(y) + PAD - 3
+            change_in_column(r.vc, r.vg, y, 3, mut r.fc.data[to..to + n], mut r.fg.data[to..to + n])
+        }
+        if k >= 10 {
+            let y = t - 5
+            let n = whole8(half + 2)
+            let m = whole8(half + 4)
+            sum_in_column(r.fc, r.fg, y, 2, mut tc[0..m], mut tg[0..m])
+            let at = r.d.at(y) + PAD - 1
+            mix_row(r, y, odd, 1, tc.view_of()[1..1 + n], tg.view_of()[0..n + 2], mut r.d.data[at..at + n])
+        }
+        if k >= 12 {
+            let row = k - 12
+            T.put_rings(r, t - 6, p0, blue0, roots, y0 + row, w, mut light, mut out[row * line..(row + 1) * line])
+        }
+    }
+}

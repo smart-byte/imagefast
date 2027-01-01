@@ -1,0 +1,165 @@
+/// What stands before the coded samples: the header of the picture, that of its only frame and the table of contents.
+namespace pix.jxl.encode
+
+/// The part of the file that does not depend on how the samples are coded. `alpha` stands for a channel after the colours, and
+/// `own_space` for samples in the format's own colour space.
+@derive(Copy)
+pub struct Head { pub w: u64, pub h: u64, pub gray: bool, pub alpha: bool, pub own_space: bool, pub orientation: pix.Orientation, pub icc: [u8] }
+
+/// Whether the picture or its profile is too large for a decoder of level 5, which is what a file asks for by default.
+pub fn Head.is_large(h: Head) -> bool { h.w > 1 << 18 || h.h > 1 << 18 || h.w * h.h > 1 << 28 || h.icc.len() > 1 << 22 }
+
+priv const SIDE: [Field; 4] = [Field { offset: 1, n: 9 }, Field { offset: 1, n: 13 }, Field { offset: 1, n: 18 }, Field { offset: 1, n: 30 }]
+
+pub fn Head.write(h: Head, mut b: Bits) {
+    b.put(0x0AFF, 16)
+    // Sides that need not be multiples of 8, and no fixed ratio.
+    b.flag(false)
+    b.choose(h.h, SIDE)
+    b.put(0, 3)
+    b.choose(h.w, SIDE)
+    // Not all the defaults.
+    b.flag(false)
+    let turned = h.orientation != pix.Orientation.Up
+    b.flag(turned)
+    if turned {
+        b.put(turn_of(h.orientation), 3)
+        // No intrinsic size, preview or animation.
+        b.put(0, 3)
+    }
+    // Whole numbers of 8 bits, for which 16-bit arithmetic is enough.
+    b.put(0b1000, 4)
+    // The extra channel has the defaults of 8 bits of alpha.
+    b.put(if h.alpha { 0b101 } else { 0 }, if h.alpha { 3 } else { 2 })
+    b.flag(h.own_space)
+    h.write_color(mut b)
+    // Default tone mapping.
+    if turned { b.flag(true) }
+    // No extensions; default upsampling weights.
+    b.put(0b100, 3)
+    if h.icc.len() > 0 { write_icc(mut b, h.icc) }
+    b.align()
+}
+
+/// Orientations count from `Up` in the order that EXIF has.
+priv fn turn_of(o: pix.Orientation) -> u64 {
+    match o {
+        .Up => 0,
+        .FlipX => 1,
+        .Rotate180 => 2,
+        .FlipY => 3,
+        .Transpose => 4,
+        .Rotate90 => 5,
+        .Transverse => 6,
+        .Rotate270 => 7,
+    }
+}
+
+/// An enumerated value below 18.
+priv fn put_enum(mut b: Bits, value: u64) {
+    b.choose(value, [Field { offset: 0, n: 0 }, Field { offset: 1, n: 0 }, Field { offset: 2, n: 4 }, Field { offset: 18, n: 6 }])
+}
+
+/// The colours are those of the profile, or sRGB.
+priv fn Head.write_color(h: Head, mut b: Bits) {
+    let own = h.icc.len() > 0
+    b.flag(!own && !h.gray)
+    if !own && !h.gray { return }
+    b.flag(own)
+    put_enum(mut b, if h.gray { 1 } else { 0 })
+    if own { return }
+    // White point D65, no plain gamma but the transfer function of sRGB, relative intent.
+    put_enum(mut b, 1)
+    b.flag(false)
+    put_enum(mut b, 13)
+    put_enum(mut b, 1)
+}
+
+priv const ICC_CONTEXTS: u64 = 41
+priv const ICC_HEADER: u64 = 128
+
+/// The profile as its header, less what the format expects there, and a command to copy the rest.
+priv fn write_icc(mut b: Bits, icc: [u8]) {
+    let data: Vec<u8> = []
+    push_number(mut data, icc.len())
+    let commands: Vec<u8> = []
+    if icc.len() > ICC_HEADER {
+        // No list of tags; then the command to copy as many bytes as follow.
+        commands.append_copy([0, 1])
+        push_number(mut commands, icc.len() - ICC_HEADER)
+    }
+    push_number(mut data, commands.len())
+    data.append_copy(commands)
+    let expected = expected_header(icc)
+    for i in 0..icc.len() { data.push(if i < ICC_HEADER { icc[i].wrapping_sub(expected[i]) } else { icc[i] }) }
+    b.number(data.len())
+    let symbols: Vec<u16> = [v.to_u16() << 6 for v in data]
+    let counts: Vec<u32> = Vec.filled(SYMBOLS, 0)
+    count(symbols, mut counts)
+    if data.len() > ICC_CHECK { keep_long(mut counts, data.len()) }
+    write_counted(mut b, symbols, counts, Vec.filled<u8>(ICC_CONTEXTS, 0))
+}
+
+/// Decoders take a profile for broken if so many bytes of it, or a multiple, have shrunk to less than a 256th.
+priv const ICC_CHECK: u64 = 65536
+
+/// If nearly all of `n` bytes are alike, counts two others more often than they occur, so that no byte takes less than a
+/// 32nd of a bit.
+priv fn keep_long(mut counts: [u32], n: u64) {
+    let tokens = tokens_of(counts)
+    let most: u32 = 0
+    for t in 0..TOKENS { most = std.num.max(most, tokens[64 * t]) }
+    if 16 * (n - most.to_u64()) < n { for v in 0..2u64 { counts[v << CONTEXT_BITS] += (n / 16).to_u32() } }
+}
+
+/// Groups of seven bits, lowest first.
+priv fn push_number(mut out: Vec<u8>, value: u64) {
+    let rest = value
+    while rest > 127 {
+        out.push((rest & 127 | 128).to_u8())
+        rest = rest >> 7
+    }
+    out.push(rest.to_u8())
+}
+
+/// What a decoder expects of the first 128 bytes, part of it by those before.
+priv fn expected_header(icc: [u8]) -> [u8; 128] {
+    let out: [u8; 128] = [0; 128]
+    for i in 0..4 { out[i] = ((icc.len() >> (24 - 8 * i)) & 255).to_u8() }
+    out[8] = 4
+    let names = b"mntrRGB XYZ "
+    for i in 0..12 { out[12 + i] = names[i] }
+    let magic = b"acsp"
+    for i in 0..4 { out[36 + i] = magic[i] }
+    for (at, value) in [(70u64, 246u8), (71, 214), (73, 1), (78, 211), (79, 45)] { out[at] = value }
+    for i in 0..4 { if 4 + i < icc.len() { out[80 + i] = icc[4 + i] } }
+    if icc.len() > 41 {
+        let makers = [b"APPL", b"MSFT", b"SGI ", b"SUNW"]
+        for m in makers { if m[0] == icc[40] && (m[0] != 83 || m[1] == icc[41]) { for i in 1..4 { out[40 + i] = m[i] } } }
+        // The second letter tells the last two apart, so nothing can be expected of it.
+        if icc[40] == 83 { out[41] = 0 }
+    }
+    out
+}
+
+/// The header of a frame that is the whole picture, coded as differences in groups of 256 by 256.
+priv fn write_frame(mut b: Bits, alpha: bool) {
+    // Not all the defaults; a regular frame, in modular mode, without flags, as RGB, not upsampled.
+    b.put(1 << 3, 9)
+    if alpha { b.put(0, 2) }
+    b.put(1, 2)
+    // One pass, not cropped, in place of what is there; the last frame, without a name.
+    b.put(0, 5)
+    if alpha { b.put(0, 2) }
+    b.put(1, 3)
+    // No filters, and no extensions of these or of the frame.
+    b.put(0, 8)
+}
+
+/// The sizes of the sections, in their order.
+priv fn write_contents(mut b: Bits, sizes: [u64]) {
+    b.flag(false)
+    b.align()
+    for s in sizes { b.choose(s, [Field { offset: 0, n: 10 }, Field { offset: 1024, n: 14 }, Field { offset: 17408, n: 22 }, Field { offset: 4211712, n: 30 }]) }
+    b.align()
+}

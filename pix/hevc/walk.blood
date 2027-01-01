@@ -1,0 +1,291 @@
+/// Walks the tree blocks of a strip (H.265 sections 7.3.8.1 to 7.3.8.3): entropy decoder restarts, sample
+/// adaptive offsets, and which neighbours a tree block may look at.
+namespace pix.hevc
+
+/// State that runs through a chain of strips.
+pub struct Walk {
+    cabac: Cabac,
+    ctx: Contexts,
+    /// Contexts at the end of the last segment, for a dependent one.
+    end_ctx: Contexts,
+    /// The current segment, and whether its next tree block is the first one.
+    segment: u64,
+    fresh: bool,
+    /// Something impossible was read.
+    broken: bool = false,
+    /// Every segment ended exactly where its data ends.
+    exact: bool = true,
+
+    /// Luma position of the current tree block.
+    left: u64 = 0,
+    top: u64 = 0,
+    /// Which 4x4 units are there to predict from: bit 1 + x of `above[r]` for unit x in the row over row r, and bit
+    /// 1 + y of `beside[c]` for unit y in the column before column c. Bit 0 is the unit before the tree block. Only the
+    /// bottom row and right column of a block are noted, because its neighbours never look at the others.
+    above: [u64; 32] = [0; 32],
+    beside: [u64; 32] = [0; 32],
+    /// Whether the edges at the left and top side of the tree block get filtered, and those inside of it.
+    filter_left: bool = false,
+    filter_top: bool = false,
+    filter_inside: bool = false,
+    has_left: bool = false,
+    has_top: bool = false,
+
+    /// Luma prediction modes of the units over and before the current position, by column and by row of 4x4 units.
+    mode_above: [u8; 16] = [1; 16],
+    mode_left: [u8; 16] = [1; 16],
+    /// Coding depth per 8x8 cell over and before the current position, plus 16 for skipped units.
+    depth_above: [u8; 8] = [0; 8],
+    depth_left: [u8; 8] = [0; 8],
+
+    /// Luma QP: of the last coding unit, and predicted for the current group.
+    qp: i32 = 0,
+    qp_predicted: i32 = 0,
+    qp_coded: bool = true,
+    /// Offsets that a coding unit added to the chroma QPs.
+    chroma_coded: bool = true,
+    cb_extra: i32 = 0,
+    cr_extra: i32 = 0,
+    /// Quantiser step of each plane.
+    steps: [i64; 3] = [0; 3],
+}
+
+/// The state at the start of a chain, whose first strip is `p`.
+pub fn Board.walk_from(b: Board, p: Place) -> Walk {
+    let w = Walk {
+        cabac: Cabac { value: 0, range: 510 << 55, spare: 55, at: 64 },
+        ctx: Contexts { state: [0; 256], rice: [0; 4] },
+        end_ctx: Contexts { state: [0; 256], rice: [0; 4] },
+        segment: p.segment,
+        fresh: b.segments[p.segment].first == p.first,
+    }
+    if p.entry is .Some(at) { w.cabac = Cabac.start(b.data_of(p.segment), at) }
+    w
+}
+
+/// The entropy-coded bytes of segment `k`.
+@inline
+priv fn Board.data_of(b: Board, k: u64) -> [u8] {
+    let g = b.segments[k]
+    b.units[g.unit].data[g.h.data_at..]
+}
+
+/// Parses strip `i` if that has not been done yet, and those before it in its chain. Gives up the picture when something
+/// is wrong with it.
+pub fn Board.parse_up_to(b: Board, i: u64, pool: Pool) {
+    b.chains[b.places[i].chain].with { mut chain =>
+        while b.places[i].first >= b.places[b.order[std.num.min(chain.next, b.order.len() - 1)].to_u64()].first && chain.next < b.order.len() {
+            let at = b.order[chain.next].to_u64()
+            let place = b.places[at]
+            let walk = match std.mem.take(mut chain.walk) { .Some(old) => old, .None => b.walk_from(place) }
+            let out = pool.take_strip()
+            if b.has_failed() || !walk.strip(b, at, mut out, pool.never) {
+                b.give_up()
+                return
+            }
+            b.parsed[at].with { mut slot => slot = .Some(move out) }
+            chain.next += 1
+            if chain.next < b.order.len() && b.places[b.order[chain.next].to_u64()].chain == place.chain { chain.walk = .Some(move walk) }
+        }
+    }
+}
+
+/// Parses the strip at index `i` of `b.places`. Returns false if the data is damaged.
+pub fn Walk.strip(mut w: Walk, b: Board, i: u64, mut o: Strip, never: std.sync.WaitFlag) -> bool {
+    let s = b.setup
+    let t = s.tiles
+    let p = b.places[i]
+    let edge = 1u64 << b.shape.block
+    let left = p.x * edge
+    let top = p.y * edge
+    o.reset(left, top, std.num.min(p.n * edge, b.shape.w - left), std.num.min(edge, b.shape.h - top))
+    // Rows of one chain follow each other; otherwise the strip above may still be on its way.
+    let alongside = p.y > 0 && b.places[i - b.across].chain != p.chain
+    let above: u64 = if alongside { 0 } else { t.cols }
+    for k in 0..p.n {
+        let at = p.first + k
+        let x = p.x + k
+        let raster = p.y * t.cols + x
+        if above < k + 1 {
+            // The second tree block of the row above hands down its contexts.
+            let need = std.num.min(if s.pps.wavefront { std.num.max(k + 1, 2) } else { k + 1 }, p.n)
+            above = b.parsing.reached(i - b.across)
+            if above < need { above = b.parsing.wait(i - b.across, need, b.failed, never) }
+            if above < need { return false }
+        }
+        let segment = b.segments[w.segment]
+        let h = segment.h
+        let data = b.data_of(w.segment)
+        if w.fresh {
+            if segment.first != at { return false }
+            if !h.dependent {
+                w.cb_extra = 0
+                w.cr_extra = 0
+                w.set_qp(s, h, h.qp)
+            }
+            w.cabac = Cabac.start(data, 0)
+            w.ctx = if h.dependent { w.end_ctx.clone() } else { Contexts.start(h) }
+        }
+        if k == 0 && starts_part(s, at) {
+            let own = b.slice[raster]
+            let tile = t.tile[raster]
+            let inside = at > 0 && t.tile[t.raster[at - 1].to_u64()] == tile
+            let ready = inside && p.n > 1 && b.slice[raster - t.cols + 1] == own && t.tile[raster - t.cols + 1] == tile
+            if ready { b.load_contexts(i - b.across, mut w.ctx) } else { w.ctx = Contexts.start(h) }
+            w.set_qp(s, h, h.qp)
+        }
+        w.enter(b, h, x, p.y)
+        if h.sao_y || h.sao_c { w.read_offsets(b, h, data, raster) } else if !b.aim.parse_only { b.put_offsets(raster, [Offsets {}; 3]) }
+        w.coding_tree(mut o, s, h, data, w.left, w.top, b.shape.block, 0)
+        if w.broken || w.cabac.next_byte() > data.len() { return false }
+        o.ends.push(o.jobs.len().to_u32())
+        let notes = b.notes.view_of()
+        notes[raster * NOTE_WORDS].store(std.bytes.load_u64_le(w.depth_above, 0), .Relaxed)
+        if s.pps.wavefront && k == 1 { b.store_contexts(i, w.ctx) }
+        if !w.leave(b, at + 1, data) { return false }
+        b.parsing.publish(i, k + 1)
+    }
+    true
+}
+
+/// Reads whether the segment ends before the tree block at coding position `next`, and starts the entropy decoder
+/// again where a new part of the data begins.
+priv fn Walk.leave(mut w: Walk, b: Board, next: u64, data: [u8]) -> bool {
+    let blocks = b.slice.len()
+    let last = next == if w.segment + 1 < b.segments.len() { b.segments[w.segment + 1].first } else { blocks }
+    w.fresh = w.cabac.stop(data)
+    if w.fresh != last { return false }
+    if last {
+        w.end_ctx = w.ctx.clone()
+        if !ends_at(w.cabac, data) { w.exact = false }
+        if next < blocks { w.segment += 1 }
+        return true
+    }
+    if !starts_part(b.setup, next) { return true }
+    // One more stop bin, then the next part starts at the next byte.
+    if !w.cabac.stop(data) { return false }
+    let from = w.cabac.next_byte()
+    w.cabac = Cabac.start(data, from)
+    // A decoder that started there early has to have started at the same byte.
+    if !b.split { return true }
+    let raster = b.setup.tiles.raster[next].to_u64()
+    let (x, y) = (raster % b.setup.tiles.cols, raster / b.setup.tiles.cols)
+    let row = b.places[y * b.across..(y + 1) * b.across]
+    row[std.slice.partition_point(row) { p => p.x < x }].entry == .Some(from)
+}
+
+/// Whether the arithmetic decoder stopped on the stop bit that ends `data`.
+@overflow(wrap)
+priv fn ends_at(c: Cabac, data: [u8]) -> bool {
+    let next = c.next_byte()
+    if next == 0 || next > data.len() { return false }
+    let unused = ((c.spare - c.at) & 7).to_u8()
+    if (data[next - 1] >> unused) & 1 != 1 || data[next - 1] & ((1u8 << unused) - 1) != 0 { return false }
+    for b in data[next..] {
+        if b != 0 { return false }
+    }
+    true
+}
+
+priv fn Board.store_contexts(b: Board, strip: u64, c: Contexts) {
+    let sync = b.sync.view_of()
+    let e = sync[strip * SYNC_WORDS..][0..SYNC_WORDS]
+    for i in 0..SYNC_WORDS - 1 { e[i].store(std.bytes.load_u64_le(c.state, i * 8), .Relaxed) }
+    e[SYNC_WORDS - 1].store(std.bytes.load_u32_le(c.rice, 0).to_u64(), .Relaxed)
+}
+
+priv fn Board.load_contexts(b: Board, strip: u64, mut c: Contexts) {
+    let sync = b.sync.view_of()
+    let e = sync[strip * SYNC_WORDS..][0..SYNC_WORDS]
+    for i in 0..SYNC_WORDS - 1 { std.bytes.store_u64_le_slice(mut c.state, i * 8, e[i].load(.Relaxed)) }
+    std.bytes.store_u32_le_slice(mut c.rice, 0, e[SYNC_WORDS - 1].load(.Relaxed).to_u32())
+}
+
+/// Finds out what the tree block at column `x`, row `y` may use from its neighbours.
+priv fn Walk.enter(mut w: Walk, b: Board, h: Header, x: u64, y: u64) {
+    let s = b.setup
+    let t = s.tiles
+    let raster = y * t.cols + x
+    let tile = t.tile[raster]
+    let slice = b.slice[raster]
+    let log2 = b.shape.block
+    w.left = x << log2
+    w.top = y << log2
+    let has_left = x > 0 && b.slice[raster - 1] == slice && t.tile[raster - 1] == tile
+    let has_top = y > 0 && b.slice[raster - t.cols] == slice && t.tile[raster - t.cols] == tile
+    let has_corner = x > 0 && y > 0 && b.slice[raster - t.cols - 1] == slice && t.tile[raster - t.cols - 1] == tile
+    let has_right = y > 0 && x + 1 < t.cols && b.slice[raster - t.cols + 1] == slice && t.tile[raster - t.cols + 1] == tile
+
+    let units = 1u64 << (log2 - 2)
+    let corner: u64 = if has_corner { 1 } else { 0 }
+    let side = (1u64 << units) - 1
+    // Units past the picture's right or bottom edge do not exist.
+    let wide = std.num.min((b.shape.w - w.left) >> 2, 2 * units)
+    let high = std.num.min((b.shape.h - w.top) >> 2, units)
+    let row = (if has_top { side } else { 0 } | if has_right { side << units } else { 0 }) & ((1u64 << wide) - 1)
+    let column = if has_left { side & ((1u64 << high) - 1) } else { 0 }
+    w.above = [0; 32]
+    w.beside = [0; 32]
+    w.above[0] = corner | (row << 1)
+    w.beside[0] = corner | (column << 1)
+
+    // The modes of the row of tree blocks above do not count, which saves a line of memory.
+    w.mode_above = [1; 16]
+    if !has_left { w.mode_left = [1; 16] }
+    if has_top {
+        let notes = b.notes.view_of()
+        std.bytes.store_u64_le_slice(mut w.depth_above, 0, notes[(raster - t.cols) * NOTE_WORDS].load(.Relaxed))
+    }
+    w.has_left = has_left
+    w.has_top = has_top
+    w.filter_inside = !h.deblock_off
+    w.filter_left = w.filter_inside && x > 0 && (h.filter_across || b.slice[raster - 1] == slice)
+        && (s.pps.filter_across_tiles || t.tile[raster - 1] == tile)
+    w.filter_top = w.filter_inside && y > 0 && (h.filter_across || b.slice[raster - t.cols] == slice)
+        && (s.pps.filter_across_tiles || t.tile[raster - t.cols] == tile)
+}
+
+/// Reads the sample adaptive offsets of a tree block, or takes them from the block before or above.
+priv fn Walk.read_offsets(mut w: Walk, b: Board, h: Header, data: [u8], raster: u64) {
+    let s = b.setup
+    if w.has_left && w.cabac.bin(data, mut w.ctx, CTX_SAO_MERGE) == 1 {
+        b.put_offsets(raster, b.offsets(raster - 1))
+        return
+    }
+    if w.has_top && w.cabac.bin(data, mut w.ctx, CTX_SAO_MERGE) == 1 {
+        b.put_offsets(raster, b.offsets(raster - s.tiles.cols))
+        return
+    }
+    let out = [Offsets {}; 3]
+    for c in 0..if s.sps.chroma == 0 { 1u64 } else { 3 } {
+        if !(if c == 0 { h.sao_y } else { h.sao_c }) { continue }
+        let o = Offsets {}
+        if c == 2 {
+            o.kind = out[1].kind
+            o.place = out[1].place
+        } else if w.cabac.bin(data, mut w.ctx, CTX_SAO_TYPE) == 1 {
+            o.kind = (1 + w.cabac.bypass(data, 1)).to_u8()
+        }
+        if o.kind == 0 { continue }
+        let depth = if c == 0 { s.sps.depth_y } else { s.sps.depth_c }
+        let shift = if c == 0 { s.pps.sao_shift_y } else { s.pps.sao_shift_c }
+        let most = (1u32 << (std.num.min(depth, 10) - 5)) - 1
+        for i in 0..4 {
+            let v: u32 = 0
+            while v < most && w.cabac.bypass(data, 1) == 1 { v += 1 }
+            o.values[i] = (v << shift).to_i16()
+        }
+        if o.kind == 1 {
+            for i in 0..4 {
+                if o.values[i] != 0 && w.cabac.bypass(data, 1) == 1 { o.values[i] = -o.values[i] }
+            }
+            o.place = w.cabac.bypass(data, 5).to_u8()
+        } else {
+            o.values[2] = -o.values[2]
+            o.values[3] = -o.values[3]
+            if c < 2 { o.place = w.cabac.bypass(data, 2).to_u8() }
+        }
+        out[c] = o
+    }
+    b.put_offsets(raster, out)
+}

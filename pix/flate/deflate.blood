@@ -1,0 +1,103 @@
+/// Compressing into raw deflate pieces and zlib streams.
+namespace pix.flate
+
+/// Search effort: how many earlier positions to try, and the match length that ends a search.
+@derive(Copy)
+priv struct Effort { depth: u64, nice: u64 }
+
+priv const EFFORTS: [Effort; 10] = [
+    Effort { depth: 0, nice: 0 }, Effort { depth: 1, nice: 32 }, Effort { depth: 6, nice: 10 }, Effort { depth: 12, nice: 14 },
+    Effort { depth: 16, nice: 30 }, Effort { depth: 16, nice: 30 }, Effort { depth: 35, nice: 65 },
+    Effort { depth: 100, nice: 130 }, Effort { depth: 300, nice: 258 }, Effort { depth: 600, nice: 258 },
+]
+
+/// Compresses `data[from..]` and appends it to `s`. What is before `from` was compressed earlier and may be referred
+/// to. With `last` the stream ends here, otherwise the next piece starts at a byte.
+priv fn deflate_from(data: [u8], from: u64, level: u8, shortest: u64, last: bool, mut s: Sink) {
+    let e = EFFORTS[std.num.min(level.to_u64(), 9)]
+    if level == 0 {
+        if last || from < data.len() { write_stored(data[from..data.len()], mut s, last) }
+    } else if from == data.len() {
+        if last {
+            // An empty block with the fixed codes.
+            put(mut s, 3, 10)
+        }
+    } else {
+        let b = new_block(shortest)
+        let m = new_matcher()
+        let start = if from > WINDOW { from - WINDOW } else { 0 }
+        deflate_blocks(data[start..data.len()], from - start, level, e, last, mut b, mut m[0], mut s)
+    }
+    if last { align(mut s) } else { write_stored(data[0..0], mut s, false) }
+}
+
+/// Compresses `data[from..]` block by block. The search needs bytes to spare behind the text, so the blocks that may
+/// reach its end work on a copy with zeros behind it.
+priv fn deflate_blocks(data: [u8], from: u64, level: u8, e: Effort, last: bool, mut b: Block, mut m: Matcher, mut s: Sink) {
+    let i = from
+    let c = cursor_at(0)
+    if level == 1 { preload_pairs(data, from, mut c, mut m) } else { preload(data, from, level > 4, mut c, mut m) }
+    while data.len() - i > MOST_BYTES + LEAST_BYTES + PAD {
+        let begin = i
+        i = parse(data, data.len(), i, level, e, mut b, mut c, mut m)
+        write_block(data[begin..i], mut b, mut s, false)
+    }
+    let start = if i > WINDOW { i - WINDOW } else { 0 }
+    let end = data.len() - start
+    let copy = Vec.zeroed_u8(end + PAD)
+    copy.copy_from_slice(0, data, start, end)
+    c.base = std.u64.wrapping_sub(c.base, start)
+    i -= start
+    while i < end {
+        let begin = i
+        i = parse(copy, end, i, level, e, mut b, mut c, mut m)
+        write_block(copy[begin..i], mut b, mut s, last && i == end)
+    }
+}
+
+/// Fills `b` with the block at `from` and returns where it ends.
+priv fn parse(data: [u8], end: u64, from: u64, level: u8, e: Effort, mut b: Block, mut c: Cursor, mut m: Matcher) -> u64 {
+    restart(mut b, from)
+    if level == 1 { parse_quick(data, end, from, mut b, mut c, mut m) }
+    else if level < 5 { parse_greedy(data, end, from, e.depth, e.nice, mut b, mut c, mut m) }
+    else if level < 8 { parse_lazy_near(data, end, from, e.depth, e.nice, mut b, mut c, mut m) }
+    else { parse_lazy_far(data, end, from, e.depth, e.nice, mut b, mut c, mut m) }
+}
+
+/// Compresses `data[from..]` into one raw deflate piece (RFC 1951). Matches may refer to the 32 KiB before `from`, which
+/// earlier pieces have to bring. Levels above 9 act as 9. With `last` the piece ends the stream; otherwise it ends on a
+/// byte boundary with an empty stored block, so that joined pieces are one stream. No match is shorter than `shortest`, at
+/// least 3: in filtered image rows short ones often cost more than they save.
+pub fn deflate_rest(data: [u8], from: u64, level: u8, shortest: u64, last: bool) -> Vec<u8> requires from <= data.len {
+    let s = sink_for(data.len() - from)
+    deflate_from(data, from, level, shortest, last, mut s)
+    finish(move s)
+}
+
+/// The two-byte zlib header of a stream written at `level`.
+pub fn zlib_header(level: u8) -> [u8; 2] {
+    let flevel: u64 = if level < 2 { 0 } else if level < 6 { 1 } else if level == 6 { 2 } else { 3 }
+    let flg = flevel << 6
+    let check = (31 - (0x7800 + flg) % 31) % 31
+    [0x78, (flg + check).to_u8()]
+}
+
+priv fn put_zlib_header(mut s: Sink, level: u8) {
+    let head = zlib_header(level)
+    put(mut s, head[0].to_u64() | head[1].to_u64() << 8, 16)
+    flush(mut s)
+}
+
+priv fn put_trailer(mut s: Sink, sum: u32) {
+    put(mut s, sum.swap_bytes().to_u64(), 32)
+    flush(mut s)
+}
+
+/// Compresses into a zlib stream (RFC 1950). `level` is 0 (stored) to 9 (smallest).
+pub fn zlib(input: [u8], level: u8) -> Vec<u8> {
+    let s = sink_for(input.len())
+    put_zlib_header(mut s, level)
+    deflate_from(input, 0, level, MIN_MATCH, true, mut s)
+    put_trailer(mut s, adler32(input))
+    finish(move s)
+}

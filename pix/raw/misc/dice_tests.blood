@@ -1,0 +1,18 @@
+namespace pix.raw.misc
+
+/// Repeatable random numbers.
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn roll(mut d: Dice, below: u64) -> u64 {
+    d.state ^= d.state << 13
+    d.state ^= d.state >> 7
+    d.state ^= d.state << 17
+    (d.state >> 20) % below
+}
+
+priv fn noise(n: u64, seed: u64) -> Vec<u8> {
+    let d = Dice { state: seed }
+    [roll(mut d, 256).to_u8() for _ in 0..n]
+}

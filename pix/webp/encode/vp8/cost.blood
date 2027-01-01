@@ -1,0 +1,177 @@
+/// Rate model: what the levels of a block cost under given token probabilities, in 1/256 bit.
+namespace pix.webp.encode
+
+/// Kinds of blocks, each with its own token probabilities.
+priv const LUMA_AC: u64 = 0
+priv const LUMA_DC: u64 = 1
+priv const CHROMA: u64 = 2
+priv const LUMA_4X4: u64 = 3
+
+/// Size of one kind's part of `Rates.level`.
+priv const KIND_SIZE: u64 = 8192
+/// Levels from here on share a table entry and are corrected one by one.
+priv const COMMON_LEVEL: i32 = 63
+
+/// Position of a token probability: 11 nodes per context.
+@inline(always)
+priv fn node_index(kind: u64, band: u64, ctx: u64) -> u64 { ((kind * 8 + band) * 3 + ctx) * 11 }
+
+@inline
+priv fn bit_cost(prob: u8, bit: bool) -> u32 {
+    ENTROPY_COST[if bit { 255 - prob.to_u64() } else { prob.to_u64() }].to_u32()
+}
+
+/// Costs under one set of probabilities.
+pub struct Rates {
+    pub probs: Vec<u8>,
+    /// By kind, "is the last one" (1 bit), position (4 bits), context + 1 (2 bits) and level (6 bits). A last level
+    /// includes the end of the block. Entry 0 of each kind is free, for positions after the last.
+    pub level: Vec<u16>,
+    /// By kind and context: a block without levels, and what a block with levels costs on top of them.
+    pub empty: [u32; 12],
+    pub start: [u32; 12],
+}
+
+/// Probabilities and least values of the extra bits of levels from 5 on.
+priv const EXTRA_BITS: [u8; 26] = [159, 165, 145, 173, 148, 140, 176, 155, 140, 135, 180, 157, 141, 134, 130, 254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129]
+priv const EXTRA_FROM: [u64; 7] = [0, 1, 3, 6, 10, 15, 26]
+priv const CATEGORY_BASE: [u32; 7] = [5, 7, 11, 19, 35, 67, 2048]
+
+/// The sign and the extra bits of a level, which cost the same under all probabilities.
+priv fn fixed_cost(v: u32) -> u32 {
+    if v == 0 { return 0 }
+    let cost: u32 = 256
+    if v < 5 { return cost }
+    let cat: u64 = 0
+    while v >= CATEGORY_BASE[cat + 1] { cat += 1 }
+    let extra = v - CATEGORY_BASE[cat]
+    let n = EXTRA_FROM[cat + 1] - EXTRA_FROM[cat]
+    for k in 0..n { cost += bit_cost(EXTRA_BITS[EXTRA_FROM[cat] + k], (extra >> (n - 1 - k).to_u32()) & 1 == 1) }
+    cost
+}
+
+/// The token tree for a level of at least 1, below the "not zero" decision. `p` holds the context's 11 probabilities.
+priv fn tree_cost(p: [u8], v: u32) -> u32 {
+    let cost = bit_cost(p[2], v > 1)
+    if v == 1 { return cost }
+    cost += bit_cost(p[3], v > 4)
+    if v <= 4 {
+        cost += bit_cost(p[4], v > 2)
+        return if v > 2 { cost + bit_cost(p[5], v == 4) } else { cost }
+    }
+    cost += bit_cost(p[6], v > 10)
+    if v <= 10 { return cost + bit_cost(p[7], v > 6) }
+    cost += bit_cost(p[8], v > 34)
+    if v <= 34 { cost + bit_cost(p[9], v > 18) } else { cost + bit_cost(p[10], v > 66) }
+}
+
+/// Cost of a level that has a place in the block, from the "is there more" decision to the sign.
+priv fn level_cost(probs: [u8], kind: u64, n: u64, ctx: u64, v: u32) -> u32 {
+    let at = node_index(kind, BANDS[n], ctx)
+    let p = probs[at..at + 11]
+    let more = if ctx > 0 { bit_cost(p[0], true) } else { 0 }
+    more + bit_cost(p[1], v > 0) + if v > 0 { tree_cost(p, v) + fixed_cost(v) } else { 0 }
+}
+
+pub fn Rates.of(move probs: Vec<u8>) -> Rates {
+    let fixed: [u32; 64] = [0; 64]
+    for v in 0..64 { fixed[v] = fixed_cost(v.to_u32()) }
+    let r = Rates { probs: move probs, level: Vec.filled<u16>(4 * KIND_SIZE, 0), empty: [0; 12], start: [0; 12] }
+    let costs: [u32; 64] = [0; 64]
+    for kind in 0..4 {
+        for ctx in 0..3 {
+            let p0 = r.probs[node_index(kind, if kind == LUMA_AC { 1 } else { 0 }, ctx)]
+            r.empty[kind * 3 + ctx] = bit_cost(p0, false)
+            r.start[kind * 3 + ctx] = if ctx == 0 { bit_cost(p0, true) } else { 0 }
+        }
+        let first: u64 = if kind == LUMA_AC { 1 } else { 0 }
+        for n in first..16 {
+            let end: [u32; 3] = [0; 3]
+            if n < 15 { for c in 0..3 { end[c] = bit_cost(r.probs[node_index(kind, BANDS[n + 1], c)], false) } }
+            for ctx in 0..3 {
+                let p = r.probs[node_index(kind, BANDS[n], ctx)..node_index(kind, BANDS[n], ctx) + 11]
+                let more = if ctx > 0 { bit_cost(p[0], true) } else { 0 }
+                let present = more + bit_cost(p[1], true)
+                costs[0] = more + bit_cost(p[1], false)
+                for v in 1..5 { costs[v] = present + fixed[v] + tree_cost(p, v.to_u32()) }
+                let from: u64 = 5
+                for c in 0..5 {
+                    let to = std.num.min(CATEGORY_BASE[c + 1].to_u64(), 64)
+                    let tree = present + tree_cost(p, from.to_u32())
+                    for v in from..to { costs[v] = tree + fixed[v] }
+                    from = to
+                }
+                let row = kind * KIND_SIZE + n * 256 + (ctx + 1) * 64
+                for v in 0..64 { r.level[row + v] = costs[v].to_u16() }
+                for v in 1..64 { r.level[row + 4096 + v] = (costs[v] + end[std.num.min(v, 2)]).to_u16() }
+            }
+        }
+    }
+    r.level[0] = 0
+    r
+}
+
+/// What a level above `COMMON_LEVEL` costs beyond its table entry, modulo 2^32: it can be less.
+@overflow(wrap)
+priv fn excess(r: Rates, kind: u64, n: u64, ctx: u64, v: u32) -> u32 {
+    level_cost(r.probs, kind, n, ctx, v) - level_cost(r.probs, kind, n, ctx, COMMON_LEVEL.to_u32())
+}
+
+/// Cost of one level's size at its position; with `last`, of ending the block after it too.
+@overflow(wrap)
+priv fn position_rate(r: Rates, kind: u64, n: u64, ctx: u64, size: i32, last: bool) -> u32 {
+    let row = kind * KIND_SIZE + (if last { 4096 } else { 0 }) + n * 256 + (ctx + 1) * 64
+    let cost = r.level[row + std.num.min(size, COMMON_LEVEL).to_u64()].to_u32()
+    if size > COMMON_LEVEL { cost + excess(r, kind, n, ctx, size.to_u32()) } else { cost }
+}
+
+/// Cost of one block of levels in writing order.
+priv fn block_rate(r: Rates, kind: u64, levels: [i16; 16], first: u64, ctx0: u64) -> u32 {
+    let last: u64 = 16
+    while last > first && levels[last - 1] == 0 { last -= 1 }
+    if last == first { return r.empty[kind * 3 + ctx0] }
+    let sum = r.start[kind * 3 + ctx0]
+    let ctx = ctx0
+    for n in first..last {
+        let v = levels[n].to_i32().abs()
+        sum += position_rate(r, kind, n, ctx, v, n + 1 == last)
+        ctx = std.num.min(v, 2).to_u64()
+    }
+    sum
+}
+
+/// Costs of coding a macroblock's prediction modes.
+priv const MODE16_COST: [u32; 4] = [663, 919, 872, 919]
+priv const MODE_CHROMA_COST: [u32; 4] = [302, 984, 439, 642]
+/// Choosing 4x4 prediction at all.
+priv const SPLIT_COST: u32 = 211
+
+/// Costs of the ten 4x4 modes, at `above * 160 + left * 16`.
+priv fn mode4_costs() -> Vec<u16> {
+    let out = Vec.filled<u16>(1600, 0)
+    for i in 0..100 {
+        let p = MODE4_PROBS[i * 9..i * 9 + 9]
+        let at = (i / 10) * 160 + (i % 10) * 16
+        let set = [
+            bit_cost(p[0], true), bit_cost(p[1], true), bit_cost(p[2], true), bit_cost(p[3], true), bit_cost(p[4], true),
+            bit_cost(p[6], true), bit_cost(p[7], true),
+        ]
+        let past2 = set[0] + set[1] + set[2]
+        let low = past2 + bit_cost(p[3], false)
+        let high = past2 + set[3]
+        let costs = [
+            bit_cost(p[0], false),
+            set[0] + bit_cost(p[1], false),
+            set[0] + set[1] + bit_cost(p[2], false),
+            low + bit_cost(p[4], false),
+            low + set[4] + bit_cost(p[5], false),
+            low + set[4] + bit_cost(p[5], true),
+            high + bit_cost(p[6], false),
+            high + set[5] + bit_cost(p[7], false),
+            high + set[5] + set[6] + bit_cost(p[8], false),
+            high + set[5] + set[6] + bit_cost(p[8], true),
+        ]
+        for m in 0..10 { out[at + m] = costs[m].to_u16() }
+    }
+    out
+}

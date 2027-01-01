@@ -1,0 +1,42 @@
+namespace pix.av1
+
+test "transforms give the same in 16 and in 32 bits" {
+    let l = Limits.new(16)
+    let state: u64 = 11
+    for round in 0..200u64 {
+        let short = [Short.zero(); 32]
+        let long = [Long.zero(); 32]
+        for i in 0..32u64 {
+            let v: [i32; 8] = [0; 8]
+            // Small enough to stay within 16 bits all the way.
+            for j in 0..8u64 { v[j] = (next(mut state) % 1801).to_i32() - 900 }
+            let v = std.simd.i32x8.from_array(v)
+            short[i] = Lanes.from_long<Short>(v)
+            long[i] = Lanes.from_long<Long>(v)
+        }
+        let (a, b) = (dct32(short, l), dct32(long, l))
+        for i in 0..32u64 { assert a[i].long().to_array() == b[i].v.to_array() }
+        let (first, same) = ([Short.zero(); 16], [Long.zero(); 16])
+        for i in 0..16u64 {
+            first[i] = short[i]
+            same[i] = long[i]
+        }
+        let (a, b) = (adst16(first, l), adst16(same, l))
+        for i in 0..16u64 { assert a[i].long().to_array() == b[i].v.to_array() }
+    }
+}
+
+test "rounding shifts do not wrap at the ends of 16 bits" {
+    let l = Limits.new(16)
+    let v = std.simd.i32x8.from_array([32767, 32766, -32768, -32767, 7, 8, -8, -9])
+    for shift in 0..5i32 {
+        assert Lanes.from_long<Short>(v).finished(shift, l).long().to_array() == Lanes.from_long<Long>(v).finished(shift, l).v.to_array()
+    }
+}
+
+test "weights of the self-guided filter are rounded quotients" {
+    for z in 0..256i32 {
+        let expected = match z { 0 => 255, 255 => 0, _ => (256 + (z + 1) / 2) / (z + 1) }
+        assert box_weights(std.simd.i32x8.splat(z)).to_array() == [expected; 8]
+    }
+}

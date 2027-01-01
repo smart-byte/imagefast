@@ -1,0 +1,231 @@
+/// Finding earlier copies of the bytes at a position. Positions are 16-bit numbers relative to a base that moves on
+/// by 32 KiB at a time: the current one is always in the upper half, and 0 stands for none. The tables and the
+/// search follow the hash chains of libdeflate.
+namespace pix.flate
+
+priv const WINDOW: u64 = 32768
+priv const MIN_MATCH: u64 = 3
+priv const MAX_MATCH: u64 = 258
+
+/// The hash tables of one encoder. `singles` has the last position of each hash of 3 bytes, `heads` that of each hash
+/// of 4, and `links` the four positions before a position with its hash, the nearest one lowest.
+/// `olders` has only the nearest one. Searches that are not `deep` use it instead of `links`: adding positions is
+/// cheaper then, and searching slower.
+priv struct Matcher {
+    singles: [u16; 32768],
+    heads: [u16; 65536],
+    links: [u64; 32768],
+    olders: [u16; 32768],
+}
+
+/// The tables on the heap, as the only element.
+priv fn new_matcher() -> Vec<Matcher> {
+    Vec.filled<Matcher>(1, Matcher { singles: [0; 32768], heads: [0; 65536], links: [0; 32768], olders: [0; 32768] })
+}
+
+/// Where a search stands: the hashes of the bytes at the next position, what the tables hold for them, loaded early so
+/// that the search does not wait, and the index that has position 0.
+@derive(Copy)
+priv struct Cursor { hash3: u64, hash4: u64, single: u64, head: u64, link: u64, base: u64 }
+
+priv fn cursor_at(i: u64) -> Cursor {
+    Cursor { hash3: 0, hash4: 0, single: 0, head: 0, link: 0, base: std.u64.wrapping_sub(i, WINDOW) }
+}
+
+/// Makes the position with these four bytes the next one. The link is loaded early only for `near` walks:
+/// `far` ones are slower with it, above all on flat rows.
+@inline(always) @overflow(wrap)
+priv fn aim(bytes: u32, near: bool, mut c: Cursor, m: Matcher) {
+    c.hash3 = (((bytes & 0xff_ffff) * 0x1e35_a7bd) >> 17).to_u64()
+    c.hash4 = ((bytes * 0x1e35_a7bd) >> 16).to_u64()
+    look(near, mut c, m)
+}
+
+@inline(always) @overflow(wrap)
+priv fn look(near: bool, mut c: Cursor, m: Matcher) {
+    c.single = m.singles[c.hash3 & 32767].to_u64()
+    c.head = m.heads[c.hash4 & 65535].to_u64()
+    if near { c.link = m.links[c.head & 32767] }
+}
+
+/// Moves the base on: positions in the upper half move to the lower one, those in the lower one are forgotten.
+@inline(never) @overflow(wrap)
+priv fn slide(deep: bool, mut m: Matcher) {
+    for v in mut m.singles { v = if v >= 0x8000 { v & 0x7fff } else { 0 } }
+    for v in mut m.heads { v = if v >= 0x8000 { v & 0x7fff } else { 0 } }
+    if !deep {
+        for v in mut m.olders { v = if v >= 0x8000 { v & 0x7fff } else { 0 } }
+        return
+    }
+    for v in mut m.links {
+        let upper = (v >> 15) & 0x0001_0001_0001_0001
+        v = v & ((upper << 15) - upper)
+    }
+}
+
+/// Adds position `i`, where `next` are the four bytes behind the first, and moves the hashes on. Returns what was
+/// there before: the last position with the same 3 bytes, the last one with the same 4, and the link of that one.
+@inline(always) @overflow(wrap)
+priv fn enter(i: u64, next: u32, deep: bool, far: bool, mut c: Cursor, mut m: Matcher) -> (u64, u64, u64) {
+    if i - c.base == 65536 {
+        slide(deep, mut m)
+        c.base += WINDOW
+        look(deep && !far, mut c, m)
+    }
+    let here = i - c.base
+    let single = c.single
+    let head = c.head
+    m.singles[c.hash3 & 32767] = (here & 0xffff).to_u16()
+    m.heads[c.hash4 & 65535] = (here & 0xffff).to_u16()
+    let link = if deep && far { m.links[head & 32767] } else { c.link }
+    if deep {
+        m.links[here & 32767] = link << 16 | head
+    } else {
+        m.olders[here & 32767] = (head & 0xffff).to_u16()
+    }
+    aim(next, deep && !far, mut c, m)
+    (single, head, link)
+}
+
+/// Bytes that must follow every position that is looked at, so that no access needs a check of its own.
+priv const PAD: u64 = 600
+
+priv const SKIP_ENDS: u64 = 16
+
+/// Adds the `n` positions from `i` on; none of them near the end of the text at `end`.
+@inline(always) @overflow(wrap)
+priv fn skip(data: [u8], end: u64, i: u64, n: u64, deep: bool, far: bool, mut c: Cursor, mut m: Matcher) {
+    if i + n + 5 > end || data.len() < 8 || data.len() > 1 << 60 { return }
+    let last = data.len() - 8
+    let stop = i + n
+    let k = i
+    if !deep && n > 2 * SKIP_ENDS {
+        // The inside of a long match looks like its ends or like what it copies.
+        while k <= last && k < i + SKIP_ENDS {
+            enter(k, std.bytes.load_u32_le(data, k + 1), deep, far, mut c, mut m)
+            k += 1
+        }
+        k = stop - SKIP_ENDS
+        if k > last { return }
+        if k - c.base > 65536 {
+            slide(deep, mut m)
+            c.base += WINDOW
+        }
+        aim(std.bytes.load_u32_le(data, k), deep && !far, mut c, m)
+    }
+    while k <= last && k < stop {
+        enter(k, std.bytes.load_u32_le(data, k + 1), deep, far, mut c, mut m)
+        k += 1
+    }
+}
+
+/// Adds all positions before `n`, the history of a piece.
+@inline(never) @overflow(wrap)
+priv fn preload(data: [u8], n: u64, deep: bool, mut cursor: Cursor, mut m: Matcher) {
+    if n + 5 > data.len() || data.len() > 1 << 60 { return }
+    let c = cursor
+    aim(std.bytes.load_u32_le(data, 0), deep, mut c, m)
+    let k: u64 = 0
+    while k + 5 <= data.len() && k < n {
+        enter(k, std.bytes.load_u32_le(data, k + 1), deep, false, mut c, mut m)
+        k += 1
+    }
+    cursor = c
+}
+
+/// How many bytes at `a` and `b` are equal, from the fifth on, up to `most`.
+@inline(always) @overflow(wrap)
+priv fn extend(data: [u8], a: u64, b: u64, most: u64) -> u64
+    requires data.len >= 600 && data.len <= 1 << 60 && a <= data.len - 590 && b <= data.len - 590
+{
+    let len: u64 = 4
+    while len < most && len <= 258 {
+        let x = std.bytes.load_u64_le(data, a + len) ^ std.bytes.load_u64_le(data, b + len)
+        if x != 0 { return std.num.min(len + x.trailing_zeros() / 8, most) }
+        len += 8
+    }
+    most
+}
+
+/// Goes from `node` to the position before it; `link` holds `hops` more. For a `far` walk `later` holds the four after
+/// those, loaded that early so that the walk does not have to wait for them.
+@inline(always) @overflow(wrap)
+priv fn follow(m: Matcher, deep: bool, far: bool, mut node: u64, mut link: u64, mut later: u64, mut hops: u64) {
+    if !deep {
+        node = m.olders[node & 32767].to_u64()
+        return
+    }
+    node = link & 0xffff
+    hops -= 1
+    link >>= 16
+    if hops == 0 {
+        if far {
+            link = later
+            later = m.links[(link >> 48) & 32767]
+        } else {
+            link = m.links[node & 32767]
+        }
+        hops = 4
+    }
+}
+
+/// Adds position `i` and searches up to `depth` earlier ones for a match longer than `floor`, but no longer than
+/// `most`, which is up to 258; `enough` ends the search. Returns its length and distance, or `(floor, 0)`.
+@inline(always) @overflow(wrap)
+priv fn longest(
+    data: [u8], i: u64, floor: u64, most: u64, enough: u64, depth: u64, deep: bool, far: bool, mut c: Cursor, mut m: Matcher,
+) -> (u64, u64) requires data.len >= 600 && data.len <= 1 << 60 && i <= data.len - 590 {
+    if most < 5 { return (floor, 0) }
+    let (single, head, first) = enter(i, std.bytes.load_u32_le(data, i + 1), deep, far, mut c, mut m)
+    // Distances up to `reach` stay within the window and the data.
+    let here = i - c.base
+    let reach = std.num.min(i, WINDOW - 1)
+    let best = floor
+    let found = i
+    let node = head
+    let link = first
+    let hops: u64 = 4
+    let later = if far { m.links[(link >> 48) & 32767] } else { 0 }
+    let left = depth
+    let start = std.bytes.load_u32_le(data, i)
+    if best < 4 {
+        let back = here - single
+        if back > reach { return (floor, 0) }
+        if best < 3 && (std.bytes.load_u32_le(data, i - back) ^ start) & 0xff_ffff == 0 {
+            best = 3
+            found = i - back
+        }
+        loop {
+            let back = here - node
+            if back > reach || left == 0 { return (best, i - found) }
+            left -= 1
+            follow(m, deep, far, mut node, mut link, mut later, mut hops)
+            if std.bytes.load_u32_le(data, i - back) == start {
+                found = i - back
+                best = extend(data, i, found, most)
+                break
+            }
+        }
+    }
+    // The last four bytes that a longer match has in common with the text; `ahead` is where they begin.
+    let ahead = best - 3
+    if best >= enough || ahead > 255 { return (best, i - found) }
+    let tail = std.bytes.load_u32_le(data, i + ahead)
+    loop {
+        let back = here - node
+        if back > reach || left == 0 { return (best, i - found) }
+        left -= 1
+        follow(m, deep, far, mut node, mut link, mut later, mut hops)
+        let at = i - back
+        if std.bytes.load_u32_le(data, at + ahead) == tail && std.bytes.load_u32_le(data, at) == start {
+            let len = extend(data, i, at, most)
+            if len > best {
+                best = len
+                found = at
+                ahead = best - 3
+                if best >= enough || ahead > 255 { return (best, i - found) }
+                tail = std.bytes.load_u32_le(data, i + ahead)
+            }
+        }
+    }
+}

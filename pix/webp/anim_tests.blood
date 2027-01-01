@@ -1,0 +1,180 @@
+/// Lossless pictures, whole animations and the conversion to RGBA against libwebp, and damaged files of these kinds.
+namespace pix.webp
+
+/// Hash over the canvas as `libwebpdemux` returns it, frame by frame.
+priv const FILM: [u64; 6] = [
+    10615623827643711138, 13798339929781645764, 5651076487463121896,
+    9694624841517508780, 3852646918825460404, 1427912110513445243,
+]
+priv const STILLS: [str; 5] = ["pal4", "pal13", "rich", "alpha", "simple"]
+priv const STILL_HASHES: [u64; 5] = [
+    6632946400669910064, 8718423693572232049, 16030847649054620456, 17471463727092561383, 16167880341836886678,
+]
+
+priv fn hash_rgba(data: [u8]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..data.len() / 4 { h = (h ^ std.bytes.load_u32_le(data, i * 4).to_u64()).wrapping_mul(0x100_0000_01b3) }
+    h
+}
+
+test "every canvas of an animation equals libwebp's" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs } {
+        let data = load("film")?
+        let film = frames(data, pix.Options {})?
+        assert film.frames.len() == 6 && film.loops == 2
+        assert [f.delay_ms for f in film.frames] == [100u32, 40, 10, 0, 0, 0]
+        for i in 0..6 { assert hash_rgba(film.frames[i].pixels.data) == FILM[i] }
+        let last = film.frames[4]
+        assert (last.x, last.y, last.w, last.h) == (24, 16, 19, 22)
+        assert !last.blend && last.dispose
+        match decode(data, pix.Options {})?.pixels {
+            .Packed(r) => assert hash_rgba(r.data) == FILM[0],
+            _ => assert false,
+        }
+        // Chains of any length give the same canvases.
+        let chunks = webp_chunks(data, false)?
+        let ext = layout_of(chunks)?.ext
+        let list: Vec<AnimFrame> = []
+        for c in chunks { if c.id == CHUNK_ANMF { list.push(anmf_frame(c, ext)?) } }
+        mark_keys(mut list, 61, 39)
+        let pictures: Vec<Vec<u8>> = []
+        for f in list { pictures.push(anim_rgba(f, 1)?) }
+        for from in 0..6 {
+            let canvases = draw_chain(list, pictures, 61, 39, from, 6)
+            for i in from..6 {
+                let canvas = if canvases[i - from].len() == 0 { pictures[i].view_of() } else { canvases[i - from].view_of() }
+                assert hash_rgba(canvas) == FILM[i]
+            }
+        }
+        // All canvases together count against the limit.
+        assert (try frames(data, pix.Options { max_pixels: 61 * 39 * 6 - 1 })).err() == .Some(pix.Error.TooLarge { w: 61, h: 39 })
+    }
+}
+
+/// A frame of one pixel at the origin whose header has no alpha flag.
+priv fn flagless(id: u32) -> AnimFrame {
+    AnimFrame { x: 0, y: 0, w: 1, h: 1, duration: 0, dispose: false, blend: true, key: false, alpha: false, image: Chunk { id, data: [] }, plane: [] }
+}
+
+test "a part of the canvas is blended even if its lossless header denies the alpha" {
+    for (id, want) in [(CHUNK_VP8L, [255u8, 0, 0, 255]), (CHUNK_VP8, [0u8, 0, 255, 0])] {
+        let canvas: Vec<u8> = [255, 0, 0, 255, 255, 0, 0, 255]
+        anim_draw([flagless(id), flagless(id)], 1, [0u8, 0, 255, 0], 2, mut canvas)
+        assert canvas[0..4] == want && canvas[4..8] == [255u8, 0, 0, 255]
+    }
+}
+
+test "still pictures equal libwebp's, on one thread and on several" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs } {
+        for i in 0..5 {
+            let data = load(STILLS[i])?
+            let film = frames(data, pix.Options {})?
+            assert film.frames.len() == 1
+            assert hash_rgba(film.frames[0].pixels.data) == STILL_HASHES[i]
+            let chunks = webp_chunks(data, false)?
+            let c = chunks[layout_of(chunks)?.image]
+            if c.id != CHUNK_VP8L { continue }
+            let head = vp8l_header(c.data)?
+            for step in [4u64, 8, 20] {
+                let r = lbits(c.data[5..])
+                let plan = lossless_plan(mut r, head.w, head.h)?
+                let out = Vec.zeroed_u8(head.w * head.h * 4)
+                assert render_parallel(plan, r, .Rgba, step, mut out[..])
+                assert hash_rgba(out) == STILL_HASHES[i]
+            }
+        }
+    }
+}
+
+priv fn noisy_plane(mut r: TestRandom, w: u64, h: u64) -> pix.Plane {
+    let stride = w + draw(mut r, 5)
+    // Many samples at the ends of the range, where the results are cut off.
+    let data = [if draw(mut r, 3) == 0 { 255 * draw(mut r, 2) } else { draw(mut r, 256) }.to_u8() for _ in 0..stride * h]
+    pix.Plane { w: w.to_u32(), h: h.to_u32(), stride, data }
+}
+
+/// One chroma sample at luma position (x, y): 9, 3, 3 and 1 parts of the four nearest, the outer ones repeated.
+priv fn ref_chroma(p: pix.Plane, x: u64, y: u64) -> i32 {
+    let across = if x % 2 == 1 { std.num.min(x / 2 + 1, p.w.to_u64() - 1) } else if x > 0 { x / 2 - 1 } else { 0 }
+    let down = if y % 2 == 1 { std.num.min(y / 2 + 1, p.h.to_u64() - 1) } else if y > 0 { y / 2 - 1 } else { 0 }
+    let (near, far) = (y / 2 * p.stride, down * p.stride)
+    let (a, b) = (p.data[near + x / 2].to_i32(), p.data[near + across].to_i32())
+    let (c, d) = (p.data[far + x / 2].to_i32(), p.data[far + across].to_i32())
+    (9 * a + 3 * b + 3 * c + d + 8) >> 4
+}
+
+test "the conversion to RGBA equals the reference" {
+    provide { std.tasks.PoolTasks } {
+        let r = TestRandom { state: 0x1234_5678_9abc_def1 }
+        for case in 0..40 {
+            let (w, h) = (1 + draw(mut r, 100), 1 + draw(mut r, 9))
+            let (cw, ch) = ((w + 1) / 2, (h + 1) / 2)
+            let yuv = pix.Yuv {
+                w: w.to_u32(), h: h.to_u32(),
+                y: noisy_plane(mut r, w, h), cb: noisy_plane(mut r, cw, ch), cr: noisy_plane(mut r, cw, ch),
+                alpha: if case % 2 == 0 { .None } else { .Some(noisy_plane(mut r, w, h)) },
+                full_range: false,
+            }
+            let got = vp8_rgba(yuv, 1)
+            for y in 0..h {
+                for x in 0..w {
+                    let l = (yuv.y.data[y * yuv.y.stride + x].to_i32() * 19077) >> 8
+                    let (u, v) = (ref_chroma(yuv.cb, x, y), ref_chroma(yuv.cr, x, y))
+                    let red = l + ((v * 26149) >> 8) - 14234
+                    let green = l - ((u * 6419) >> 8) - ((v * 13320) >> 8) + 8708
+                    let blue = l + ((u * 33050) >> 8) - 17685
+                    let i = (y * w + x) * 4
+                    assert got[i].to_i32() == std.num.clamp(red >> 6, 0, 255)
+                    assert got[i + 1].to_i32() == std.num.clamp(green >> 6, 0, 255)
+                    assert got[i + 2].to_i32() == std.num.clamp(blue >> 6, 0, 255)
+                    if yuv.alpha is .Some(a) { assert got[i + 3] == a.data[y * a.stride + x] } else { assert got[i + 3] == 255 }
+                }
+            }
+        }
+    }
+}
+
+test "damaged lossless and animated files end in a value or an error" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs } {
+        let r = TestRandom { state: 4711 }
+        for name in ["film", "pal4", "pal13", "rich"] {
+            let data = load(name)?
+            let refused: u64 = 0
+            for i in 0..60 { if (try frames(data[0..data.len() * i / 60], pix.Options {})).err().is_some() { refused += 1 } }
+            assert refused == 60
+            for _ in 0..200 {
+                let bad = data.clone()
+                // Half of the damage hits the headers and the codes at the start.
+                let reach = if draw(mut r, 2) == 0 { std.num.min(data.len(), 90) } else { data.len() }
+                for _ in 0..1 + draw(mut r, 6) {
+                    let at = draw(mut r, reach)
+                    bad[at] = draw(mut r, 256).to_u8()
+                }
+                if (try frames(bad, pix.Options { max_pixels: 1_000_000 })) is .Ok(film) {
+                    assert film.frames.len() > 0
+                    let first = film.frames[0].pixels
+                    assert first.data.len() == first.w.to_u64() * first.h.to_u64() * 4
+                }
+            }
+        }
+    }
+}
+
+test "a damaged lossless stream ends on several threads too" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs } {
+        let data = load("rich")?
+        let r = TestRandom { state: 99 }
+        let (whole, broken) = (0u64, 0u64)
+        for _ in 0..600 {
+            let bad = data[25..].to_vec()
+            // Behind the codes, so that many bands are decoded before the stream ends early.
+            if draw(mut r, 4) == 0 { bad.truncate(bad.len() - draw(mut r, 3000)) } else { bad[2000 + draw(mut r, 4000)] = draw(mut r, 256).to_u8() }
+            let bits = lbits(bad)
+            if (try lossless_plan(mut bits, 97, 75)) is .Ok(plan) {
+                let out = Vec.zeroed_u8(97 * 75 * 4)
+                if render_parallel(plan, bits, .Rgba, 4, mut out[..]) { whole += 1 } else { broken += 1 }
+            }
+        }
+        assert whole > 50 && broken > 50
+    }
+}

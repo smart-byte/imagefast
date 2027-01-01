@@ -1,0 +1,124 @@
+/// Smaller pictures: each pixel is the mean of a square of `k` by `k`, weighted by alpha if there is one.
+namespace pix.tiff
+
+/// No thumbnail gains from more. The sums have room for 257 rows.
+priv const MAX_REDUCTION: u64 = 64
+
+/// Sums over the rows of one row of squares, for every column of the full picture.
+pub struct Sums {
+    /// Which row of the small picture this is.
+    pub row: u64,
+    priv plain: Vec<u16>,
+    /// Colours times alpha.
+    priv weighted: Vec<u32>,
+}
+
+/// Neighbouring rows for the small picture: those that are complete, and the sums at both ends that lack rows.
+pub struct Part {
+    pub loose: Vec<Sums> = [],
+    pub rows: Vec<u8> = [],
+}
+
+/// How a picture of `w` by `h` with `ch` channels becomes smaller.
+@derive(Copy)
+pub struct Reducer { pub w: u64, pub h: u64, pub ch: u64, pub k: u64 }
+
+pub fn Reducer.out_w(r: Reducer) -> u64 { (r.w + r.k - 1) / r.k }
+pub fn Reducer.out_h(r: Reducer) -> u64 { (r.h + r.k - 1) / r.k }
+priv fn Reducer.has_alpha(r: Reducer) -> bool { r.ch == 2 || r.ch == 4 }
+
+pub fn Reducer.sums(r: Reducer, row: u64) -> Sums {
+    let n = r.w * r.ch
+    if r.has_alpha() { Sums { row, plain: [], weighted: Vec.filled<u32>(n, 0) } } else { Sums { row, plain: Vec.filled<u16>(n, 0), weighted: [] } }
+}
+
+/// Starts again with another row of the small picture.
+pub fn Sums.restart(mut s: Sums, row: u64) {
+    s.row = row
+    std.slice.fill(mut s.plain, 0)
+    std.slice.fill(mut s.weighted, 0)
+}
+
+/// Adds one row of the full picture.
+@overflow(wrap)
+pub fn Reducer.add(r: Reducer, line: [u8], mut s: Sums) {
+    let n = std.num.min(r.w * r.ch, line.len())
+    if !r.has_alpha() {
+        for i in 0..std.num.min(n, s.plain.len()) { s.plain[i] = s.plain[i] + line[i].to_u16() }
+        return
+    }
+    let last = r.ch - 1
+    for x in 0..n / r.ch {
+        let a = line[x * r.ch + last].to_u32()
+        for c in 0..last { s.weighted[x * r.ch + c] = s.weighted[x * r.ch + c] + line[x * r.ch + c].to_u32() * a }
+        s.weighted[x * r.ch + last] = s.weighted[x * r.ch + last] + a
+    }
+}
+
+/// Adds the sums of other rows for the same row of the small picture.
+@overflow(wrap)
+priv fn Sums.merge(mut s: Sums, other: Sums) {
+    for i in 0..s.plain.len() { s.plain[i] = s.plain[i] + other.plain[i] }
+    for i in 0..s.weighted.len() { s.weighted[i] = s.weighted[i] + other.weighted[i] }
+}
+
+/// Divides sums that have all their rows, and appends the pixels to `out`.
+@overflow(wrap)
+pub fn Reducer.finish(r: Reducer, s: Sums, mut out: Vec<u8>) {
+    let rows = std.num.min(r.k, r.h - s.row * r.k)
+    for x in 0..r.out_w() {
+        let (from, to) = (x * r.k, std.num.min((x + 1) * r.k, r.w))
+        let count = ((to - from) * rows).to_u32()
+        if !r.has_alpha() {
+            for c in 0..r.ch {
+                let sum = count / 2
+                for i in from..to { sum += s.plain[i * r.ch + c].to_u32() }
+                out.push((sum / count).to_u8())
+            }
+            continue
+        }
+        let last = r.ch - 1
+        let alpha: u64 = 0
+        for i in from..to { alpha += s.weighted[i * r.ch + last].to_u64() }
+        for c in 0..last {
+            let sum = alpha / 2
+            for i in from..to { sum += s.weighted[i * r.ch + c].to_u64() }
+            out.push(if alpha == 0 { 0 } else { (sum / alpha).to_u8() })
+        }
+        out.push(((alpha + count.to_u64() / 2) / count.to_u64()).to_u8())
+    }
+}
+
+/// Puts the parts of all tasks together, from top to bottom.
+pub fn Reducer.join(r: Reducer, move parts: Vec<Part>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(r.out_w() * r.out_h() * r.ch)
+    let open: Vec<Sums> = []
+    for part in move parts {
+        // A part has at most one row of sums before its complete rows, and one after them.
+        let whole = false
+        for s in move part.loose {
+            if !open.is_empty() && open[0].row == s.row {
+                open[0].merge(s)
+                continue
+            }
+            r.close(mut open, mut out)
+            if !whole && out.len() < s.row * r.out_w() * r.ch {
+                out.append_copy(part.rows)
+                whole = true
+            }
+            open.push(move s)
+        }
+        if !whole && !part.rows.is_empty() {
+            r.close(mut open, mut out)
+            out.append_copy(part.rows)
+        }
+    }
+    r.close(mut open, mut out)
+    out
+}
+
+priv fn Reducer.close(r: Reducer, mut open: Vec<Sums>, mut out: Vec<u8>) {
+    if open.is_empty() { return }
+    r.finish(open[0], mut out)
+    open.clear()
+}

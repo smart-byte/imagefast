@@ -1,0 +1,82 @@
+/// sRGB's transfer curve, in the forms the conversions need, and recognising sRGB profiles.
+namespace pix.icc
+
+/// Encoded value to linear light.
+priv fn srgb_decode(v: f64) -> f64 { if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) } }
+
+/// Linear light to encoded value, clamped to 0..1.
+priv fn srgb_encode(v: f64) -> f64 {
+    if !(v > 0.0) { return 0.0 }
+    if v >= 1.0 { return 1.0 }
+    if v <= 0.0031308 { 12.92 * v } else { 1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055 }
+}
+
+/// 8-bit codes for linear light in 14 bits. The greater half comes first, because light counts from -8192 on.
+priv fn encode_table() -> Box<[u8; 16384]> {
+    let codes = Box.new([0u8; 16384])
+    let out = codes.view_of_mut()
+    let at: u64 = 0
+    for code in 0..255u64 {
+        // Entry `i` stands for the 16-bit values from `4 * i` to `4 * i + 3`.
+        let end = (srgb_decode((code.to_f64() + 0.5) / 255.0) * 65535.0 / 4.0).round().to_u64()
+        while at < std.num.min(end, 16384) {
+            out[0][at ^ 8192] = code.to_u8()
+            at += 1
+        }
+    }
+    for i in at..16384 { out[0][i ^ 8192] = 255 }
+    codes
+}
+
+/// The curve sampled evenly over the square root of linear light, where it is nearly straight.
+/// On the heap, because the conversions that hold it are handed on by value.
+pub struct Encoder { samples: Box<[f32; 1026]> }
+
+pub fn Encoder.new() -> Encoder {
+    let e = Encoder { samples: Box.new([0.0; 1026]) }
+    let samples = e.samples.view_of_mut()
+    samples[0][1025] = 1.0
+    for i in 0..1025u64 {
+        let root = i.to_f64() / 1024.0
+        samples[0][i] = srgb_encode(root * root).to_f32()
+    }
+    e
+}
+
+/// Close to `srgb_encode`, without its powers.
+@overflow(wrap)
+pub fn Encoder.encode(e: Encoder, v: f64) -> f64 {
+    let pos = std.f64.sqrt(std.f64.clamp(v, 0.0, 1.0)) * 1024.0
+    let i = pos.to_u64() & 1023
+    let samples = e.samples.view()
+    let lo = samples[i].to_f64()
+    if pos >= 1024.0 { return 1.0 }
+    lo + (samples[i + 1].to_f64() - lo) * (pos - i.to_f64())
+}
+
+/// True if converting from the profile would leave colours as they are: a matrix profile with sRGB's primaries and
+/// curves, or a gray one with its curve. Anything else, including a broken profile, is not sRGB.
+pub fn is_srgb(profile: [u8]) -> bool { matches_srgb(profile) ?? false }
+
+priv fn matches_srgb(b: [u8]) -> bool fails { pix.Error } {
+    let p = Profile.parse(b)?
+    if p.table() is .Some(_) { return false }
+    if p.space == SPACE_GRAY { return !p.lab && follows_srgb(p.curve(b, TAG_GRAY_CURVE)?) }
+    if p.space != SPACE_RGB { return false }
+    if xyz_to_srgb()?.mul(p.colorants(b)?).distance(IDENTITY) > 0.002 { return false }
+    for sig in [TAG_RED_CURVE, TAG_GREEN_CURVE, TAG_BLUE_CURVE] {
+        if !follows_srgb(p.curve(b, sig)?) { return false }
+    }
+    true
+}
+
+/// True if the curve is nowhere more than one 8-bit step away from sRGB's.
+priv fn follows_srgb(c: Curve) -> bool {
+    for i in 0..256u64 {
+        let v = c.eval(i.to_f64() / 255.0)
+        let low = srgb_decode((i.to_f64() - 1.0) / 255.0)
+        let high = srgb_decode((i.to_f64() + 1.0) / 255.0)
+        if !(v >= low && v <= high) { return false }
+    }
+    true
+}

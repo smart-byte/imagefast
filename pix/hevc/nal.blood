@@ -1,0 +1,135 @@
+/// Network abstraction layer units: how a decoder configuration, a length-prefixed item and an Annex B
+/// stream are cut into units, and how emulation prevention bytes are taken out.
+namespace pix.hevc
+
+/// Unit types this package looks at.
+priv const NAL_IDR_FIRST: u32 = 19
+priv const NAL_IDR_LAST: u32 = 20
+priv const NAL_VPS: u32 = 32
+priv const NAL_SPS: u32 = 33
+priv const NAL_PPS: u32 = 34
+
+/// One unit: its type and its payload after the two header bytes, without emulation prevention bytes.
+pub struct Unit {
+    kind: u32,
+    /// `nuh_layer_id`: 0 for the base layer, which is the only one decoded.
+    layer: u32,
+    data: Vec<u8>,
+    /// Where bytes were taken out, as positions in the payload before that.
+    gaps: Vec<u64>,
+}
+
+pub fn Unit.is_slice(u: Unit) -> bool { u.kind <= 9 || (u.kind >= 16 && u.kind <= 21) }
+
+/// Cuts one unit's bytes, header included, into a `Unit`.
+priv fn unit_of(raw: [u8]) -> Unit fails { pix.Error } {
+    if raw.len() < 2 || raw[0] >> 7 != 0 || raw[1] & 7 == 0 { fail .Malformed }
+    let gaps: Vec<u64> = []
+    let data = unescape(raw[2..], mut gaps)
+    Unit { kind: ((raw[0] >> 1) & 63).to_u32(), layer: ((raw[0] & 1).to_u32() << 5) | (raw[1] >> 3).to_u32(), data, gaps }
+}
+
+/// Copies `raw` without the 3 of every 00 00 03, whose positions go to `gaps`.
+priv fn unescape(raw: [u8], mut gaps: Vec<u64>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    let done: u64 = 0
+    let at: u64 = 2
+    while at < raw.len() {
+        at = std.bytes.find_byte(raw, at, raw.len(), 3)
+        if at >= raw.len() { break }
+        // A dropped 3 does not count as a zero, so the two zeros must come after it.
+        if raw[at - 1] == 0 && raw[at - 2] == 0 && at >= done + 2 {
+            out.push_bytes(raw[done..at])
+            gaps.push(at)
+            done = at + 1
+            at += 2
+        }
+        at += 1
+    }
+    out.push_bytes(raw[done..])
+    out
+}
+
+/// What a decoder configuration record (`hvcC`) holds: the width of the length prefixes in the item's data, and the byte
+/// ranges of its parameter sets.
+priv struct Record {
+    prefix: u64,
+    sets: Vec<(u64, u64)>,
+}
+
+priv fn read_record(hvcc: [u8]) -> Record fails { pix.Error } {
+    if hvcc.len() < 23 { fail .Malformed }
+    let sets: Vec<(u64, u64)> = []
+    let at: u64 = 23
+    for _ in 0..hvcc[22] {
+        if at + 3 > hvcc.len() { fail .Malformed }
+        let count = std.bytes.load_u16_be(hvcc, at + 1)
+        at += 3
+        for _ in 0..count {
+            if at + 2 > hvcc.len() { fail .Malformed }
+            let len = std.bytes.load_u16_be(hvcc, at).to_u64()
+            at += 2
+            if len > hvcc.len() - at { fail .Malformed }
+            sets.push((at, at + len))
+            at += len
+        }
+    }
+    Record { prefix: (hvcc[21] & 3).to_u64() + 1, sets }
+}
+
+/// The byte ranges of length-prefixed units.
+priv fn prefixed_ranges(data: [u8], prefix: u64) -> Vec<(u64, u64)> fails { pix.Error } {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < data.len() {
+        if data.len() - at < prefix { fail .Malformed }
+        let len: u64 = 0
+        for i in 0..prefix { len = (len << 8) | data[at + i].to_u64() }
+        at += prefix
+        if len > data.len() - at { fail .Malformed }
+        if len > 0 { out.push((at, at + len)) }
+        at += len
+    }
+    out
+}
+
+/// The byte ranges of units between Annex B start codes.
+priv fn annexb_ranges(data: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: Option<u64> = .None
+    let at: u64 = 2
+    while at < data.len() {
+        at = std.bytes.find_byte(data, at, data.len(), 1)
+        if at >= data.len() { break }
+        if data[at - 1] == 0 && data[at - 2] == 0 {
+            if from is .Some(start) { push_trimmed(mut out, data, start, at - 2) }
+            from = .Some(at + 1)
+            at += 2
+        }
+        at += 1
+    }
+    if from is .Some(start) { push_trimmed(mut out, data, start, data.len()) }
+    out
+}
+
+/// Adds a range without the zero bytes that may follow a unit.
+priv fn push_trimmed(mut out: Vec<(u64, u64)>, data: [u8], from: u64, to: u64) {
+    let end = to
+    while end > from && data[end - 1] == 0 { end -= 1 }
+    if end > from { out.push((from, end)) }
+}
+
+/// An item as an Annex B stream: the parameter sets of its configuration, then its own units, each after a start code.
+pub fn to_annexb(hvcc: [u8], data: [u8]) -> Vec<u8> fails { pix.Error } {
+    let record = read_record(hvcc)?
+    let out: Vec<u8> = []
+    for r in record.sets {
+        out.push_bytes(b"\x00\x00\x00\x01")
+        out.push_bytes(hvcc[r.0..r.1])
+    }
+    for r in prefixed_ranges(data, record.prefix)? {
+        out.push_bytes(b"\x00\x00\x00\x01")
+        out.push_bytes(data[r.0..r.1])
+    }
+    out
+}

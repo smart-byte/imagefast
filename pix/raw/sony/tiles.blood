@@ -1,0 +1,144 @@
+/// Lossless files: tiles of 512 by 512 samples, each a lossless JPEG. Its pixels hold the four samples of a 2x2 square.
+namespace pix.raw.sony
+
+/// Tiles per core that are decoded before their samples go to the picture.
+priv const TILES_PER_CORE: u64 = 3
+priv const TILE_ROWS: u64 = 32
+
+/// The tiles of a picture, row by row.
+priv struct Tiles {
+    /// Offset and length of each.
+    at: Vec<(u64, u64)>,
+    /// Size of a tile in samples, and tiles side by side.
+    w: u64,
+    h: u64,
+    across: u64,
+}
+
+/// `lumas` tells how the samples lie: 1 for squares of photosites, 2 or 4 for so many brightnesses and a pair of colours.
+priv struct Slot { samples: Vec<u16>, lumas: u64, error: Option<pix.Error> }
+
+/// Reads the tile tags of a picture of `w` by `h` samples. All tiles are whole.
+priv fn tiles_of(d: pix.ifd.Directory, w: u64, h: u64) -> Tiles fails { pix.Error } {
+    let (.Some(tw), .Some(th)) = (d.number(322), d.number(323)) else { fail .Unsupported }
+    let (.Some(at), .Some(len)) = (d.find(324), d.find(325)) else { fail .Malformed }
+    if tw == 0 || th == 0 || tw > 4096 || th > 4096 || tw % 2 != 0 || th % 2 != 0 { fail .Unsupported }
+    if w % tw != 0 || h % th != 0 { fail .Unsupported }
+    let n = w / tw * (h / th)
+    let size = d.tiff.data.len()
+    let places: Vec<(u64, u64)> = []
+    let claimed: u64 = 0
+    for i in 0..n {
+        let (from, count) = (d.tiff.uint(at, i) ?? size, d.tiff.uint(len, i) ?? 0)
+        if from >= size || count > size - from { fail .Malformed }
+        // Tiles do not share bytes. Many tiles on one long stream would read it once for each of them.
+        claimed += count
+        if claimed > size { fail .Malformed }
+        places.push((from, count))
+    }
+    Tiles { at: places, w: tw, h: th, across: w / tw }
+}
+
+/// Decodes a picture of `w` by `h` photosites or, with three channels, pixels.
+priv fn read_tiles(bytes: [u8], t: Tiles, w: u64, h: u64, channels: u64) -> Vec<u16> needs { std.tasks.Tasks } fails { pix.Error } {
+    // A sample takes a bit at least, and a pixel at least one sample.
+    if w * h / 8 > bytes.len() { fail .Malformed }
+    let stride = w * channels
+    let out = Vec.filled<u16>(stride * h, 0)
+    let width = std.tasks.Tasks.width()
+    let wanted = if width <= 1 { t.across } else { width * TILES_PER_CORE }
+    // Whole rows of tiles, so that every band of the picture is written once.
+    let batch = std.num.min((wanted + t.across - 1) / t.across * t.across, t.at.len())
+    let slots: Vec<Slot> = Vec.from_fn(batch) { _ => Slot { samples: [], lumas: 0, error: .None } }
+    let first: u64 = 0
+    while first < t.at.len() {
+        let n = std.num.min(batch, t.at.len() - first)
+        let work = slots.view_of_mut()
+        std.tasks.par_for_chunks_mut<Slot>(mut work[0..n], 1) { i, mut slot =>
+            let (from, count) = t.at[first + i]
+            slot[0].error = (try read_tile(bytes[from..from + count], t, channels, mut slot[0])).err()
+        }
+        for i in 0..n { if slots[i].error is .Some(e) { fail e } }
+        let top = first / t.across * t.h
+        let rows = out.view_of_mut()
+        std.tasks.par_for_chunks_mut<u16>(mut rows[top * stride..(top + n / t.across * t.h) * stride], stride * TILE_ROWS) { band, mut part =>
+            for i in 0..part.len() / stride / 2 {
+                let y = band * TILE_ROWS + i * 2
+                for x in 0..t.across {
+                    let slot = slots[y / t.h * t.across + x]
+                    let to = i * 2 * stride + x * t.w * channels
+                    two_rows(slot, t.w, y % t.h, stride, mut part[to..to + stride + t.w * channels])
+                }
+            }
+        }
+        first += n
+    }
+    out
+}
+
+priv fn read_tile(src: [u8], t: Tiles, channels: u64, mut slot: Slot) fails { pix.Error } {
+    let head = pix.ljpeg.probe(src)?
+    let (w, h) = (head.w.to_u64(), head.h.to_u64())
+    let square = channels == 1 && head.components == 4 && w * 2 == t.w && h * 2 == t.h
+    let reduced = channels == 3 && head.components == 3 && head.lumas > 1 && w % 8 == 0 && w == t.w && h == t.h
+    if !square && !reduced { fail .Unsupported }
+    let size = head.row() * head.rows()
+    if slot.samples.len() < size { slot.samples = Vec.filled<u16>(size, 0) }
+    slot.lumas = head.lumas.to_u64()
+    let got = pix.ljpeg.decode_into(src, mut slot.samples.view_of_mut(), head.row())?
+    // `probe` reads the first frame header, the decoder the last one. A smaller one would leave samples of another tile.
+    if got.w != head.w || got.h != head.h || got.components != head.components || got.lumas != head.lumas { fail .Malformed }
+    if slot.lumas == 4 { split_chains(mut slot.samples.slice_mut(0, size), head.row()) }
+}
+
+/// Rows `y` and `y + 1` of a tile `w` wide, into rows of the picture that lie `stride` samples apart.
+priv fn two_rows(slot: Slot, w: u64, y: u64, stride: u64, mut out: [u16]) {
+    let all = slot.samples.view_of()
+    match slot.lumas {
+        1 => split_squares(all[y * w..(y + 2) * w], stride, mut out),
+        2 => {
+            pairs_to_rgb(all[y * w * 2..(y + 1) * w * 2], mut out[0..w * 3])
+            pairs_to_rgb(all[(y + 1) * w * 2..(y + 2) * w * 2], mut out[stride..stride + w * 3])
+        },
+        _ => squares_to_rgb(all[y / 2 * w * 3..(y / 2 + 1) * w * 3], stride, mut out),
+    }
+}
+
+/// Deals squares of four samples out to two rows that lie `w` samples apart.
+@overflow(wrap)
+priv fn split_squares(squares: [u16], w: u64, mut out: [u16]) {
+    let n = squares.len() / 4
+    let i: u64 = 0
+    while i + 8 <= n {
+        let (upper0, lower0) = unzip_pairs(squares, i * 4)
+        let (upper1, lower1) = unzip_pairs(squares, i * 4 + 16)
+        put_sixteen(upper0, upper1, mut out, i * 2)
+        put_sixteen(lower0, lower1, mut out, w + i * 2)
+        i += 8
+    }
+    while i < n {
+        out[i * 2] = squares[i * 4]
+        out[i * 2 + 1] = squares[i * 4 + 1]
+        out[w + i * 2] = squares[i * 4 + 2]
+        out[w + i * 2 + 1] = squares[i * 4 + 3]
+        i += 1
+    }
+}
+
+/// The pairs with an even and those with an odd number among eight pairs of samples.
+@inline(always)
+priv fn unzip_pairs(samples: [u16], at: u64) -> (simd<u8, 16>, simd<u8, 16>) {
+    let t: [u8; 32] = [0; 32]
+    std.simd.u16x16.store(std.simd.u16x16.load_slice(samples, at), mut t, 0)
+    let z = std.simd.i32x8.load(t, 0).to_array()
+    std.simd.i32x8.store(std.simd.i32x8.from_array([z[0], z[2], z[4], z[6], z[1], z[3], z[5], z[7]]), mut t, 0)
+    (std.simd.u8x16.load(t, 0), std.simd.u8x16.load(t, 16))
+}
+
+@inline(always)
+priv fn put_sixteen(a: simd<u8, 16>, b: simd<u8, 16>, mut out: [u16], at: u64) {
+    let t: [u8; 32] = [0; 32]
+    std.simd.u8x16.store(a, mut t, 0)
+    std.simd.u8x16.store(b, mut t, 16)
+    std.simd.u16x16.store_slice(std.simd.u16x16.load(t, 0), mut out, at)
+}

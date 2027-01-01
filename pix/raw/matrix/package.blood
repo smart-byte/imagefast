@@ -1,0 +1,5 @@
+/// Camera colour data for RAW development: the XYZ-to-camera matrix and the levels of known models.
+Package {
+    name: "pix.raw.matrix"
+    caps: []
+}

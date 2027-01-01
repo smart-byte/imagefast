@@ -1,0 +1,25 @@
+namespace pix.flate
+
+test "pieces with nothing but runs join into a stream that inflates to the same bytes" {
+    let data = sample(300000, 5)
+    // Repetitions of every length at which the way to cut them changes.
+    for len in 1..600u64 {
+        for k in 0..len { data.push(if len % 2 == 0 { 9 } else { (k % 3).to_u8() }) }
+        data.push((len % 251).to_u8())
+    }
+    for step in [1u64, 2, 3, 4, 6, 8] {
+        for cut in [0u64, 1, 5, 140000, data.len()] {
+            let head = zlib_header(1)
+            let stream: Vec<u8> = [head[0], head[1]]
+            stream.push_bytes(deflate_runs(data[0..cut], 0, step, false))
+            stream.push_bytes(deflate_runs(data, cut, step, true))
+            let sum = adler32(data)
+            for k in 0..4u32 { stream.push((sum >> (24 - 8 * k)).to_u8()) }
+            let out = Vec.zeroed_u8(data.len())
+            assert unzlib_into(stream, mut out.view_of_mut())? == data.len()
+            assert out == data
+        }
+    }
+    let zeros = Vec.zeroed_u8(200000)
+    assert deflate_runs(zeros, 0, 3, true).len() < 500
+}

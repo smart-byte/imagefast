@@ -1,0 +1,147 @@
+/// What frames hand on to later ones: probabilities, segments and motion (AV1 sections 7.20 and 7.21).
+namespace pix.av1
+
+/// What a frame leaves for those that refer to it.
+priv struct Kept {
+    cols: u64,
+    rows: u64,
+    cdfs: Vec<u8>,
+    /// By position in units of four pixels; empty without segments.
+    segments: Vec<u8>,
+    /// By area of 8x8 pixels; empty for frames without motion.
+    motion: Vec<Carried>,
+    hints: [u64; 7],
+}
+
+/// The reference slots as far as parsing needs them. Every frame goes through `inputs`, then its tiles, then `keep`.
+pub struct History { pub slots: Slots<Kept> = Slots {} }
+
+/// What the tiles of one frame start with.
+pub struct Inputs {
+    cdfs: Vec<u8>,
+    segments: Vec<u8> = [],
+    paths: Vec<Path> = [],
+    /// Which references are shown after this frame, and frames between them and this one; [reference, counted from 1].
+    later: [bool; 8] = [false; 8],
+    spans: [i64; 8] = [0; 8],
+}
+
+pub fn History.inputs(h: History, f: Frame) -> Inputs fails { pix.Error } {
+    let start = Cdfs.new(f.header.quant.base)
+    let .Some(i) = f.header.inter else { return Inputs { cdfs: start.view_of()[0].to_bytes() } }
+    let out = Inputs { cdfs: [] }
+    let bits = f.seq.order_hint_bits
+    let hint = f.header.order_hint
+    for r in 0..7 {
+        out.later[r + 1] = distance(bits, i.hints[r], hint) > 0
+        out.spans[r + 1] = std.num.clamp(distance(bits, hint, i.hints[r]), -31, 31)
+    }
+    if i.primary < 8 {
+        let kept = h.slots.held[h.slots.find(i.primary)?]
+        out.cdfs = kept.cdfs.clone()
+        if kept.cols == f.cols && kept.rows == f.rows { out.segments = kept.segments.clone() }
+    } else {
+        out.cdfs = start.view_of()[0].to_bytes()
+    }
+    if i.use_ref_mvs && bits > 0 { out.paths = h.paths(f, i)? }
+    out
+}
+
+/// Chooses up to three references whose motion to follow.
+priv fn History.paths(h: History, f: Frame, i: InterHeader) -> Vec<Path> fails { pix.Error } {
+    let out: Vec<Path> = []
+    let bits = f.seq.order_hint_bits
+    let hint = f.header.order_hint
+    let most: u64 = 2
+    // LAST unless its ALTREF is this frame's GOLDEN, then the later ones by distance, then LAST2.
+    for r in [0u64, 4, 5, 6, 1] {
+        let kept = h.slots.held[h.slots.find(i.slots[r])?]
+        if kept.motion.len() == 0 || kept.cols != f.cols || kept.rows != f.rows { continue }
+        if r == 0 {
+            if kept.hints[6] == i.hints[3] { continue }
+            most = 3
+        }
+        let ahead = distance(bits, i.hints[r], hint)
+        if r >= 4 && ahead <= 0 || (r == 6 || r == 1) && out.len() >= most { continue }
+        let p = Path { span: if r < 4 { -ahead } else { ahead }, later: r >= 4, from: kept.motion.clone(), spans: [0; 8] }
+        for k in 0..7 {
+            let d = distance(bits, i.hints[r], kept.hints[k])
+            if d > 0 && d < 32 && ahead > -32 && ahead < 32 { p.spans[k + 1] = d }
+        }
+        out.push(p)
+    }
+    out
+}
+
+/// Stores what the frame leaves in the slots that it refreshes. `tiles` are all its tiles in raster order.
+pub fn History.keep(mut h: History, f: Frame, inputs: Inputs, tiles: [TileData]) {
+    let flags = f.header.refresh_frame_flags
+    if flags == 0 { return }
+    let kept = Kept {
+        cols: f.cols,
+        rows: f.rows,
+        cdfs: inputs.cdfs.clone(),
+        segments: [],
+        motion: [],
+        hints: [0; 7],
+    }
+    if f.header.keep_cdfs {
+        // Intra frames leave the rest as it was.
+        let from = tiles[f.header.tiles.context_tile].cdfs
+        let n = if f.header.inter is .Some(_) { from.len() } else { AT_INTRABC * 2 }
+        kept.cdfs = from.clone()
+        for i in n..from.len() { kept.cdfs[i] = inputs.cdfs[i] }
+        for at in COUNT_AT { std.bytes.store_u16_le_slice(mut kept.cdfs[..], at.to_u64() * 2, 0) }
+    }
+    let seg = f.header.seg
+    if seg.enabled && !seg.update_map {
+        kept.segments = inputs.segments.clone()
+    } else if seg.enabled {
+        kept.segments = Vec.filled(f.cols * f.rows, 0)
+        for t in tiles {
+            let cols = t.cdef_cols * 16
+            for y in t.y0..t.y1 {
+                for x in t.x0..t.x1 { kept.segments[y * f.cols + x] = t.segments[(y - t.y0) * cols + x - t.x0] }
+            }
+        }
+    }
+    if f.header.inter is .Some(i) {
+        kept.hints = i.hints
+        kept.motion = Vec.filled(f.cols / 2 * (f.rows / 2), Carried {})
+        for t in tiles {
+            for y in t.y0 / 2..t.y1 / 2 {
+                for x in t.x0 / 2..t.x1 / 2 {
+                    let b = t.motion.at[(y * 2 + 1 - t.y0) * t.motion.cols + x * 2 + 1 - t.x0]
+                    kept.motion[y * (f.cols / 2) + x] = b.carried(f.seq.order_hint_bits, f.header.order_hint, i)
+                }
+            }
+        }
+    }
+    h.slots.put(flags, move kept)
+}
+
+/// motion_field_motion_vector_storage_process() for one block: its last vector to a frame that is shown earlier.
+priv fn Moved.carried(b: Moved, bits: u64, hint: u64, i: InterHeader) -> Carried {
+    for k in [1u64, 0] {
+        if b.refs[k] <= 0 { continue }
+        if distance(bits, i.hints[(b.refs[k] - 1).to_u64()], hint) >= 0 { continue }
+        let (y, x) = (mv_y(b.mv[k]), mv_x(b.mv[k]))
+        if y > -4096 && y < 4096 && x > -4096 && x < 4096 { return Carried { mv: b.mv[k], span: b.refs[k].to_u8() } }
+    }
+    Carried {}
+}
+
+/// Showing a key frame again makes it the content of all slots.
+pub fn History.show(mut h: History, slot: u64, is_key: bool) fails { pix.Error } {
+    if is_key { h.slots.spread(slot)? }
+}
+
+/// Parses all tiles of a frame one after another. Tiles are independent of each other between `inputs` and `keep`, so a caller
+/// with more than one core does better with those and `Tile.parse`.
+pub fn History.parse(mut h: History, c: CodedFrame, data: [u8]) -> Vec<TileData> fails { pix.Error } {
+    let start = h.inputs(c.frame)?
+    let out: Vec<TileData> = []
+    for i in 0..c.tiles.len() { out.push(Tile.parse(c.frame, start, c.tile(data, i), i)?) }
+    h.keep(c.frame, start, out)
+    out
+}

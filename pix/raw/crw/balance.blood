@@ -1,0 +1,99 @@
+/// White balance: what the records say of it, or an estimate from the samples.
+namespace pix.raw.crw
+
+/// The gains of the setting that the camera used, as far as the file has them. With automatic white balance only the EOS
+/// models from the D60 on and the first PowerShots keep what they chose; the others leave the values of an older picture
+/// there.
+priv fn recorded_gains(records: Vec<Record>) -> Option<[f32; 3]> {
+    let setting = short(bytes_of(records, SHOT), 7)
+    if setting > 17 { setting = 0 }
+    let eos = bytes_of(records, BALANCE_EOS)
+    if !eos.is_empty() {
+        let set = if eos.len() > 66 && setting < 10 { digit("0134567028", setting) } else { setting }
+        let v = four_from(eos, 1 + set * 4)
+        return gains_of(v[0], v[1], v[3])
+    }
+    let table = bytes_of(records, BALANCE_KEYED)
+    if table.len() == 768 {
+        // The EOS D30 has the inverse of the gains.
+        let v = four_from(table, 36)
+        return if setting > 0 { gains_of(v[1] * v[3], v[0] * v[3], v[1] * v[0]) } else { .None }
+    }
+    let old = bytes_of(records, BALANCE_OLD)
+    if !old.is_empty() {
+        let v = four_from(old, 50)
+        return gains_of(v[1], v[0], v[2])
+    }
+    if setting == 0 { return .None }
+    let keyed = short(table, 0) == 0x410
+    let set = if !keyed {
+        digit("023457000000006000", setting)
+    } else if names_of(records).1.contains("Pro1") {
+        digit("012346000000000000", setting) + 2
+    } else {
+        digit("01345:000000006008", setting) + 2
+    }
+    let v = four_from(table, 40 + set * 4)
+    if keyed { for i in 0..4u64 { v[i] ^= if i & 1 == 0 { 0x410 } else { 0x45f3 } } }
+    gains_of(v[1], v[0], v[2])
+}
+
+/// The set of values for a setting; the character behind the 9 counts on.
+priv fn digit(sets: str, setting: u64) -> u64 { sets.byte(setting).to_u64() - 48 }
+
+priv fn four_from(data: [u8], i: u64) -> [u64; 4] { [short(data, i), short(data, i + 1), short(data, i + 2), short(data, i + 3)] }
+
+/// `.None` unless all are positive and none is far from the others.
+priv fn gains_of(red: u64, green: u64, blue: u64) -> Option<[f32; 3]> {
+    for v in [red, blue] { if v == 0 || green == 0 || v > green * 16 || green > v * 16 { return .None } }
+    .Some([red.to_f32() / green.to_f32(), 1.0, blue.to_f32() / green.to_f32()])
+}
+
+/// Edge of the squares that `grey_gains` compares, and the distance of the photosites it looks at.
+priv const SQUARE: u64 = 32
+priv const APART: u64 = 8
+
+/// The gains that make as many squares too red as too green, and too blue as too green, which is nearly what the cameras
+/// choose. Squares with full photosites and very dark ones do not count. `.None` if too few are left.
+priv fn grey_gains(samples: [u16], f: pix.raw.sensor.Frame, black: [u16; 4], white: u16) -> Option<[f32; 3]> {
+    let (reds, blues): (Vec<u64>, Vec<u64>) = ([], [])
+    let (left, top) = (f.crop.x.to_u64() & ~1, f.crop.y.to_u64() & ~1)
+    for row in 0..f.crop.h.to_u64() / SQUARE {
+        for column in 0..f.crop.w.to_u64() / SQUARE {
+            let sum: [u64; 4] = [0; 4]
+            let most: u16 = 0
+            for y in 0..SQUARE / APART {
+                for x in 0..SQUARE / APART {
+                    let i = (top + row * SQUARE + y * APART) * f.w + left + column * SQUARE + x * APART
+                    let four = [samples[i], samples[i + 1], samples[i + f.w], samples[i + f.w + 1]]
+                    for k in 0..4u64 {
+                        sum[k] += four[k].to_u64().saturating_sub(black[k].to_u64())
+                        most = std.num.max(most, four[k])
+                    }
+                }
+            }
+            let green = (sum[1] + sum[2]) / 2
+            if most >= white - white / 32 || sum[0] < DARK || sum[3] < DARK || green < DARK { continue }
+            reds.push((green << 12) / sum[0])
+            blues.push((green << 12) / sum[3])
+        }
+    }
+    if reds.len() < 16 { return .None }
+    .Some([middle_of(mut reds), 1.0, middle_of(mut blues)])
+}
+
+/// Sum over the sixteen photosites of one colour below which a square is dark.
+priv const DARK: u64 = 256
+
+/// The median of gains that count in 1/4096.
+priv fn middle_of(mut v: Vec<u64>) -> f32 {
+    v.sort()
+    v[v.len() / 2].to_f32() / 4096.0
+}
+
+/// The gains for daylight.
+priv fn daylight_gains(from_xyz: [f32; 9]) -> [f32; 3] {
+    let white: [f32; 3] = [0.0; 3]
+    for i in 0..3u64 { white[i] = from_xyz[i * 3] * 0.95047 + from_xyz[i * 3 + 1] + from_xyz[i * 3 + 2] * 1.08883 }
+    [white[1] / white[0], 1.0, white[1] / white[2]]
+}

@@ -1,0 +1,250 @@
+/// VarDCT frames from their sections to planes: the data at 1/8 of the size, group by group, then the
+/// coefficients. Follows libjxl's dec_frame.cc (BSD-3).
+namespace pix.jxl
+
+/// A group: its samples before any filter, the tiles of its other channels, and what went wrong.
+priv struct Room { pub tile: Patchwork = Patchwork {}, pub pieces: Vec<Vec<Piece>> = [], pub error: Option<pix.Error> = .None }
+
+/// All that is needed to decode the groups of a frame in any order.
+priv struct Setup {
+    blocks: Blocks,
+    sigma: Vec<f32>,
+    tiles: Vec<(u64, Tile)>,
+    /// Tiles that came with the data at 1/8 of the size.
+    pieces: Vec<Vec<Piece>>,
+    /// Where a frame with a single section goes on, in bits from the start of the data.
+    rest: u64,
+    alone: bool,
+}
+
+/// The data at 1/8 of the size. For `tiles`, `pieces` and `rest` see `Setup`.
+priv struct Lowest { coarse: Coarse, scales: Scales, tiles: Vec<(u64, Tile)>, pieces: Vec<Vec<Piece>>, rest: u64 }
+
+/// Reads the data at 1/8 of the size. `low` holds the image of that size if another frame has brought it.
+priv fn read_coarse_all(data: [u8], s: Sections, f: Frame, mut opened: Opened, low: Option<Layer>) -> Lowest needs { std.tasks.Tasks } fails { pix.Error } {
+    let Some(scales) = opened.scales.take() else { fail .Malformed }
+    let tiles = tiles_of(f)
+    let (dw, dh) = f.dc_groups()
+    let r = section_bits(data, s, 0)
+    r.skip(opened.rest - r.at())?
+    let pieces: Vec<Vec<Piece>> = []
+    let parts: Vec<Coarse> = []
+    if s.spans.len() == 1 {
+        let (coarse, _) = read_coarse(mut r, f, scales, opened.spread, low.is_some(), tiles[0].1, 0)?
+        parts.push(move coarse)
+    } else {
+        let spread = opened.spread
+        let numbers: Vec<u64> = []
+        for g in 0..dw * dh { numbers.push(g) }
+        let jobs = std.tasks.par_map_dynamic<u64, Result<(Coarse, Vec<Piece>), pix.Error>>(numbers.view_of(), 1) { g =>
+            let own = section_bits(data, s, 1 + g)
+            try read_coarse(mut own, f, scales, spread, low.is_some(), tiles[g].1, g)
+        }
+        for job in move jobs {
+            let (coarse, some) = move job?
+            parts.push(move coarse)
+            pieces.push(move some)
+        }
+        r = section_bits(data, s, 1 + dw * dh)
+    }
+    let coarse = join_coarse(f, move parts)
+    if low is .Some(l) {
+        if (l.w, l.h) != f.blocks() || !f.full_planes() { fail .Malformed }
+        for c in 0..3 { coarse.low[c] = l.planes[c].clone() }
+    } else if !f.has(FLAG_ROUGH_DC) {
+        smooth_planes(f, scales, mut coarse)
+    }
+    Lowest { coarse: move coarse, scales: move scales, tiles: move tiles, pieces: move pieces, rest: r.at() }
+}
+
+/// Reads all of the frame that `opened` begins but the coefficients. The samples are to be halved `level` times, which
+/// leaves out the channels other than the colours.
+priv fn set_up(
+    data: [u8], s: Sections, f: Frame, head: Header, mut opened: Opened, low: Option<Layer>, level: u64,
+) -> Setup needs { std.tasks.Tasks } fails { pix.Error } {
+    let Lowest { coarse, scales, tiles, pieces, rest } = read_coarse_all(data, s, f, mut opened, low)?
+    let alone = s.spans.len() == 1
+    let r = section_bits(data, s, if alone { 0 } else { 1 + f.dc_groups().0 * f.dc_groups().1 })
+    r.skip(rest - r.at())?
+    let used: [bool; 17] = [false; 17]
+    for id in coarse.shapes { used[Shape.of(id & (START - 1)).table] = true }
+    let fine = read_fine(mut r, f, scales.kinds, opened.spread, used)?
+    let cuts: [(u64, u64); 3] = [NO_SHIFT; 3]
+    if level > 0 {
+        for c in 0..3 { cuts[c] = (level - f.subsampling[c].0, level - f.subsampling[c].1) }
+        fine.passes.truncate(passes_for(f.passes, level))
+        fine.drawn = fold(fine, cuts)
+    }
+    let sigma = std.mem.replace(mut coarse.sigma, [])
+    Setup { blocks: new_blocks(f, head, move scales, move coarse, move fine, cuts), sigma, tiles, pieces, rest: r.at(), alone }
+}
+
+/// How many groups a core decodes in turn: two, if there are so many that no core goes without.
+priv fn groups_in_turn(p: Setup, groups: u64) -> u64 needs { std.tasks.Tasks } {
+    if p.blocks.fine.swift() && groups > std.tasks.Tasks.width() { 2 } else { 1 }
+}
+
+/// Decodes a whole frame to its planes and the strengths for the edge-preserving filter. The tiles of its other
+/// channels are put into `opened.spread`.
+priv fn decode_planes(
+    data: [u8], s: Sections, f: Frame, head: Header, mut opened: Opened, low: Option<Layer>,
+) -> (Vec<Vec<f32>>, Vec<f32>) needs { std.tasks.Tasks } fails { pix.Error } {
+    let p = set_up(data, s, f, head, mut opened, low, 0)?
+    let rooms: Vec<Room> = []
+    for _i in 0..f.groups().0 * f.groups().1 { rooms.push(Room {}) }
+    let each = groups_in_turn(p, rooms.len())
+    let spread = opened.spread
+    std.tasks.par_for_chunks_mut<Room>(mut rooms.view_of_mut(), each) { i, mut some =>
+        if (try decode_sections(p, data, s, f, spread, i * each, mut some)).err() is .Some(e) { some[0].error = .Some(e) }
+    }
+    let pieces: Vec<Vec<Piece>> = []
+    for room in mut rooms {
+        if room.error is .Some(e) { fail e }
+        pieces.append_move(std.mem.replace(mut room.pieces, []))
+    }
+    finish_extras(mut opened.spread, mut p, move pieces)?
+    (join_rooms(rooms, f), std.mem.replace(mut p.sigma, []))
+}
+
+/// Completes the channels other than the colours.
+priv fn finish_extras(mut spread: Spread, mut p: Setup, move pieces: Vec<Vec<Piece>>) needs { std.tasks.Tasks } fails { pix.Error } {
+    if p.alone {
+        spread.image.restore()?
+        return
+    }
+    let all = std.mem.replace(mut p.pieces, [])
+    all.append_move(move pieces)
+    spread.assemble(all)?
+}
+
+/// Reads what a group has at 1/8 of the size.
+priv fn read_coarse(mut r: Bits, f: Frame, s: Scales, spread: Spread, has_low: bool, tile: Tile, g: u64) -> (Coarse, Vec<Piece>) fails { pix.Error } {
+    let a = coarse_area(f, g)
+    let out = if has_low { Coarse { w: a.w, h: a.h, classes: Vec.filled(a.w * a.h, 0) } } else { read_low(mut r, f, s, spread, a, g)? }
+    let pieces = spread.read_tile(mut r, tile)?
+    read_layout(mut r, f, s, spread, a, g, mut out)?
+    (out, pieces)
+}
+
+priv fn smooth_planes(f: Frame, s: Scales, mut c: Coarse) needs { std.tasks.Tasks } {
+    if f.full_planes() {
+        smooth_low(mut c.low, c.w, c.h, s.low_steps[0..])
+        return
+    }
+    for i in 0..3 {
+        let (sx, sy) = f.subsampling[i]
+        smooth_low(mut c.low[i..i + 1], c.w >> sx, c.h >> sy, s.low_steps[i..i + 1])
+    }
+}
+
+/// Decodes group `g`, or this one and the next, with the tiles of the other channels.
+priv fn decode_sections(p: Setup, data: [u8], s: Sections, f: Frame, spread: Spread, g: u64, mut rooms: [Room]) fails { pix.Error } {
+    let coarse = f.dc_groups().0 * f.dc_groups().1
+    let groups = f.groups().0 * f.groups().1
+    let passes = p.blocks.fine.passes.len()
+    let readers: Vec<Bits> = []
+    if p.alone {
+        let r = section_bits(data, s, 0)
+        r.skip(p.rest - r.at())?
+        readers.push(r)
+    } else {
+        for i in 0..rooms.len() * passes { readers.push(section_bits(data, s, 2 + coarse + groups * (i % passes) + g + i / passes)) }
+    }
+    let ends = if p.blocks.fine.simple() {
+        decode_strands(p.blocks, f, readers.view_of(), g, mut rooms)?
+    } else if p.blocks.fine.swift() {
+        decode_passes(p.blocks, f, readers.view_of(), g, mut rooms)?
+    } else {
+        decode_group(p.blocks, f, readers.view_of(), g, mut rooms[0].tile)?
+    }
+    if p.alone || p.blocks.cuts != [NO_SHIFT; 3] { return }
+    for r in mut rooms { r.pieces.clear() }
+    for pass in 0..passes {
+        let tiles = p.tiles[coarse + groups * pass + g..coarse + groups * pass + g + rooms.len()]
+        let own: [Bits; 2] = [readers[pass]; 2]
+        for i in 0..rooms.len() {
+            own[i] = readers[i * passes + pass]
+            own[i].skip(ends[i * passes + pass] - own[i].at())?
+        }
+        let (a, b) = (own[0], own[1])
+        if rooms.len() == 1 {
+            rooms[0].pieces.push(spread.read_tile(mut a, tiles[0].1)?)
+        } else {
+            let (left, right) = spread.read_two_tiles(mut a, tiles[0].1, mut b, tiles[1].1)?
+            rooms[0].pieces.push(move left)
+            rooms[1].pieces.push(move right)
+        }
+    }
+}
+
+/// Joins the groups to planes of the frame's size.
+priv fn join_rooms(rooms: Vec<Room>, f: Frame) -> Vec<Vec<f32>> needs { std.tasks.Tasks } {
+    let across = f.groups().0
+    let out: Vec<Vec<f32>> = []
+    for c in 0..3 {
+        let (sx, sy) = f.subsampling[c]
+        let (w, h) = (div_up(f.w, 1 << sx), div_up(f.h, 1 << sy))
+        let rows = 256u64 >> sy
+        let plane: Vec<f32> = Vec.filled(w * h, 0.0)
+        std.tasks.par_for_chunks_mut<f32>(mut plane.view_of_mut(), w * rows) { band, mut part =>
+            for i in 0..across {
+                let group = rooms[band * across + i].tile
+                let x = i * 256 >> sx
+                let n = std.num.min(group.w[c], w - x)
+                for y in 0..part.len() / w { std.slice.copy_from(mut part[y * w + x..y * w + x + n], group.planes[c][y * group.w[c]..y * group.w[c] + n]) }
+            }
+        }
+        out.push(stretch(move plane, f, c))
+    }
+    out
+}
+
+/// Enlarges plane `c` to the size of the frame if it is smaller.
+priv fn stretch(move plane: Vec<f32>, f: Frame, c: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let (sx, sy) = f.subsampling[c]
+    let (w, h) = (div_up(f.w, 1 << sx), div_up(f.h, 1 << sy))
+    if sx > 0 { plane = widen(plane, w, h, f.w) }
+    if sy > 0 { plane = heighten(plane, f.w, h, f.h) }
+    plane
+}
+
+/// Doubles the width of a plane, cut to `to_w` columns: three parts of the nearer sample and one of the other.
+priv fn widen(src: Vec<f32>, w: u64, h: u64, to_w: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out: Vec<f32> = Vec.filled(to_w * h, 0.0)
+    std.tasks.par_for_chunks_mut<f32>(mut out.view_of_mut(), to_w) { y, mut row =>
+        let few: Vec<f32> = Vec.with_capacity(w + 2)
+        few.push(src[y * w])
+        for v in src[y * w..(y + 1) * w] { few.push(v) }
+        few.push(src[(y + 1) * w - 1])
+        widen_row(few.view_of(), mut row)
+    }
+    out
+}
+
+/// Doubles the samples of `src` but the first and the last, which are only neighbours.
+@overflow(wrap)
+priv fn widen_row(src: [f32], mut out: [f32]) {
+    for x in 1..src.len() - 1 {
+        let here = src[x] * 0.75
+        let to = 2 * x - 2
+        out[to] = pix.simd.mla1(0.25, src[x - 1], here)
+        if to + 1 < out.len() { out[to + 1] = pix.simd.mla1(0.25, src[x + 1], here) }
+    }
+}
+
+/// Doubles the height of a plane in the same way.
+priv fn heighten(src: Vec<f32>, w: u64, h: u64, to_h: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out: Vec<f32> = Vec.filled(w * to_h, 0.0)
+    std.tasks.par_for_chunks_mut<f32>(mut out.view_of_mut(), w) { y, mut row =>
+        let here = src[y / 2 * w..(y / 2 + 1) * w]
+        let other = mirror(if y % 2 == 0 { (y / 2).to_i64() - 1 } else { (y / 2).to_i64() + 1 }, h)
+        blend_rows(here, src[other * w..(other + 1) * w], mut row)
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn blend_rows(near: [f32], far: [f32], mut out: [f32]) {
+    if near.len() != out.len() || far.len() != out.len() { return }
+    for x in 0..out.len() { out[x] = pix.simd.mla1(far[x], 0.25, near[x] * 0.75) }
+}

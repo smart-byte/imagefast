@@ -1,0 +1,300 @@
+/// Takes frames through their stages on all cores. A worker claims a row of superblocks, parses it, rebuilds it and filters
+/// it. What two rows share is done by whichever is ready last.
+namespace pix.av1
+
+/// Buffers that are used again for later bands, whatever frame they belong to.
+priv struct Pool {
+    bands: std.sync.Mutex<Vec<Band>>,
+    parts: std.sync.Mutex<Vec<TileData>>,
+    /// Never raised; waiting threads nap on it.
+    never: std.sync.WaitFlag,
+}
+
+priv fn Pool.new() -> Pool {
+    Pool { bands: std.sync.Mutex.new<Vec<Band>>([]), parts: std.sync.Mutex.new<Vec<TileData>>([]), never: std.sync.WaitFlag.new() }
+}
+
+priv fn Pool.close(move p: Pool) {
+    let Pool { bands, parts, never } = move p
+    std.sync.Mutex.into_inner(move bands)
+    std.sync.Mutex.into_inner(move parts)
+    never.close()
+}
+
+priv fn Pool.take_part(p: Pool) -> TileData {
+    let old = p.parts.with { mut v => v.try_pop() }
+    match move old { .Some(t) => move t, .None => TileData {} }
+}
+
+priv fn Pool.take_band(p: Pool, b: Board, index: u64) -> Band {
+    let old = p.bands.with { mut v => v.try_pop() }
+    let band = match move old {
+        .Some(o) => if o.fits(b.f, b.tall) { move o } else { Band.new(b.f, b.tall) },
+        .None => Band.new(b.f, b.tall),
+    }
+    band.place(b.f, index)
+    band
+}
+
+/// Work space of one worker. The large parts are on the heap, because the threads of a host program may have little stack.
+pub struct Desk { rebuild: Rebuild, patch: Box<Patch>, scratch: Scratch }
+
+pub fn Desk.new() -> Desk {
+    Desk {
+        rebuild: Rebuild { residue: Residue.new(), edges: Box.new(Edges {}), window: Window.new() },
+        patch: Box.new(Patch {}),
+        scratch: Scratch {},
+    }
+}
+
+/// Bands that a parser may be ahead of the rest of the work while several workers share a frame.
+priv const MOST_AHEAD: u64 = 6
+/// About how many cycles it takes to parse a byte, and to rebuild and filter a pixel.
+priv const CYCLES_PER_BYTE: u64 = 190
+priv const CYCLES_PER_PIXEL: u64 = 30
+priv const REST_NS: u64 = 20_000
+/// Workers beyond those that a frame can keep busy, who take over when others lose their cores to other programs.
+priv const SPARE_WORKERS: u64 = 8
+
+/// Decodes every frame, whose tiles are in the data of the item of the same number. Frames that refer to others do so to
+/// `slots`.
+priv fn decode_boards(boards: [Board], items: [Item], slots: Slots<Picture>) needs { std.tasks.Tasks } {
+    let pool = Pool.new()
+    let workers: u64 = 0
+    for i in 0..boards.len() {
+        if boards[i].f.in_bands() { workers += boards[i].most_workers() } else { decode_whole(boards[i], items[i].data, slots, pool) }
+    }
+    workers = std.num.min(workers, std.tasks.Tasks.width())
+    let next = std.sync.Atomic.new<u64>(0)
+    if workers < 2 { work(boards, items, next, pool) } else { std.tasks.for_n_unordered(workers, workers) { _ => work(boards, items, next, pool) } }
+    pool.close()
+}
+
+/// How many workers a frame can use: its tiles are parsed one superblock after the other, and the rest of the work can go on
+/// next to that.
+priv fn Board.most_workers(b: Board) -> u64 {
+    let bytes: u64 = 1
+    for (from, to) in b.ranges { bytes += to - from }
+    let pixels = b.f.header.width * b.f.header.height
+    let others = pixels * CYCLES_PER_PIXEL * b.ranges.len() / (bytes * CYCLES_PER_BYTE) + 1
+    std.num.min(b.ranges.len() + others + SPARE_WORKERS, 2 * b.bands)
+}
+
+/// Frames that nobody has begun go first; then a worker helps with the others.
+priv fn work(boards: [Board], items: [Item], next: std.sync.Atomic<u64>, pool: Pool) {
+    let d = Desk.new()
+    loop {
+        let i = next.fetch_add(1, .Relaxed)
+        if i >= boards.len() { break }
+        d.help(boards[i], items[i].data, pool)
+    }
+    for i in 0..boards.len() { d.help(boards[i], items[i].data, pool) }
+}
+
+/// Works on a frame until others have taken what is left of it.
+priv fn Desk.help(mut d: Desk, b: Board, data: [u8], pool: Pool) {
+    if !b.f.in_bands() { return }
+    let _ = b.crowd.fetch_add(1, .Relaxed)
+    // The tile parsed last, and whether to go on with it.
+    let tile: u64 = 0
+    let parses = true
+    while !b.has_failed() {
+        let most = if b.crowd.load(.Relaxed) > 1 { MOST_AHEAD } else { 1 }
+        if parses && b.parse_some(data, mut tile, most, pool) {
+            // Others parse on after each band. A thread that computes without a break loses its core on a busy machine.
+            parses = most == 1
+            continue
+        }
+        parses = true
+        match b.claim() {
+            .Band(index) => d.band(b, index, pool),
+            .Later => { let _ = pool.never.wait_timeout(REST_NS) },
+            .Nothing => break,
+        }
+    }
+    let _ = b.crowd.fetch_sub(1, .Relaxed)
+}
+
+/// Parses the next band of a tile that nobody else works on, unless it is `most` bands ahead already. Tries the tile of the
+/// last time first, whose state is still near.
+priv fn Board.parse_some(b: Board, data: [u8], mut tile: u64, most: u64, pool: Pool) -> bool {
+    let (parsed, taken) = (b.parsed.view_of(), b.taken.view_of())
+    let cols = b.f.header.tiles.cols
+    for k in 0..b.ranges.len() {
+        let i = (tile + k) % b.ranges.len()
+        let row = i / cols
+        let at = parsed[i].load(.Relaxed)
+        if at >= b.rows[row + 1] || at >= taken[row].load(.Relaxed) + most { continue }
+        // Alone, a worker finishes one row of tiles before the next.
+        if most == 1 && row > 0 && taken[row - 1].load(.Relaxed) < b.rows[row] { continue }
+        let (from, to) = b.ranges[i]
+        let done = b.progress[i].try_with { mut slot =>
+            // The next one here must see the failure: a parser that stopped halfway cannot go on.
+            match try b.parse_band(data[from..to], mut slot, i, pool) {
+                .Ok(more) => more,
+                .Err(_) => {
+                    b.give_up()
+                    false
+                }
+            }
+        }
+        if done == .Some(true) {
+            tile = i
+            return true
+        }
+    }
+    false
+}
+
+priv fn Board.parse_band(b: Board, data: [u8], mut slot: Progress, i: u64, pool: Pool) -> bool fails { pix.Error } {
+    let cols = b.f.header.tiles.cols
+    let row = i / cols
+    let parsed = b.parsed.view_of()
+    let index = parsed[i].load(.Relaxed)
+    if b.has_failed() || index >= b.rows[row + 1] { return false }
+    if slot.parser.len() == 0 { slot.parser.push(Tile.new(b.f, b.start, data, i)?) }
+    let t = slot.parser[0].view_of_mut()
+    let step = b.tall / 4
+    let part = pool.take_part()
+    t[0].row(b.f, data)?
+    t[0].out.hand_over(mut part, index * step, (index + 1) * step)
+    if index + 1 == b.rows[row + 1] {
+        t[0].finish(b.f, data, i)?
+        slot.left.push(std.mem.replace(mut t[0].out, TileData {}))
+        // A frame can have thousands of tiles, and a parser takes many times the memory of a small tile.
+        slot.parser.clear()
+    }
+    b.note_units(part)
+    b.parts[index * cols + i % cols].with { mut v => v.push(move part) }
+    parsed[i].store(index + 1, .Relaxed)
+    let ready = b.ready.view_of()
+    let _ = ready[index].fetch_add(1, .AcqRel)
+    true
+}
+
+/// Rebuilds and filters a band whose parts are all there.
+priv fn Desk.band(mut d: Desk, b: Board, index: u64, pool: Pool) {
+    let cols = b.f.header.tiles.cols
+    let parts: Vec<TileData> = []
+    for col in 0..cols {
+        let part = b.parts[index * cols + col].with { mut slot => slot.try_pop() }
+        if move part is .Some(t) { parts.push(move t) }
+    }
+    let band = pool.take_band(b, index)
+    if !d.fill(b, parts, mut band, b.rows.any(|r| r == index), pool.never) { return }
+    pool.parts.with { mut v => for t in move parts { v.push(move t) } }
+    d.pass_on(b, move band, pool)
+}
+
+/// Rebuilds a band from its parts of the tiles, from left to right. Each superblock waits for the two above it, unless
+/// the band is the first one of its tiles.
+priv fn Desk.fill(mut d: Desk, b: Board, parts: [TileData], mut band: Band, first: bool, never: std.sync.WaitFlag) -> bool {
+    let cols = (b.f.cols * 4 + b.tall - 1) / b.tall
+    let loaded: u64 = if first { cols } else { 0 }
+    let none = Moving {}
+    let col: u64 = 0
+    for t in parts {
+        band.enter_strengths(b.f, t)
+        d.rebuild.start()
+        for k in 0..t.superblocks.len() {
+            let need = std.num.min(col + 2, cols)
+            if loaded < need {
+                let come = b.built.reached(band.index - 1)
+                if come < need { come = b.built.wait(band.index - 1, need, b.failed, never) }
+                if come < need { return false }
+                b.take_end(mut band, loaded, come)
+                loaded = come
+            }
+            let end = if k + 1 < t.superblocks.len() { t.superblocks[k + 1].block.to_u64() } else { t.blocks.len() }
+            d.rebuild.blocks(mut band, b.f, t, t.superblocks[k].block.to_u64(), end, [], mut none)
+            b.leave_end(band, col)
+            col += 1
+            b.built.publish(band.index, col)
+        }
+    }
+    true
+}
+
+/// Filters the edges inside a rebuilt band and joins it with its neighbours.
+priv fn Desk.pass_on(mut d: Desk, b: Board, move band: Band, pool: Pool) {
+    let index = band.index
+    if b.uses.deblock { band.deblock(b.f, b.thresholds) }
+    if !b.uses.neighbours { return d.leave(b, move band, pool) }
+    if index + 1 < b.bands {
+        let below = b.seams[index + 1].with { mut s =>
+            if s.below.len() == 0 { s.tail.push(band.tail(b.f)) }
+            s.below.try_pop()
+        }
+        if move below is .Some(below) {
+            below.put_tail(band.tail(b.f))
+            d.join(b, move below, pool)
+        }
+    }
+    if index == 0 { return d.leave(b, move band, pool) }
+    let own: Vec<Band> = [move band]
+    let ready = b.seams[index].with { mut s =>
+        let tail = s.tail.try_pop()
+        if tail is .None { std.mem.swap(mut s.below, mut own) }
+        tail
+    }
+    if move ready is .Some(tail) {
+        let .Some(mine) = own.try_pop() else { return }
+        mine.put_tail(tail)
+        d.join(b, move mine, pool)
+    }
+}
+
+/// The band has the end of the one above.
+priv fn Desk.join(mut d: Desk, b: Board, move band: Band, pool: Pool) {
+    if b.uses.deblock { band.deblock_seam(b.f, b.thresholds) }
+    d.leave(b, move band, pool)
+}
+
+priv fn Desk.leave(mut d: Desk, b: Board, move band: Band, pool: Pool) {
+    let patch = d.patch.view_of_mut()
+    patch[0].depth = band.depth
+    let piece = d.finish(b, mut band)
+    b.pieces[band.index].with { mut slot => slot = move piece }
+    pool.bands.with { mut v => v.push(move band) }
+}
+
+/// Enters the strengths of the directional filter.
+priv fn Band.enter_strengths(mut b: Band, f: Frame, t: TileData) {
+    if t.cdef_cols == 0 { return }
+    let n = std.num.min(t.cdef_cols, (f.cols + 15) / 16 - t.x0 / 16)
+    for y in 0..t.cdef.len() / t.cdef_cols {
+        let at = b.strength_row(f, t.cdef_top + y) + t.x0 / 16
+        std.slice.copy_from(mut b.strengths[at..at + n], t.cdef[y * t.cdef_cols..y * t.cdef_cols + n])
+    }
+}
+
+/// Decodes a frame in one piece. Only its tiles are parsed side by side.
+priv fn decode_whole(b: Board, data: [u8], slots: Slots<Picture>, pool: Pool) needs { std.tasks.Tasks } {
+    let indices: Vec<u64> = [i for i in 0..b.ranges.len()]
+    let tiles = std.tasks.par_map_dynamic<u64, std.Result<TileData, pix.Error>>(indices, 1) { i =>
+        let (from, to) = b.ranges[i]
+        try Tile.parse(b.f, b.start, data[from..to], i)
+    }
+    let band = pool.take_band(b, 0)
+    let d = Desk.new()
+    let good: Vec<TileData> = []
+    for t in move tiles {
+        match move t {
+            .Ok(t) => good.push(move t),
+            .Err(_) => return b.give_up(),
+        }
+    }
+    for t in good { if (try d.whole_tile(b, t, mut band, slots)) is .Err(_) { return b.give_up() } }
+    b.tiles.with { mut v => std.mem.swap(mut v, mut good) }
+    if b.uses.deblock { band.deblock(b.f, b.thresholds) }
+    d.leave(b, move band, pool)
+}
+
+priv fn Desk.whole_tile(mut d: Desk, b: Board, t: TileData, mut band: Band, slots: Slots<Picture>) fails { pix.Error } {
+    let m = Moving {}
+    if b.f.header.inter is .Some(i) { m = Moving.new(b.f, i, slots, t)? }
+    band.enter_strengths(b.f, t)
+    b.note_units(t)
+    d.rebuild.start()
+    d.rebuild.blocks(mut band, b.f, t, 0, t.blocks.len(), slots.held, mut m)
+}

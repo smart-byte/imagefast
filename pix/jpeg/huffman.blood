@@ -1,0 +1,85 @@
+/// Huffman tables in the form the scan decoder looks things up in.
+namespace pix.jpeg
+
+/// How many bits one lookup sees.
+priv const WINDOW: u64 = 11
+
+/// A table as the file stores it: how many codes of each length, then their symbols.
+priv struct Codebook {
+    pub counts: [u8; 17] = [0; 17],
+    pub symbols: [u8; 256] = [0; 256],
+    pub present: bool = false,
+}
+
+pub fn Codebook.of(t: pix.jpeg.tables.Table) -> Codebook {
+    let book = Codebook { counts: t.counts, present: true }
+    for i in 0..t.symbols.len() { book.symbols[i] = t.symbols[i] }
+    book
+}
+
+/// One symbol per lookup. On the heap, because the threads of a host program may have little stack.
+///
+/// The entry for the top 11 bits holds `length << 8 | symbol`. Longer codes hold `LONG | start` instead, and the next five
+/// bits select the entry behind `REST + start`. Codes that no symbol uses read as symbol 0 with 17 bits, as in libjpeg.
+pub struct Symbols { pub entries: Box<[u16; 6144]> }
+
+priv const REST: u64 = 2048
+
+priv const LONG: u16 = 0x8000
+priv const UNUSED: u16 = 17 << 8
+
+/// Checks the code lengths and fills both levels.
+pub fn Symbols.build(book: view Codebook) -> Symbols fails { pix.Error } {
+    let symbols = Symbols.empty()
+    let t = symbols.entries.view_of_mut()
+    for i in 0..REST { t[0][i] = UNUSED }
+    let code: u64 = 0
+    let next: u64 = 0
+    let rest_used: u64 = 0
+    let open_prefix: u64 = 2048
+    for len in 1..=16u64 {
+        code <<= 1
+        for _ in 0..book.counts[len].to_u64() {
+            if code >= 1 << len || next >= 256 { fail .Malformed }
+            let entry = (len << 8).to_u16() | book.symbols[next].to_u16()
+            next += 1
+            if len <= WINDOW {
+                let from = code << (WINDOW - len)
+                for i in from..from + (1 << (WINDOW - len)) { t[0][i & 2047] = entry }
+            } else {
+                let prefix = code >> (len - WINDOW)
+                if prefix != open_prefix {
+                    if rest_used + 32 > 4096 { fail .Malformed }
+                    open_prefix = prefix
+                    t[0][prefix & 2047] = LONG | rest_used.to_u16()
+                    for i in 0..32 { t[0][REST + ((rest_used + i) & 4095)] = UNUSED }
+                    rest_used += 32
+                }
+                let from = rest_used - 32 + ((code << (16 - len)) & 31)
+                for i in from..from + (1 << (16 - len)) { t[0][REST + (i & 4095)] = entry }
+            }
+            code += 1
+        }
+    }
+    symbols
+}
+
+/// A table for a slot that no block uses.
+pub fn Symbols.empty() -> Symbols { Symbols { entries: Box.new([0; 6144]) } }
+
+/// `length << 8 | symbol` for the code at the top of `bits`.
+@inline(always) @overflow(wrap)
+priv fn symbol_at(entries: [u16; 6144], bits: u64) -> u64 {
+    let e = entries[bits >> 53]
+    if e < LONG { return e.to_u64() }
+    entries[REST + (((e & 0x7fff).to_u64() + ((bits >> 48) & 31)) & 4095)].to_u64()
+}
+
+/// The value whose `size` bits are at the top of `bits`: a leading 0 marks a negative one.
+@inline(always) @overflow(wrap)
+priv fn value_at(bits: u64, size: u64) -> i64 {
+    let n = (size & 63).to_i64()
+    let v = ((bits >> 1) >> (63 - (size & 63))).to_i64()
+    let negative = ~(bits.to_i64() >> 63)
+    v + (negative & (1 - (1i64 << n)))
+}

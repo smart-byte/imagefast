@@ -1,0 +1,29 @@
+/// One entrance to every format: find it, read it, scale it, write it.
+Package {
+    name: "imagefast"
+    caps: [.Scheduler]
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.avif", caps: [.Scheduler] }
+        Dep { name: "pix.avif.encode", caps: [.Scheduler] }
+        Dep { name: "pix.basic", caps: [.Scheduler] }
+        Dep { name: "pix.color", caps: [.Scheduler] }
+        Dep { name: "pix.gif", caps: [.Scheduler] }
+        Dep { name: "pix.gif.encode", caps: [.Scheduler] }
+        Dep { name: "pix.heif", caps: [.Scheduler] }
+        Dep { name: "pix.icc", caps: [.Scheduler] }
+        Dep { name: "pix.jpeg", caps: [.Scheduler] }
+        Dep { name: "pix.jpeg.encode", caps: [.Scheduler] }
+        Dep { name: "pix.jxl", caps: [.Scheduler] }
+        Dep { name: "pix.jxl.encode", caps: [.Scheduler] }
+        Dep { name: "pix.png", caps: [.Scheduler] }
+        Dep { name: "pix.png.encode", caps: [.Scheduler] }
+        Dep { name: "pix.psd", caps: [.Scheduler] }
+        Dep { name: "pix.raw", caps: [.Scheduler] }
+        Dep { name: "pix.resize", caps: [.Scheduler] }
+        Dep { name: "pix.tiff", caps: [.Scheduler] }
+        Dep { name: "pix.webp", caps: [.Scheduler] }
+        Dep { name: "pix.webp.encode", caps: [.Scheduler] }
+    ]
+}

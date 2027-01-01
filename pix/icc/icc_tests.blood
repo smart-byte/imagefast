@@ -1,0 +1,391 @@
+/// Profiles built here, byte by byte, and what they do to colours.
+namespace pix.icc
+
+/// sRGB's curve as parametric type 3.
+priv const SRGB_FORM: [f64; 5] = [2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045]
+
+priv fn be16(mut v: Vec<u8>, x: u64) {
+    v.push((x >> 8 & 255).to_u8())
+    v.push((x & 255).to_u8())
+}
+
+priv fn be32(mut v: Vec<u8>, x: u64) {
+    be16(mut v, x >> 16)
+    be16(mut v, x)
+}
+
+priv fn s15(mut v: Vec<u8>, x: f64) { be32(mut v, (x * 65536.0).round().to_i64().to_u64() & 0xFFFF_FFFF) }
+
+priv fn add(mut v: Vec<u8>, bytes: [u8]) { for b in bytes { v.push(b) } }
+
+/// The start of an element: its type and four zeros.
+priv fn element(sig: str) -> Vec<u8> {
+    let out = std.bytes.of_str(sig)
+    be32(mut out, 0)
+    out
+}
+
+priv fn para(kind: u64, params: [f64]) -> Vec<u8> {
+    let out = element("para")
+    be16(mut out, kind)
+    be16(mut out, 0)
+    for p in params { s15(mut out, p) }
+    out
+}
+
+priv fn curv(values: [u64]) -> Vec<u8> {
+    let out = element("curv")
+    be32(mut out, values.len())
+    for v in values { be16(mut out, v) }
+    while out.len() % 4 != 0 { out.push(0) }
+    out
+}
+
+/// `n` samples of a power curve.
+priv fn sampled(n: u64, gamma: f64) -> Vec<u64> {
+    [(std.f64.pow(i.to_f64() / (n - 1).to_f64(), gamma) * 65535.0).round().to_u64() for i in 0..n]
+}
+
+priv fn xyz_element(v: [f64; 3]) -> Vec<u8> {
+    let out = element("XYZ ")
+    for x in v { s15(mut out, x) }
+    out
+}
+
+priv struct Part { sig: str, body: Vec<u8> }
+
+priv fn profile(space: str, pcs: str, parts: [Part]) -> Vec<u8> {
+    let out = Vec.filled<u8>(12, 0)
+    out.append_copy(std.bytes.of_str("mntr${space}${pcs}"))
+    while out.len() < 128 { out.push(0) }
+    for i in 0..4u64 { out[36 + i] = std.bytes.of_str("acsp")[i] }
+    be32(mut out, parts.len())
+    let at = 132 + parts.len() * 12
+    for p in parts {
+        out.append_copy(std.bytes.of_str(p.sig))
+        be32(mut out, at)
+        be32(mut out, p.body.len())
+        at += p.body.len()
+    }
+    for p in parts { add(mut out, p.body) }
+    out
+}
+
+/// A matrix profile with one curve for all channels.
+priv fn rgb_profile(primaries: Primaries, curve: Vec<u8>) -> Vec<u8> fails { pix.Error } {
+    let m = primaries.to_xyz()?.m
+    profile("RGB ", "XYZ ", [
+        Part { sig: "rXYZ", body: xyz_element([m[0], m[3], m[6]]) }, Part { sig: "gXYZ", body: xyz_element([m[1], m[4], m[7]]) },
+        Part { sig: "bXYZ", body: xyz_element([m[2], m[5], m[8]]) }, Part { sig: "rTRC", body: curve.clone() },
+        Part { sig: "gTRC", body: curve.clone() }, Part { sig: "bTRC", body: curve.clone() },
+    ])
+}
+
+priv fn gray_profile(pcs: str, curve: Vec<u8>) -> Vec<u8> { profile("GRAY", pcs, [Part { sig: "kTRC", body: curve.clone() }]) }
+
+/// `mft2` with two grid points per channel. `corner` gives the coded connection space values of one.
+priv fn mft2(channels: u64, input: [u64], corner: u64 -> [f64; 3] from {}) -> Vec<u8> {
+    let out = element("mft2")
+    for b in [channels.to_u8(), 3, 2, 0] { out.push(b) }
+    for v in IDENTITY.m { s15(mut out, v) }
+    be16(mut out, input.len())
+    be16(mut out, 2)
+    for _ in 0..channels { for v in input { be16(mut out, v) } }
+    for i in 0..1u64 << channels { for v in corner(i) { be16(mut out, (v * 65535.0).round().to_u64()) } }
+    for _ in 0..3 { for v in [0u64, 65535] { be16(mut out, v) } }
+    out
+}
+
+/// `mAB ` with a grid that is the identity, a matrix, and `curve` before it.
+priv fn mab(curve: Vec<u8>, m: Mat3) -> Vec<u8> {
+    let line = curv([])
+    let out = element("mAB ")
+    for b in [3u8, 3, 0, 0] { out.push(b) }
+    let at_matrix = 32 + 3 * line.len()
+    let at_grid = at_matrix + 48 + 3 * line.len()
+    for at in [32u64, at_matrix, at_matrix + 48, at_grid, at_grid + 20 + 48] { be32(mut out, at) }
+    for _ in 0..3 { add(mut out, line) }
+    for v in m.m { s15(mut out, v * 32768.0 / 65535.0) }
+    for _ in 0..3 { s15(mut out, 0.0) }
+    for _ in 0..3 { add(mut out, line) }
+    for i in 0..20u64 { out.push(if i < 3 || i == 16 { 2 } else { 0 }) }
+    for i in 0..8u64 { for bit in 0..3u64 { be16(mut out, (i >> (2 - bit) & 1) * 65535) } }
+    for _ in 0..3 { add(mut out, curve) }
+    out
+}
+
+/// Coded XYZ of a corner of the RGB cube.
+priv fn cube_corner(m: Mat3, i: u64) -> [f64; 3] {
+    let v = m.apply([(i >> 2 & 1).to_f64(), (i >> 1 & 1).to_f64(), (i & 1).to_f64()])
+    [v[0] * 32768.0 / 65535.0, v[1] * 32768.0 / 65535.0, v[2] * 32768.0 / 65535.0]
+}
+
+/// Lab colours of the corners of a small CMYK profile; black covers the rest.
+priv fn ink_lab(i: u64) -> [f64; 3] {
+    if i & 1 == 1 { return [10.0, 0.0, 0.0] }
+    SOLIDS[(i >> 3 & 1) | (i >> 2 & 1) << 1 | (i >> 1 & 1) << 2]
+}
+
+priv fn lab_v2(v: [f64; 3]) -> [f64; 3] {
+    [v[0] / 100.0 * 65280.0 / 65535.0, (v[1] + 128.0) / 255.0 * 65280.0 / 65535.0, (v[2] + 128.0) / 255.0 * 65280.0 / 65535.0]
+}
+
+priv fn cmyk_profile() -> Vec<u8> {
+    let table = mft2(4, [0, 65535]) { i => lab_v2(ink_lab(i)) }
+    profile("CMYK", "Lab ", [Part { sig: "A2B0", body: table }])
+}
+
+/// All combinations of a few levels, with alpha counting up.
+priv fn colors() -> pix.Raster {
+    let data: Vec<u8> = []
+    for i in 0..1000u64 {
+        for v in [i % 10, i / 10 % 10, i / 100] { data.push((v * 28 + v / 3).to_u8()) }
+        data.push((i & 255).to_u8())
+    }
+    pix.Raster { w: 100, h: 10, layout: .Rgba, data }
+}
+
+priv fn worst(a: pix.Raster, b: pix.Raster) -> f64 {
+    let out = 0.0f64
+    for i in 0..a.data.len() { out = std.f64.max(out, std.f64.abs(a.data[i].to_f64() - b.data[i].to_f64())) }
+    out
+}
+
+priv fn converted(bytes: [u8]) -> pix.Raster needs { std.tasks.Tasks } fails { pix.Error } {
+    let r = colors()
+    to_srgb(mut r, bytes)?
+    r
+}
+
+priv fn near(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 0.0001 }
+
+test "curves of every form" {
+    let params = [2.0f64, 0.5, 0.25, 0.125, 0.4, 0.05, 0.02]
+    let want_low = [0.04f64, 0.1225, 0.2475, 0.025, 0.045]
+    let want_high = [0.64f64, 0.4225, 0.5475, 0.4225, 0.4725]
+    for kind in 0..5u64 {
+        let count: u64 = match kind { 0 => 1, 1 => 3, 2 => 4, 3 => 5, _ => 7 }
+        let bytes = para(kind, params[0..count])
+        let (curve, len) = read_curve(bytes)?
+        assert len == bytes.len()
+        assert near(curve.eval(0.2), want_low[kind])
+        assert near(curve.eval(0.8), want_high[kind])
+    }
+    let (line, _) = read_curve(curv([]))?
+    assert near(line.eval(0.3), 0.3)
+    let (gamma, _) = read_curve(curv([512]))?
+    assert near(gamma.eval(0.5), 0.25)
+    let (steps, len) = read_curve(curv([0, 13107, 65535]))?
+    assert len == 18 && near(steps.eval(0.25), 0.1) && near(steps.eval(0.75), 0.6) && near(steps.eval(1.0), 1.0)
+    assert (try read_curve(para(5, params))).err() == .Some(pix.Error.Unsupported)
+}
+
+test "primaries give the published matrix under D50" {
+    let m = SRGB.to_xyz()?
+    let want = Mat3 { m: [0.4360747, 0.3850649, 0.1430804, 0.2225045, 0.7168786, 0.0606169, 0.0139322, 0.0971045, 0.7141733] }
+    // The published numbers start from a white with fewer digits.
+    assert m.distance(want) < 0.0004
+    assert m.mul(m.inverse()?).distance(IDENTITY) < 1e-9
+    let light = SRGB.luminance()?
+    for (i, v) in [(0u64, 0.2126f64), (1, 0.7152), (2, 0.0722)] { assert std.f64.abs(light[i] - v) < 0.0001 }
+    assert (try Mat3 { m: [1.0; 9] }.inverse()).err() == .Some(pix.Error.Malformed)
+}
+
+test "sRGB is recognised by its colours" {
+    assert is_srgb(rgb_profile(SRGB, para(3, SRGB_FORM))?)
+    let samples: Vec<u64> = [(srgb_decode(i.to_f64() / 1023.0) * 65535.0).round().to_u64() for i in 0..1024u64]
+    assert is_srgb(rgb_profile(SRGB, curv(samples))?)
+    assert is_srgb(gray_profile("XYZ ", para(3, SRGB_FORM)))
+    let rounded = SRGB
+    rounded.red = [0.6401, 0.3299]
+    assert is_srgb(rgb_profile(rounded, para(3, SRGB_FORM))?)
+
+    assert !is_srgb(rgb_profile(DISPLAY_P3, para(3, SRGB_FORM))?)
+    assert !is_srgb(rgb_profile(SRGB, curv([563]))?)
+    assert !is_srgb(gray_profile("Lab ", para(3, SRGB_FORM)))
+    let swapped = SRGB
+    swapped.red = SRGB.green
+    swapped.green = SRGB.red
+    assert !is_srgb(rgb_profile(swapped, para(3, SRGB_FORM))?)
+    assert !is_srgb([]) && !is_srgb(b"sRGB IEC61966-2.1")
+}
+
+test "sRGB stays and P3 colours move to their place" {
+    provide { std.tasks.PoolTasks } {
+        assert converted(rgb_profile(SRGB, para(3, SRGB_FORM))?)?.data == colors().data
+        let r = pix.Raster { w: 4, h: 1, layout: .Rgb, data: [255, 255, 255, 0, 0, 0, 200, 100, 50, 128, 128, 128] }
+        to_srgb(mut r, rgb_profile(DISPLAY_P3, para(3, SRGB_FORM))?)?
+        assert r.data == [255, 255, 255, 0, 0, 0, 215, 93, 31, 128, 128, 128]
+    }
+}
+
+test "tables that hold a matrix give the colours of the matrix" {
+    provide { std.tasks.PoolTasks } {
+        // All colours lie inside sRGB, because clipped ones depend on the grid.
+        let small = Primaries { white: SRGB.white, red: [0.55, 0.34], green: [0.31, 0.52], blue: [0.18, 0.12] }
+        let want = converted(rgb_profile(small, curv(sampled(256, 1.8)))?)?
+        let m = small.to_xyz()?
+        let table = mft2(3, sampled(256, 1.8)) { i => cube_corner(m, i) }
+        assert worst(converted(profile("RGB ", "XYZ ", [Part { sig: "A2B0", body: table }]))?, want) <= 2.0
+        let newer = mab(curv(sampled(256, 1.8)), m)
+        assert worst(converted(profile("RGB ", "XYZ ", [Part { sig: "A2B1", body: newer }]))?, want) <= 2.0
+    }
+}
+
+test "gray profiles" {
+    provide { std.tasks.PoolTasks } {
+        let r = pix.Raster { w: 4, h: 1, layout: .GrayAlpha, data: [0, 9, 64, 8, 128, 7, 255, 6] }
+        to_srgb(mut r, gray_profile("XYZ ", curv([256])))?
+        assert r.data == [0, 9, 137, 8, 188, 7, 255, 6]
+        // Half of L* is 18.4 percent of the light.
+        let lab = pix.Raster { w: 3, h: 1, layout: .Gray, data: [0, 128, 255] }
+        to_srgb(mut lab, gray_profile("Lab ", curv([])))?
+        assert lab.data == [0, 119, 255]
+        let color = colors()
+        assert (try to_srgb(mut color, gray_profile("XYZ ", curv([256])))).err() == .Some(pix.Error.Unsupported)
+    }
+}
+
+test "CMYK with and without a profile" {
+    provide { std.tasks.PoolTasks } {
+        let inks = pix.Raster {
+            w: 5, h: 1, layout: .Rgba,
+            data: [0, 0, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255],
+        }
+        let r = inks.clone()
+        cmyk_to_srgb(mut r, cmyk_profile(), false)?
+        let srgb = xyz_to_srgb()?
+        for i in 1..5u64 {
+            let lab = ink_lab(1 << (4 - i))
+            let light = srgb.apply(lab_to_xyz(lab[0], lab[1], lab[2]))
+            for c in 0..3u64 { assert std.f64.abs(r.data[i * 4 + c].to_f64() - srgb_encode(light[c]) * 255.0) <= 1.0 }
+        }
+        assert r.data.slice(0, 4) == [255, 255, 255, 255]
+
+        let plain = inks.clone()
+        cmyk_to_srgb_default(mut plain, false)?
+        assert plain.data == [255, 255, 255, 255, 0, 159, 227, 255, 230, 0, 126, 255, 255, 237, 0, 255, 30, 30, 30, 255]
+        let flipped = inks.clone()
+        for i in 0..20u64 { flipped.data[i] = 255 - flipped.data[i] }
+        cmyk_to_srgb_default(mut flipped, true)?
+        assert flipped.data == plain.data
+        assert (try to_srgb(mut plain, cmyk_profile())).err() == .Some(pix.Error.Unsupported)
+        let rgb = pix.Raster { w: 1, h: 1, layout: .Rgb, data: [1, 2, 3] }
+        assert (try cmyk_to_srgb_default(mut rgb, false)).err() == .Some(pix.Error.Unsupported)
+    }
+}
+
+test "large rasters come out as their parts do" {
+    provide { std.tasks.PoolTasks } {
+        let t = Transform.new(rgb_profile(DISPLAY_P3, curv([563]))?)?
+        let small = colors()
+        let data: Vec<u8> = []
+        for _ in 0..70 { add(mut data, small.data) }
+        let big = pix.Raster { w: 100, h: 700, layout: .Rgba, data }
+        t.apply(mut big)?
+        t.apply(mut small)?
+        for i in 0..70u64 { assert big.data.slice(i * 4000, i * 4000 + 4000) == small.data }
+    }
+}
+
+/// Reads whatever the profile has, without the costly sampling of tables.
+priv fn read_all(bytes: [u8]) needs { std.tasks.Tasks } fails { pix.Error } {
+    let _ = is_srgb(bytes)
+    let p = Profile.parse(bytes)?
+    if p.table() is .Some(t) {
+        let lut = Lut.parse(bytes[t.at..t.at + t.len], p.lab)?
+        for i in 0..20u64 {
+            let v = i.to_f64() / 19.0
+            let _ = lut.eval([v, 1.0 - v, v * v, 0.5], IDENTITY)
+        }
+        return
+    }
+    let _ = Transform.new(bytes)?
+}
+
+test "damaged profiles fail or convert, and never trap" {
+    provide { std.tasks.PoolTasks } {
+        let m = DISPLAY_P3.to_xyz()?
+        let good = [
+            rgb_profile(DISPLAY_P3, para(4, [2.4, 0.9, 0.05, 0.08, 0.04, 0.001, 0.001]))?, gray_profile("Lab ", curv(sampled(20, 2.2))),
+            profile("RGB ", "XYZ ", [Part { sig: "A2B0", body: mft2(3, sampled(4, 1.8)) { i => cube_corner(m, i) } }]),
+            profile("RGB ", "XYZ ", [Part { sig: "A2B0", body: mab(curv([461]), m) }]), cmyk_profile(),
+        ]
+        let state: u64 = 5
+        for g in good {
+            for len in 0..g.len() { assert (try read_all(g[0..len])).is_err() }
+            for _ in 0..200 {
+                let bytes = g.clone()
+                for _ in 0..4 {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+                    bytes[(state >> 33) % bytes.len()] = (state >> 24 & 255).to_u8()
+                }
+                let _ = try read_all(bytes)
+            }
+        }
+    }
+}
+
+test "L*a*b* converts to the usual sRGB values" {
+    let t = LabToSrgb.new()?
+    assert t.convert(100.0, 0.0, 0.0) == [255, 255, 255]
+    assert t.convert(0.0, 0.0, 0.0) == [0, 0, 0]
+    assert t.convert(50.0, 0.0, 0.0) == [119, 119, 119]
+    // The primaries under D50.
+    assert t.convert(54.2917, 80.8125, 69.8851) == [255, 0, 0]
+    assert t.convert(29.5676, 68.2986, -112.0294) == [0, 0, 255]
+}
+
+/// What becomes of one colour.
+priv fn shown(profile: [u8], rgb: [u8]) -> Vec<u8> needs { std.tasks.Tasks } fails { pix.Error } {
+    let r = pix.Raster { w: 1, h: 1, layout: if rgb.len() == 1 { .Gray } else { .Rgb }, data: rgb.to_vec() }
+    to_srgb(mut r, profile)?
+    r.data
+}
+
+test "profiles for named colours" {
+    provide { std.tasks.PoolTasks } {
+        for code in [1u32, 6, 13, 14, 15] { assert Tone.from_code(code) == Tone.Srgb }
+        assert SRGB.profile(.Srgb).is_empty() && Tone.Srgb.gray_profile().is_empty()
+        assert Primaries { red: [0.64, 0.0], ..SRGB }.profile(.Srgb).is_empty()
+        assert Profile.parse(DISPLAY_P3.profile(.Srgb))?.colorants(DISPLAY_P3.profile(.Srgb))?.distance(DISPLAY_P3.to_xyz()?) < 0.0001
+        assert shown(DISPLAY_P3.profile(.Srgb), [200, 100, 100])? == [215, 93, 97]
+        // The square of a half and a half itself, as sRGB writes them.
+        assert shown(SRGB.profile(.Gamma(2.0)), [128, 128, 128])? == [137, 137, 137]
+        assert shown(Tone.Gamma(1.0).gray_profile(), [128])? == [188]
+        // Gray pixels with a profile for colours, and the other way round.
+        assert shown(DISPLAY_P3.profile(.Gamma(2.0)), [128])? == [137]
+        assert (try shown(Tone.Gamma(1.0).gray_profile(), [128, 128, 128])).err() == .Some(pix.Error.Unsupported)
+    }
+}
+
+test "pictures of high dynamic range keep their middle tones and their highlights" {
+    provide { std.tasks.PoolTasks } {
+        // Black, paper white and the brightest detail.
+        for (tone, codes) in [(Tone.Pq, [0u8, 148, 192]), (.Hlg, [0, 191, 255])] {
+            let profile = SRGB.profile(tone)
+            assert shown(profile, [codes[0]; 3])? == [0, 0, 0]
+            let paper = shown(profile, [codes[1]; 3])?
+            assert paper[0] >= 189 && paper[0] <= 193
+            assert shown(profile, [codes[2]; 3])?[0] >= 254
+            let last: u8 = 0
+            for i in 0..=255u64 {
+                let v = shown(tone.gray_profile(), [i.to_u8()])?[0]
+                assert v >= last
+                last = v
+            }
+        }
+    }
+}
+
+test "a gray profile with the sRGB curve still refuses colours" {
+    provide { std.tasks.PoolTasks } {
+        let gray = lay_out("GRAY", [("wtpt", numbers("XYZ ", D50)), ("kTRC", Tone.Srgb.element())])
+        assert is_srgb(gray)
+        let t = Transform.new(gray)?
+        let colour = pix.Raster { w: 1, h: 1, layout: .Rgba, data: [1u8, 2, 3, 255] }
+        assert (try t.apply(mut colour)).err() == .Some(pix.Error.Unsupported)
+        let grey = pix.Raster { w: 1, h: 1, layout: .Gray, data: [77u8] }
+        assert (try t.apply(mut grey)).err() == .None && grey.data == [77u8]
+    }
+}

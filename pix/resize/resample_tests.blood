@@ -1,0 +1,63 @@
+namespace pix.resize
+
+priv fn flat_plane(w: u64, h: u64, v: u8) -> pix.Plane {
+    pix.Plane { w: w.to_u32(), h: h.to_u32(), stride: w, data: Vec.filled<u8>(w * h, v) }
+}
+
+test "box halves a gray image by exact area means" {
+    provide { std.tasks.PoolTasks } {
+        let r = resize(.Packed(pix.Raster { w: 4, h: 2, layout: .Gray, data: [0u8, 4, 8, 12, 0, 4, 8, 12] }), 2, 1, .Box)
+        let .Packed(out) = r else { assert false }
+        assert out.w == 2 && out.h == 1 && out.data == [2u8, 10]
+    }
+}
+
+test "identity resize returns the same samples for every layout and filter" {
+    provide { std.tasks.PoolTasks } {
+        for filter in [Filter.Box, Filter.Bilinear, Filter.Bicubic, Filter.Lanczos3] {
+            let g = resize(.Packed(pix.Raster { w: 3, h: 2, layout: .Gray, data: [1u8, 50, 99, 200, 7, 255] }), 3, 2, filter)
+            let .Packed(gray) = g else { assert false }
+            assert gray.data == [1u8, 50, 99, 200, 7, 255]
+            let rgb = resize(.Packed(pix.Raster { w: 2, h: 1, layout: .Rgb, data: [9u8, 8, 7, 6, 5, 4] }), 2, 1, filter)
+            let .Packed(rgb_out) = rgb else { assert false }
+            assert rgb_out.data == [9u8, 8, 7, 6, 5, 4]
+        }
+    }
+}
+
+test "constant samples stay constant under every filter" {
+    provide { std.tasks.PoolTasks } {
+        for filter in [Filter.Box, Filter.Bilinear, Filter.Bicubic, Filter.Lanczos3] {
+            let planar = resize(.Planar(pix.Yuv { w: 5, h: 3, y: flat_plane(5, 3, 90), cb: flat_plane(3, 2, 77), cr: flat_plane(3, 2, 200) }), 11, 7, filter)
+            let .Planar(yuv) = planar else { assert false }
+            assert yuv.y.data.len() == 77 && yuv.y.data[0] == 90 && yuv.y.data[76] == 90
+            assert yuv.cb.w == 6 && yuv.cb.h == 4 && yuv.cb.data[23] == 77
+            assert yuv.cr.data[0] == 200
+        }
+    }
+}
+
+test "transparent pixels do not darken their neighbour" {
+    provide { std.tasks.PoolTasks } {
+        let r = resize(.Packed(pix.Raster { w: 2, h: 1, layout: .Rgba, data: [200u8, 0, 0, 255, 0, 0, 0, 0] }), 1, 1, .Box)
+        let .Packed(out) = r else { assert false }
+        assert out.data[0] >= 198 && out.data[0] <= 200
+        assert out.data[3] == 128
+    }
+}
+
+test "resize to RGBA takes chroma straight to the final size" {
+    provide { std.tasks.PoolTasks } {
+        let rgba = resize_to_rgba(
+            .Planar(pix.Yuv { w: 4, h: 2, y: flat_plane(4, 2, 235), cb: flat_plane(2, 1, 128), cr: flat_plane(2, 1, 128), full_range: false }), 3, 3,
+            .Bicubic,
+        )
+        assert rgba.w == 3 && rgba.h == 3 && rgba.data.len() == 36
+        for i in 0..9u64 { assert rgba.data[i * 4..i * 4 + 4] == [255u8, 255, 255, 255] }
+    }
+}
+
+test "a sample on the edge between two boxes counts for the first of them" {
+    let axis = Axis.of(Side.of(6, 4), .Box, 0)
+    assert axis.window(0) == (0, 2) && axis.window(1) == (2, 3) && axis.window(2) == (3, 5) && axis.window(3) == (5, 6)
+}

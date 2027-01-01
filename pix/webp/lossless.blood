@@ -1,0 +1,278 @@
+/// VP8L image streams (WebP lossless specification, sections 5 and 6): the codes of an image, and decoding its
+/// pixels piece by piece.
+namespace pix.webp
+
+/// Tiles across a side of `size` pixels at `bits` per tile side.
+priv fn subsample(size: u64, bits: u32) -> u64 {
+    (size + (1u64 << bits.to_u64()) - 1) >> bits.to_u64()
+}
+
+/// An entropy-coded image whose pixels have not been read yet. `meta` names the group of each tile of
+/// `1 << meta_bits` pixels a side; it is empty when there is one group.
+priv struct LImage {
+    w: u64,
+    h: u64,
+    cache_bits: u32,
+    meta_bits: u32,
+    meta: Vec<u32>,
+    groups: Vec<LGroup>,
+    pool: Vec<u32>,
+}
+
+/// Pixels an image or its smallest pieces need beyond their number, for the copies of `copy_match`.
+priv const PIXEL_SLACK: u64 = 8
+
+/// Reads what comes before the pixels. Only the main image may choose among groups.
+@overflow(wrap)
+priv fn image_head(mut r: LBits, w: u64, h: u64, main: bool, mut scratch: CodeScratch) -> LImage fails { pix.Error } {
+    let cache_bits: u32 = 0
+    if lbits_flag(mut r) {
+        cache_bits = lbits_read(mut r, 4)
+        if cache_bits < 1 || cache_bits > 11 { fail .Malformed }
+    }
+    let meta_bits: u32 = 0
+    let meta: Vec<u32> = Vec.new()
+    let coded: u64 = 1
+    if main && lbits_flag(mut r) {
+        meta_bits = lbits_read(mut r, 3) + 2
+        meta = small_image(mut r, subsample(w, meta_bits), subsample(h, meta_bits), mut scratch)?
+        let top: u32 = 0
+        for p in mut meta {
+            p = (p >> 8) & 0xffff
+            top = std.num.max(top, p)
+        }
+        coded = top.to_u64() + 1
+    }
+    if lbits_overrun(r) { fail .Malformed }
+    // Groups that no tile uses are checked and dropped.
+    let place: Vec<u32> = Vec.filled(coded, 0)
+    for p in meta { place[p.to_u64()] = 1 }
+    if meta.len() == 0 { place[0] = 1 }
+    let used: u32 = 0
+    for p in mut place {
+        used += p
+        p = if p == 0 { 0 } else { used }
+    }
+    for p in mut meta { p = place[p.to_u64()] - 1 }
+    let out = LImage { w, h, cache_bits, meta_bits, meta: move meta, groups: Vec.with_capacity(used.to_u64()), pool: Vec.new() }
+    let per_group = w * h / used.to_u64()
+    let dropped: Vec<u32> = Vec.new()
+    for p in place {
+        if p == 0 {
+            dropped.clear()
+            read_group(mut r, cache_bits, 1, mut scratch, mut dropped)?
+        } else {
+            out.groups.push(read_group(mut r, cache_bits, per_group, mut scratch, mut out.pool)?)
+        }
+        if lbits_overrun(r) { fail .Malformed }
+    }
+    out
+}
+
+/// Pixels a group needs on average before the larger tables pay.
+priv const HOT_PIXELS: u64 = 1024
+
+/// Reads the five codes of a group that covers about `pixels` pixels.
+@overflow(wrap)
+priv fn read_group(mut r: LBits, cache_bits: u32, pixels: u64, mut scratch: CodeScratch, mut pool: Vec<u32>) -> LGroup fails { pix.Error } {
+    let hot = pixels >= HOT_PIXELS
+    let root = std.num.clamp(64 - pixels.leading_zeros(), 4, 8).to_u32()
+    let cache: u64 = if cache_bits > 0 { 1u64 << cache_bits.to_u64() } else { 0 }
+    let green = read_code(mut r, 280 + cache, Shape { root: if hot { GREEN_BITS } else { root }, green: true, full: hot }, mut scratch, mut pool)?
+    let red = read_code(mut r, 256, Shape { root }, mut scratch, mut pool)?
+    let blue = read_code(mut r, 256, Shape { root }, mut scratch, mut pool)?
+    let alpha = read_code(mut r, 256, Shape { root }, mut scratch, mut pool)?
+    let dist = read_code(mut r, 40, Shape { root }, mut scratch, mut pool)?
+    let g = LGroup { green, red, blue, alpha, dist, hot }
+    if red.bits + blue.bits + alpha.bits == 0 {
+        g.flat = true
+        g.fixed = (pool[alpha.at.to_u64()] >> 8 << 24) | (pool[red.at.to_u64()] >> 8 << 16) | (pool[blue.at.to_u64()] >> 8)
+    } else if hot {
+        g.rest = pool.len().to_u32()
+        rest_table(g, mut pool)
+    }
+    g
+}
+
+/// Appends the table that decodes red, blue and alpha together.
+@inline(never) @overflow(wrap)
+priv fn rest_table(g: LGroup, mut pool: Vec<u32>) {
+    let size = 1u64 << REST_BITS.to_u64()
+    pool.reserve(size)
+    for w in 0..size {
+        // Bits past the index read as zeros: an entry found with them is only used if its code ends before.
+        let r = code_lookup(pool, g.red, w)
+        let used = r & 63
+        let b = code_lookup(pool, g.blue, w >> used.to_u64())
+        used += b & 63
+        let a = code_lookup(pool, g.alpha, w >> used.to_u64())
+        used += a & 63
+        pool.push(if used > REST_BITS { REST_MISS } else { (a >> 8 << 24) | (r >> 8 << 16) | (b >> 8 << 8) | used })
+    }
+}
+
+/// Neighbouring tiles of one group: the column behind them, and the group.
+@derive(Copy)
+priv struct GroupRun { end: u64, group: u64 }
+
+priv fn group_runs(img: LImage, tile_row: u64, mut runs: Vec<GroupRun>) {
+    let across = subsample(img.w, img.meta_bits)
+    let tiles = img.meta[tile_row * across..][0..across]
+    runs.clear()
+    for i in 0..across {
+        let group = tiles[i].to_u64()
+        let end = std.num.min((i + 1) << img.meta_bits.to_u64(), img.w)
+        let n = runs.len()
+        if n > 0 && runs[n - 1].group == group { runs[n - 1].end = end } else { runs.push(GroupRun { end, group }) }
+    }
+}
+
+/// Matches reach at most 1,048,456 pixels back and are at most 4096 long.
+priv const REACH: u64 = 1048576
+priv const LONGEST_MATCH: u64 = 4096
+/// Pixels kept at most: many times `REACH`, so that they are seldom moved.
+priv const WINDOW: u64 = 8 * 1048576
+
+/// How far the pixels of an image have been decoded.
+priv struct LState {
+    cursor: LCursor,
+    /// The number of the pixel at the start of the buffer; `cursor.at` counts from there.
+    origin: u64,
+    /// The last bytes of the stream followed by zeros, once the loops come near the end; `base` is where they start.
+    tail: Vec<u8>,
+    base: u64,
+    cache: Vec<u32>,
+    /// The group of the last run, and a value that depends on every cache line fetched by `fetch_table`.
+    group: u64,
+    fetched: u32,
+    /// The runs of tiles in the row of tiles `tile_row`.
+    runs: Vec<GroupRun>,
+    tile_row: u64,
+}
+
+priv fn image_start(img: LImage, r: LBits) -> LState {
+    LState {
+        cursor: LCursor { pos: r.pos, buf: r.buf, nbits: r.nbits, at: 0 },
+        origin: 0,
+        tail: Vec.new(),
+        base: 0,
+        group: 0,
+        fetched: 0,
+        runs: [],
+        tile_row: 0xffff_ffff,
+        cache: Vec.filled(if img.cache_bits > 0 { 1u64 << img.cache_bits.to_u64() } else { 0 }, 0),
+    }
+}
+
+/// Moves the bit reader behind the pixels decoded so far.
+priv fn skip_pixels(mut r: LBits, s: LState) {
+    r.pos = s.base + s.cursor.pos
+    r.buf = s.cursor.buf
+    r.nbits = s.cursor.nbits
+}
+
+/// The size of a pixel buffer from which pieces of `step` pixels are taken: the whole image, or less if that is
+/// large.
+priv fn window_len(img: LImage, step: u64) -> u64 {
+    std.num.min(img.w * img.h, WINDOW + step + LONGEST_MATCH) + PIXEL_SLACK
+}
+
+/// Makes room for `step` more pixels by moving those that matches can still reach to the start of the buffer.
+@overflow(wrap)
+priv fn slide(img: LImage, mut s: LState, mut px: [u32], step: u64) {
+    let at = s.cursor.at
+    if at + step + LONGEST_MATCH + PIXEL_SLACK <= px.len() || s.origin + px.len() >= img.w * img.h + PIXEL_SLACK || at <= REACH { return }
+    std.slice.copy_within(mut px, 0, at - REACH, REACH)
+    s.origin += at - REACH
+    s.cursor.at = REACH
+}
+
+/// Decodes until at least the first `until` pixels of the image are there; a match may go further. `px` has room
+/// for all pixels, or as `window_len` says when `slide` runs before every piece. False when the stream is damaged
+/// or ends early.
+@overflow(wrap)
+priv fn decode_until(img: LImage, data: [u8], mut s: LState, mut px: [u32], until: u64) -> bool {
+    let origin = s.origin
+    let stream = LStream { pool: img.pool.view_of(), width: img.w, total: img.w * img.h - origin, cache_bits: img.cache_bits }
+    let stop = until - origin
+    let (y, run) = ((origin + s.cursor.at) / img.w, 0u64)
+    // Negative while a row that began before the buffer is not finished.
+    let row = (y * img.w).to_i64() - origin.to_i64()
+    while s.cursor.at < stop {
+        let at = s.cursor.at
+        let (index, end) = (0u64, stop)
+        if img.meta.len() > 0 {
+            while at.to_i64() - row >= img.w.to_i64() {
+                row += img.w.to_i64()
+                y += 1
+                run = 0
+            }
+            if y >> img.meta_bits.to_u64() != s.tile_row {
+                s.tile_row = y >> img.meta_bits.to_u64()
+                group_runs(img, s.tile_row, mut s.runs)
+            }
+            let x = (at.to_i64() - row).to_u64()
+            while s.runs[run].end <= x { run += 1 }
+            index = s.runs[run].group
+            end = std.num.min(stop, (row + s.runs[run].end.to_i64()).to_u64())
+        }
+        let g = img.groups[index]
+        if g.flat && g.green.bits == 0 && img.pool[g.green.at.to_u64()] < ENTRY_OTHER {
+            let p = g.fixed | img.pool[g.green.at.to_u64()]
+            for i in at..end { px[i] = p }
+            if img.cache_bits > 0 { s.cache[cache_slot(p, img.cache_bits)] = p }
+            s.cursor.at = end
+            continue
+        }
+        if g.hot && !g.flat && index != s.group {
+            s.group = index
+            s.fetched ^= fetch_table(img.pool[g.green.at.to_u64()..][0..1024]) ^ fetch_table(img.pool[g.rest.to_u64()..][0..1024])
+        }
+        let near_end = s.tail.len() > 0
+        let src = if near_end { s.tail.view_of() } else { data }
+        let c = s.cursor
+        s.cursor = if g.flat || !g.hot {
+            general_run(stream, g, src, mut px, mut s.cache[..], end, c)
+        } else if img.cache_bits > 0 {
+            cached_run(stream, g, src, mut px, mut s.cache[..], end, c)
+        } else {
+            plain_run(stream, g, src, mut px, end, c)
+        }
+        if s.cursor.at == BROKEN { return false }
+        if s.cursor.at < end {
+            // Out of input: either really, or only of what can be read without looking.
+            if near_end { return false }
+            let pos = std.num.min(s.cursor.pos, data.len())
+            for b in data[pos..] { s.tail.push(b) }
+            for _ in 0..LOOP_SLACK + 8 { s.tail.push(0) }
+            s.base = s.cursor.pos
+            s.cursor.pos = 0
+        }
+    }
+    // False if more bits were taken than there are.
+    s.base + s.cursor.pos <= data.len() + (s.cursor.nbits >> 3)
+}
+
+/// Loads the tables of a hot group into the first-level cache all at once, which takes less time than waiting for
+/// one line after the other.
+@inline(never) @overflow(wrap)
+priv fn fetch_table(table: [u32]) -> u32 {
+    let sum: u32 = 0
+    let i: u64 = 0
+    while i < table.len() {
+        sum ^= table[i]
+        i += 16
+    }
+    sum
+}
+
+/// Reads a whole image without groups: a palette, or the parameters of the tiles of a transform.
+priv fn small_image(mut r: LBits, w: u64, h: u64, mut scratch: CodeScratch) -> Vec<u32> fails { pix.Error } {
+    let img = image_head(mut r, w, h, false, mut scratch)?
+    let px: Vec<u32> = Vec.filled(w * h + PIXEL_SLACK, 0)
+    let s = image_start(img, r)
+    if !decode_until(img, r.data, mut s, mut px.view_of_mut(), w * h) { fail .Malformed }
+    skip_pixels(mut r, s)
+    px.truncate(w * h)
+    px
+}

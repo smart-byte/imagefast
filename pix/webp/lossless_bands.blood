@@ -1,0 +1,250 @@
+/// From a VP8L stream to finished rows. The stream is decoded in one go, but the transforms need only the rows at
+/// hand and the last row before them: they follow in bands, on this thread or on others.
+namespace pix.webp
+
+/// A stream up to its pixels: the transforms in the order in which they were applied, and the main image.
+priv struct LPlan { w: u64, h: u64, transforms: Vec<Vp8lTransform>, img: LImage }
+
+/// Reads the transforms and the codes of a picture of `w` by `h` pixels.
+priv fn lossless_plan(mut r: LBits, w: u64, h: u64) -> LPlan fails { pix.Error } {
+    let scratch = code_scratch()
+    let transforms: Vec<Vp8lTransform> = Vec.new()
+    let seen: [bool; 4] = [false; 4]
+    let width = w
+    while lbits_flag(mut r) {
+        let kind = lbits_read(mut r, 2)
+        if seen[kind.to_u64()] { fail .Malformed }
+        seen[kind.to_u64()] = true
+        if kind == 2 {
+            transforms.push(Vp8lTransform { kind, bits: 0, width, data: Vec.new() })
+        } else if kind == 3 {
+            let n = lbits_read(mut r, 8).to_u64() + 1
+            let bits: u32 = if n > 16 { 0 } else if n > 4 { 1 } else if n > 2 { 2 } else { 3 }
+            let palette = small_image(mut r, n, 1, mut scratch)?
+            for i in 1..n { palette[i] = argb_add(palette[i], palette[i - 1]) }
+            for _ in n..1u64 << (8u32 >> bits).to_u64() { palette.push(0) }
+            transforms.push(Vp8lTransform { kind, bits, width, data: palette })
+            width = subsample(width, bits)
+        } else {
+            let bits = lbits_read(mut r, 3) + 2
+            let tiles = small_image(mut r, subsample(width, bits), subsample(h, bits), mut scratch)?
+            transforms.push(Vp8lTransform { kind, bits, width, data: tiles })
+        }
+    }
+    let img = image_head(mut r, width, h, true, mut scratch)?
+    LPlan { w, h, transforms, img }
+}
+
+/// What the finished pixels are written as.
+@derive(Copy, Eq)
+priv enum LOutput { Rgba, Green }
+
+/// Rows on their way through the transforms: `PREDICT_LEAD` pixels, the row above, the rows, `PIXEL_SLACK`.
+priv struct LBand { px: Vec<u32>, spare: Vec<u32> }
+
+/// Pixels in a band on one thread, so that it stays in the first-level cache, and on several. The rows of a band
+/// come in fours, as the predictor takes them.
+priv const BAND_PIXELS: u64 = 16384
+priv const WIDE_BAND_PIXELS: u64 = 49152
+
+priv fn band_len(w: u64, rows: u64) -> u64 { PREDICT_LEAD + (rows + 1) * w + PIXEL_SLACK }
+
+/// Whether the transform that was applied first, and so is undone last, is subtract-green. That one is left to the
+/// conversion of the finished pixels.
+priv fn green_last(p: LPlan) -> bool { p.transforms.len() > 0 && p.transforms[0].kind == 2 }
+
+/// Undoes the transforms from number `from` - 1 down to number `to`, none of which is the predictor.
+priv fn undo_range(p: LPlan, from: u64, to: u64, y: u64, rows: u64, mut b: LBand) {
+    let i = from
+    while i > to {
+        i -= 1
+        if i == 0 && green_last(p) { return }
+        let t = p.transforms[i]
+        let start = PREDICT_LEAD + t.width
+        if t.kind == 1 {
+            undo_cross_color(t, y, rows, mut b.px[start..start + rows * t.width])
+        } else if t.kind == 2 {
+            undo_subtract_green(mut b.px[start..start + rows * t.width])
+        } else {
+            let packed = subsample(t.width, t.bits)
+            grow(mut b.spare, band_len(t.width, rows))
+            expand_palette(t, rows, b.px[PREDICT_LEAD + packed..], mut b.spare[start..start + rows * t.width])
+            std.mem.swap(mut b.px, mut b.spare)
+        }
+    }
+}
+
+priv fn grow(mut v: Vec<u32>, len: u64) { if v.len() < len { v = Vec.filled(len, 0) } }
+
+/// The place of the predictor among the transforms, or their number.
+priv fn predictor_of(p: LPlan) -> u64 {
+    for i in 0..p.transforms.len() { if p.transforms[i].kind == 0 { return i } }
+    p.transforms.len()
+}
+
+/// Undoes the predictor of a band. `above` is the last row before the band and afterwards the band's last row.
+priv fn undo_band_predictor(t: Vp8lTransform, y: u64, rows: u64, mut b: LBand, mut above: Vec<u32>) {
+    let w = t.width
+    grow(mut above, w)
+    let _ = std.slice.copy_from(mut b.px[PREDICT_LEAD..PREDICT_LEAD + w], above[0..w])
+    undo_predictor(t, y, rows, mut b.px[..])
+    let _ = std.slice.copy_from(mut above[0..w], b.px[PREDICT_LEAD + rows * w..PREDICT_LEAD + (rows + 1) * w])
+}
+
+priv fn write_band(p: LPlan, output: LOutput, rows: u64, b: LBand, mut out: [u8]) {
+    write_pixels(p, output, b.px[PREDICT_LEAD + p.w..PREDICT_LEAD + (rows + 1) * p.w], mut out)
+}
+
+priv fn write_pixels(p: LPlan, output: LOutput, px: [u32], mut out: [u8]) {
+    if output == .Green { write_green(px, mut out) } else { write_rgba(px, green_last(p), mut out) }
+}
+
+/// Decodes the pixels of `p` from `r` on into `out`: four bytes each, or one for `.Green`.
+priv fn lossless_render(p: LPlan, r: LBits, output: LOutput, workers: u64, mut out: [u8]) needs { std.tasks.Tasks } fails { pix.Error } {
+    let total = p.img.w * p.h
+    // Without any other transform the pixels can be converted where they are, which is not worth another thread.
+    let direct = p.transforms.len() == (if green_last(p) { 1 } else { 0 })
+    if workers > 1 && !direct && total > 2 * WIDE_BAND_PIXELS {
+        if !render_parallel(p, r, output, std.num.max(WIDE_BAND_PIXELS / p.w & ~3, 4), mut out) { fail .Malformed }
+        return
+    }
+    let s = image_start(p.img, r)
+    let step = std.num.max(BAND_PIXELS / p.w & ~3, 4)
+    let px: Vec<u32> = Vec.filled(window_len(p.img, step * p.img.w), 0)
+    let at = predictor_of(p)
+    let count = p.transforms.len()
+    let b = LBand { px: Vec.filled(band_len(p.w, step), 0), spare: [] }
+    let above: Vec<u32> = []
+    let bytes: u64 = if output == .Green { 1 } else { 4 }
+    let y: u64 = 0
+    while y < p.h {
+        let rows = std.num.min(step, p.h - y)
+        if direct {
+            slide(p.img, mut s, mut px[..], rows * p.w)
+            if !decode_until(p.img, r.data, mut s, mut px[..], (y + rows) * p.w) { fail .Malformed }
+            let from = y * p.w - s.origin
+            write_pixels(p, output, px[from..from + rows * p.w], mut out[y * p.w * bytes..(y + rows) * p.w * bytes])
+            y += rows
+            continue
+        }
+        if !decode_rows(p.img, r.data, mut s, mut px[..], y, rows, mut b.px) { fail .Malformed }
+        if at < count {
+            undo_range(p, count, at + 1, y, rows, mut b)
+            undo_band_predictor(p.transforms[at], y, rows, mut b, mut above)
+            undo_range(p, at, 0, y, rows, mut b)
+        } else {
+            undo_range(p, count, 0, y, rows, mut b)
+        }
+        write_band(p, output, rows, b, mut out[y * p.w * bytes..(y + rows) * p.w * bytes])
+        y += rows
+    }
+}
+
+/// Decodes `rows` rows from row `y` on and copies them to their place in a band.
+priv fn decode_rows(img: LImage, data: [u8], mut s: LState, mut px: [u32], y: u64, rows: u64, mut band: [u32]) -> bool {
+    let (w, count) = (img.w, rows * img.w)
+    slide(img, mut s, mut px, count)
+    if !decode_until(img, data, mut s, mut px, (y + rows) * w) { return false }
+    let from = y * w - s.origin
+    let _ = std.slice.copy_from(mut band[PREDICT_LEAD + w..PREDICT_LEAD + w + count], px[from..from + count])
+    true
+}
+
+/// What the threads of `render_parallel` hand to each other. Band `i` is ready when row `2 i` of `track` is done;
+/// the last row of band `i` lies in `above[i]` when row `2 i + 1` is.
+priv struct LShared {
+    track: Vp8Track,
+    bands: Vec<std.sync.Mutex<Vec<u32>>>,
+    above: Vec<std.sync.Mutex<Vec<u32>>>,
+    /// Buffers to use again.
+    free: std.sync.Mutex<Vec<Vec<u32>>>,
+    broken: std.sync.Atomic<u64>,
+}
+
+/// The thread that gets the first band decodes the stream and copies each band out as soon as it is there. The
+/// others transform bands of `step` rows, a multiple of four; only the predictor has to wait for the band before.
+priv fn render_parallel(p: LPlan, r: LBits, output: LOutput, step: u64, mut out: [u8]) -> bool needs { std.tasks.Tasks } {
+    let count = (p.h + step - 1) / step
+    let shared = LShared {
+        track: vp8_track(2 * count, 1),
+        bands: [],
+        above: [],
+        free: std.sync.Mutex.new(Vec.new<Vec<u32>>()),
+        broken: std.sync.Atomic.new<u64>(0),
+    }
+    for _ in 0..count {
+        shared.bands.push(std.sync.Mutex.new([]))
+        shared.above.push(std.sync.Mutex.new([]))
+    }
+    let bytes: u64 = if output == .Green { 1 } else { 4 }
+    std.tasks.par_for_chunks_mut(mut out, step * p.w * bytes) { i, mut chunk =>
+        let rows = std.num.min(step, p.h - i * step)
+        if i == 0 {
+            decode_bands(p, r, step, count, output, shared, mut chunk)
+        } else {
+            let _ = vp8_wait(shared.track, 2 * i, 1)
+            finish_band(p, output, i, i * step, rows, shared, mut chunk)
+        }
+    }
+    let LShared { track, bands, above, free, broken } = move shared
+    vp8_untrack(move track)
+    for m in move bands { std.sync.Mutex.into_inner(move m) }
+    for m in move above { std.sync.Mutex.into_inner(move m) }
+    std.sync.Mutex.into_inner(move free)
+    std.sync.Atomic.into_inner(move broken) == 0
+}
+
+/// Decodes the stream for all bands and finishes the first one.
+priv fn decode_bands(p: LPlan, r: LBits, step: u64, count: u64, output: LOutput, shared: LShared, mut out: [u8]) {
+    let w = p.img.w
+    let px: Vec<u32> = Vec.filled(window_len(p.img, step * w), 0)
+    let s = image_start(p.img, r)
+    for i in 0..count {
+        let y = i * step
+        let rows = std.num.min(step, p.h - y)
+        let band = shared.free.with { mut f => f.try_pop().unwrap_or([]) }
+        grow(mut band, band_len(p.w, step))
+        if !decode_rows(p.img, r.data, mut s, mut px.view_of_mut(), y, rows, mut band) {
+            shared.broken.store(1, .SeqCst)
+            for k in i..count { vp8_publish(shared.track, 2 * k, 1) }
+            return
+        }
+        let bands = shared.bands.view_of()
+        bands[i].with { mut b => b = move band }
+        vp8_publish(shared.track, 2 * i, 1)
+        if i == 0 { finish_band(p, output, 0, 0, rows, shared, mut out) }
+    }
+}
+
+/// Transforms band `i`, whose first row is `y`, once its pixels are there. The band after it may already wait for this
+/// one, so the end is announced in a damaged stream too.
+priv fn finish_band(p: LPlan, output: LOutput, i: u64, y: u64, rows: u64, shared: LShared, mut out: [u8]) {
+    transform_band(p, output, i, y, rows, shared, mut out)
+    vp8_publish(shared.track, 2 * i + 1, 1)
+}
+
+priv fn transform_band(p: LPlan, output: LOutput, i: u64, y: u64, rows: u64, shared: LShared, mut out: [u8]) {
+    if shared.broken.load(.SeqCst) != 0 { return }
+    let bands = shared.bands.view_of()
+    let b = LBand { px: bands[i].with { mut b => std.mem.take(mut b) }, spare: [] }
+    let at = predictor_of(p)
+    let count = p.transforms.len()
+    if at < count {
+        undo_range(p, count, at + 1, y, rows, mut b)
+        if i > 0 {
+            let _ = vp8_wait(shared.track, 2 * i - 1, 1)
+            if shared.broken.load(.SeqCst) != 0 { return }
+        }
+        let ends = shared.above.view_of()
+        let above = if i > 0 { ends[i - 1].with { mut a => std.mem.take(mut a) } } else { [] }
+        undo_band_predictor(p.transforms[at], y, rows, mut b, mut above)
+        ends[i].with { mut a => a = move above }
+        vp8_publish(shared.track, 2 * i + 1, 1)
+        undo_range(p, at, 0, y, rows, mut b)
+    } else {
+        undo_range(p, count, 0, y, rows, mut b)
+    }
+    write_band(p, output, rows, b, mut out)
+    let LBand { px, spare: _ } = move b
+    shared.free.with { mut f => f.push(move px) }
+}

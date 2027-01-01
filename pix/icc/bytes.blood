@@ -1,0 +1,20 @@
+/// Big-endian reads from profile bytes. A read past the end is `Malformed`, never a trap.
+namespace pix.icc
+
+priv fn be_u8(b: [u8], at: u64) -> u64 fails { pix.Error } {
+    if at >= b.len() { fail .Malformed }
+    b[at].to_u64()
+}
+
+priv fn be_u16(b: [u8], at: u64) -> u32 fails { pix.Error } {
+    if at > b.len() || b.len() - at < 2 { fail .Malformed }
+    std.bytes.load_u16_be(b, at).to_u32()
+}
+
+priv fn be_u32(b: [u8], at: u64) -> u32 fails { pix.Error } {
+    if at > b.len() || b.len() - at < 4 { fail .Malformed }
+    std.bytes.load_u32_be(b, at)
+}
+
+/// A signed 15.16 fixed-point number.
+priv fn be_s15(b: [u8], at: u64) -> f64 fails { pix.Error } { be_u32(b, at)?.to_i32().to_f64() / 65536.0 }

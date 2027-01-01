@@ -1,0 +1,119 @@
+/// Puts the indices of a frame on the screen as RGBA.
+namespace pix.gif
+
+/// The colours of one frame as little-endian RGBA; the transparent index has none.
+priv struct Inks { colors: [u32; 256], transparent: u32 }
+
+/// Indices past the end of the table are black. Without any table, indices are shades of gray.
+priv fn inks_of(b: [u8], p: Piece) -> Inks {
+    let inks = Inks { colors: [0xff00_0000; 256], transparent: p.transparent }
+    for i in 0..256u64 {
+        let at = p.table.at + i * 3
+        if p.table.count == 0 {
+            inks.colors[i] = 0xff00_0000 | (i.to_u32() * 0x01_0101)
+        } else if i < p.table.count && at + 3 <= b.len() {
+            inks.colors[i] = 0xff00_0000 | std.bytes.load_u24_le(b, at)
+        }
+    }
+    if p.transparent != NO_INDEX { inks.colors[p.transparent.to_u64() & 255] = 0 }
+    inks
+}
+
+/// Row of the stream that holds row `y` of a frame. Interlaced frames store every eighth row first, then the rows
+/// between them in three more passes.
+priv fn stream_row(p: Piece, y: u64) -> u64 {
+    if !p.interlace { return y }
+    if y % 8 == 0 { return y / 8 }
+    let first = (p.h + 7) / 8
+    if y % 8 == 4 { return first + y / 8 }
+    let second = first + (p.h + 3) / 8
+    if y % 4 == 2 { return second + y / 4 }
+    second + (p.h + 1) / 4 + y / 2
+}
+
+/// Draws what a frame has in the screen rows `top..top + rows`. `band` holds those rows, `wide` pixels each.
+/// On a `blank` band transparent pixels need not be told apart.
+priv fn paint(mut band: [u8], wide: u64, top: u64, rows: u64, p: Piece, s: Strand, inks: Inks, blank: bool) {
+    if p.x >= wide { return }
+    let width = std.num.min(p.w, wide - p.x)
+    for y in std.num.max(top, p.y)..std.num.min(top + rows, p.y + p.h) {
+        let left = ((y - top) * wide + p.x) * 4
+        let row = stream_row(p, y - p.y) * p.w
+        each_run(s, row, width) { run, x =>
+            if blank || inks.transparent == NO_INDEX {
+                ink(run, inks, mut band[left + x * 4..left + (x + run.len()) * 4])
+            } else {
+                ink_over(run, inks, mut band[left + x * 4..left + (x + run.len()) * 4])
+            }
+        }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn two(inks: Inks, pair: u64) -> u64 {
+    inks.colors[pair & 255].to_u64() | (inks.colors[(pair >> 8) & 255].to_u64() << 32)
+}
+
+/// Writes the colours of eight indices.
+@inline(always) @overflow(wrap)
+priv fn eight(inks: Inks, v: u64, mut out: [u8]) requires out.len() == 32 {
+    std.bytes.store_u64_le_slice(mut out, 0, two(inks, v))
+    std.bytes.store_u64_le_slice(mut out, 8, two(inks, v >> 16))
+    std.bytes.store_u64_le_slice(mut out, 16, two(inks, v >> 32))
+    std.bytes.store_u64_le_slice(mut out, 24, two(inks, v >> 48))
+}
+
+/// Writes the colour of every index.
+@inline(never) @overflow(wrap)
+priv fn ink(run: [u8], inks: Inks, mut out: [u8]) {
+    let n = run.len()
+    if out.len() != n * 4 || n > ONE { return }
+    let i: u64 = 0
+    while i + 8 <= n {
+        eight(inks, std.bytes.load_u64_le(run, i), mut out[i * 4..i * 4 + 32])
+        i += 8
+    }
+    while i < n {
+        std.bytes.store_u32_le_slice(mut out, i * 4, inks.colors[run[i].to_u64()])
+        i += 1
+    }
+}
+
+/// The same, but transparent pixels keep what is there. Runs of 16 that are all transparent or all opaque go fast.
+@inline(never) @overflow(wrap)
+priv fn ink_over(run: [u8], inks: Inks, mut out: [u8]) {
+    let n = run.len()
+    if out.len() != n * 4 || n > ONE { return }
+    let hole = std.simd.u8x16.splat(inks.transparent.to_u8())
+    let i: u64 = 0
+    while i < n {
+        let end = std.num.min(i + 16, n)
+        if end == i + 16 {
+            let holes = std.simd.boolx16.bitmask(std.simd.u8x16.load(run, i) == hole)
+            if holes == 0xffff {
+                i = end
+                continue
+            }
+            if holes == 0 {
+                eight(inks, std.bytes.load_u64_le(run, i), mut out[i * 4..i * 4 + 32])
+                eight(inks, std.bytes.load_u64_le(run, i + 8), mut out[i * 4 + 32..i * 4 + 64])
+                i = end
+                continue
+            }
+        }
+        while i < end {
+            let color = inks.colors[run[i].to_u64()]
+            let old = std.bytes.load_u32_le(out, i * 4)
+            std.bytes.store_u32_le_slice(mut out, i * 4, if color == 0 { old } else { color })
+            i += 1
+        }
+    }
+}
+
+/// Makes the part of a frame's rectangle that lies in the rows `top..top + rows` transparent.
+priv fn wipe(mut band: [u8], wide: u64, top: u64, rows: u64, p: Piece) {
+    let (x0, x1) = (std.num.min(p.x, wide), std.num.min(p.x + p.w, wide))
+    for y in std.num.max(top, p.y)..std.num.min(top + rows, p.y + p.h) {
+        std.slice.fill<u8>(mut band[((y - top) * wide + x0) * 4..((y - top) * wide + x1) * 4], 0)
+    }
+}

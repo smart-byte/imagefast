@@ -1,0 +1,356 @@
+/// Sequential JPEG data to plain samples, without any colour conversion: four inks, single planes and 12 bits, which
+/// `pix.jpeg` does not hand out. Everything else goes there, since this decoder is a simple one.
+namespace pix.tiff
+
+@derive(Copy)
+priv struct JpegPart { id: u8, h: u64, v: u64, quant: u64, dc: u64, ac: u64 }
+
+/// Codes of up to 9 bits as `length << 8 | symbol`, and the bounds of longer ones.
+priv struct JpegCodes {
+    short: [u16; 512],
+    /// The first code of each length, the first one behind it, and where its symbols start.
+    first: [u32; 17],
+    end: [u32; 17],
+    from: [u32; 17],
+    symbols: [u8; 256],
+}
+
+pub struct PlainJpeg {
+    priv quant: [[i32; 64]; 4] = [[0; 64]; 4],
+    /// DC tables 0 to 3, then the AC tables.
+    priv codes: Vec<JpegCodes> = [],
+    priv parts: Vec<JpegPart> = [],
+    priv w: u64 = 0,
+    priv h: u64 = 0,
+    priv bits: u64 = 8,
+    priv restart: u64 = 0,
+    priv planes: Vec<Vec<u16>> = [],
+}
+
+priv const JPEG_ORDER: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+]
+
+pub fn PlainJpeg.new(tables: [u8]) -> PlainJpeg {
+    let empty = JpegCodes { short: [0; 512], first: [0; 17], end: [0; 17], from: [0; 17], symbols: [0; 256] }
+    let j = PlainJpeg { codes: [empty.clone() for _ in 0..8] }
+    // Tables that are broken will be missed when a block needs them.
+    if (try j.read_markers(tables)) is .Err(_) { j.parts.clear() }
+    j
+}
+
+/// Decodes `src`, a block `w` pixels wide, into rows of interleaved samples of `bits` bits with `n` samples each. Its picture
+/// may have `most` pixels. Returns the number of bytes, 0 if nothing could be decoded.
+pub fn PlainJpeg.decode(mut j: PlainJpeg, src: [u8], w: u64, most: u64, n: u64, bits: u64, mut out: [u8]) -> u64 {
+    j.parts.clear()
+    j.restart = 0
+    let .Ok(at) = try j.read_markers(src) else { return 0 }
+    if j.parts.len() != n || j.bits != bits || j.w * j.h == 0 { return 0 }
+    let rows = std.num.min(out.len() / ((w * n * bits + 7) / 8), j.h)
+    let (max_h, max_v) = j.largest()
+    // A frame much larger than its block would get planes out of all proportion. Each block takes at least one bit.
+    let units = ((j.w + max_h * 8 - 1) / (max_h * 8)) * ((j.h + max_v * 8 - 1) / (max_v * 8))
+    if units / 8 > src.len() - at + 4096 || j.w * j.h > most { return 0 }
+    j.scan(src, at)
+    let line = (w * n * bits + 7) / 8
+    for y in 0..rows { j.pack_row(y, w, max_h, max_v, mut out[y * line..(y + 1) * line]) }
+    rows * line
+}
+
+priv fn PlainJpeg.largest(j: view PlainJpeg) -> (u64, u64) {
+    let (h, v): (u64, u64) = (1, 1)
+    for p in j.parts {
+        h = std.num.max(h, p.h)
+        v = std.num.max(v, p.v)
+    }
+    (h, v)
+}
+
+/// Reads all markers up to the first scan and returns where its data starts, or the end if there is none.
+priv fn PlainJpeg.read_markers(mut j: PlainJpeg, src: [u8]) -> u64 fails { pix.Error } {
+    let at: u64 = 2
+    while at + 4 <= src.len() {
+        if src[at] != 255 {
+            at += 1
+            continue
+        }
+        let marker = src[at + 1]
+        if marker == 255 || marker == 0 || marker == 0xd8 || (marker >= 0xd0 && marker <= 0xd7) {
+            at += if marker == 255 { 1 } else { 2 }
+            continue
+        }
+        if marker == 0xd9 { break }
+        let len = std.bytes.load_u16_be(src, at + 2).to_u64()
+        if len < 2 || at + 2 + len > src.len() { fail .Malformed }
+        let body = src[at + 4..at + 2 + len]
+        at += 2 + len
+        match marker {
+            0xdb => j.read_quant(body)?,
+            0xc4 => j.read_codes(body)?,
+            0xc0 | 0xc1 => j.read_frame(body)?,
+            0xdd => if body.len() >= 2 { j.restart = std.bytes.load_u16_be(body, 0).to_u64() },
+            0xda => {
+                j.read_scan(body)?
+                return at
+            },
+            0xc2 | 0xc3 | 0xc5 | 0xc6 | 0xc7 | 0xc9 | 0xca | 0xcb | 0xcd | 0xce | 0xcf => fail .Unsupported,
+            _ => {},
+        }
+    }
+    src.len()
+}
+
+priv fn PlainJpeg.read_quant(mut j: PlainJpeg, body: [u8]) fails { pix.Error } {
+    let at: u64 = 0
+    while at < body.len() {
+        let (wide, slot) = (body[at] >> 4 != 0, (body[at] & 15).to_u64())
+        let size: u64 = if wide { 128 } else { 64 }
+        if slot > 3 || at + 1 + size > body.len() { fail .Malformed }
+        for i in 0..64u64 {
+            j.quant[slot][JPEG_ORDER[i].to_u64()] = if wide { std.bytes.load_u16_be(body, at + 1 + i * 2).to_i32() } else { body[at + 1 + i].to_i32() }
+        }
+        at += 1 + size
+    }
+}
+
+priv fn PlainJpeg.read_codes(mut j: PlainJpeg, body: [u8]) fails { pix.Error } {
+    let at: u64 = 0
+    while at + 17 <= body.len() {
+        let slot = (body[at] >> 4).to_u64() * 4 + (body[at] & 15).to_u64()
+        if body[at] & 15 > 3 || body[at] >> 4 > 1 { fail .Malformed }
+        let c = JpegCodes { short: [0; 512], first: [0; 17], end: [0; 17], from: [0; 17], symbols: [0; 256] }
+        let (code, count): (u32, u64) = (0, 0)
+        for len in 1..17u64 {
+            let n = body[at + len].to_u64()
+            if count + n > 256 || at + 17 + count + n > body.len() { fail .Malformed }
+            c.first[len] = code
+            c.from[len] = count.to_u32()
+            for i in 0..n {
+                let symbol = body[at + 17 + count + i]
+                c.symbols[count + i] = symbol
+                if len <= 9 {
+                    let start = (code.to_u64() + i) << (9 - len)
+                    for k in start..std.num.min(start + (1u64 << (9 - len)), 512) { c.short[k] = (len << 8).to_u16() | symbol.to_u16() }
+                }
+            }
+            count += n
+            code += n.to_u32()
+            c.end[len] = code
+            code = code << 1
+        }
+        j.codes[slot] = move c
+        at += 17 + count
+    }
+}
+
+priv fn PlainJpeg.read_frame(mut j: PlainJpeg, body: [u8]) fails { pix.Error } {
+    if body.len() < 6 || body.len() < 6 + body[5].to_u64() * 3 { fail .Malformed }
+    j.bits = body[0].to_u64()
+    j.h = std.bytes.load_u16_be(body, 1).to_u64()
+    j.w = std.bytes.load_u16_be(body, 3).to_u64()
+    j.parts.clear()
+    for i in 0..body[5].to_u64() {
+        let (id, size, quant) = (body[6 + i * 3], body[7 + i * 3], body[8 + i * 3].to_u64())
+        let (h, v) = ((size >> 4).to_u64(), (size & 15).to_u64())
+        if h == 0 || v == 0 || h > 4 || v > 4 || quant > 3 { fail .Malformed }
+        j.parts.push(JpegPart { id, h, v, quant, dc: 0, ac: 0 })
+    }
+    // A single component has no units of several blocks.
+    if j.parts.len() == 1 { j.parts[0] = JpegPart { h: 1, v: 1, ..j.parts[0] } }
+}
+
+/// Only scans with all components are common in TIFF files.
+priv fn PlainJpeg.read_scan(mut j: PlainJpeg, body: [u8]) fails { pix.Error } {
+    let n = j.parts.len()
+    if n == 0 || body.len() < 1 + n * 2 || body[0].to_u64() != n { fail .Unsupported }
+    for i in 0..n {
+        let (dc, ac) = ((body[2 + i * 2] >> 4).to_u64(), (body[2 + i * 2] & 15).to_u64())
+        if dc > 3 || ac > 3 { fail .Malformed }
+        j.parts[i].dc = dc
+        j.parts[i].ac = ac
+    }
+}
+
+/// Entropy coded data without its stuffing. The highest `count` bits of `window` come next.
+@derive(Copy)
+priv struct JpegBits { src: [u8], at: u64, window: u64, count: u64 }
+
+@inline @overflow(wrap)
+priv fn JpegBits.fill(mut b: JpegBits) {
+    while b.count <= 48 {
+        let byte: u64 = 0
+        if b.at < b.src.len() {
+            byte = b.src[b.at].to_u64()
+            if byte != 255 {
+                b.at += 1
+            } else if b.at + 1 < b.src.len() && b.src[b.at + 1] == 0 {
+                b.at += 2
+            } else {
+                // Zeros stand in for what lies behind a marker.
+                byte = 0
+            }
+        }
+        b.window = b.window | byte << (56 - b.count)
+        b.count += 8
+    }
+}
+
+@inline @overflow(wrap)
+priv fn JpegBits.take(mut b: JpegBits, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    let v = b.window >> (64 - n)
+    b.window = b.window << n
+    b.count = b.count - n
+    v
+}
+
+@overflow(wrap)
+priv fn JpegBits.symbol(mut b: JpegBits, c: view JpegCodes) -> u64 {
+    b.fill()
+    let entry = c.short[b.window >> 55].to_u64()
+    if entry != 0 {
+        let _ = b.take(entry >> 8)
+        return entry & 255
+    }
+    for len in 10..17u64 {
+        let code = (b.window >> (64 - len)).to_u32()
+        if code < c.end[len] && code >= c.first[len] {
+            let _ = b.take(len)
+            return c.symbols[(c.from[len] + code - c.first[len]).to_u64() & 255].to_u64()
+        }
+    }
+    let _ = b.take(16)
+    0
+}
+
+/// `size` bits as a signed number: the lower half of the codes stands for negative ones.
+@inline @overflow(wrap)
+priv fn JpegBits.value(mut b: JpegBits, size: u64) -> i32 {
+    if size == 0 { return 0 }
+    b.fill()
+    let v = b.take(size).to_i32()
+    if v >> (size - 1).to_i32() == 0 { v - (1i32 << size.to_i32()) + 1 } else { v }
+}
+
+/// Goes behind the next restart marker.
+priv fn JpegBits.restart(mut b: JpegBits) {
+    b.window = 0
+    b.count = 0
+    while b.at + 1 < b.src.len() {
+        if b.src[b.at] == 255 && b.src[b.at + 1] >= 0xd0 && b.src[b.at + 1] <= 0xd7 {
+            b.at += 2
+            return
+        }
+        b.at += 1
+    }
+}
+
+/// Decodes the scan at `at` into the planes.
+priv fn PlainJpeg.scan(mut j: PlainJpeg, src: [u8], at: u64) {
+    let (max_h, max_v) = j.largest()
+    let across = (j.w + max_h * 8 - 1) / (max_h * 8)
+    let down = (j.h + max_v * 8 - 1) / (max_v * 8)
+    j.planes = [Vec.filled<u16>(across * p.h * down * p.v * 64, 0) for p in j.parts]
+    let b = JpegBits { src, at, window: 0, count: 0 }
+    let before: Vec<i32> = Vec.filled<i32>(j.parts.len(), 0)
+    for unit in 0..across * down {
+        if j.restart > 0 && unit > 0 && unit % j.restart == 0 {
+            b.restart()
+            std.slice.fill(mut before, 0)
+        }
+        for i in 0..j.parts.len() {
+            let p = j.parts[i]
+            let stride = across * p.h * 8
+            for k in 0..p.h * p.v {
+                let (values, last) = b.block(j.codes[p.dc], j.codes[4 + p.ac], j.quant[p.quant], mut before[i])
+                let (x, y) = ((unit % across * p.h + k % p.h) * 8, (unit / across * p.v + k / p.h) * 8)
+                put_block(values, last, j.bits, mut j.planes[i], y * stride + x, stride)
+            }
+        }
+    }
+}
+
+/// The coefficients of one block, and the place of the last one that is not 0.
+priv fn JpegBits.block(mut b: JpegBits, dc: view JpegCodes, ac: view JpegCodes, quant: [i32; 64], mut before: i32) -> ([i32; 64], u64) {
+    let out: [i32; 64] = [0; 64]
+    before = before.wrapping_add(b.value(std.num.min(b.symbol(dc), 16)))
+    out[0] = before.wrapping_mul(quant[0])
+    let (k, last): (u64, u64) = (1, 0)
+    while k < 64 {
+        let symbol = b.symbol(ac)
+        let (run, size) = (symbol >> 4, symbol & 15)
+        if size == 0 {
+            if run != 15 { break }
+            k += 16
+            continue
+        }
+        k += run
+        if k > 63 { break }
+        let place = JPEG_ORDER[k].to_u64()
+        out[place] = b.value(size).wrapping_mul(quant[place])
+        last = k
+        k += 1
+    }
+    (out, last)
+}
+
+/// One dimension of libjpeg's accurate integer transform, with 13 fractional bits: eight values from `at`, `step` apart.
+@inline(always) @overflow(wrap)
+priv fn transform(mut v: [i32; 64], at: u64, step: u64, shift: i32) {
+    let i = at & 63
+    let (v0, v1, v2, v3) = (v[i], v[(i + step) & 63], v[(i + step * 2) & 63], v[(i + step * 3) & 63])
+    let (v4, v5, v6, v7) = (v[(i + step * 4) & 63], v[(i + step * 5) & 63], v[(i + step * 6) & 63], v[(i + step * 7) & 63])
+    let round = 1i32 << (shift - 1)
+    let (sum, difference) = ((v0 + v4) * 8192 + round, (v0 - v4) * 8192 + round)
+    let (low, high) = (v2 * 4433 - v6 * 10704, v2 * 10703 + v6 * 4433)
+    let e: [i32; 4] = [sum + high, difference + low, difference - low, sum - high]
+    let o: [i32; 4] = [
+        v1 * 11363 + v3 * 9633 + v5 * 6437 + v7 * 2260, v1 * 9633 - v3 * 2259 - v5 * 11362 - v7 * 6436,
+        v1 * 6437 - v3 * 11362 + v5 * 2261 + v7 * 9633, v1 * 2260 - v3 * 6436 + v5 * 9633 - v7 * 11363,
+    ]
+    for k in 0..4u64 {
+        v[(i + step * k) & 63] = (e[k] + o[k]) >> shift
+        v[(i + step * (7 - k)) & 63] = (e[k] - o[k]) >> shift
+    }
+}
+
+@overflow(wrap)
+priv fn put_block(values: [i32; 64], last: u64, bits: u64, mut plane: Vec<u16>, at: u64, stride: u64) {
+    let (top, middle) = ((1i32 << bits.to_i32()) - 1, 1i32 << (bits - 1).to_i32())
+    let v = values
+    // Between the two passes 8-bit data has two fractional bits, 12-bit data one.
+    let spare: i32 = if bits == 8 { 2 } else { 1 }
+    if last == 0 {
+        std.slice.fill(mut v, ((values[0] << spare) + (1i32 << (spare + 2))) >> (spare + 3))
+    } else {
+        for x in 0..8u64 { transform(mut v, x, 8, 13 - spare) }
+        for y in 0..8u64 { transform(mut v, y * 8, 1, 16 + spare) }
+    }
+    for y in 0..8u64 {
+        for x in 0..8u64 { plane[at + y * stride + x] = std.num.clamp(v[y * 8 + x] + middle, 0, top).to_u16() }
+    }
+}
+
+/// Writes row `y` as `w` pixels, repeating samples of planes that are smaller.
+priv fn PlainJpeg.pack_row(j: view PlainJpeg, y: u64, w: u64, max_h: u64, max_v: u64, mut out: [u8]) {
+    let n = j.parts.len()
+    let across = (j.w + max_h * 8 - 1) / (max_h * 8)
+    for i in 0..n {
+        let p = j.parts[i]
+        let line = y * p.v / max_v * (across * p.h * 8)
+        for x in 0..std.num.min(w, across * max_h * 8) {
+            let v = j.planes[i][line + x * p.h / max_h]
+            let at = x * n + i
+            if j.bits == 8 {
+                out[at] = v.to_u8()
+            } else if at % 2 == 0 {
+                out[at / 2 * 3] = (v >> 4).to_u8()
+                out[at / 2 * 3 + 1] |= (v << 4).to_u8()
+            } else {
+                out[at / 2 * 3 + 1] |= (v >> 8).to_u8()
+                out[at / 2 * 3 + 2] = v.to_u8()
+            }
+        }
+    }
+}

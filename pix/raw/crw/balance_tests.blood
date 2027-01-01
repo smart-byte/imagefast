@@ -1,0 +1,51 @@
+namespace pix.raw.crw
+
+/// The gains that a file of this model with a white balance setting and one more record tells.
+priv fn gains_with(model: str, setting: u64, record: Item) -> Option<[f32; 3]> {
+    let file = crw(picture(64, 8, 1023, 1), 64, 0, false, model, [shorts(SHOT, 16, [(7, setting)]), item(record.kind, record.data)])
+    recorded_gains(records_of(file)?)
+}
+
+test "white balance comes from the record of each family" {
+    let twice: Option<[f32; 3]> = .Some([2.0, 1.0, 1.5])
+    // EOS from the D60 on, a short record and one with a set for each setting.
+    assert gains_with("Canon EOS D60", 0, shorts(BALANCE_EOS, 10, [(1, 1000), (2, 500), (3, 500), (4, 750)])) == twice
+    assert gains_with("Canon EOS 10D", 2, shorts(BALANCE_EOS, 60, [(13, 1000), (14, 500), (15, 500), (16, 750)])) == twice
+    // PowerShot G2, S30 and S40.
+    assert gains_with("Canon PowerShot G2", 0, shorts(BALANCE_OLD, 60, [(50, 500), (51, 1000), (52, 750), (53, 500)])) == twice
+    // EOS D30, which has another record of that kind too.
+    let inverse = shorts(BALANCE_KEYED, 384, [(36, 300), (37, 600), (38, 600), (39, 400)])
+    assert gains_with("Canon EOS D30", 1, inverse) == twice
+    assert gains_with("Canon EOS D30", 0, inverse) is .None
+    // Later PowerShots, without and with a key.
+    assert gains_with("Canon PowerShot G5", 1, shorts(BALANCE_KEYED, 200, [(48, 500), (49, 1000), (50, 750), (51, 500)])) == twice
+    assert gains_with("Canon PowerShot G5", 0, shorts(BALANCE_KEYED, 200, [(40, 500), (41, 1000), (42, 750), (43, 500)])) is .None
+    let hidden = [(0u64, 0x410u64), (52, 500 ^ 0x410), (53, 1000 ^ 0x45f3), (54, 750 ^ 0x410), (55, 500 ^ 0x45f3)]
+    assert gains_with("Canon PowerShot G6", 1, shorts(BALANCE_KEYED, 200, hidden)) == twice
+    assert gains_with("Canon PowerShot Pro1", 1, shorts(BALANCE_KEYED, 200, hidden)) == twice
+    // Nothing there, or nothing that makes sense.
+    assert gains_with("Canon PowerShot G6", 1, shorts(BALANCE_KEYED, 8, [])) is .None
+    assert gains_with("Canon EOS 10D", 0, shorts(BALANCE_EOS, 10, [(1, 60000), (2, 5), (3, 5), (4, 750)])) is .None
+}
+
+test "without a record most of the picture is made grey" {
+    let (w, h) = (640u64, 480u64)
+    let samples: Vec<u16> = []
+    for y in 0..h {
+        for x in 0..w {
+            let light = 200 + (x / 32 + y / 32) % 7 * 100
+            // A part of one colour, a dark part and a part that is too bright do not count.
+            let place = (y & 1) * 2 + (x & 1)
+            let v: u64 = if y < 96 { 4095 } else if y < 128 { 3 } else if x < 96 { [3000u64, 400, 400, 200][place] } else {
+                [light, light * 2, light * 2, light * 4 / 3][place]
+            }
+            samples.push((v + 64).to_u16())
+        }
+    }
+    let f = pix.raw.sensor.Frame { w, h, crop: pix.raw.sensor.Area.whole(w, h), orientation: .Up }
+    let g = grey_gains(samples, f, [64; 4], 4095) ?? [0.0; 3]
+    assert (g[0] - 2.0).abs() < 0.01 && g[1] == 1.0 && (g[2] - 1.5).abs() < 0.01
+    assert grey_gains(Vec.filled<u16>(w * h, 4095), f, [64; 4], 4095) is .None
+    // The gains for daylight of a camera that sees as sRGB does are nearly 1.
+    for v in daylight_gains(pix.raw.matrix.srgb().from_xyz) { assert (v - 1.0).abs() < 0.01 }
+}

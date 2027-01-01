@@ -1,0 +1,426 @@
+/// The entropy coder of the codestream: a context map, prefix or ANS codes, tokens with extra bits
+/// (hybrid integers) and copies of earlier values. Follows libjxl's dec_ans.{h,cc} and
+/// dec_context_map.cc (BSD-3).
+namespace pix.jxl
+
+/// The codes of one entropy-coded section, shared by all readers of it. `map` gives the cluster of a
+/// context; everything else is indexed by cluster.
+priv struct Codes {
+    pub map: Vec<u8>,
+    pub prefix: bool,
+    pub log_alpha: u64,
+    pub configs: Vec<TokenConfig>,
+    pub copies: Option<Copies>,
+    /// Entries that lead from the bits straight to a value, see `entry_of`: the root tables of prefix codes, then
+    /// the second-level ones.
+    pub table: Vec<u64>,
+    /// The two entries of each slot of the ANS tables.
+    pub slots: Vec<[u64; 2]>,
+}
+
+/// How a token splits into a value and extra bits.
+@derive(Copy)
+priv struct TokenConfig { pub split: u64, pub msb: u64, pub lsb: u64 }
+
+/// Tokens from `first` on copy at least `min_length` values; `length` decodes how many, and the
+/// distance is coded with `distance_cluster`.
+@derive(Copy)
+priv struct Copies { pub first: u64, pub min_length: u64, pub length: TokenConfig, pub distance_cluster: u64 }
+
+priv const WINDOW: u64 = 1048576
+priv const NEARBY_COUNT: u64 = 120
+
+/// The part of an entry that depends on the token: from bit 38 on the value without its extra bits, their
+/// number in 29..34 and how far they are shifted in 35..38. `SPECIAL` marks tokens that copy and rare forms; they have
+/// the token itself in place of the value, and no extra bits.
+///
+/// The bits below 29 belong to the code. Prefix entries have the code length in 0..4; `LINK` marks one that leads
+/// to a second table, whose index width is in 0..4 and whose position begins at bit 38. ANS entries have the
+/// symbol's count in 16..29, and from bit 51 on what the lower part of the state has to move by to become the
+/// position within the symbol. The first of a slot has in 0..16 the end of the states that belong to it.
+priv const EXTRAS_AT: u64 = 29
+priv const SHIFT_AT: u64 = 35
+priv const SPECIAL: u64 = 1 << 34
+priv const VALUE_AT: u64 = 38
+priv const LINK: u64 = 2048
+/// Set in entries whose value is not complete.
+priv const UNFINISHED: u64 = SPECIAL | (31 << 29)
+priv const ANS_VALUES: u64 = 8192
+priv const COUNT_AT: u64 = 16
+priv const MOVE_AT: u64 = 51
+
+/// `room` is the number of values that the entry has bits for.
+@overflow(wrap)
+priv fn entry_of(cfg: TokenConfig, token: u64, first_copy: u64, room: u64) -> u64 {
+    let e = describe(cfg, token)
+    let (n, shift, value) = (e & 31, (e >> 5) & 31, e >> 16)
+    if token >= first_copy || shift > 7 || value >= room { return SPECIAL | (token << VALUE_AT) }
+    (n << EXTRAS_AT) | (shift << SHIFT_AT) | (value << VALUE_AT)
+}
+
+/// Combines the prefix tables with what their symbols stand for.
+@overflow(wrap)
+priv fn join_prefix(codes: Vec<u32>, configs: Vec<TokenConfig>, owners: Vec<u8>, first_copy: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(codes.len())
+    for i in 0..codes.len() {
+        let c = codes[i].to_u64()
+        if c & 16 != 0 {
+            out.push(LINK | ((c >> 5) & 7) | ((c >> 8) << VALUE_AT))
+            continue
+        }
+        let len = c & 15
+        let e = entry_of(configs[owners[i].to_u64()], c >> 8, first_copy, 1 << 25)
+        let n = (e >> EXTRAS_AT) & 31
+        if i < configs.len() * ROOT_SIZE && len + n <= ROOT_BITS && n > 0 {
+            // The extra bits are part of the index already.
+            let extra = ((i % ROOT_SIZE) >> len) & ((1u64 << n) - 1)
+            e = ((e >> VALUE_AT) + (extra << ((e >> SHIFT_AT) & 7))) << VALUE_AT
+            len += n
+        }
+        out.push(e | len)
+    }
+    out
+}
+
+/// The slices of `Codes` that a loop over symbols needs.
+@derive(Copy)
+priv struct CodeView { pub table: [u64], pub slots: [[u64; 2]], pub log_alpha: u64, pub configs: [TokenConfig] }
+
+@inline(always)
+priv fn view_codes(c: Codes) -> CodeView {
+    CodeView { table: c.table.view_of(), slots: c.slots.view_of(), log_alpha: c.log_alpha, configs: c.configs.view_of() }
+}
+
+/// Where the entries of a cluster begin.
+@inline(always) @overflow(wrap)
+priv fn root_of(c: CodeView, prefix: bool, cluster: u64) -> u64 { if prefix { cluster * ROOT_SIZE } else { cluster << c.log_alpha } }
+
+/// Reads the entry of the next symbol. The window must hold 16 bits; those of the code are dropped.
+@inline(always) @overflow(wrap)
+priv fn read_entry(c: CodeView, prefix: bool, root: u64, mut state: u64, mut r: Bits) -> u64 {
+    if prefix {
+        let e = c.table[root + (r.buf & (ROOT_SIZE - 1))]
+        if e & LINK != 0 {
+            r.drop(ROOT_BITS)
+            e = c.table[(e >> VALUE_AT) + (r.buf & ((1u64 << (e & 15)) - 1))]
+        }
+        r.drop(e & 15)
+        return e
+    }
+    let (e, used) = next_state(c.slots, c.log_alpha, root, mut state, r.buf)
+    r.drop(used)
+    e
+}
+
+/// Finds the entry that an ANS state stands for and moves on to the next state. Also returns how many bits of `word` that
+/// took, 16 or none. Which half of the slot it is and whether bits are needed are coin tosses, so nothing here may branch.
+@inline(always) @overflow(wrap)
+priv fn next_state(slots: [[u64; 2]], log_alpha: u64, root: u64, mut state: u64, word: u64) -> (u64, u64) {
+    let low = state & (ANS_RANGE - 1)
+    let slot = slots[root + (low >> (ANS_LOG_RANGE - log_alpha))]
+    let (a, b) = (slot[0], slot[1])
+    let e = b ^ ((a ^ b) & ((low - (a & 0xFFFF)).to_i64() >> 63).to_u64())
+    let next = ((e >> COUNT_AT) & (2 * ANS_RANGE - 1)) * (state >> ANS_LOG_RANGE) + (low + (e.to_i64() >> MOVE_AT.to_i64()).to_u64())
+    let filled = (next << 16) | (word & 0xFFFF)
+    let is_short = next < 65536
+    state = if is_short { filled } else { next }
+    (e, if is_short { 16 } else { 0 })
+}
+
+@inline(always)
+priv fn is_special(e: u64) -> bool { e & SPECIAL != 0 }
+
+/// What a special entry has in place of a value.
+@inline(always) @overflow(wrap)
+priv fn token_of(e: u64, prefix: bool) -> u64 { if prefix { e >> VALUE_AT } else { (e >> VALUE_AT) & (ANS_VALUES - 1) } }
+
+/// The value of an entry that is not special, with its extra bits taken from the window.
+@inline(always) @overflow(wrap)
+priv fn entry_value(e: u64, prefix: bool, mut r: Bits) -> u32 {
+    let n = (e >> EXTRAS_AT) & 31
+    let extra = r.buf & ((1u64 << n) - 1)
+    r.drop(n)
+    (token_of(e, prefix) + (extra << ((e >> SHIFT_AT) & 7))).to_u32()
+}
+
+/// Reads a value of `cluster` without regard to copies.
+priv fn read_plain(codes: Codes, cluster: u64, mut state: u64, mut r: Bits) -> u32 {
+    r.refill()
+    let c = view_codes(codes)
+    let e = read_entry(c, codes.prefix, root_of(c, codes.prefix, cluster), mut state, mut r)
+    if is_special(e) { token_value(codes.configs[cluster], token_of(e, codes.prefix), mut r) } else { entry_value(e, codes.prefix, mut r) }
+}
+
+/// The bit count, the shift of those bits and the base of a token: in bits 0..5, 5..10 and from 16 on.
+@overflow(wrap)
+priv fn describe(cfg: TokenConfig, token: u64) -> u64 {
+    if token < 1u64 << cfg.split { return token << 16 }
+    let fixed = cfg.msb + cfg.lsb
+    let n = (cfg.split - fixed + ((token - (1u64 << cfg.split)) >> fixed)) & 31
+    let low = token & ((1u64 << cfg.lsb) - 1)
+    let high = ((token >> cfg.lsb) & ((1u64 << cfg.msb) - 1)) | (1u64 << cfg.msb)
+    let base = (((high << n) << cfg.lsb) | low) & 0xFFFFFFFF
+    n | (cfg.lsb << 5) | (base << 16)
+}
+
+@overflow(wrap)
+priv fn token_value(cfg: TokenConfig, token: u64, mut r: Bits) -> u32 {
+    let e = describe(cfg, token)
+    ((e >> 16) + (r.bits(e & 31) << ((e >> 5) & 31))).to_u32()
+}
+
+/// A position in one entropy-coded section.
+pub struct Source {
+    pub bits: Bits,
+    pub state: u64 = ANS_FINAL_STATE,
+    /// Set when all copies take the value just before them, so no others have to be kept.
+    pub repeats: bool = false,
+    pub last: u32 = 0,
+    pub copy_left: u64 = 0,
+    /// Values decoded so far, the last `WINDOW` of them; filled only when copies need them.
+    window: Vec<u32> = [],
+    decoded: u64 = 0,
+    copy_from: u64 = 0,
+    row: i64 = 0,
+    /// Decisions in trees so far, or what took as long, and how many there may be. A few bytes could ask for any number.
+    pub steps: u64 = 0,
+    pub most: u64 = 0xFFFFFFFFFFFFFFFF,
+}
+
+/// Starts reading at `bits`. Distances of copies near 1 are positions around the current one in rows
+/// of `row` values; zero means there are no rows.
+pub fn Source.open(codes: Codes, bits: Bits, row: u64) -> Source from { bits } fails { pix.Error } {
+    let s = Source { bits, row: row.to_i64() }
+    if !codes.prefix { s.state = s.bits.take(32)? }
+    if codes.copies is .Some(copies) {
+        if constant_of(codes, copies.distance_cluster) is .Some(d) { s.repeats = s.distance(d.to_u64()) == 1 }
+    }
+    s
+}
+
+/// Fails unless the section was read exactly as it was written.
+pub fn Source.close(s: Source) fails { pix.Error } {
+    if s.bits.overrun() || s.state != ANS_FINAL_STATE { fail .Malformed }
+}
+
+/// Fails if the values went past the end of the data or took too many steps.
+pub fn Source.check(s: Source) fails { pix.Error } {
+    if s.bits.overrun() { fail .Malformed }
+    if s.steps > s.most { fail .Unsupported }
+}
+
+/// Fails if `count` values came from the bits since `from`, and nearly all of them took none. A few bytes could otherwise
+/// ask for any number of values.
+pub fn Source.justify(s: Source, from: u64, count: u64) fails { pix.Error } {
+    if count > (s.bits.at() - from) * 32 + 65536 { fail .Malformed }
+}
+
+/// Goes to where a copy of the reader and the state have got to.
+@inline(always)
+pub fn Source.keep_position(mut s: Source, pos: u64, buf: u64, cnt: u64, state: u64) {
+    s.bits.pos = pos
+    s.bits.buf = buf
+    s.bits.cnt = cnt
+    s.state = state
+}
+
+/// Reads the next value of `context`.
+pub fn Source.next(mut s: Source, codes: Codes, context: u64) -> u32 {
+    s.next_of(codes, codes.map[context].to_u64())
+}
+
+/// Reads the next value of `cluster`.
+pub fn Source.next_of(mut s: Source, codes: Codes, cluster: u64) -> u32 {
+    match codes.copies {
+        .None => read_plain(codes, cluster, mut s.state, mut s.bits),
+        .Some(copies) => s.next_copying(codes, copies, cluster),
+    }
+}
+
+@overflow(wrap)
+priv fn Source.next_copying(mut s: Source, codes: Codes, copies: Copies, cluster: u64) -> u32 {
+    if s.copy_left == 0 {
+        s.bits.refill()
+        let c = view_codes(codes)
+        let e = read_entry(c, codes.prefix, root_of(c, codes.prefix, cluster), mut s.state, mut s.bits)
+        if !is_special(e) { return s.keep(entry_value(e, codes.prefix, mut s.bits)) }
+        let token = token_of(e, codes.prefix)
+        if token < copies.first { return s.keep(token_value(codes.configs[cluster], token, mut s.bits)) }
+        s.start_copy(codes, copies, token)
+    }
+    s.copy_left -= 1
+    if s.repeats { return s.last }
+    let v = if s.copy_from < s.decoded { s.window[s.copy_from % WINDOW] } else { 0 }
+    s.copy_from += 1
+    s.keep(v)
+}
+
+/// Reads the length and distance of a copy that `token` begins.
+@overflow(wrap)
+pub fn Source.start_copy(mut s: Source, codes: Codes, copies: Copies, token: u64) {
+    s.copy_left = token_value(copies.length, token - copies.first, mut s.bits).to_u64() + copies.min_length
+    let distance = read_plain(codes, copies.distance_cluster, mut s.state, mut s.bits).to_u64()
+    s.copy_from = s.decoded - std.num.min(std.num.min(s.distance(distance), s.decoded), WINDOW)
+}
+
+/// How far back a copy begins, given the coded distance.
+@overflow(wrap)
+priv fn Source.distance(s: Source, coded: u64) -> u64 {
+    if s.row == 0 { return coded + 1 }
+    if coded >= NEARBY_COUNT { return coded + 1 - NEARBY_COUNT }
+    let near = NEARBY[coded]
+    std.num.max(near[0].to_i64() + s.row * near[1].to_i64(), 1).to_u64()
+}
+
+@inline(always) @overflow(wrap)
+priv fn Source.keep(mut s: Source, v: u32) -> u32 {
+    s.last = v
+    if s.repeats { return v }
+    if s.decoded < WINDOW { s.window.push(v) } else { s.window[s.decoded % WINDOW] = v }
+    s.decoded += 1
+    v
+}
+
+/// The value of a cluster that always yields the same one without reading anything.
+@overflow(wrap)
+priv fn constant_of(codes: Codes, cluster: u64) -> Option<u32> {
+    let root = root_of(view_codes(codes), codes.prefix, cluster)
+    let e: u64 = 0
+    if codes.prefix {
+        e = codes.table[root]
+        if e & (LINK | 15) != 0 { return .None }
+    } else {
+        // A symbol that has all states stands in the second entry of every slot.
+        e = codes.slots[root][1]
+        if (e >> COUNT_AT) & (2 * ANS_RANGE - 1) != ANS_RANGE { return .None }
+    }
+    if is_special(e) {
+        let token = token_of(e, codes.prefix)
+        if codes.copies is .Some(c) { if token >= c.first { return .None } }
+        let d = describe(codes.configs[cluster], token)
+        return if d & 31 != 0 { .None } else { .Some((d >> 16).to_u32()) }
+    }
+    if e & UNFINISHED != 0 { .None } else { .Some(token_of(e, codes.prefix).to_u32()) }
+}
+
+/// Reads the codes for `contexts` contexts.
+priv fn read_codes(mut r: Bits, contexts: u64) -> Codes fails { pix.Error } { read_codes_of(mut r, contexts, true)? }
+
+priv fn read_codes_of(mut r: Bits, contexts: u64, may_copy: bool) -> Codes fails { pix.Error } {
+    let copies: Option<Copies> = .None
+    let total = contexts
+    if r.flag()? {
+        if !may_copy { fail .Malformed }
+        let first = r.u32(.Const(224), .Const(512), .Const(4096), .Bits { n: 15, offset: 8 })?
+        let min_length = r.u32(.Const(3), .Const(4), .Bits { n: 2, offset: 5 }, .Bits { n: 8, offset: 9 })?
+        copies = .Some(Copies { first, min_length, length: read_config(mut r, 8)?, distance_cluster: 0 })
+        total += 1
+    }
+    let (map, clusters) = read_context_map(mut r, total)?
+    if copies is .Some(c) { copies = .Some(Copies { distance_cluster: map[total - 1].to_u64(), ..c }) }
+    let prefix = r.flag()?
+    let log_alpha = if prefix { 15 } else { r.take(2)? + 5 }
+    let configs: Vec<TokenConfig> = []
+    for _i in 0..clusters { configs.push(read_config(mut r, log_alpha)?) }
+    let first_copy = if copies is .Some(c) { c.first } else { 1 << 20 }
+    let slots: Vec<[u64; 2]> = []
+    let codes: Vec<u32> = []
+    // The cluster that each entry of `codes` belongs to.
+    let owners: Vec<u8> = []
+    if prefix {
+        let sizes: Vec<u64> = []
+        for _i in 0..clusters {
+            let size: u64 = 1
+            if r.flag()? {
+                let n = r.take(4)?
+                size = r.take(n)? + (1 << n) + 1
+            }
+            if size > 1 << 15 { fail .Malformed }
+            sizes.push(size)
+        }
+        codes = Vec.filled(clusters * ROOT_SIZE, 0)
+        for i in 0..clusters { for _k in 0..ROOT_SIZE { owners.push(i.to_u8()) } }
+        for i in 0..clusters {
+            read_prefix(mut r, sizes[i], mut codes, i * ROOT_SIZE)?
+            while owners.len() < codes.len() { owners.push(i.to_u8()) }
+        }
+    } else {
+        slots.reserve(clusters << log_alpha)
+        for i in 0..clusters { read_ans(mut r, log_alpha, configs[i], first_copy, mut slots)? }
+    }
+    Codes { map, prefix, log_alpha, configs, copies, table: join_prefix(codes, configs, owners, first_copy), slots }
+}
+
+priv fn read_config(mut r: Bits, log_alpha: u64) -> TokenConfig fails { pix.Error } {
+    let split = r.take(bit_width(log_alpha))?
+    if split > log_alpha { fail .Malformed }
+    let msb: u64 = 0
+    let lsb: u64 = 0
+    if split != log_alpha {
+        msb = r.take(bit_width(split))?
+        if msb > split { fail .Malformed }
+        lsb = r.take(bit_width(split - msb))?
+        if msb + lsb > split { fail .Malformed }
+    }
+    TokenConfig { split, msb, lsb }
+}
+
+/// The cluster of every context, and how many clusters there are. Every cluster must be in use.
+priv fn read_context_map(mut r: Bits, contexts: u64) -> (Vec<u8>, u64) fails { pix.Error } {
+    let map: Vec<u8> = Vec.filled(contexts, 0)
+    if contexts <= 1 { return (map, 1) }
+    if r.flag()? {
+        let n = r.take(2)?
+        for i in 0..contexts { map[i] = r.take(n)?.to_u8() }
+    } else {
+        let move_to_front = r.flag()?
+        let codes = read_codes_of(mut r, 1, contexts > 2)?
+        let s = Source.open(codes, r, 0)?
+        for i in 0..contexts {
+            let v = s.next(codes, 0)
+            if v > 255 { fail .Malformed }
+            map[i] = v.to_u8()
+        }
+        s.close()?
+        r.skip(s.bits.at() - r.at())?
+        if move_to_front { undo_move_to_front(mut map) }
+    }
+    let used: [bool; 256] = [false; 256]
+    let clusters: u64 = 0
+    for c in map {
+        used[c.to_u64()] = true
+        clusters = std.num.max(clusters, c.to_u64() + 1)
+    }
+    for i in 0..clusters { if !used[i] { fail .Malformed } }
+    (map, clusters)
+}
+
+priv fn undo_move_to_front(mut map: Vec<u8>) {
+    let recent: [u8; 256] = [0; 256]
+    for i in 0..256 { recent[i] = i.to_u8() }
+    for m in mut map {
+        let at = m.to_u64()
+        m = recent[at]
+        for k in 0..at { recent[at - k] = recent[at - k - 1] }
+        recent[0] = m
+    }
+}
+
+/// The first distances: a column and a row offset each.
+priv const NEARBY: [[i8; 2]; 120] = [
+    [0, 1], [1, 0], [1, 1], [-1, 1], [0, 2], [2, 0], [1, 2], [-1, 2],
+    [2, 1], [-2, 1], [2, 2], [-2, 2], [0, 3], [3, 0], [1, 3], [-1, 3],
+    [3, 1], [-3, 1], [2, 3], [-2, 3], [3, 2], [-3, 2], [0, 4], [4, 0],
+    [1, 4], [-1, 4], [4, 1], [-4, 1], [3, 3], [-3, 3], [2, 4], [-2, 4],
+    [4, 2], [-4, 2], [0, 5], [3, 4], [-3, 4], [4, 3], [-4, 3], [5, 0],
+    [1, 5], [-1, 5], [5, 1], [-5, 1], [2, 5], [-2, 5], [5, 2], [-5, 2],
+    [4, 4], [-4, 4], [3, 5], [-3, 5], [5, 3], [-5, 3], [0, 6], [6, 0],
+    [1, 6], [-1, 6], [6, 1], [-6, 1], [2, 6], [-2, 6], [6, 2], [-6, 2],
+    [4, 5], [-4, 5], [5, 4], [-5, 4], [3, 6], [-3, 6], [6, 3], [-6, 3],
+    [0, 7], [7, 0], [1, 7], [-1, 7], [5, 5], [-5, 5], [7, 1], [-7, 1],
+    [4, 6], [-4, 6], [6, 4], [-6, 4], [2, 7], [-2, 7], [7, 2], [-7, 2],
+    [3, 7], [-3, 7], [7, 3], [-7, 3], [5, 6], [-5, 6], [6, 5], [-6, 5],
+    [8, 0], [4, 7], [-4, 7], [7, 4], [-7, 4], [8, 1], [8, 2], [6, 6],
+    [-6, 6], [8, 3], [5, 7], [-5, 7], [7, 5], [-7, 5], [8, 4], [6, 7],
+    [-6, 7], [7, 6], [-7, 6], [8, 5], [7, 7], [-7, 7], [8, 6], [8, 7],
+]

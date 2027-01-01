@@ -1,0 +1,182 @@
+/// The row above and the column to the left of a block, as intra prediction sees them (AV1 section 7.11.2).
+namespace pix.av1
+
+/// Index of the corner in `Edges.p`. The row above follows it, the column to the left runs backwards from it.
+pub const CORNER: u64 = 160
+
+/// Predictors after directions and missing neighbours are sorted out.
+@derive(Copy, Eq, Show)
+pub enum Predictor { Dc, DcTop, DcLeft, DcNone, Vertical, Horizontal, Smooth, SmoothV, SmoothH, Paeth, Filter, FromTop, FromBoth, FromLeft }
+
+/// Where a transform block lies in its plane and which neighbours it may use, in units of four samples.
+pub struct Place {
+    pub plane: u64,
+    pub x: u64,
+    pub y: u64,
+    pub w: u64,
+    pub h: u64,
+    /// The tile in the same units.
+    pub x0: u64,
+    pub y0: u64,
+    pub x1: u64,
+    pub y1: u64,
+    /// The areas to the top right and bottom left are decoded, as far as they are in the tile.
+    top_right: bool,
+    bottom_left: bool,
+}
+
+pub struct Edges {
+    pub p: [i16; 320] = [0; 320],
+    /// The edges as directional predictors prepare them, and a block of theirs on its side.
+    pub above: Rim = Rim { p: [0; 256] },
+    pub left: Rim = Rim { p: [0; 256] },
+    pub turned: [i16; 4104] = [0; 4104],
+}
+
+/// Angles of the modes from `VERT_PRED` to `VERT_LEFT_PRED`.
+pub const ANGLES: [i64; 8] = [90, 180, 45, 135, 113, 157, 203, 67]
+
+/// Collects the neighbours that `mode` needs. Returns the predictor and its angle, if it has one.
+@overflow(wrap)
+pub fn Edges.collect(mut e: Edges, from: Plane, a: Place, mode: u8, delta: i8, depth: u64, smooth_corner: bool) -> (Predictor, i64) {
+    let (predictor, angle) = predictor_of(mode, delta, a)
+    if predictor == .DcNone { return (predictor, angle) }
+    let left = predictor != .DcTop && predictor != .Vertical && predictor != .FromTop
+    let above = predictor != .DcLeft && predictor != .Horizontal && predictor != .FromLeft
+    e.load(from, a, depth, (left, predictor == .FromLeft), (above, predictor == .FromTop))
+    if predictor == .FromBoth && a.w + a.h >= 6 && smooth_corner { e.smooth_corner() }
+    (predictor, angle)
+}
+
+/// What a mode comes to with the neighbours that a place has, and its angle.
+@inline(always) @overflow(wrap)
+pub fn predictor_of(mode: u8, delta: i8, a: Place) -> (Predictor, i64) {
+    let (has_top, has_left) = (a.y > a.y0, a.x > a.x0)
+    let angle: i64 = 0
+    let predictor: Predictor = match mode {
+        DC_PRED => if has_top && has_left { .Dc } else if has_top { .DcTop } else if has_left { .DcLeft } else { .DcNone },
+        SMOOTH_PRED => .Smooth,
+        SMOOTH_V_PRED => .SmoothV,
+        SMOOTH_H_PRED => .SmoothH,
+        PAETH_PRED => if has_top && has_left { .Paeth } else if has_top { .Vertical } else if has_left { .Horizontal } else { .DcNone },
+        FILTER_PRED => .Filter,
+        _ => {
+            angle = ANGLES[(mode - VERT_PRED & 7).to_u64()] + 3 * delta.to_i64()
+            if angle < 90 && has_top {
+                .FromTop
+            } else if angle <= 90 {
+                .Vertical
+            } else if angle < 180 {
+                .FromBoth
+            } else if angle > 180 && has_left {
+                .FromLeft
+            } else {
+                .Horizontal
+            }
+        }
+    }
+    (predictor, angle)
+}
+
+/// The corner as directions between the row above and the left column see it, in all but the smallest blocks.
+@inline(always) @overflow(wrap)
+pub fn Edges.smooth_corner(mut e: Edges) {
+    e.p[CORNER] = ((e.p[CORNER - 1] + e.p[CORNER + 1]).to_i32() * 5 + e.p[CORNER].to_i32() * 6 + 8 >> 4).to_i16()
+}
+
+/// Loads the corner, and the column to the left and the row above if asked for, each also beyond the end of the block.
+@inline(always) @overflow(wrap)
+pub fn Edges.load(mut e: Edges, from: Plane, a: Place, depth: u64, column: (bool, bool), row: (bool, bool)) {
+    let (has_top, has_left) = (a.y > a.y0, a.x > a.x0)
+    let middle = (1u64 << (depth - 1)).to_i16()
+    let first = from.at(a.x * 4, a.y * 4)
+    let above = first - from.stride
+    if column.0 {
+        let n = a.h * 4
+        if has_left {
+            let there = std.num.min(n, (a.y1 - a.y) * 4)
+            e.column(from, first - 1, 0, there, n)
+            if column.1 {
+                if a.bottom_left && a.y + a.h < a.y1 {
+                    e.column(from, first - 1 + n * from.stride, n, std.num.min(n, (a.y1 - a.y - a.h) * 4), n)
+                } else {
+                    e.fill_left(CORNER - n, n, e.p[CORNER - n])
+                }
+            }
+        } else {
+            e.fill_left(CORNER, n, if has_top { from.data[above] } else { middle + 1 })
+        }
+    }
+    if row.0 {
+        let n = a.w * 4
+        if has_top {
+            e.row(from, above, 0, std.num.min(n, (a.x1 - a.x) * 4), n)
+            if row.1 {
+                if a.top_right && a.x + a.w < a.x1 {
+                    e.row(from, above + n, n, std.num.min(n, (a.x1 - a.x - a.w) * 4), n)
+                } else {
+                    e.fill_right(CORNER + 1 + n, n, e.p[CORNER + n])
+                }
+            }
+        } else {
+            e.fill_right(CORNER + 1, n, if has_left { from.data[first - 1] } else { middle - 1 })
+        }
+    }
+    e.p[CORNER] = if has_left && has_top {
+        from.data[above - 1]
+    } else if has_left {
+        from.data[first - 1]
+    } else if has_top {
+        from.data[above]
+    } else {
+        middle
+    }
+}
+
+/// Repeats a sample in `n` entries from `at` on, and in up to seven more.
+@inline(always) @overflow(wrap)
+priv fn Edges.fill_right(mut e: Edges, at: u64, n: u64, v: i16) {
+    let i: u64 = 0
+    while i < n {
+        std.simd.i16x8.store_slice(std.simd.i16x8.splat(v), mut e.p, at + i)
+        i += 8
+    }
+}
+
+/// The same leftwards, ending before entry `end`.
+@inline(always) @overflow(wrap)
+priv fn Edges.fill_left(mut e: Edges, end: u64, n: u64, v: i16) {
+    let i: u64 = 0
+    while i < n {
+        std.simd.i16x8.store_slice(std.simd.i16x8.splat(v), mut e.p, end - 8 - i)
+        i += 8
+    }
+}
+
+/// Copies `there` samples to the row above from entry `at` on and repeats the last one up to `n`.
+@inline(always) @overflow(wrap)
+priv fn Edges.row(mut e: Edges, from: Plane, first: u64, at: u64, there: u64, n: u64) {
+    let i: u64 = 0
+    while i < there {
+        std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(from.data, first + i), mut e.p, CORNER + 1 + at + i)
+        i += 8
+    }
+    if there < n { e.fill_right(CORNER + 1 + at + there, n - there, e.p[CORNER + at + there]) }
+}
+
+/// The same for the column to the left, downwards.
+@inline(always) @overflow(wrap)
+priv fn Edges.column(mut e: Edges, from: Plane, first: u64, at: u64, there: u64, n: u64) {
+    let k = from.stride
+    let i: u64 = 0
+    while i < there {
+        let p = from.data[first + i * k..]
+        let v = [0i16; 8]
+        // Four samples or eight: planes have no more rows than that for sure.
+        if there - i >= 8 { for j in 0..4u64 { v[j] = p[(7 - j) * k] } }
+        for j in 4..8u64 { v[j] = p[(7 - j) * k] }
+        std.simd.i16x8.store_slice(std.simd.i16x8.from_array(v), mut e.p, CORNER - 8 - at - i)
+        i += 8
+    }
+    if there < n { e.fill_left(CORNER - at - there, n - there, e.p[CORNER - at - there]) }
+}

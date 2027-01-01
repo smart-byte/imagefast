@@ -1,0 +1,12 @@
+/// Lists, extracts, decodes and times coded items.
+Package {
+    name: "pix.hevc.bench"
+    entry: "pix.hevc.bench.main"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.heif", caps: [.Scheduler] }
+        Dep { name: "pix.hevc", caps: [.Scheduler] }
+        Dep { name: "pix.harness", caps: [.Fs, .Stdio, .Scheduler] }
+    ]
+}

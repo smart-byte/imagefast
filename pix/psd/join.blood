@@ -1,0 +1,66 @@
+/// Channels side by side to pixels.
+namespace pix.psd
+
+priv fn join2(a: [u8], b: [u8], mut out: [u8]) {
+    let n = std.num.min(std.num.min(a.len(), b.len()), out.len() / 2)
+    let x: u64 = 0
+    while x + 16 <= n {
+        let (low, high) = pix.simd.zip(std.simd.u8x16.load(a, x), std.simd.u8x16.load(b, x))
+        std.simd.u8x16.store(low, mut out, x * 2)
+        std.simd.u8x16.store(high, mut out, x * 2 + 16)
+        x += 16
+    }
+    for i in x..n {
+        out[i * 2] = a[i]
+        out[i * 2 + 1] = b[i]
+    }
+}
+
+/// Which byte of channel `c` goes to each byte of output vector `k`; 255 gives 0.
+priv fn order3(k: u64, c: u64) -> simd<u8, 16> {
+    let order: [u8; 16] = [255; 16]
+    for i in 0..16u64 { if (k * 16 + i) % 3 == c { order[i] = ((k * 16 + i) / 3).to_u8() } }
+    std.simd.u8x16.from_array(order)
+}
+
+priv fn join3(a: [u8], b: [u8], c: [u8], mut out: [u8]) {
+    let n = std.num.min(std.num.min(a.len(), std.num.min(b.len(), c.len())), out.len() / 3)
+    let (a0, a1, a2) = (order3(0, 0), order3(1, 0), order3(2, 0))
+    let (b0, b1, b2) = (order3(0, 1), order3(1, 1), order3(2, 1))
+    let (c0, c1, c2) = (order3(0, 2), order3(1, 2), order3(2, 2))
+    let x: u64 = 0
+    while x + 16 <= n {
+        let (p, q, r) = (std.simd.u8x16.load(a, x), std.simd.u8x16.load(b, x), std.simd.u8x16.load(c, x))
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(p, a0) | std.simd.u8x16.swizzle(q, b0) | std.simd.u8x16.swizzle(r, c0), mut out, x * 3)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(p, a1) | std.simd.u8x16.swizzle(q, b1) | std.simd.u8x16.swizzle(r, c1), mut out, x * 3 + 16)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(p, a2) | std.simd.u8x16.swizzle(q, b2) | std.simd.u8x16.swizzle(r, c2), mut out, x * 3 + 32)
+        x += 16
+    }
+    for i in x..n {
+        out[i * 3] = a[i]
+        out[i * 3 + 1] = b[i]
+        out[i * 3 + 2] = c[i]
+    }
+}
+
+priv fn join4(a: [u8], b: [u8], c: [u8], d: [u8], mut out: [u8]) {
+    let n = std.num.min(std.num.min(a.len(), b.len()), std.num.min(std.num.min(c.len(), d.len()), out.len() / 4))
+    let x: u64 = 0
+    while x + 16 <= n {
+        let (ac, ac2) = pix.simd.zip(std.simd.u8x16.load(a, x), std.simd.u8x16.load(c, x))
+        let (bd, bd2) = pix.simd.zip(std.simd.u8x16.load(b, x), std.simd.u8x16.load(d, x))
+        let (p, q) = pix.simd.zip(ac, bd)
+        let (r, s) = pix.simd.zip(ac2, bd2)
+        std.simd.u8x16.store(p, mut out, x * 4)
+        std.simd.u8x16.store(q, mut out, x * 4 + 16)
+        std.simd.u8x16.store(r, mut out, x * 4 + 32)
+        std.simd.u8x16.store(s, mut out, x * 4 + 48)
+        x += 16
+    }
+    for i in x..n {
+        out[i * 4] = a[i]
+        out[i * 4 + 1] = b[i]
+        out[i * 4 + 2] = c[i]
+        out[i * 4 + 3] = d[i]
+    }
+}

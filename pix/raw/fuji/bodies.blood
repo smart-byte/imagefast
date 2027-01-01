@@ -1,0 +1,50 @@
+/// What the files do not say: saturation levels and colour of the known bodies.
+namespace pix.raw.fuji
+
+@derive(Copy)
+priv struct Quirks {
+    white: u16,
+    /// Divisors in 1/100000 that bring the stored red and blue multipliers to those of the other bodies.
+    red: u64 = 100_000,
+    blue: u64 = 100_000,
+}
+
+/// Clipping level of the bodies that saturate below the range of their samples. `described` tells
+/// whether the raw block has a directory. Levels and divisors are those LibRaw reports for files of these
+/// bodies.
+priv fn quirks_of(model: str, bits: u32, described: bool) -> Quirks {
+    match model {
+        "FinePixS2Pro" => return Quirks { white: 4095, red: 111_000, blue: 113_000 },
+        "FinePix F700" | "FinePix S5000" | "FinePix S7000" => return Quirks { white: 15872, red: 111_000, blue: 113_000 },
+        "DBP for GX680" => return Quirks { white: 4095, red: 131_020, blue: 116_394 },
+        "FinePix S200EXR" => return Quirks { white: 16383 },
+        "FinePix F770EXR" => return Quirks { white: 4073 },
+        "FinePix HS10 HS11" => return Quirks { white: 3944 },
+        "XF10" => return Quirks { white: 15872 },
+        _ => {},
+    }
+    if !described || (bits == 14 && model.starts_with("GFX")) { return Quirks { white: 15872 } }
+    Quirks { white: ((1u32 << bits) - 1).to_u16() }
+}
+
+/// As-shot multipliers of red, green and blue; the tags have green first.
+priv fn balance_of(tags: [u8], d: Option<pix.ifd.Directory>, q: Quirks) -> [u16; 3] {
+    if d is .Some(dir) {
+        if dir.find(0xf00e) is .Some(e) {
+            if e.count == 3 {
+                let v: [u16; 3] = [0; 3]
+                for i in 0..3 { v[i] = std.num.min(dir.tiff.uint(e, i) ?? 0, 65535).to_u16() }
+                return [v[1], v[0], v[2]]
+            }
+        }
+    }
+    let .Some(v) = grgb(tags, 0x2ff0) else { return [0; 3] }
+    [(v[1].to_u64() * 100_000 / q.red).to_u16(), v[0], (v[3].to_u64() * 100_000 / q.blue).to_u16()]
+}
+
+/// CIE XYZ to camera RGB of a body, or that of a typical camera when it is not known.
+priv fn matrix_of(model: str) -> [f32; 9] {
+    let name = model.clone()
+    if (try model.strip_prefix("FinePix")) is .Ok(short) { name = short }
+    (pix.raw.matrix.find("Fujifilm ${name.trim()}") ?? pix.raw.matrix.typical()).from_xyz
+}

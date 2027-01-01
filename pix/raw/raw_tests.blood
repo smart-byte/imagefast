@@ -1,0 +1,601 @@
+namespace pix.raw
+
+const TAG_ORIENTATION: u16 = 274
+const TAG_SAMPLES_PER_PIXEL: u16 = 277
+const TAG_CHILDREN: u16 = 330
+const TAG_MAKER_NOTE: u16 = 37500
+const TAG_BLACK: u16 = 50714
+const TAG_CROP_ORIGIN: u16 = 50719
+const TAG_CROP_SIZE: u16 = 50720
+const TAG_BASELINE_EXPOSURE: u16 = 50730
+
+/// A field of a directory. Numbers have 32 bits, or 16 for kind 3; longer content lies behind the directory.
+priv struct Field { id: u16, kind: u16, data: Vec<u8> }
+
+priv fn long(id: u16, v: u64) -> Field { Field { id, kind: 4, data: le(v, 4) } }
+priv fn short(id: u16, v: u64) -> Field { Field { id, kind: 3, data: le(v, 2) } }
+priv fn blob(id: u16, bytes: [u8]) -> Field { Field { id, kind: 7, data: bytes.to_vec() } }
+priv fn words(id: u16, s: str) -> Field { Field { id, kind: 2, data: std.bytes.of_str("$s\0") } }
+
+/// What makes a file a DNG file.
+priv fn dng_version() -> Field { Field { id: 50706, kind: 1, data: [1, 4, 0, 0] } }
+
+priv fn le(v: u64, bytes: u64) -> Vec<u8> { [(v >> (i * 8)).to_u8() for i in 0..bytes] }
+
+/// A directory at `at` bytes from where its offsets count, and the content of its fields behind it.
+priv fn directory(at: u64, fields: Vec<Field>) -> Vec<u8> {
+    let out = le(fields.len(), 2)
+    let extra: Vec<u8> = []
+    let extra_at = at + 2 + fields.len() * 12 + 4
+    for f in fields {
+        out.push_bytes(le(f.id.to_u64(), 2))
+        out.push_bytes(le(f.kind.to_u64(), 2))
+        out.push_bytes(le(f.data.len() / (match f.kind { 3 => 2, 4 => 4, _ => 1 }), 4))
+        let value = f.data.clone()
+        if value.len() > 4 {
+            value = le(extra_at + extra.len(), 4)
+            extra.push_bytes(f.data)
+            if extra.len() % 2 == 1 { extra.push(0) }
+        }
+        while value.len() < 4 { value.push(0) }
+        out.push_bytes(value)
+    }
+    out.push_bytes([0u8; 4])
+    out.push_bytes(extra)
+    out
+}
+
+/// A picture that is brighter to the right, with a coloured block in it.
+priv fn drawing(w: u64, h: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { pix.Error } {
+    let data: Vec<u8> = []
+    for y in 0..h {
+        for x in 0..w { data.push_bytes(if x > w / 2 && y > h / 2 { [200, 60, 60] } else { [(x * 200 / w).to_u8(); 3] }) }
+    }
+    pix.jpeg.encode.encode(.Packed(pix.Raster { w: w.to_u32(), h: h.to_u32(), layout: .Rgb, data }), pix.jpeg.encode.Options {})?
+}
+
+/// A lamp in the dark: a bright strip between black sides.
+priv fn lamp(w: u64, h: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { pix.Error } {
+    let data: Vec<u8> = []
+    for _ in 0..h { for x in 0..w { data.push_bytes(if x >= w / 8 && x < w - w / 8 { [160u8; 3] } else { [0u8; 3] }) } }
+    pix.jpeg.encode.encode(.Packed(pix.Raster { w: w.to_u32(), h: h.to_u32(), layout: .Rgb, data }), pix.jpeg.encode.Options {})?
+}
+
+/// Uncompressed 16-bit samples of what `drawing` shows.
+priv fn mosaic(w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for y in 0..h { for x in 0..w { out.push_bytes(le(300 + x * 3000 / w + (x % 2 + y % 2) * 100, 2)) } }
+    out
+}
+
+/// What the files of this test differ in.
+priv struct Shot {
+    maker: str = "Made up",
+    model: str = "Camera",
+    bits: u64 = 16,
+    turn: u64 = 1,
+    fields: Vec<Field> = [],
+    samples: bool = true,
+    /// Longer edges of the previews. They have the shape of the frame, or stand upright if `turned`.
+    previews: Vec<u64> = [],
+    turned: bool = false,
+    /// Whether they show `lamp`.
+    night: bool = false,
+    /// `TAG_PHOTOMETRIC` in the directories of the previews, and the value of `TAG_PREVIEW_SPACE`. With one they are stored as strips.
+    photometric: u64 = 0,
+    space: u64 = 0,
+    /// Values of `TAG_PHOTOMETRIC` for the directories that hold `DRAWING`.
+    drawings: Vec<u64> = [],
+}
+
+/// 96 by 64 samples in the first directory, and a directory for each preview.
+priv fn file_of(s: view Shot) -> Vec<u8> needs { std.tasks.Tasks } fails { pix.Error } {
+    let out: Vec<u8> = [0x49, 0x49, 42, 0, 0, 0, 0, 0]
+    let children: Vec<u8> = []
+    for edge in s.previews {
+        let jpeg = if s.night { lamp(edge, edge * 2 / 3)? } else if s.turned { drawing(edge * 2 / 3, edge)? } else { drawing(edge, edge * 2 / 3)? }
+        let at = out.len()
+        out.push_bytes(jpeg)
+        if out.len() % 2 == 1 { out.push(0) }
+        children.push_bytes(le(out.len(), 4))
+        out.push_bytes(directory(out.len(), if s.photometric == 0 { [long(TAG_JPEG, at), long(TAG_JPEG_BYTES, jpeg.len())] } else {
+            [short(TAG_PHOTOMETRIC, s.photometric), long(TAG_STRIP, at), long(TAG_STRIP_BYTES, jpeg.len()), long(TAG_PREVIEW_SPACE, s.space)]
+        }))
+    }
+    for kind in s.drawings {
+        let at = out.len()
+        out.push_bytes(DRAWING)
+        if out.len() % 2 == 1 { out.push(0) }
+        children.push_bytes(le(out.len(), 4))
+        out.push_bytes(directory(out.len(), [
+            long(TAG_WIDTH, 48), long(TAG_HEIGHT, 32), short(TAG_BITS, 8), short(TAG_COMPRESSION, JPEG_XL), short(TAG_PHOTOMETRIC, kind),
+            long(TAG_STRIP, at), long(TAG_STRIP_BYTES, DRAWING.len()),
+        ]))
+    }
+    let samples_at = out.len()
+    let samples = mosaic(96, 64)
+    out.push_bytes(samples)
+    let fields: Vec<Field> = [
+        long(TAG_WIDTH, 96), long(TAG_HEIGHT, 64), short(TAG_BITS, s.bits), short(TAG_COMPRESSION, 1),
+        short(TAG_PHOTOMETRIC, if s.samples { FILTERED } else { 1 }), words(TAG_MAKE, s.maker), words(TAG_MODEL, s.model), long(TAG_STRIP, samples_at),
+        short(TAG_ORIENTATION, s.turn), short(TAG_SAMPLES_PER_PIXEL, 1), long(TAG_STRIP_BYTES, samples.len()),
+    ]
+    if s.samples { fields.push(Field { id: 33421, kind: 3, data: [2, 0, 2, 0] }); fields.push(blob(TAG_MOSAIC, [0, 1, 1, 2])) }
+    if !children.is_empty() { fields.push(Field { id: TAG_CHILDREN, kind: 4, data: move children }) }
+    for f in s.fields { fields.push(Field { id: f.id, kind: f.kind, data: f.data.clone() }) }
+    fields.sort_by_key { f => f.id }
+    let at = out.len()
+    for i in 0..4u64 { out[4 + i] = (at >> (i * 8)).to_u8() }
+    out.push_bytes(directory(at, fields))
+    out
+}
+
+/// A DNG file, of which all but a border of 4 is the picture.
+priv fn dng(move previews: Vec<u64>, turn: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { pix.Error } {
+    let origin = le(4, 4)
+    origin.push_bytes(le(4, 4))
+    let size = le(88, 4)
+    size.push_bytes(le(56, 4))
+    file_of(Shot {
+        turn,
+        previews: move previews,
+        fields: [
+            dng_version(), Field { id: TAG_CROP_ORIGIN, kind: 4, data: move origin },
+            Field { id: TAG_CROP_SIZE, kind: 4, data: move size },
+        ],
+    })?
+}
+
+/// A Minolta file of 32 by 16 samples with a preview whose first byte is blank.
+priv fn mrw() -> Vec<u8> needs { std.tasks.Tasks } fails { pix.Error } {
+    let jpeg = drawing(48, 24)?
+    let note_at: u64 = 8 + 2 + 12 + 4 + 2 + 12 + 4
+    let jpeg_at = note_at + 2 + 24 + 4
+    let tiff: Vec<u8> = b"II\x2a\x00\x08\x00\x00\x00".to_vec()
+    tiff.push_bytes(directory(8, [long(TAG_EXIF, 26)]))
+    tiff.push_bytes(directory(26, [blob(TAG_MAKER_NOTE, directory(note_at, [long(0x88, jpeg_at), long(0x89, jpeg.len())]))]))
+    jpeg[0] = 0
+    tiff.push_bytes(jpeg)
+    let sizes: Vec<u8> = b"27730001".to_vec()
+    for v in [16u64, 32, 16, 32] { sizes.push((v >> 8).to_u8()); sizes.push(v.to_u8()) }
+    sizes.push_bytes([16, 16, 0x52, 0, 0, 0, 0, 1])
+    let blocks: Vec<u8> = []
+    for (name, data) in [(b"\0PRD", sizes[..]), (b"\0TTW", tiff[..])] {
+        blocks.push_bytes(name)
+        blocks.push_u32_be(data.len().to_u32())
+        blocks.push_bytes(data)
+    }
+    let out: Vec<u8> = b"\0MRM".to_vec()
+    out.push_u32_be(blocks.len().to_u32())
+    out.push_bytes(blocks)
+    out.push_bytes(mosaic(32, 16))
+    out
+}
+
+priv fn sizes_of(i: pix.Image) -> (u32, u32, u32, u32) {
+    match i.pixels { .Packed(r) => (r.w, r.h, i.full_w, i.full_h), .Planar(p) => (p.w, p.h, i.full_w, i.full_h) }
+}
+
+test "a TIFF picture that keeps private camera data is no RAW file" {
+    let dir = directory(8, [long(TAG_WIDTH, 96), long(TAG_HEIGHT, 64), short(TAG_BITS, 8), short(TAG_PHOTOMETRIC, 2), long(TAG_STRIP, 0), long(TAG_STRIP_BYTES, 18432), blob(TAG_SONY_PRIVATE, [1u8, 2, 3, 4, 5, 6, 7, 8])])
+    let at = 8 + dir.len()
+    let file: Vec<u8> = [0x49, 0x49, 42, 0, 8, 0, 0, 0]
+    file.push_bytes(directory(8, [long(TAG_WIDTH, 96), long(TAG_HEIGHT, 64), short(TAG_BITS, 8), short(TAG_PHOTOMETRIC, 2), long(TAG_STRIP, at), long(TAG_STRIP_BYTES, 18432), blob(TAG_SONY_PRIVATE, [1u8, 2, 3, 4, 5, 6, 7, 8])]))
+    file.push_bytes(Vec.filled<u8>(18432, 90))
+    assert !sniff(file)
+}
+
+test "a RAW file is one with samples of a sensor, whoever wrote it" {
+    provide { std.tasks.PoolTasks } {
+        assert sniff(dng([], 1)?)
+        assert sniff(mrw()?)
+        assert maker_of(b"II\x1a\x00\x00\x00HEAPCCDR") == .Some(.Crw)
+        assert maker_of(b"FOVb") == .Some(.Sigma)
+        assert sniff(file_of(Shot { maker: "NIKON CORPORATION", model: "NIKON X1", bits: 12 })?)
+        // What programs export, with the names of the camera.
+        for maker in ["NIKON CORPORATION", "Canon", "SONY", "PENTAX", "SAMSUNG", "Made up"] {
+            assert !sniff(file_of(Shot { maker: maker.clone(), samples: false, previews: [48] })?)
+        }
+        // Pixels often start at byte 8, where CR2 files name themselves.
+        let plain = file_of(Shot { samples: false })?
+        for (i, b) in [(8u64, 67u8), (9, 82), (10, 2), (11, 0)] { plain[i] = b }
+        assert !sniff(plain)
+        assert !sniff(drawing(48, 32)?)
+        assert !sniff(b"")
+        assert !sniff(b"II\x2a\x00")
+    }
+}
+
+test "the headers tell the size that the reader finds" {
+    provide { std.tasks.PoolTasks } {
+        for bytes in [dng([], 6)?, mrw()?, file_of(Shot { maker: "NIKON CORPORATION", model: "NIKON X1", bits: 12, turn: 8 })?] {
+            let (info, s) = (probe(bytes)?, read(bytes)?)
+            assert (info.w, info.h, info.orientation) == (s.crop.w, s.crop.h, s.orientation)
+        }
+        assert probe(dng([], 6)?)? == pix.Info { w: 88, h: 56, orientation: .Rotate90 }
+    }
+}
+
+test "a preview stands in for the picture if it is large enough and has its shape" {
+    provide { std.tasks.PoolTasks } {
+        // The previews have 72 by 48 and 24 by 16 pixels, the picture 88 by 56 of 96 by 64: too different.
+        let other = dng([72, 24], 1)?
+        assert [p.w for p in previews(other)] == [24, 72]
+        for (edge, w) in [(20u32, 24u32), (25, 72), (100, 72)] {
+            assert if preview(other, edge) is .Some(p) { p.w == w } else { false }
+        }
+        assert sizes_of(decode(other, pix.Options { long_edge: 60, camera_jpeg: true })?) == (88, 56, 88, 56)
+        let nef = file_of(Shot { maker: "NIKON CORPORATION", model: "NIKON X1", bits: 12, previews: [72, 24] })?
+        let info = probe(nef)?
+        assert sizes_of(decode(nef, pix.Options { long_edge: 60, camera_jpeg: true })?) == (72, 48, info.w, info.h)
+        // Only if the caller allows it, and never one that is too small.
+        for options in [pix.Options { long_edge: 60 }, pix.Options { long_edge: 80, camera_jpeg: true }, pix.Options { camera_jpeg: true }, pix.Options {}] {
+            assert sizes_of(decode(nef, options)?) == (info.w, info.h, info.w, info.h)
+        }
+        // This preview has the wrong first byte.
+        assert previews(mrw()?).len() == 1
+        for long_edge in [0u32, 40] { assert sizes_of(decode(mrw()?, pix.Options { long_edge, camera_jpeg: true })?) == (48, 24, 32, 16) }
+    }
+}
+
+priv fn sized(w: u32, h: u32) -> Preview { Preview { w, h, from: 0, to: 1 } }
+
+test "previews with black bars are passed over" {
+    // A picture of 4 to 3, which the camera put between bars in one of its previews.
+    let all = [sized(160, 120), sized(720, 480), sized(1032, 774), sized(8256, 6192)]
+    for (edge, w) in [(100u32, 160u32), (330, 1032), (1033, 8256), (9000, 8256)] { assert if first_of(all, edge) is .Some(p) { p.w == w } else { false } }
+    // A shot of 16 to 9 on a sensor of 4 to 3.
+    let wide = [sized(160, 120), sized(640, 360), sized(3648, 2048)]
+    assert fitting(wide, pix.Info { w: 4096, h: 3072 }).is_empty()
+    assert [p.w for p in fitting(wide, pix.Info { w: 3648, h: 2052 })] == [640, 3648]
+}
+
+test "a preview counts as turned only if picture and preview are no squares" {
+    let p = sized(1088, 1080)
+    assert !turned(p, 3648, 3648, .Rotate90) && turned(p, 3000, 4000, .Rotate90) && !turned(p, 4000, 3000, .Rotate90)
+    assert !turned(p, 3000, 4000, .Rotate180) && !turned(p, 0, 0, .Rotate90)
+}
+
+test "a preview in JPEG XL counts like a JPEG, but is not the camera's" {
+    provide { std.tasks.PoolTasks } {
+        // One of the drawings is a mask, one a copy of the samples.
+        let shot = Shot { maker: "NIKON CORPORATION", model: "NIKON X1", bits: 12, previews: [72, 24], drawings: [4, 2, LINEAR] }
+        let nef = file_of(shot)?
+        assert [(p.w, p.h, p.jxl) for p in previews(nef)] == [(24, 16, false), (48, 32, true), (72, 48, false)]
+        let image = decode(nef, pix.Options { long_edge: 30, camera_jpeg: true })?
+        assert sizes_of(image) == (48, 32, 96, 64)
+        let .Packed(r) = image.pixels else { assert false; return }
+        // Lossless, and one of the grays; the block in the corner is red.
+        assert r.data[24 * 3..24 * 3 + 3] == [100, 100, 100] && r.data[r.data.len() - 3..] == [200, 60, 60]
+        let .Some(jpeg) = camera_jpeg(nef, 30) else { assert false; return }
+        assert pix.jpeg.probe(jpeg)?.w == 72
+        let alone = file_of(Shot { drawings: [6], turn: 6 })?
+        assert camera_jpeg(alone, 0) is .None
+        assert probe(alone)? == pix.Info { w: 48, h: 32, orientation: .Rotate90 }
+        assert sizes_of(decode(alone, pix.Options {})?) == (48, 32, 48, 32)
+    }
+}
+
+test "masks that are stored as JPEGs are no previews" {
+    provide { std.tasks.PoolTasks } {
+        assert previews(file_of(Shot { previews: [48], photometric: 6 })?).len() == 1
+        for kind in [TRANSPARENCY, DEPTH, MASK] { assert previews(file_of(Shot { previews: [48], photometric: kind })?).is_empty() }
+    }
+}
+
+/// A file with nothing but a preview in JPEG XL, which begins at byte 98.
+priv fn only_preview(stream: [u8]) -> Vec<u8> {
+    let file: Vec<u8> = [0x49, 0x49, 42, 0, 8, 0, 0, 0]
+    file.push_bytes(directory(8, [
+        long(TAG_WIDTH, 48), long(TAG_HEIGHT, 32), short(TAG_BITS, 8), short(TAG_COMPRESSION, JPEG_XL), short(TAG_PHOTOMETRIC, 2),
+        long(TAG_STRIP, 98), long(TAG_STRIP_BYTES, stream.len),
+    ]))
+    file.push_bytes(stream)
+    file
+}
+
+test "a JPEG XL preview in a box is listed however long the box is, but not behind endless others" {
+    // The last box of the drawing, at byte 41, holds its codestream; here it is longer than headers may be.
+    let long_box = DRAWING.to_vec()
+    for _ in 0..HEADERS_MAX { long_box.push(0) }
+    for i in 0..4u64 { long_box[41 + i] = ((88 + HEADERS_MAX) >> (24 - i * 8)).to_u8() }
+    let file = only_preview(long_box)
+    assert previews(file) == [Preview { w: 48, h: 32, from: 98, to: file.len(), jxl: true }]
+    for (boxes, found) in [(10u64, true), (HEADERS_MAX / 8, false)] {
+        let stream = DRAWING[..41].to_vec()
+        for _ in 0..boxes { stream.push_bytes(b"\0\0\0\x08free") }
+        stream.push_bytes(DRAWING[41..])
+        assert !previews(only_preview(stream)).is_empty() == found
+    }
+}
+
+test "a drawing in the place of a thumbnail says nothing about the light" {
+    for (white, counts) in [(100u64, true), (900, false)] {
+        let file: Vec<u8> = [0x49, 0x49, 42, 0, 8, 0, 0, 0]
+        let rows = directory(8, [
+            long(TAG_WIDTH, 40), long(TAG_HEIGHT, 30), short(TAG_COMPRESSION, 1), short(TAG_PHOTOMETRIC, 2), long(TAG_STRIP, 86),
+            long(TAG_STRIP_BYTES, 3600),
+        ])
+        assert rows.len() == 78
+        file.push_bytes(rows)
+        for i in 0..1200u64 { file.push_bytes(if i < white { [255, 255, 255] } else { [90, 120, 70] }) }
+        assert (plain_thumbnail(file, pix.Options {}) is .Some(_)) == counts
+        // Beyond the caller's pixel limit it is not used either.
+        assert plain_thumbnail(file, pix.Options { max_pixels: 1000 }) is .None
+    }
+}
+
+test "a preview beyond the caller's limit is not decoded" {
+    provide { std.tasks.PoolTasks } {
+        // Not even to see how bright the picture should be: 300 by 200 pixels next to a sensor of 96 by 64.
+        let (with, without) = (dng([300], 1)?, dng([], 1)?)
+        let tight = pix.Options { max_pixels: 10_000 }
+        assert decode_sensor(with, tight)?.data == decode_sensor(without, tight)?.data
+        assert decode_sensor(with, pix.Options {})?.data != decode_sensor(without, pix.Options {})?.data
+    }
+}
+
+test "a picture with much light in reserve becomes as bright as its preview" {
+    provide { std.tasks.PoolTasks } {
+        // Its samples end five stops below white, and most of them are far darker.
+        let fields: Vec<Field> = [dng_version(), short(TAG_BLACK, 1600), short(TAG_BASELINE_EXPOSURE, 4)]
+        let file = file_of(Shot { previews: [48], fields: move fields })?
+        let .Some(p) = preview(file, 0) else { assert false; return }
+        let wanted = pix.raw.develop.brightness(stored(file, p, pix.Options {})?.pixels)
+        let got = pix.raw.develop.brightness(.Packed(decode_sensor(file, pix.Options {})?))
+        assert (got - wanted).abs() < 0.02
+    }
+}
+
+test "headers without an end do not hold up the previews" {
+    provide { std.tasks.PoolTasks } {
+        // Empty segments up to the size of a picture, once in front of the limit and once behind it.
+        for (segments, found) in [(1000u64, true), (HEADERS_MAX / 4, false)] {
+            let jpeg = drawing(48, 32)?
+            let long = jpeg[..2].to_vec()
+            for _ in 0..segments { long.push_bytes(b"\xff\xe5\0\x02") }
+            long.push_bytes(jpeg[2..])
+            assert preview_at(long, 0, long.len()).is_some() == found
+        }
+    }
+}
+
+test "the camera's JPEG comes out as a file that knows which way is up" {
+    provide { std.tasks.PoolTasks } {
+        let nef = file_of(Shot { maker: "NIKON CORPORATION", model: "NIKON X1", bits: 12, turn: 6, previews: [72, 24] })?
+        for (edge, w) in [(20u32, 24u32), (100, 72)] {
+            let .Some(jpeg) = camera_jpeg(nef, edge) else { assert false; return }
+            assert pix.jpeg.probe(jpeg)? == pix.Info { w, h: w * 2 / 3, orientation: .Rotate90 }
+        }
+        // One of another shape has bars or is cut, but lies as the sensor does.
+        let .Some(other) = camera_jpeg(dng([72], 6)?, 100) else { assert false; return }
+        assert pix.jpeg.probe(other)?.orientation == .Rotate90
+        let upright = file_of(Shot { maker: "NIKON CORPORATION", model: "NIKON X1", bits: 12, turn: 6, previews: [72], turned: true })?
+        let .Some(jpeg) = camera_jpeg(upright, 100) else { assert false; return }
+        assert pix.jpeg.probe(jpeg)? == pix.Info { w: 48, h: 72 }
+        // The first byte of this one is blank in the file.
+        let .Some(minolta) = camera_jpeg(mrw()?, 0) else { assert false; return }
+        assert minolta[0] == 0xff && pix.jpeg.probe(minolta)?.w == 48
+        assert camera_jpeg(dng([], 1)?, 0) is .None && camera_jpeg(b"II", 0) is .None
+    }
+}
+
+test "black sides of a preview count only if it is as large as the picture" {
+    provide { std.tasks.PoolTasks } {
+        for (edge, want) in [(96u64, 120.0f32), (48, 160.0)] {
+            let file = file_of(Shot { fields: [dng_version()], previews: [edge], night: true })?
+            let sensor = read(file)?
+            let .Preview(luma) = look_of(file, sensor, pix.Options {}).metering else { assert false; return }
+            assert (luma * 255.0 - want).abs() < 6.0
+            // A curve that comes with a tone map needs no preview.
+            let factors: Vec<f32> = [1.0, 1.0]
+            sensor.tones = .Some(pix.raw.sensor.ToneMap {
+                rows: 1, cols: 1, points: 2, x: 0.0, y: 0.0, step_x: 1.0, step_y: 1.0, factors, weights: [0.2; 5], curve: [0.0, 1.0],
+            })
+            assert look_of(file, sensor, pix.Options {}).metering is .Fixed
+        }
+    }
+}
+
+test "the camera's name has its maker once, in one spelling" {
+    provide { std.tasks.PoolTasks } {
+        for (maker, model, name) in [
+            ("NIKON CORPORATION", "NIKON D850", "Nikon D850"), ("Canon", "Canon EOS R5", "Canon EOS R5"), ("FUJIFILM", "X-T2", "Fujifilm X-T2"),
+            ("RICOH IMAGING COMPANY, LTD.", "PENTAX K-1", "Pentax K-1"), ("KONICA MINOLTA", "DYNAX 5D", "Konica Minolta DYNAX 5D"),
+            ("Apple", "iPhone 12 Pro", "Apple iPhone 12 Pro"), ("Sinar AG", "Sinarback eVolution 75", "Sinarback eVolution 75"), ("", "", ""),
+        ] {
+            assert camera(file_of(Shot { maker: maker.clone(), model: model.clone() })?) == name
+        }
+        let named = Field { id: TAG_DNG_MODEL, kind: 2, data: b"Cinema Camera\0".to_vec() }
+        assert camera(file_of(Shot { maker: "", model: "", fields: [named] })?) == "Cinema Camera"
+        assert camera(b"II") == ""
+    }
+}
+
+/// The file with an EXIF directory at its end, which it announces without a place so far.
+priv fn with_exif(move file: Vec<u8>, fields: Vec<Field>) -> Vec<u8> {
+    let at = file.len()
+    for i in 0..at - 12 { if file[i..i + 8].eq([0x69, 0x87, 4, 0, 1, 0, 0, 0]) { for k in 0..4u64 { file[i + 8 + k] = (at >> (k * 8)).to_u8() } } }
+    file.push_bytes(directory(at, fields))
+    file
+}
+
+test "an EXIF block without a colour space leaves the word of the directory" {
+    for (space, adobe) in [(2u64, false), (3, true)] {
+        let tiff: Vec<u8> = b"MM\x00\x2a\x00\x00\x00\x08\x00\x01\x87\x69\x00\x04\x00\x00\x00\x01\x00\x00\x00\x1a\x00\x00\x00\x00".to_vec()
+        tiff.push_bytes(b"\x00\x01\x88\x27\x00\x03\x00\x00\x00\x01\x00\xc8\x00\x00\x00\x00\x00\x00")
+        let file: Vec<u8> = [0x49, 0x49, 42, 0, 8, 0, 0, 0]
+        file.push_bytes(directory(8, [long(TAG_STRIP, 38), long(TAG_PREVIEW_SPACE, space)]))
+        file.push_bytes(b"\xff\xd8\xff\xe1\x00\x34Exif\x00\x00")
+        file.push_bytes(tiff)
+        assert is_adobe_rgb(file, Preview { w: 72, h: 48, from: 38, to: file.len() }) == adobe
+    }
+}
+
+test "a JFIF segment may stand before the EXIF block of a preview" {
+    let jpeg: Vec<u8> = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xe1\x00\x34Exif\x00\x00".to_vec()
+    jpeg.push_bytes(b"MM\x00\x2a\x00\x00\x00\x08\x00\x01\x87\x69\x00\x04\x00\x00\x00\x01\x00\x00\x00\x1a\x00\x00\x00\x00")
+    jpeg.push_bytes(b"\x00\x01\xa0\x01\x00\x03\x00\x00\x00\x01\xff\xff\x00\x00\x00\x00\x00\x00")
+    assert is_adobe_rgb(jpeg, Preview { w: 72, h: 48, from: 0, to: jpeg.len() })
+    // Phones say the same of Display P3 and bring its profile.
+    jpeg.push_bytes(b"\xff\xff\xe2\x00\x10ICC_PROFILE\x00\x01\x01")
+    assert !is_adobe_rgb(jpeg, Preview { w: 72, h: 48, from: 0, to: jpeg.len() })
+}
+
+test "a preview in Adobe RGB brings a profile that says so" {
+    provide { std.tasks.PoolTasks } {
+        for (space, rules, adobe) in [(1u64, "", false), (65535, "", true), (65535, "R98", false), (65535, "R03", true)] {
+            let plain = file_of(Shot { maker: "NIKON CORPORATION", model: "NIKON X1", bits: 12, previews: [72], fields: [long(TAG_EXIF, 0)] })?
+            let exif: Vec<Field> = [short(TAG_COLOR_SPACE, space)]
+            // Its directory lies behind the one with these two fields.
+            if rules != "" { exif.push(long(TAG_INTEROPERABILITY, plain.len() + 2 + 24 + 4)) }
+            let bytes = with_exif(move plain, exif)
+            if rules != "" { bytes.push_bytes(directory(bytes.len(), [words(1, rules)])) }
+            let image = decode(bytes, pix.Options { long_edge: 60, camera_jpeg: true })?
+            assert image.icc.is_empty() != adobe
+            assert image.full_w == 96
+        }
+        // A converter's preview, in a file whose camera was set to Adobe RGB.
+        for (space, adobe) in [(0u64, true), (2, false), (3, true)] {
+            let plain = file_of(Shot { previews: [72], photometric: 6, space, fields: [long(TAG_EXIF, 0)] })?
+            let bytes = with_exif(move plain, [short(TAG_COLOR_SPACE, UNCALIBRATED)])
+            assert decode(bytes, pix.Options { long_edge: 60, camera_jpeg: true })?.icc.is_empty() != adobe
+        }
+        // The purest green of Adobe RGB lies outside of sRGB, white is the same.
+        let r = pix.Raster { w: 3, h: 1, layout: .Rgb, data: [0, 255, 0, 255, 255, 255, 128, 128, 128] }
+        pix.icc.to_srgb(mut r, adobe_profile())?
+        assert r.data[0] == 0 && r.data[1] == 255 && r.data[3..6] == [255, 255, 255]
+        assert r.data[6] == r.data[7] && r.data[7] == r.data[8] && r.data[6] >= 126 && r.data[6] <= 130
+        // A muted red gains.
+        let s = pix.Raster { w: 1, h: 1, layout: .Rgb, data: [180, 100, 100] }
+        pix.icc.to_srgb(mut s, adobe_profile())?
+        assert s.data[0] >= 200 && s.data[1] >= 96 && s.data[1] <= 102
+    }
+}
+
+test "of a sensor that nobody can read the largest preview is left" {
+    provide { std.tasks.PoolTasks } {
+        let unknown = file_of(Shot { turn: 6, previews: [24, 72] })?
+        assert probe(unknown)? == pix.Info { w: 72, h: 48, orientation: .Rotate90 }
+        let image = decode(unknown, pix.Options {})?
+        assert sizes_of(image) == (72, 48, 72, 48) && image.orientation is .Rotate90
+        assert (try decode(file_of(Shot {})?, pix.Options {})) is .Err(.Unsupported)
+        assert (try decode(unknown, pix.Options { max_pixels: 2000 })) is .Err(.TooLarge)
+    }
+}
+
+@overflow(wrap)
+priv fn step(s: u64) -> u64 { s * 6364136223846793005 + 1442695040888963407 }
+
+/// A DNG file whose third list of opcodes straightens the picture.
+priv fn bent() -> Vec<u8> needs { std.tasks.Tasks } fails { pix.Error } {
+    let list: Vec<u8> = []
+    for v in [1u32, 1, 0x0103_0000, 0, 68, 1] { list.push_u32_be(v) }
+    for v in [1.02f64, -0.08, 0.03, -0.01, 0.002, -0.001, 0.5, 0.5] { list.push_u64_be(v.to_bits()) }
+    file_of(Shot { fields: [dng_version(), Field { id: 51022, kind: 7, data: move list }] })?
+}
+
+test "a preview of a sensor that nobody can read is not turned twice" {
+    provide { std.tasks.PoolTasks } {
+        let upright = file_of(Shot { turn: 6, previews: [72], turned: true })?
+        assert probe(upright)? == pix.Info { w: 48, h: 72 }
+        let image = decode(upright, pix.Options {})?
+        assert sizes_of(image) == (48, 72, 48, 72) && image.orientation == .Up
+        let .Some(jpeg) = camera_jpeg(upright, 100) else { assert false; return }
+        assert pix.jpeg.probe(jpeg)? == pix.Info { w: 48, h: 72 }
+    }
+}
+
+test "a JPEG cut into strips is no preview" {
+    provide { std.tasks.PoolTasks } {
+        let file = file_of(Shot { fields: [dng_version(), long(TAG_CHILDREN, 0)] })?
+        let .Some(first) = pix.ifd.Directory.first(file) else { assert false; return }
+        let .Some(child) = first.find(TAG_CHILDREN) else { assert false; return }
+        let starts: Vec<u8> = []
+        let lengths: Vec<u8> = []
+        for strip in [drawing(48, 16)?, lamp(48, 16)?] {
+            starts.push_bytes(le(file.len(), 4))
+            lengths.push_bytes(le(strip.len(), 4))
+            file.push_bytes(strip)
+            if file.len() % 2 == 1 { file.push(0) }
+        }
+        let at = file.len()
+        for i in 0..4u64 { file[child.at + i] = (at >> (i * 8)).to_u8() }
+        file.push_bytes(directory(at, [
+            long(254, 1), long(TAG_WIDTH, 48), long(TAG_HEIGHT, 32), Field { id: TAG_BITS, kind: 3, data: [8, 0, 8, 0, 8, 0] },
+            short(TAG_COMPRESSION, 7), short(TAG_PHOTOMETRIC, 6), Field { id: TAG_STRIP, kind: 4, data: move starts },
+            short(TAG_SAMPLES_PER_PIXEL, 3), long(278, 16), Field { id: TAG_STRIP_BYTES, kind: 4, data: move lengths },
+        ]))
+        assert previews(file).is_empty()
+        assert camera_jpeg(file, 100) is .None
+    }
+}
+
+test "a DNG file can ask to be straightened" {
+    provide { std.tasks.PoolTasks } {
+        assert read(bent()?)?.bend is .Some(_)
+        let straight = file_of(Shot { fields: [dng_version()] })?
+        assert decode_sensor(bent()?, pix.Options {})?.data != decode_sensor(straight, pix.Options {})?.data
+    }
+}
+
+/// Decodes the beginnings of a file: every length near both ends, where headers and directories are, and some in the samples.
+priv fn cut_down(whole: [u8]) needs { std.tasks.Tasks } {
+    for cut in 0..whole.len {
+        if cut < 1000 || cut + 1000 > whole.len || cut % 16 == 0 { let _ = try decode(whole[..cut], pix.Options { long_edge: 16, camera_jpeg: true }) }
+    }
+}
+
+test "cut and damaged files end in a picture or an error" {
+    provide { std.tasks.PoolTasks } {
+        let sources = [
+            dng([24], 1)?, mrw()?, file_of(Shot { maker: "NIKON CORPORATION", model: "NIKON X1", bits: 12, previews: [24] })?,
+            file_of(Shot { maker: "PENTAX", model: "PENTAX K10D", previews: [24] })?, file_of(Shot { previews: [24] })?,
+            file_of(Shot { drawings: [2] })?,
+        ]
+        for whole in sources { cut_down(whole) }
+        let s: u64 = 20261225
+        let good: u64 = 0
+        for i in 0..1500u64 {
+            let bytes = sources[i % sources.len()].clone()
+            for _ in 0..1 + (s >> 62) {
+                s = step(s)
+                // Half of the changes hit the directory at the end, or the headers of the one file that has them in front.
+                let near = std.num.min(bytes.len(), 400)
+                let at = if s >> 63 == 0 { (s >> 16) % bytes.len() } else if i % sources.len() == 1 { (s >> 16) % near } else { bytes.len() - 1 - (s >> 16) % near }
+                bytes[at] = (s >> 48).to_u8()
+            }
+            let options = pix.Options { long_edge: if i % 2 == 0 { 0 } else { 20 }, camera_jpeg: i % 2 == 1, max_pixels: 100_000 }
+            if (try decode(bytes, options)).is_ok() { good += 1 }
+        }
+        assert good > 500
+    }
+}
+
+test "a cut or damaged file that asks to be straightened ends in a picture or an error" {
+    provide { std.tasks.PoolTasks } {
+        let whole = bent()?
+        cut_down(whole)
+        let s: u64 = 20261225
+        let good: u64 = 0
+        for i in 0..200u64 {
+            let bytes = whole.clone()
+            for _ in 0..1 + (s >> 62) {
+                s = step(s)
+                // The directory and the warp are at the end.
+                bytes[bytes.len() - 1 - (s >> 16) % std.num.min(bytes.len(), 400)] = (s >> 48).to_u8()
+            }
+            if (try decode(bytes, pix.Options { long_edge: if i % 2 == 0 { 0 } else { 20 }, max_pixels: 100_000 })).is_ok() { good += 1 }
+        }
+        assert good > 50
+    }
+}
+
+/// The drawing in 48x32 pixels as lossless JPEG XL, made with libjxl 0.13.
+const DRAWING: [u8; 129] = [
+    0, 0, 0, 12, 74, 88, 76, 32, 13, 10, 135, 10, 0, 0, 0, 20, 102, 116, 121, 112, 106, 120, 108, 32, 0, 0, 0, 0, 106,
+    120, 108, 32, 0, 0, 0, 9, 106, 120, 108, 108, 10, 0, 0, 0, 88, 106, 120, 108, 99, 255, 10, 7, 65, 36, 8, 0, 1, 0,
+    20, 1, 75, 40, 176, 109, 180, 95, 63, 163, 160, 160, 160, 160, 228, 152, 0, 134, 6, 106, 196, 143, 49, 198, 143,
+    143, 42, 66, 49, 198, 40, 228, 197, 224, 64, 68, 12, 30, 26, 21, 66, 4, 140, 43, 154, 121, 11, 68, 12, 208, 201,
+    153, 4, 96, 216, 18, 171, 221, 6, 142, 61, 38, 192, 209, 11, 200, 81, 4, 172, 172, 14,
+]

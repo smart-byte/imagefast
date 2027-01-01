@@ -1,0 +1,226 @@
+/// Decodes still pictures to 8 bits per sample, side by side where a file cuts a large one into tiles.
+namespace pix.av1
+
+/// The data of a coded picture, and the most pixels that a frame of it and all its frames together may have.
+@derive(Copy)
+pub struct Item {
+    pub data: [u8],
+    pub max_pixels: u64,
+    pub budget: u64,
+}
+
+/// A finished picture. The chroma planes are empty for monochrome ones.
+pub struct Shown {
+    pub y: pix.Plane,
+    pub cb: pix.Plane,
+    pub cr: pix.Plane,
+    /// How the stream describes its colours.
+    pub color: Color,
+}
+
+/// How tiles of the same size form a picture of `w` by `h` luma samples: `cols` of them to a row, from the top left on.
+@derive(Copy)
+pub struct Layout {
+    pub cols: u64,
+    pub w: u64,
+    pub h: u64,
+    /// The result may be smaller by this factor. Then squares of 2, 4 or 8 samples become one, and the filters that would not
+    /// show are left out, as is film grain from factor 4 on.
+    pub reduction: u64 = 1,
+}
+
+/// Tiles that are decoded together. The tables of a small tile take far more memory than its pixels, and a file that spends two
+/// bytes on a tile can have 65,535 of them.
+priv const GROUP: u64 = 512
+
+/// Decodes the items. Returns one picture of all, or one for each item if their formats differ.
+pub fn decode_items(items: [Item], layout: Layout) -> Vec<Shown> needs { std.tasks.Tasks } fails { pix.Error } {
+    if side_by_side(items, layout)? is .Some(whole) { return [whole] }
+    let out: Vec<Shown> = []
+    for i in items { out.push(alone(i)?) }
+    out
+}
+
+@inline(never)
+priv fn alone(i: Item) -> Shown needs { std.tasks.Tasks } fails { pix.Error } {
+    let .Some(c) = open_still(i)? else {
+        let d = Decoder { options: pix.Options { max_pixels: i.max_pixels }, budget: i.budget }
+        let .Some(p) = d.decode_last(i.data)? else { fail .Malformed }
+        return narrowed(p)
+    }
+    let look = Look.of(c.frame)
+    let l = Layout { cols: 1, w: look.w, h: look.h }
+    paved(look, 0, decode_frames([move c], [i], l, 0, 0)?, l)
+}
+
+/// One picture of all items, or nothing if one of them takes a `Decoder` or does not go with the others.
+@inline(never)
+priv fn side_by_side(items: [Item], l: Layout) -> Option<Shown> needs { std.tasks.Tasks } fails { pix.Error } {
+    // How the first tile looks, and how much all of them shrink.
+    let lead: Option<(Look, u64)> = .None
+    let tiles: Vec<Vec<Piece>> = []
+    while tiles.len() < items.len() {
+        let group = items[tiles.len()..std.num.min(tiles.len() + GROUP, items.len())]
+        let found = std.tasks.par_map_dynamic<Item, std.Result<Option<CodedFrame>, pix.Error>>(group, 1) { i => try open_still(i) }
+        let frames: Vec<CodedFrame> = []
+        for o in move found {
+            let .Some(f) = (move o)? else { return .None }
+            frames.push(move f)
+        }
+        if lead is .None {
+            let look = Look.of(frames[0].frame)
+            if !look.fits(items.len(), l) { return .None }
+            lead = .Some((look, shrink_of(frames, items.len(), l)))
+        }
+        let .Some((look, shrink)) = lead else { return .None }
+        for c in frames { if Look.of(c.frame) != look || shrink > 0 && c.frame.header.stretches() { return .None } }
+        for t in move decode_frames(move frames, group, l, tiles.len(), shrink)? { tiles.push(move t) }
+    }
+    let .Some((look, shrink)) = lead else { return .None }
+    .Some(paved(look, shrink, tiles, l))
+}
+
+/// The frame of an item that is a single one, or nothing if it takes a `Decoder`.
+priv fn open_still(i: Item) -> Option<CodedFrame> fails { pix.Error } {
+    let r = Reader {}
+    let at: u64 = 0
+    let .Some(step) = r.next(i.data, mut at)? else { fail .Malformed }
+    let .Decode { frame } = move step else { fail .Malformed }
+    let h = frame.frame.header
+    let pixels = pix.Options { max_pixels: i.max_pixels }.admit(h.upscaled_width.to_u32(), h.height.to_u32())?
+    if pixels > i.budget { fail .Unsupported }
+    // A single frame: its data ends here, or what follows is no frame.
+    if h.show_frame && !frame.frame.has_refs && at == i.data.len() { return .Some(move frame) }
+    if h.show_frame && !frame.frame.has_refs && r.next(i.data, mut at)? is .None { return .Some(move frame) }
+    .None
+}
+
+/// What pictures must have in common to lie side by side.
+@derive(Copy, Eq)
+priv struct Look {
+    /// Size of the luma plane.
+    w: u64,
+    h: u64,
+    ss_x: u64,
+    ss_y: u64,
+    layout: u64,
+    superblock: u64,
+    color: Color,
+}
+
+priv fn Look.of(f: Frame) -> Look {
+    let (w, h) = f.plane_size(0)
+    Look { w, h, ss_x: f.ss_x, ss_y: f.ss_y, layout: f.layout, superblock: f.superblock(), color: f.seq.color }
+}
+
+/// Whether `count` such pictures can be laid side by side plane by plane: they fill the layout, and no chroma sample belongs
+/// to two of them.
+priv fn Look.fits(k: Look, count: u64, l: Layout) -> bool {
+    if count == 1 { return k.w == l.w && k.h == l.h }
+    k.w & k.ss_x == 0 && k.h & k.ss_y == 0 && l.cols * k.w >= l.w && count / l.cols * k.h >= l.h
+}
+
+/// The largest power of two up to the reduction by which all `count` tiles can shrink, as its logarithm, at most 3. Every sample
+/// of the result must come from a single tile.
+priv fn shrink_of(tiles: [CodedFrame], count: u64, l: Layout) -> u64 {
+    let (tw, th) = tiles[0].frame.plane_size(0)
+    for t in tiles { if t.frame.header.stretches() { return 0 } }
+    let log2: u64 = 0
+    while log2 < 3 && 2 << log2 <= l.reduction {
+        let step = 2u64 << log2
+        if count > 1 && (tw % step != 0 || th % step != 0) { break }
+        log2 += 1
+    }
+    log2
+}
+
+/// The pieces of each frame, the first of which is tile number `first` of the layout.
+@inline(never)
+priv fn decode_frames(move frames: Vec<CodedFrame>, items: [Item], l: Layout, first: u64, shrink: u64) -> Vec<Vec<Piece>>
+    needs { std.tasks.Tasks } fails { pix.Error }
+{
+    let starts: Vec<Inputs> = []
+    for f in frames { starts.push(History {}.inputs(f.frame)?) }
+    let boards: Vec<Board> = []
+    for f in move frames {
+        let i = boards.len()
+        let start = std.mem.replace(mut starts[i], Inputs { cdfs: [] })
+        let aim = l.aim(f.frame, first + i, shrink)
+        boards.push(Board.new(move f, move start, aim))
+    }
+    decode_boards(boards, items, Slots {})
+    let out: Vec<Vec<Piece>> = []
+    for d in move close_all(move boards)? { out.push(move d.pieces) }
+    out
+}
+
+/// What is wanted of tile number `i`.
+priv fn Layout.aim(l: Layout, f: Frame, i: u64, shrink: u64) -> Aim {
+    if shrink == 0 { return Aim {} }
+    let (tw, th) = f.plane_size(0)
+    Aim {
+        shrink,
+        most_w: l.w.saturating_sub(i % l.cols * tw),
+        most_h: l.h.saturating_sub(i / l.cols * th),
+        // Strong grain still shows at half size, where 4:2:0 chroma keeps all its samples; from a quarter on it averages out.
+        grain: shrink == 1,
+        stages: Stages { deblock: f.header.quant.base > ROUGH, cdef: false, restoration: false, grain: shrink == 1 },
+    }
+}
+
+/// The highest quantiser index at which the filter for edges can be left out when a picture shrinks.
+priv const ROUGH: u64 = 160
+
+priv fn Shown.empty(color: Color) -> Shown {
+    let none = pix.Plane { w: 0, h: 0, stride: 0, data: [] }
+    Shown { y: none.clone(), cb: none.clone(), cr: none, color }
+}
+
+priv fn Shown.put(mut s: Shown, c: u64, move p: pix.Plane) {
+    match c { 0 => s.y = move p, 1 => s.cb = move p, _ => s.cr = move p }
+}
+
+/// Rows that a worker copies at a time.
+priv const PAVE_ROWS: u64 = 64
+
+/// Lays the pieces of all tiles side by side and cuts the result to the size of the picture.
+priv fn paved(look: Look, shrink: u64, tiles: [Vec<Piece>], l: Layout) -> Shown needs { std.tasks.Tasks } {
+    let out = Shown.empty(look.color)
+    for c in 0..(if look.layout == 0 { 1u64 } else { 3 }) {
+        let (ss_x, ss_y) = if c == 0 { (0u64, 0u64) } else { (look.ss_x, look.ss_y) }
+        let (across, along) = (shrink.saturating_sub(ss_x), shrink.saturating_sub(ss_y))
+        let (pw, ph) = (pix.resize.shrunk(pix.resize.shrunk(l.w, ss_x), across), pix.resize.shrunk(pix.resize.shrunk(l.h, ss_y), along))
+        let tw = pix.resize.shrunk(pix.resize.shrunk(look.w, ss_x), across)
+        // For each row of a tile, its piece and where it starts there.
+        let lines: Vec<(u64, u64)> = []
+        for k in 0..tiles[0].len() {
+            for r in 0..tiles[0][k].bytes[c].len() / tw { lines.push((k, r * tw)) }
+        }
+        let data: Vec<u8> = Vec.zeroed_u8(pw * ph)
+        std.tasks.par_for_chunks_mut<u8>(mut data.view_of_mut(), pw * PAVE_ROWS) { band, mut out =>
+            for r in 0..out.len() / pw {
+                let y = band * PAVE_ROWS + r
+                let (piece, from) = lines[y % lines.len()]
+                for x in 0..(pw + tw - 1) / tw {
+                    let n = std.num.min(tw, pw - x * tw)
+                    let src = tiles[y / lines.len() * l.cols + x][piece].bytes[c][from..from + n]
+                    std.slice.copy_bytes(mut out[r * pw + x * tw..r * pw + x * tw + n], src)
+                }
+            }
+        }
+        out.put(c, pix.Plane { w: pw.to_u32(), h: ph.to_u32(), stride: pw, data: move data })
+    }
+    out
+}
+
+/// A picture of any depth with its samples rounded to 8 bits.
+priv fn narrowed(p: Picture) -> Shown {
+    let out = Shown.empty(p.color)
+    for c in 0..p.planes.len() {
+        let from = p.planes[c]
+        let data: Vec<u8> = Vec.with_capacity(from.width * from.height)
+        for r in 0..from.height { round_onto(mut data, from.data[r * from.stride..r * from.stride + from.width], p.depth - 8) }
+        out.put(c, pix.Plane { w: from.width.to_u32(), h: from.height.to_u32(), stride: from.width, data })
+    }
+    out
+}

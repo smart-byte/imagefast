@@ -1,0 +1,110 @@
+/// Entropy-coded data: where its markers are, and the bytes without their stuffing.
+namespace pix.jpeg
+
+/// Bytes that one core looks through at a time.
+priv const PART: u64 = 1 << 18
+
+/// Positions of all markers from `start` on: each FF that neither 00 nor another FF follows.
+priv fn markers(bytes: [u8], start: u64) -> Vec<u64> needs { std.tasks.Tasks } {
+    let parts = [start + i * PART for i in 0..(bytes.len() - std.num.min(start, bytes.len())) / PART + 1]
+    let found = std.tasks.par_map(parts) { from => markers_in(bytes, from, std.num.min(from + PART, bytes.len())) }
+    let out: Vec<u64> = []
+    for some in found { for at in some { out.push(at) } }
+    out
+}
+
+@overflow(wrap)
+priv fn markers_in(bytes: [u8], from: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let ff = std.simd.u8x64.splat(255)
+    let zero = std.simd.u8x64.splat(0)
+    let at = from
+    while at < to {
+        // Sixty-four positions at a time, almost all without a marker.
+        while at + 64 <= to && at + 65 <= bytes.len() {
+            let here = std.simd.u8x64.load(bytes, at)
+            let next = std.simd.u8x64.load(bytes, at + 1)
+            if ((here == ff) & (next != zero)).any() { break }
+            at += 64
+        }
+        for i in at..std.num.min(at + 64, to) {
+            if bytes[i] == 0xff && i + 1 < bytes.len() && bytes[i + 1] != 0 && bytes[i + 1] != 0xff { out.push(i) }
+        }
+        at += 64
+    }
+    out
+}
+
+/// Coded data without stuffing, for several lanes one after the other. The buffer goes from use to use.
+pub struct Clean { pub bytes: Vec<u8> = [], pub used: u64 = 0 }
+
+/// Adds `src` without the 00 after each FF, and zeros behind it, and returns where it begins. `drops` gets the number
+/// of clean bytes in front of each byte that is left out.
+@overflow(wrap)
+pub fn Clean.add(mut c: Clean, src: [u8], mut drops: Vec<u32>) -> u64 {
+    let start = c.used
+    let most = start + src.len() + WIDE + SLACK
+    if c.bytes.len() < most { c.bytes.resize_u8(most + most / 2, 0) }
+    let n = unstuff(src, mut c.bytes[start..start + src.len() + WIDE], mut drops)
+    std.slice.fill(mut c.bytes[start + n..start + n + SLACK], 0)
+    c.used = start + n + SLACK
+    start
+}
+
+priv const WIDE: u64 = 16
+
+/// Shuffles that leave out byte `n` of sixteen, or none.
+priv const LEAVE_OUT: [[u8; 16]; 17] = leave_out()
+
+@overflow(wrap)
+priv fn leave_out() -> [[u8; 16]; 17] {
+    let t: [[u8; 16]; 17] = [[0; 16]; 17]
+    for n in 0..17u64 { for i in 0..16u64 { t[n][i] = (if i < n { i } else { i + 1 }).to_u8() } }
+    t
+}
+
+/// Copies `src` without the byte after each FF and returns the length of the copy.
+@overflow(wrap)
+priv fn unstuff(src: [u8], mut dst: [u8], mut drops: Vec<u32>) -> u64 requires dst.len >= src.len + 16 {
+    let ff = std.simd.u8x16.splat(255)
+    let from: u64 = 0
+    let to: u64 = 0
+    // Whether the next byte follows an FF.
+    let after: u32 = 0
+    while from + WIDE <= src.len() {
+        let v = std.simd.u8x16.load(src, from)
+        let marks = ((v == ff).bitmask() << 1) | after
+        let first = (marks | 0x10000).trailing_zeros().to_u64()
+        std.simd.u8x16.store(v.swizzle(std.simd.u8x16.load(LEAVE_OUT[std.num.min(first, 16)], 0)), mut dst, to)
+        if first == 16 {
+            from += 16
+            to += 16
+            after = marks >> 16
+            continue
+        }
+        drops.push((to + first).to_u32())
+        let more = marks & (marks - 1) & 0xffff
+        if more == 0 {
+            from += 16
+            to += 15
+            after = marks >> 16
+        } else {
+            // The next round begins with the second one.
+            let second = more.trailing_zeros().to_u64()
+            from += second
+            to += second - 1
+            after = 1
+        }
+    }
+    while from < src.len() {
+        if after == 1 {
+            drops.push(to.to_u32())
+        } else {
+            dst[to] = src[from]
+            to += 1
+        }
+        after = if src[from] == 0xff { 1 } else { 0 }
+        from += 1
+    }
+    to
+}

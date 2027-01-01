@@ -1,0 +1,46 @@
+namespace pix.jpeg
+
+/// The same transform in floating point, for samples up to `top`.
+fn exact(block: [i16], quant: [i16; 64], side: u64, top: f64) -> Vec<f64> {
+    let n = side.to_f64()
+    [{
+        let (x, y) = ((i % side).to_f64(), (i / side).to_f64())
+        let sum: f64 = 0.0
+        for v in 0..side {
+            for u in 0..side {
+                let a: f64 = if u == 0 { 1.0 } else { std.f64.sqrt(2.0) * std.f64.cos((2.0 * x + 1.0) * u.to_f64() * std.f64.PI / (2.0 * n)) }
+                let b: f64 = if v == 0 { 1.0 } else { std.f64.sqrt(2.0) * std.f64.cos((2.0 * y + 1.0) * v.to_f64() * std.f64.PI / (2.0 * n)) }
+                sum += a * b * block[v * side + u].to_f64() * quant[v * side + u].to_f64()
+            }
+        }
+        std.num.clamp(sum / 8.0 + (top + 1.0) / 2.0, 0.0, top)
+    } for i in 0..side * side]
+}
+
+test "every size is within one level of the exact transform" {
+    let quant: [i16; 64] = [0; 64]
+    for i in 0..64u64 { quant[i] = (3 + i / 5).to_i16() }
+    let seed: u32 = 99
+    for round in 0..60u64 {
+        for side in [8u64, 4, 2] {
+            let block = Vec.filled<i16>(side * side, 0)
+            for i in 0..side * side {
+                seed = seed.wrapping_mul(1103515245).wrapping_add(12345)
+                let r = (seed >> 16) % 1000
+                if r % 3 == 0 || i == 0 { block[i] = ((r / 3).to_i32() % 41 - 20).to_i16() }
+            }
+            let out = Vec.filled<u8>(side * 11, 77)
+            match side {
+                8 => idct8(block, quant, mut out, 11),
+                4 => idct4(block, quant, mut out, 11),
+                _ => idct2(block, quant, mut out, 11),
+            }
+            let want = exact(block, quant, side, 255.0)
+            for i in 0..side * side {
+                let got = out[(i / side) * 11 + i % side].to_f64()
+                assert (got - want[i]).abs() < 1.1
+            }
+            for y in 0..side { for x in side..11 { assert out[y * 11 + x] == 77 } }
+        }
+    }
+}

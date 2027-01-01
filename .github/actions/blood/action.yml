@@ -1,0 +1,28 @@
+name: Set up Blood
+description: Installs the version of Blood that workspace.blood names and, on Linux, Clang and LLD 22.
+
+runs:
+  using: composite
+  steps:
+    # Blood's own action does not know Linux on ARM; its installer does. It checks the checksum of what it downloads.
+    - name: Install Blood
+      shell: bash
+      run: |
+        version=$(sed -nE 's/^ *toolchain: "([0-9.]+)"$/\1/p' workspace.blood)
+        curl -fsSL --retry 3 -o "$RUNNER_TEMP/install-blood.sh" \
+          https://raw.githubusercontent.com/anomalyco/blood/5e39bf1df33b6f948a10ad29dc8060682bf0233d/tools/install/install.sh # v0.0.26
+        sh "$RUNNER_TEMP/install-blood.sh" --version "$version"
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+    # Newer than what the runner has, and with the linker for WebAssembly.
+    - name: Install Clang and LLD
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        . /etc/os-release
+        curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+        echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/$VERSION_CODENAME/ llvm-toolchain-$VERSION_CODENAME-22 main" |
+          sudo tee /etc/apt/sources.list.d/llvm.list
+        sudo apt-get update -qq
+        sudo apt-get install -yqq --no-install-recommends clang-22 lld-22
+        echo 'BLOOD_CC=/usr/bin/clang-22' >> "$GITHUB_ENV"
+        echo 'BLOOD_WASM_LD=/usr/bin/wasm-ld-22' >> "$GITHUB_ENV"

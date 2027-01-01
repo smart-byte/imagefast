@@ -1,0 +1,196 @@
+/// Streams of differences, each in a prefix code: cuts them, spreads the pieces over the threads and puts the rows
+/// together. Compressed NEF, PEF, SRW and RW2 files store their samples like this.
+namespace pix.raw.stream
+
+/// `w * h` symbols and how to read them.
+pub struct Stream {
+    /// From the first bit of the stream on, maybe more than belongs to it.
+    pub data: [u8],
+    /// Bytes that the directory claims for the stream.
+    pub claimed: u64,
+    pub w: u64,
+    pub h: u64,
+    /// Rows of the picture that the stream does not hold. They follow as zeros.
+    pub missing: u64 = 0,
+    pub chain: Chain,
+    /// The values that the first row and, for the chains of two but `Alike`, the second one start from.
+    pub start: [[u16; 4]; 2],
+}
+
+/// Bits of a unit, what one thread reads at once: few enough that the symbols stay in the second-level cache, and with
+/// many threads enough to pay for the start of a task.
+priv const LONG_UNIT: u64 = 262144 * 8
+priv const SHORT_UNIT: u64 = 65536 * 8
+/// Pieces of a unit. The last ones are smaller, so that the lanes end at about the same time.
+priv const UNIT: u64 = 36
+/// So few symbols are read one after the other: they take less time than the search for the places to cut.
+priv const FEW: u64 = 4096
+
+/// The end of piece `i` of a unit in 1/128 of its length.
+priv fn unit_mark(i: u64) -> u64 {
+    if i <= 12 { i * 8 } else if i <= 20 { 96 + (i - 12) * 2 } else { 112 + (i - 20) }
+}
+
+/// What a unit found: its pieces, how many of them follow from the first, and what `join` said about the next unit.
+priv struct Unit { pieces: Vec<Piece>, good: u64, skip: Option<u64> }
+
+/// Reads the bits from `from` to `to`. `after` is the end of the first piece of the next unit if there is one.
+priv fn read_unit(t: view Table, data: [u8], size: u64, from: u64, to: u64, after: Option<u64>, exact: bool, careful: bool, move old: Vec<Piece>) -> Unit {
+    let at = t.at.view()
+    let pieces: Vec<Piece> = []
+    let ends: Vec<u64> = []
+    for i in 1..=UNIT { ends.push(from + (to - from) * unit_mark(i) / 128) }
+    let begins: Vec<u64> = []
+    for i in 0..UNIT {
+        let begin = if i == 0 { from } else { ends[i - 1] }
+        begins.push(if careful && !(exact && i == 0) { settle(at, data, begin) } else { begin })
+    }
+    old.reverse()
+    for i in 0..UNIT {
+        let found: Vec<u16> = if (try old.pop()).ok() is .Some(p) { std.mem.take(mut p.found) } else { [] }
+        pieces.push(piece_new(begins[i], ends[i], size, move found))
+    }
+    read_pieces(at, data, mut pieces)
+    let good: u64 = 1
+    while good < UNIT {
+        let .Some(skip) = join(at, data, mut pieces[good - 1], begins[good], ends[good]) else { break }
+        if skip > pieces[good].count { break }
+        pieces[good].skip = skip
+        good += 1
+    }
+    let skip: Option<u64> = .None
+    if good == UNIT && after is .Some(limit) {
+        let guess = if careful { settle(at, data, to) } else { to }
+        skip = join(at, data, mut pieces[UNIT - 1], guess, limit)
+    }
+    for p in mut pieces { list_wide(t, data, mut p) }
+    Unit { pieces, good, skip }
+}
+
+/// Reads about `bits` bits from `from` on with all threads. The pieces that come back follow from each other.
+priv fn read_many(t: view Table, data: [u8], size: u64, from: u64, bits: u64, units: u64, careful: bool) -> Vec<Piece> needs { std.tasks.Tasks } {
+    let numbers = [i for i in 0..units]
+    let found = std.tasks.par_map_dynamic<u64, Unit>(numbers, 1) { i =>
+        let (at, to) = (from + bits * i / units, from + bits * (i + 1) / units)
+        let after = from + bits * (i + 2) / units
+        let limit: Option<u64> = if i + 1 < units { .Some(to + (after - to) * unit_mark(1) / 128) } else { .None }
+        read_unit(t, data, size, at, to, limit, i == 0, careful, [])
+    }
+    let all: Vec<Piece> = []
+    let skip: Option<u64> = .Some(0)
+    for u in move found {
+        let .Some(first) = skip else { break }
+        if first > u.pieces[0].count { break }
+        skip = if u.good == UNIT { u.skip } else { .None }
+        let good = u.good
+        let i: u64 = 0
+        for p in move u.pieces {
+            if i == 0 { p.skip = first }
+            if i < good { all.push(move p) }
+            i += 1
+        }
+    }
+    all
+}
+
+/// The bit behind the `count` symbols that start at bit `from`.
+@overflow(wrap)
+priv fn bit_after(at: view [u32; 16384], data: [u8], from: u64, count: u64) -> u64 {
+    let pos = from
+    for _ in 0..count { pos += symbol_at(at, bits_at(data, pos)).0 }
+    pos
+}
+
+/// How far a stream is decoded.
+@derive(Copy)
+priv struct Progress { done: u64, pos: u64, state: State }
+
+/// Decodes the whole stream. `tables` holds each code and the row that its use ends before. Fails if the data ends before
+/// the last row.
+pub fn Stream.decode(s: Stream, tables: [(u64, Table)]) -> Vec<u16> needs { std.tasks.Tasks } fails { pix.Error } {
+    let total = s.w * s.h
+    if total == 0 || tables.len() == 0 { fail .Malformed }
+    // The shortest code of any table bounds how many symbols the data can hold.
+    let least = tables[0].1.least
+    for t in tables { least = std.num.min(least, t.1.least) }
+    if total > s.data.len() * 8 / least { fail .Malformed }
+    let out = Vec.filled<u16>(total + s.w * s.missing, 0)
+    let g = Progress { done: 0, pos: 0, state: State { last: [0; 4], rows: s.start } }
+    for i in 0..tables.len() { decode_part(s, tables[i].1, std.num.min(tables[i].0, s.h) * s.w, mut g, mut out.view_of_mut())? }
+    // The tables must reach the last row, or the rows after their end would stay empty.
+    if g.done < total { fail .Malformed }
+    out
+}
+
+/// Decodes up to sample `until`, all of it with one code.
+priv fn decode_part(s: Stream, t: view Table, until: u64, mut g: Progress, mut out: [u16]) needs { std.tasks.Tasks } fails { pix.Error } {
+    let total = s.w * s.h
+    let width = std.tasks.Tasks.width()
+    let have_bits = s.data.len() * 8
+    let claimed = std.num.min(s.claimed * 8, have_bits)
+    let size = std.num.max(claimed / total, t.least)
+    let failures: u64 = 0
+    let old: Vec<Piece> = []
+    while g.done < until {
+        if g.pos >= have_bits { fail .Malformed }
+        let need = until - g.done
+        let left = (if claimed > g.pos { claimed } else { have_bits }) - g.pos
+        let share = if until == total { left } else { left / (total - g.done) * need + left / 64 }
+        let bits = std.num.max(std.num.min(std.num.min(share, left), need * LONGEST), 128 * UNIT)
+        let units = std.num.min(width * 4, bits / SHORT_UNIT)
+        let from = g.pos
+        // What does not follow from the piece before is read again. If that happens often, look for better starts
+        // first, then do without them.
+        let pieces = if width > 1 && units > 1 && failures < 4 {
+            // After a failure try less at once, so that the next one costs less.
+            let count = std.num.max(units >> (failures * 2), 2)
+            let found = read_many(t, s.data, size, from, bits / units * count, count, failures > 0)
+            if found.len() < count * UNIT { failures += 1 }
+            move found
+        } else if failures < 8 && need > FEW {
+            let to = from + std.num.min(bits, LONG_UNIT)
+            let u = read_unit(t, s.data, size, from, to, .None, true, failures > 0, std.mem.take(mut old))
+            if u.good < UNIT { failures += 1 }
+            let (good, found) = (u.good, move u.pieces)
+            found.truncate(good)
+            move found
+        } else {
+            let one = piece_new(from, from + std.num.min(bits, LONG_UNIT), size, [])
+            finish(t.at.view(), s.data, mut one)
+            list_wide(t, s.data, mut one)
+            let all: Vec<Piece> = []
+            all.push(move one)
+            all
+        }
+        // Only sums with limits need the sign of such a difference; modulo 65536 its lower bits are enough.
+        if !(s.chain is .Four) {
+            for p in mut pieces { unmark_wide(mut p) }
+        }
+        let have: u64 = 0
+        for p in pieces { have += p.count - p.skip }
+        let take = std.num.min(have, need)
+        let last = pieces[pieces.len() - 1].pos
+        if take == need && (until < total || last > have_bits) {
+            let end = place_at(pieces, take)
+            g.pos = bit_after(t.at.view(), s.data, pieces[end.piece].begin, end.symbol)
+        } else {
+            g.pos = last
+        }
+        if g.pos > have_bits { fail .Malformed }
+        let done = g.done
+        write_rows(pieces, s.chain, s.w, done, mut g.state, mut out[done..done + take])
+        g.done += take
+        old = move pieces
+    }
+}
+
+/// Where symbol `n` of the joined pieces lies.
+priv fn place_at(pieces: [Piece], n: u64) -> Place {
+    let left = n
+    for i in 0..pieces.len() {
+        let have = pieces[i].count - pieces[i].skip
+        if left < have || i + 1 == pieces.len() { return Place { piece: i, symbol: pieces[i].skip + left } }
+        left -= have
+    }
+    Place { piece: 0, symbol: 0 }
+}

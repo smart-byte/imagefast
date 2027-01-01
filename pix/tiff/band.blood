@@ -1,0 +1,83 @@
+/// One row of blocks across the picture, decompressed if need be.
+namespace pix.tiff
+
+@derive(Copy)
+pub struct Band {
+    /// The whole file, or the decompressed blocks one behind the other: those of the first wanted plane, then the next.
+    data: [u8],
+    /// Which row of blocks this is.
+    index: u64,
+    /// Bytes per block, 0 if `data` is the file.
+    size: u64,
+    /// Numbers of the planes.
+    planes: [u64],
+}
+
+/// The bytes of row `y` in block `x` of plane `i`, counted among those that are wanted. Fewer than a row where the data ends.
+@inline
+pub fn Band.row(b: Band, p: view Page, i: u64, x: u64, y: u64) -> [u8] {
+    let len = p.line_bytes()
+    let from = y * len
+    let block = if b.size > 0 {
+        let at = (i * p.across + x) * b.size
+        b.data[at..at + b.size]
+    } else {
+        p.stored(b.data, p.block_number(b.planes, i, b.index, x))
+    }
+    if from >= block.len() { return block[0..0] }
+    block[from..std.num.min(from + len, block.len())]
+}
+
+/// The number of a block in the lists of the file.
+@inline
+priv fn Page.block_number(p: view Page, planes: [u64], i: u64, band: u64, x: u64) -> u64 {
+    (if p.planar { planes[i] * p.across * p.down } else { 0 }) + band * p.across + x
+}
+
+/// Bytes that the blocks of one band take after decompression.
+pub fn Page.band_size(p: view Page, planes: u64) -> u64 {
+    p.block_size(0).saturating_mul(p.across).saturating_mul(if p.planar { planes } else { 1 })
+}
+
+/// Tiles have all their rows even where the picture ends.
+pub fn Page.block_size(p: view Page, band: u64) -> u64 { p.block_bytes(if p.tiled { p.block_h } else { p.band_rows(band) }) }
+
+/// Decompresses the blocks of a band into `room`. Returns whether any block of it could be used.
+pub fn Codec.load(mut c: Codec, p: view Page, data: [u8], planes: [u64], band: u64, mut room: Vec<u8>) -> bool {
+    let size = p.block_size(band)
+    let slots = p.across * (if p.planar { planes.len() } else { 1 })
+    let good = false
+    let any = false
+    for slot in 0..slots { any = any || !p.stored(data, p.block_number(planes, slot / p.across, band, slot % p.across)).is_empty() }
+    // There can be millions of bands without data, and clearing each would take long.
+    if !any {
+        room.clear()
+        return false
+    }
+    clear_to(mut room, size * slots, 0)
+    for slot in 0..slots {
+        let src = p.stored(data, p.block_number(planes, slot / p.across, band, slot % p.across))
+        if src.is_empty() { continue }
+        if c.unpack(p, src, mut room[slot * size..(slot + 1) * size]) > 0 { good = true }
+        if p.predictor > 1 { undo_predictor(p, mut room[slot * size..(slot + 1) * size]) }
+    }
+    good
+}
+
+/// The band that `load` has put into `room`. Without any data its rows are empty.
+pub fn Page.loaded(p: view Page, room: [u8], planes: [u64], band: u64) -> Band {
+    if room.is_empty() { p.file_band(room, planes, band) } else { Band { data: room, index: band, size: p.block_size(band), planes } }
+}
+
+/// A band that needs no decompression.
+pub fn Page.file_band(p: view Page, data: [u8], planes: [u64], band: u64) -> Band { Band { data, index: band, size: 0, planes } }
+
+/// Makes `v` hold `n` zeros.
+priv fn clear_to<T: std.Clone>(mut v: Vec<T>, n: u64, zero: T) {
+    if v.len() == n { std.slice.fill(mut v, zero) } else { v = Vec.filled<T>(n, zero.clone()) }
+}
+
+/// Makes `v` hold at least `n` elements of any value.
+priv fn at_least<T: std.Clone>(mut v: Vec<T>, n: u64, zero: T) {
+    if v.len() < n { v = Vec.filled<T>(n, zero.clone()) }
+}

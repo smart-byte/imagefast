@@ -1,0 +1,91 @@
+/// AVIF entry points: sniffing, probing and decoding the primary picture.
+namespace pix.avif
+
+/// Whether the file's `ftyp` names an AVIF brand.
+pub fn sniff(bytes: [u8]) -> bool {
+    let .Some(s) = pix.bmff.read(bytes, 0, bytes.len()) else { return false }
+    if s.kind != pix.bmff.code(b"ftyp") { return false }
+    let at = s.from
+    while at + 4 <= s.to {
+        let brand = std.bytes.load_u32_be(bytes, at)
+        if brand == pix.bmff.code(b"avif") || brand == pix.bmff.code(b"avis") { return true }
+        // The minor version comes after the major brand.
+        at += if at == s.from { 8 } else { 4 }
+    }
+    false
+}
+
+/// Size, orientation and alpha of the primary picture, or of the first picture of a sequence. Reads headers only.
+pub fn probe(bytes: [u8]) -> pix.Info fails { pix.Error } {
+    if !sniff(bytes) { fail .Malformed }
+    pix.heif.info_of(bytes, try plan_of(bytes))?
+}
+
+/// Decodes the primary picture, or the first picture of a sequence that has none. A thumbnail or pyramid level that
+/// satisfies `long_edge` is decoded instead of the full picture.
+pub fn decode(bytes: [u8], options: pix.Options) -> pix.Image needs { std.tasks.Tasks } fails { pix.Error } {
+    if !sniff(bytes) { fail .Malformed }
+    let plan = plan_of(bytes)?
+    let uses = coded_uses(plan.picture)
+    for p in plan.smaller { uses = std.num.max(uses, coded_uses(p)) }
+    let share = options.max_pixels.saturating_mul(MAX_FRAMES).saturating_add(SPARE_PIXELS) / std.num.max(1, uses)
+    pix.heif.render_with(bytes, plan, options) { parts, m, options => try decode_parts(parts, m, options, share) }?
+}
+
+/// Decodes coded items, which lie side by side as `m` says. No item may have more than `share` pixels of coded frames, so that
+/// the items of a grid cannot together ask for far more than `max_pixels` allows.
+priv fn decode_parts(parts: [pix.heif.Coded], m: pix.heif.Mosaic, options: pix.Options, share: u64) -> Vec<pix.Yuv>
+    needs { std.tasks.Tasks } fails { pix.Error }
+{
+    let items: Vec<pix.av1.Item> = []
+    for c in parts {
+        if c.config is .Hevc(_) { fail .Unsupported }
+        let max_pixels = c.max_pixels(options)
+        // One frame of the item's size is always paid for.
+        let own = max_pixels.saturating_mul(MAX_FRAMES).saturating_add(SPARE_PIXELS)
+        items.push(pix.av1.Item { data: c.data, max_pixels, budget: std.num.min(own, std.num.max(share, max_pixels)) })
+    }
+    let layout = pix.av1.Layout { cols: m.cols.to_u64(), w: m.w.to_u64(), h: m.h.to_u64(), reduction: options.reduction(m.w, m.h).to_u64() }
+    let out: Vec<pix.Yuv> = []
+    let shown = pix.av1.decode_items(items, layout)?
+    let i: u64 = 0
+    for s in move shown {
+        out.push(yuv_of(move s, parts[i].nclx)?)
+        i += 1
+    }
+    out
+}
+
+/// The TIFF block of the EXIF data, empty when there is none. Its orientation does not apply to the picture: AVIF files
+/// say how to turn it with boxes of their own, which `Image.orientation` follows.
+pub fn exif(bytes: [u8]) -> Vec<u8> fails { pix.Error } { pix.heif.exif(bytes)? }
+
+/// Coded items that make up a picture, each as often as it is used.
+priv fn coded_uses(p: pix.heif.Picture) -> u64 {
+    let n: u64 = 0
+    match p.shape {
+        .Coded(_) => n = 1,
+        .Identity(inner) => n = coded_uses(inner[0]),
+        .Grid { tiles, .. } => for t in tiles { n += coded_uses(t) },
+        .Overlay { parts, .. } => for q in parts { n += coded_uses(q.picture) },
+    }
+    for a in p.alpha { n += coded_uses(a) }
+    n
+}
+
+/// Frames of full size that one item may consist of. Pictures in layers have up to four.
+priv const MAX_FRAMES: u64 = 4
+/// On top of that, for frames that count as more than their size.
+priv const SPARE_PIXELS: u64 = 0x10_0000
+
+priv fn plan_of(bytes: [u8]) -> pix.heif.Plan fails { pix.Error } {
+    let plan = if primary_item(bytes) is .Some(meta) { still(bytes, meta)? } else { pix.heif.Plan { picture: first_of_sequence(bytes)? } }
+    (move plan).with_colours(bytes) { item => try stream_colours(item, bytes) }?
+}
+
+/// The `meta` box, if it names a primary item.
+priv fn primary_item(bytes: [u8]) -> Option<pix.bmff.Section> {
+    let .Some(meta) = pix.bmff.find(bytes, 0, bytes.len(), pix.bmff.code(b"meta")) else { return .None }
+    if pix.bmff.find(bytes, meta.from + 4, meta.to, pix.bmff.code(b"pitm")) is .None { return .None }
+    .Some(meta)
+}

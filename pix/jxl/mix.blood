@@ -1,0 +1,93 @@
+/// Putting frames and patches onto what is there already. Follows libjxl's blending.cc and alpha.cc
+/// (BSD-3), including where it fuses a product and a sum into one rounding.
+namespace pix.jxl
+
+@derive(Copy, Eq, Show)
+priv enum MixMode { Keep, Replace, Add, Mul, Above, Below, AddAbove, AddBelow }
+
+/// How to mix the colours or an extra channel; `alpha` is the number of the extra channel to use.
+@derive(Copy)
+priv struct Mix { pub mode: MixMode = .Replace, pub alpha: u64 = 0, pub clamp: bool = false }
+
+priv fn mix_of(b: Blending) -> Mix {
+    Mix {
+        mode: match b.mode {
+            .Replace => .Replace,
+            .Add => .Add,
+            .Blend => .Above,
+            .AlphaAdd => .AddAbove,
+            .Mul => .Mul,
+        },
+        alpha: b.alpha,
+        clamp: b.clamp,
+    }
+}
+
+/// The rows of one channel and of the alpha that goes with it, below and above.
+@derive(Copy)
+priv struct Rows4 { under: [f32], under_alpha: [f32], over: [f32], over_alpha: [f32] }
+
+/// What to do for channel `c` when `mixes` holds the rule of the colours and then those of the extra
+/// channels. Colours that blend also decide about their alpha channel.
+priv fn rule_for(c: u64, mixes: [Mix], extras: Vec<Extra>) -> Mix {
+    let color = mixes[0]
+    let has_alpha = extras.find_index { e => e.kind == .Alpha }.is_some()
+    let blends = color.mode == .Above || color.mode == .Below
+    if c >= 3 { return if blends && has_alpha && c == 3 + color.alpha { color } else { mixes[c - 2] } }
+    if has_alpha { return color }
+    Mix {
+        mode: match color.mode {
+            .Above => .Replace,
+            .Below => .Replace,
+            .AddAbove => .Add,
+            .AddBelow => .Add,
+            _ => color.mode,
+        },
+        ..color
+    }
+}
+
+priv fn uses_alpha(m: MixMode) -> bool { m == .Above || m == .Below || m == .AddAbove || m == .AddBelow }
+
+@inline(always)
+priv fn limit(v: f32, clamp: bool) -> f32 {
+    if !clamp { return v }
+    let low = if v < 0.0 { 0.0 } else { v }
+    if low > 1.0 { 1.0 } else { low }
+}
+
+/// Mixes a row. `is_alpha` is set when the channel is its own alpha.
+priv fn mix_row(m: Mix, r: Rows4, is_alpha: bool, premultiplied: bool, mut out: [f32]) {
+    match m.mode {
+        .Keep => { let _ = std.slice.copy_from(mut out, r.under) }
+        .Replace => { let _ = std.slice.copy_from(mut out, r.over) }
+        .Add => { for x in 0..out.len() { out[x] = r.under[x] + r.over[x] } }
+        .Mul => { for x in 0..out.len() { out[x] = r.under[x] * limit(r.over[x], m.clamp) } }
+        .Above => blend_row(r.under, r.under_alpha, r.over, r.over_alpha, is_alpha, premultiplied, m.clamp, mut out),
+        .Below => blend_row(r.over, r.over_alpha, r.under, r.under_alpha, is_alpha, premultiplied, m.clamp, mut out),
+        .AddAbove => add_row(r.under, r.over, r.over_alpha, is_alpha, m.clamp, mut out),
+        .AddBelow => add_row(r.over, r.under, r.under_alpha, is_alpha, m.clamp, mut out),
+    }
+}
+
+priv fn blend_row(under: [f32], under_alpha: [f32], over: [f32], over_alpha: [f32], is_alpha: bool, premultiplied: bool, clamp: bool, mut out: [f32]) {
+    for x in 0..out.len() {
+        let a = limit(over_alpha[x], clamp)
+        let rest = 1.0 - a
+        if premultiplied && !is_alpha {
+            out[x] = pix.simd.mla1(under[x], rest, over[x])
+            continue
+        }
+        let sum = pix.simd.mla1(-rest, 1.0 - under_alpha[x], 1.0)
+        let scale = if sum > 0.0 { 1.0 / sum } else { 0.0 }
+        out[x] = if is_alpha { sum } else { pix.simd.mla1(over[x], a, under[x] * under_alpha[x] * rest) * scale }
+    }
+}
+
+priv fn add_row(under: [f32], over: [f32], over_alpha: [f32], is_alpha: bool, clamp: bool, mut out: [f32]) {
+    if is_alpha {
+        let _ = std.slice.copy_from(mut out, under)
+        return
+    }
+    for x in 0..out.len() { out[x] = pix.simd.mla1(over[x], limit(over_alpha[x], clamp), under[x]) }
+}

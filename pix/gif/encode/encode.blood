@@ -1,0 +1,111 @@
+/// GIF files: the screen, a loop extension for animations, and for each frame a graphic control, its place, its own
+/// palette and its pixels.
+namespace pix.gif.encode
+
+/// `colors` is the largest number of palette entries, 2 to 256. Each frame stays for `delay_cs` centiseconds, and
+/// `loops` is how often an animation repeats after its first run, 0 meaning forever. `dither` spreads the error of each pixel
+/// to those around it.
+@derive(Copy)
+pub struct Options {
+    pub colors: u32 = 256,
+    pub dither: bool = false,
+    pub delay_cs: u32 = 10,
+    pub loops: u32 = 0,
+}
+
+/// About how many pixels a stretch has. Each starts with an empty table, so that they can be compressed side by side.
+priv const STRETCH: u64 = 131_072
+
+/// Encodes one picture. Pixels of less than half opacity become transparent, all others opaque.
+pub fn encode(pixels: pix.Pixels, options: Options) -> Vec<u8> needs { std.tasks.Tasks } fails { pix.Error } {
+    let .Packed(r) = pixels else { fail .Unsupported }
+    check(r, options)?
+    let all = Shot { area: Area { x: 0, y: 0, w: r.w.to_u64(), h: r.h.to_u64() }, hide: false, wiped: NOTHING, clear: false }
+    frame(head(r, 1, options), r, r, all, options, options.delay_cs, true)
+}
+
+priv fn check(r: pix.Raster, options: Options) fails { pix.Error } {
+    if options.colors < 2 || options.colors > 256 { fail .Unsupported }
+    if !r.is_whole() { fail .Malformed }
+    if r.w > 65535 || r.h > 65535 { fail .TooLarge { w: r.w, h: r.h } }
+}
+
+/// The screen, and for an animation how often it repeats.
+priv fn head(r: pix.Raster, frames: u64, options: Options) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(b"GIF89a")
+    push_u16(mut out, r.w.to_u64())
+    push_u16(mut out, r.h.to_u64())
+    out.push_bytes([0, 0, 0])
+    if frames > 1 {
+        out.push_bytes(b"\x21\xff\x0bNETSCAPE2.0\x03\x01")
+        push_u16(mut out, std.num.min(options.loops, 65535).to_u64())
+        out.push(0)
+    }
+    out
+}
+
+/// Encodes pictures of one size as an animation. Frame `i` stays for `delays_cs[i]` centiseconds, or for
+/// `options.delay_cs` if the list is shorter.
+pub fn encode_animation(frames: [pix.Raster], delays_cs: [u32], options: Options) -> Vec<u8> needs { std.tasks.Tasks } fails { pix.Error } {
+    if frames.is_empty() { fail .Unsupported }
+    for f in frames {
+        check(f, options)?
+        if f.w != frames[0].w || f.h != frames[0].h { fail .Unsupported }
+    }
+    let shots = plan(frames)
+    let numbers: Vec<u64> = [i for i in 0..frames.len()]
+    let parts = std.tasks.par_map_dynamic(numbers, 1) { i =>
+        let delay = if i < delays_cs.len() { delays_cs[i] } else { options.delay_cs }
+        let start = if i == 0 { head(frames[0], frames.len(), options) } else { [] }
+        frame(move start, frames[i], frames[if shots[i].hide { i - 1 } else { i }], shots[i], options, delay, i + 1 == frames.len())
+    }
+    let total: u64 = 0
+    for part in parts { total += part.len() }
+    let out = Vec.with_capacity<u8>(total)
+    for part in parts { out.push_bytes(part) }
+    out
+}
+
+/// One frame, behind the bytes of `out`. The `last` one closes the file.
+priv fn frame(move out: Vec<u8>, now: pix.Raster, before: pix.Raster, shot: Shot, options: Options, delay_cs: u32, last: bool) -> Vec<u8> needs { std.tasks.Tasks } {
+    let source = Source { now, before, hide: shot.hide, wiped: shot.wiped, area: shot.area }
+    let inks = inks_of(source, options.colors.to_u64(), shot.clear)
+    let entries = inks.colors.len() + (if inks.hole { 1u64 } else { 0u64 })
+    let bits: u64 = 1
+    while (1u64 << bits) < entries { bits += 1 }
+    out.push_bytes([0x21, 0xf9, 4, (if shot.clear { 8u8 } else { 4u8 }) | (if inks.hole { 1u8 } else { 0u8 })])
+    push_u16(mut out, std.num.min(delay_cs, 65535).to_u64())
+    out.push_bytes([(if inks.hole { inks.colors.len() } else { 0u64 }).to_u8(), 0, 0x2c])
+    for v in [shot.area.x, shot.area.y, shot.area.w, shot.area.h] { push_u16(mut out, v) }
+    out.push(0x80 | (bits - 1).to_u8())
+    for k in 0..1u64 << bits {
+        let color = if k < inks.colors.len() { inks.colors[k] } else { 0u32 }
+        out.push_bytes([(color & 255).to_u8(), ((color >> 8) & 255).to_u8(), ((color >> 16) & 255).to_u8()])
+    }
+    let min_code = std.num.max(bits, 2)
+    out.push(min_code.to_u8())
+    let match_table = match_of(inks, source.area.w * source.area.h, options.dither)
+    let dithered = if options.dither && !inks.exact { dither(source, inks, match_table) } else { [] }
+    let band = std.num.max(1, STRETCH / source.area.w)
+    let pairs: Vec<u64> = [b for b in 0..(source.area.h + 2 * band - 1) / (2 * band)]
+    let done = std.tasks.par_map_dynamic(pairs, 1) { p =>
+        let from = 2 * p * band
+        let rows = std.num.min(2 * band, source.area.h - from)
+        let ends = p + 1 == pairs.len()
+        let w = source.area.w
+        if dithered.is_empty() { return squeeze(indices(source, inks, match_table, from, rows), min_code, p == 0, ends, band * w) }
+        squeeze(dithered.view_of()[from * w..(from + rows) * w], min_code, p == 0, ends, band * w)
+    }
+    let stretches: Vec<Stretch> = []
+    for pair in move done {
+        let Pair { first, second } = move pair
+        stretches.push(move first)
+        if second is .Some(s) { stretches.push(move s) }
+    }
+    pack(mut out, stretches, if last { 1 } else { 0 })
+    if last { out.push(0x3b) }
+    out
+}
+
+priv fn push_u16(mut out: Vec<u8>, v: u64) { out.push_bytes([(v & 255).to_u8(), (v >> 8).to_u8()]) }

@@ -1,0 +1,295 @@
+/// Transform coefficients of one block (AV1 sections 5.11.39 and 8.3.2), dequantised.
+namespace pix.av1
+
+/// What a coded transform tells its neighbours and, for luma, the chroma planes.
+@derive(Copy)
+priv struct Residual {
+    /// Entry for `CTX_COEF`
+    level: u8,
+    kind: u8,
+}
+
+priv const HORIZONTAL: u64 = 1
+priv const VERTICAL: u64 = 2
+priv const REPEAT: u64 = 0x0101010101010101
+
+/// Entries of a neighbour line for a transform of `4 << log2` pixels, as bytes. Only 64 pixels fill the second word.
+@inline(always) @overflow(wrap)
+pub fn Tile.line(t: Tile, at: u64, log2: u64) -> (u64, u64) {
+    let i = at & 32767
+    let a = std.bytes.load_u64_le(t.ctx, i)
+    if log2 == 4 { return (a, std.bytes.load_u64_le(t.ctx, i + 8)) }
+    if log2 == 3 { return (a, 0) }
+    (a & ((1u64 << (8u64 << log2)) - 1), 0)
+}
+
+@inline(always)
+priv fn fold(v: u64) -> u64 {
+    let a = v | v >> 32
+    let b = a | a >> 16
+    std.num.min((b | b >> 8) & 0x3f, 4)
+}
+
+/// Context of the flag for a transform without coefficients.
+@inline(always) @overflow(wrap)
+pub fn Tile.zero_ctx(t: Tile, f: Frame, b: Block, plane: u64, w: u64, h: u64, above: (u64, u64), left: (u64, u64)) -> u64 {
+    let d = b.size.to_u64() * 4
+    let (bw, bh) = (BLOCK_DIM[(d + 2) & 127].to_u64(), BLOCK_DIM[(d + 3) & 127].to_u64())
+    if plane == 0 {
+        if bw == w && bh == h { return 0 }
+        return SKIP_CTX[(fold(above.0 | above.1) * 8 + fold(left.0 | left.1)) & 63].to_u64()
+    }
+    let split = std.u64.saturating_sub(bw, f.ss_x) > w || std.u64.saturating_sub(bh, f.ss_y) > h
+    let none = 0x40 * REPEAT
+    let used_above = above.0 != none >> (64 - (8u64 << w))
+    let used_left = left.0 != none >> (64 - (8u64 << h))
+    7 + (if split { 3u64 } else { 0 }) + (if used_above { 1u64 } else { 0 }) + (if used_left { 1u64 } else { 0 })
+}
+
+/// Context of the first coefficient's sign: which sign the neighbours have more of.
+@inline(always) @overflow(wrap)
+pub fn sign_ctx(above: (u64, u64), left: (u64, u64), w: u64, h: u64) -> u64 {
+    let mask = 0xc0 * REPEAT
+    // Every entry counts 0 for negative, 1 for none and 2 for positive.
+    let sum = ((above.0 & mask) >> 6) + ((above.1 & mask) >> 6) + ((left.0 & mask) >> 6) + ((left.1 & mask) >> 6)
+    let total = (sum * REPEAT) >> 56
+    let even = (1u64 << w) + (1u64 << h)
+    if total == even { 0 } else if total < even { 1 } else { 2 }
+}
+
+/// transform_type(): the type of a luma transform, or what chroma derives from the luma types.
+priv fn Tile.transform_kind(mut t: Tile, f: Frame, data: [u8], b: Block, plane: u64, tx: u64, luma_kind: u8) -> u8 {
+    let small = TX_DIM[(tx * 8 + 4) & 255].to_u64()
+    let large = TX_DIM[(tx * 8 + 5) & 255].to_u64()
+    if large == 4 || large == 3 && !b.inter { return DCT_DCT }
+    if plane > 0 {
+        if !b.inter { return UV_MODE_TX[(b.uv_mode & 15).to_u64()] }
+        // One-dimensional ADSTs do not exist from 16 pixels on, and at 32 only DCT and identity do.
+        if large == 3 && luma_kind != IDTX || small == 2 && luma_kind >= 12 { return DCT_DCT }
+        return luma_kind
+    }
+    if f.header.seg.qidx[(b.segment & 7).to_u64()] == 0 { return DCT_DCT }
+    let reduced = f.header.reduced_tx_set
+    if !b.inter {
+        let mode = if b.y_mode == FILTER_PRED { FILTER_MODE[(b.y_angle & 7).to_u64()] } else { b.y_mode }.to_u64()
+        if reduced || small == 2 {
+            return TX_TYPES[t.m.symbol(data, mut t.cdf, AT_TXTP_INTRA2 + (small * 13 + mode) * 8, 4)]
+        }
+        return TX_TYPES[5 + t.m.symbol(data, mut t.cdf, AT_TXTP_INTRA1 + (small * 13 + mode) * 8, 6)]
+    }
+    if reduced || large == 3 { return if t.m.flag(data, mut t.cdf, AT_TXTP_INTER3 + small * 2) { DCT_DCT } else { IDTX } }
+    if small == 2 { return TX_TYPES[12 + t.m.symbol(data, mut t.cdf, AT_TXTP_INTER2, 11)] }
+    TX_TYPES[24 + t.m.symbol(data, mut t.cdf, AT_TXTP_INTER1 + small * 16, 15)]
+}
+
+/// Intra mode whose transform types a filter set uses.
+priv const FILTER_MODE: [u8; 8] = [0, 1, 2, 6, 0, 0, 0, 0]
+
+/// Reads one transform and appends it to the output. Its entries in `CTX_COEF` begin at `above_at` and `left_at`.
+@overflow(wrap)
+pub fn Tile.residual(mut t: Tile, f: Frame, data: [u8], b: Block, plane: u64, tx: u64, above_at: u64, left_at: u64, luma_kind: u8) -> Residual {
+    let dim = (tx & 31) * 8
+    let w = TX_DIM[dim + 2].to_u64() & 7
+    let h = TX_DIM[dim + 3].to_u64() & 7
+    let size_ctx = TX_DIM[dim + 7].to_u64() & 7
+    let chroma: u64 = if plane == 0 { 0 } else { 1 }
+    let above = t.line(above_at, w)
+    let left = t.line(left_at, h)
+    let lossless = f.header.seg.lossless[(b.segment & 7).to_u64()]
+    let zero_ctx = t.zero_ctx(f, b, plane, w, h, above, left)
+    if t.m.flag(data, mut t.cdf, AT_COEF_SKIP + (size_ctx * 13 + zero_ctx) * 2) {
+        let kind = if lossless { WHT_WHT } else { DCT_DCT }
+        t.out.transforms.push(Transform.pack(tx, kind.to_u64(), 0, 0))
+        return Residual { level: 0x40, kind }
+    }
+    let kind = if lossless { WHT_WHT } else { t.transform_kind(f, data, b, plane, tx, luma_kind) }
+    let class = TX_CLASS[(kind & 31).to_u64()].to_u64()
+    let (cw, ch) = (std.num.min(w, 3) + 2, std.num.min(h, 3) + 2)
+
+    // Index of the last coefficient: its logarithm, then its lower bits.
+    let area = cw + ch - 4
+    let flat: u64 = if class == 0 { 0 } else { 1 }
+    let last = t.m.symbol(data, mut t.cdf, END_ROWS[area] + (if area < 5 { chroma * 2 + flat } else { chroma }) * (if area < 4 { 8 } else { 16 }), 4 + area)
+    if last > 1 {
+        let bits = last - 2
+        let high: u64 = if t.m.flag(data, mut t.cdf, AT_COEF_EOB_HI_BIT + ((size_ctx * 2 + chroma) * 9 + bits) * 2) { 3 } else { 2 }
+        last = (high << bits) | t.m.bits(data, bits)
+    }
+
+    let shape = Shape { size_ctx, chroma, cw, ch, area, last, scan: f.scan_at[tx & 31].to_u64() }
+    let n = if last == 0 { t.level_single(data, shape) } else if class == 0 { t.levels_square(f, data, shape) } else { t.levels_line(data, shape, class) }
+    let signs = sign_ctx(above, left, w, h)
+    let level = if f.matrices.len() > 0 && kind < IDTX && f.header.quant.matrix[plane] < 15 {
+        t.signs(f, data, b, plane, shape, n, signs, true)
+    } else {
+        t.signs(f, data, b, plane, shape, n, signs, false)
+    }
+    t.out.transforms.push(Transform.pack(tx, kind.to_u64(), last, n))
+    Residual { level, kind }
+}
+
+/// Start of the rows for the size of the coefficient run, by the logarithm of the area over 16.
+pub const END_ROWS: [u64; 7] = [
+    AT_COEF_EOB_BIN_16, AT_COEF_EOB_BIN_32, AT_COEF_EOB_BIN_64, AT_COEF_EOB_BIN_128, AT_COEF_EOB_BIN_256, AT_COEF_EOB_BIN_512,
+    AT_COEF_EOB_BIN_1024,
+]
+
+@derive(Copy)
+pub struct Shape {
+    pub size_ctx: u64,
+    pub chroma: u64,
+    /// Logarithms of the coded width and height in pixels, and of the area over 16.
+    pub cw: u64,
+    pub ch: u64,
+    pub area: u64,
+    /// Scan index of the last coefficient.
+    pub last: u64,
+    /// Start of the scan in `Frame.scans`.
+    pub scan: u64,
+}
+
+@inline(always) @overflow(wrap)
+pub fn Shape.end_row(s: Shape, ctx: u64) -> u64 { AT_COEF_EOB_BASE_TOK + ((s.size_ctx * 2 + s.chroma) * 4 + ctx) * 4 }
+
+@inline(always) @overflow(wrap)
+pub fn Shape.high_rows(s: Shape) -> u64 { AT_COEF_BR_TOK + (std.num.min(s.size_ctx, 3) * 2 + s.chroma) * 84 }
+
+/// Contexts of the last coefficient beyond the first position.
+@inline(always) @overflow(wrap)
+pub fn Shape.end_ctx(s: Shape) -> u64 { 1 + (if s.last > 2u64 << s.area { 1u64 } else { 0 }) + (if s.last > 4u64 << s.area { 1u64 } else { 0 }) }
+
+/// Neighbours see levels in two parts: bits 0 to 5 the level, up to 15, and bits 6 and 7 the level up to 3.
+@inline(always) @overflow(wrap)
+pub fn seen(level: u64) -> u8 { (level + (std.num.min(level, 3) << 6)).to_u8() }
+
+@inline(always) @overflow(wrap)
+pub fn low_part(sum: u64) -> u64 { if sum > 512 { 4 } else { (sum + 64) >> 7 } }
+
+@inline(always) @overflow(wrap)
+pub fn high_part(sum: u64) -> u64 {
+    let v = sum & 63
+    if v > 12 { 6 } else { (v + 1) >> 1 }
+}
+
+/// Level of a transform with nothing after its first coefficient. The tokens are `level << 10 | position`.
+priv fn Tile.level_single(mut t: Tile, data: [u8], s: Shape) -> u64 {
+    let level = t.m.symbol(data, mut t.cdf, s.end_row(0), 2) + 1
+    if level == 3 { level = t.m.high_level(data, mut t.cdf, s.high_rows()) }
+    t.tokens[0] = (level << 10).to_u32()
+    1
+}
+
+/// Levels of two-dimensional transforms from the last coefficient to the first. Returns how many are not zero.
+@inline(never) @overflow(wrap)
+priv fn Tile.levels_square(mut t: Tile, f: Frame, data: [u8], s: Shape) -> u64 {
+    let stride = 1u64 << (s.ch & 7)
+    std.slice.fill(mut t.levels[0..stride * ((1u64 << s.cw) + 2)], 0)
+    let high = s.high_rows()
+    let low = AT_COEF_BASE_TOK_2D + (s.size_ctx * 2 + s.chroma) * 104
+
+    let scans = f.scans.view()
+    let entry = scans[(s.scan + s.last) & 8191].to_u64()
+    let at = entry & 1023
+    let level = t.m.symbol(data, mut t.cdf, s.end_row(s.end_ctx()), 2) + 1
+    let m = t.m
+    if level == 3 { level = m.high_level(data, mut t.cdf, high + (if entry >> 15 == 1 { 56 } else { 28 })) }
+    t.levels[at] = seen(level)
+    t.tokens[0] = (level << 10 | at).to_u32()
+    let n: u64 = 1
+    let i = s.last
+    while i > 0 {
+        i -= 1
+        let entry = scans[(s.scan + i) & 8191].to_u64()
+        let at = entry & 1023
+        let near = t.levels[at + 1].to_u64() + t.levels[at + stride].to_u64() + t.levels[at + stride + 1].to_u64()
+        let far = t.levels[at + 2].to_u64() + t.levels[at + stride * 2].to_u64()
+        let ctx = if i == 0 { 0 } else { ((entry >> 10) & 31) + low_part(near + far) }
+        let level = m.symbol4(data, mut t.cdf, low + ctx * 4)
+        if level == 3 {
+            let place: u64 = if i == 0 { 0 } else if entry >> 15 == 1 { 14 } else { 7 }
+            level = m.high_level(data, mut t.cdf, high + (place + high_part(near)) * 4)
+        }
+        t.levels[at] = seen(level)
+        t.tokens[n & 1023] = (level << 10 | at).to_u32()
+        n += if level > 0 { 1 } else { 0 }
+    }
+    t.m = m
+    n
+}
+
+/// The same for transforms that leave one direction alone. Levels are kept with lines across that direction as rows of 16.
+@inline(never) @overflow(wrap)
+priv fn Tile.levels_line(mut t: Tile, data: [u8], s: Shape, class: u64) -> u64 {
+    let log2 = if class == HORIZONTAL { s.ch } else { s.cw }
+    let lines = 1u64 << (log2 & 7)
+    std.slice.fill(mut t.levels[0..16 * (lines + 2)], 0)
+    let high = s.high_rows()
+    let low = AT_COEF_BASE_TOK_1D + (s.size_ctx * 2 + s.chroma) * 60
+    let end = t.m.symbol(data, mut t.cdf, s.end_row(s.end_ctx()), 2) + 1
+    let m = t.m
+    let n: u64 = 0
+    for k in 0..s.last + 1 {
+        let i = s.last - k
+        let x = i & (lines - 1)
+        let y = i >> (log2 & 7)
+        let at = (x * 16 + y) & 1023
+        let near = t.levels[at + 1].to_u64() + t.levels[at + 16].to_u64() + t.levels[at + 2].to_u64()
+        let level = end
+        if k > 0 {
+            let far = t.levels[at + 3].to_u64() + t.levels[at + 4].to_u64()
+            level = m.symbol4(data, mut t.cdf, low + (std.num.min(y, 2) * 5 + low_part(near + far)) * 4)
+        }
+        if level == 3 {
+            let place: u64 = if i == 0 { 0 } else if y > 0 { 14 } else { 7 }
+            level = m.high_level(data, mut t.cdf, high + (place + high_part(near)) * 4)
+        }
+        t.levels[at] = seen(level)
+        let position = if class == HORIZONTAL { i } else { x << (s.ch & 7) | y }
+        t.tokens[n & 1023] = (level << 10 | position).to_u32()
+        n += if level > 0 { 1 } else { 0 }
+    }
+    t.m = m
+    n
+}
+
+/// Reads signs and the rest of large levels from the first coefficient to the last, and appends the dequantised values.
+/// Returns the entry for `CTX_COEF`.
+@inline(always) @overflow(wrap)
+priv fn Tile.signs(mut t: Tile, f: Frame, data: [u8], b: Block, plane: u64, s: Shape, n: u64, ctx: u64, use_matrix: bool) -> u8 {
+    let m = t.m
+    let step = (b.segment.to_u64() * 8 + plane * 2) & 63
+    let (dc, ac) = (t.steps[step].to_u64(), t.steps[(step + 1) & 63].to_u64())
+    let shift = std.u64.saturating_sub(s.size_ctx, 2)
+    let limit = (128u64 << f.seq.color.bit_depth.to_u64()) - 1
+    let matrix = plane * 8192 + s.scan
+    let sum: u64 = 0
+    let sign_level: u8 = 0x40
+    let k = n
+    while k > 0 {
+        k -= 1
+        let token = t.tokens[k & 1023].to_u64()
+        let at = token & 1023
+        let level = token >> 10
+        let q = ac
+        let negative: u64 = 0
+        if at == 0 {
+            q = dc
+            if m.flag(data, mut t.cdf, AT_DC_SIGN + (s.chroma * 3 + ctx) * 2) { negative = 1 }
+            sign_level = if negative == 1 { 0 } else { 0x80 }
+        } else {
+            negative = m.bit(data)
+        }
+        if level == 15 {
+            t.m = m
+            level = (level + t.m.golomb(data)) & 0xfffff
+            m = t.m
+        }
+        if use_matrix { q = (q * f.matrices[matrix + at].to_u64() + 16) >> 5 }
+        sum += level
+        let v = std.num.min(((q * level) & 0xffffff) >> shift, limit + negative).to_i64()
+        t.values[(n - 1 - k) & 1023] = ((if negative == 1 { -v } else { v }) << 10 | at.to_i64()).to_i32()
+    }
+    t.m = m
+    for i in 0..n { t.out.coefs.push(t.values[i & 1023]) }
+    std.num.min(sum, 63).to_u8() | sign_level
+}

@@ -1,0 +1,177 @@
+/// TIFF's LZW: codes of 9 to 12 bits, the first bit in the highest place, and a width that grows one code early.
+///
+/// Every string is a piece of the output: the string before it and one more byte. So the table holds no chains, only where
+/// each string is and how long.
+namespace pix.tiff
+
+priv const LZW_CLEAR: u64 = 256
+priv const LZW_END: u64 = 257
+priv const LZW_FIRST: u64 = 258
+priv const LZW_CODES: u64 = 4096
+/// Everything in an entry but the start of its string.
+priv const LZW_KEEP: u64 = 0xff00_0000_0000_ffff
+
+/// The strings of all codes as `first byte << 56 | start << 16 | length`. For single bytes the start means nothing, and the
+/// two special codes have a length that no string reaches. On the heap, because the threads of a host program may have
+/// little stack.
+pub struct LzwTable { priv entries: Box<[u64; 4096]> }
+
+pub fn LzwTable.new() -> LzwTable {
+    let t = LzwTable { entries: Box.new([0; 4096]) }
+    let entries = t.entries.view_of_mut()
+    for i in 0..256u64 { entries[0][i] = i << 56 | 1 }
+    entries[0][LZW_CLEAR] = 0xffff
+    entries[0][LZW_END] = 0xffff
+    t
+}
+
+/// Where decoding stands: the next bit to read, the next byte to write and the next free code.
+@derive(Copy)
+priv struct LzwState {
+    bit: u64,
+    at: u64,
+    next: u64,
+    width: u64,
+    /// The entry of the previous string where it was written last; length 0 behind a clear code.
+    before: u64,
+    done: bool,
+    /// It ended at a code that cannot be.
+    broken: bool,
+}
+
+/// Decompresses into `out` and returns how many bytes that gave. It stops at a code that cannot be.
+priv fn unlzw(src: [u8], mut table: LzwTable, mut out: [u8]) -> u64 {
+    // Writers before TIFF 6.0 put the first bit in the lowest place.
+    let low_first = src.len() >= 2 && src[0] == 0 && src[1] & 1 == 1
+    unlzw_part(src, 0, src.len() * 8, low_first, mut table, mut out).0
+}
+
+/// Decompresses the bits from `from` to `end`, where the table is empty at the start. Returns how many bytes that gave, and
+/// whether it stopped at a code that cannot be.
+priv fn unlzw_part(src: [u8], from: u64, end: u64, low_first: bool, mut table: LzwTable, mut out: [u8]) -> (u64, bool) {
+    let s = LzwState { bit: from, at: 0, next: LZW_FIRST, width: 9, before: 0, done: false, broken: false }
+    let entries = table.entries.view_of_mut()
+    while !s.done {
+        if !low_first { s.run(src, end, mut entries[0], mut out) }
+        s.step(src, end, mut entries[0], mut out, low_first)
+    }
+    // Copies wrote whole vectors.
+    for i in s.at..std.num.min(s.at + 16, out.len()) { out[i] = 0 }
+    (s.at, s.broken)
+}
+
+/// Reads one code of `width` bits at `bit`, or `None` at the end.
+priv fn lzw_code(src: [u8], end: u64, bit: u64, width: u64, low_first: bool) -> Option<u64> {
+    if bit + width > end { return .None }
+    let at = bit / 8
+    let window: u64 = 0
+    for k in 0..3u64 {
+        let byte: u64 = if at + k < src.len() { src[at + k].to_u64() } else { 0 }
+        window |= byte << (if low_first { k * 8 } else { 16 - k * 8 })
+    }
+    let mask = (1u64 << width) - 1
+    .Some(if low_first { (window >> (bit % 8)) & mask } else { (window >> (24 - bit % 8 - width)) & mask })
+}
+
+/// Decodes one code with all the checks.
+priv fn LzwState.step(mut s: LzwState, src: [u8], end: u64, mut entries: [u64; 4096], mut out: [u8], low_first: bool) {
+    let code = lzw_code(src, end, s.bit, s.width, low_first) ?? LZW_END
+    s.bit += s.width
+    if code == LZW_END || s.at >= out.len() {
+        s.done = true
+        return
+    }
+    if code == LZW_CLEAR {
+        s.next = LZW_FIRST
+        s.width = 9
+        s.before = 0
+        return
+    }
+    let fresh = s.before & 0xffff == 0
+    if code > s.next || code >= LZW_CODES || (fresh && code > 255) {
+        s.done = true
+        s.broken = true
+        return
+    }
+    if !fresh && s.next < LZW_CODES {
+        entries[s.next] = s.before + 1
+        s.next += 1
+        let limit = (1u64 << s.width) - (if low_first { 0 } else { 1 })
+        if s.next >= limit && s.width < 12 { s.width += 1 }
+    }
+    let e = entries[code]
+    let (from, len) = ((e >> 16) & 0xff_ffff_ffff, std.num.min(e & 0xffff, out.len() - s.at))
+    out[s.at] = (e >> 56).to_u8()
+    for i in 1..len { out[s.at + i] = out[from + i] }
+    s.before = (e & LZW_KEEP) | s.at << 16
+    s.at += len
+}
+
+/// Decodes until something unusual comes up: a clear or end code, a wrong code, a table that is nearly full, or the end of
+/// `src` or `out` close by.
+@inline(never) @overflow(wrap)
+priv fn LzwState.run(mut s: LzwState, src: [u8], end: u64, mut entries: [u64; 4096], mut out: [u8]) {
+    if s.before & 0xffff == 0 || end / 8 < 16 || out.len() < 128 { return }
+    let (bit, next, width) = (s.bit, s.next, s.width)
+    let w = LzwWriter { at: s.at, before: s.before }
+    let (src_end, out_end) = (std.num.min(end / 8, src.len()) - 8, out.len() - 96)
+    while bit >> 3 <= src_end && w.at <= out_end {
+        // The window has room for four codes of any width. The width grows one entry early.
+        let window = std.bytes.load_u64_be(src, bit >> 3) << (bit & 7)
+        if next + 5 < 1u64 << width {
+            let count: u64 = 0
+            if w.write(window >> (64 - width), next, mut entries, mut out) {
+                count = 1
+                if w.write(window << width >> (64 - width), next + 1, mut entries, mut out) {
+                    count = 2
+                    if w.write(window << (width * 2) >> (64 - width), next + 2, mut entries, mut out) {
+                        count = 3
+                        if w.write(window << (width * 3) >> (64 - width), next + 3, mut entries, mut out) { count = 4 }
+                    }
+                }
+            }
+            bit += width * count
+            next += count
+            if count < 4 { break }
+        } else {
+            if next >= LZW_CODES - 2 || !w.write(window >> (64 - width), next, mut entries, mut out) { break }
+            bit += width
+            next += 1
+            if next + 1 == 1u64 << width { width += 1 }
+        }
+    }
+    s.bit = bit
+    s.at = w.at
+    s.next = next
+    s.width = width
+    s.before = w.before
+}
+
+@derive(Copy)
+priv struct LzwWriter { at: u64, before: u64 }
+
+/// Adds the entry `next` and writes the string of `code`. False without any effect if that takes more care.
+@inline(always) @overflow(wrap)
+priv fn LzwWriter.write(mut w: LzwWriter, code: u64, next: u64, mut entries: [u64; 4096], mut out: [u8]) -> bool {
+    if code > next { return false }
+    entries[next & 4095] = w.before + 1
+    let e = entries[code & 4095]
+    let (from, len, first) = ((e >> 16) & 0xff_ffff_ffff, e & 0xffff, (e >> 56).to_u8())
+    // A string that has just been added ends with the first byte of itself, so that one has to be there before the copy. The
+    // copy spoils it for single bytes, which have no place.
+    out[w.at] = first
+    std.simd.u8x16.store(std.simd.u8x16.load(out, from), mut out, w.at)
+    out[w.at] = first
+    if len > 16 {
+        // Three short strings may follow without a look at the room, 48 bytes and a vector of 16 behind them.
+        if code >> 1 == 128 || w.at + len + 96 > out.len() { return false }
+        let i: u64 = 16
+        while i < len {
+            std.simd.u8x16.store(std.simd.u8x16.load(out, from + i), mut out, w.at + i)
+            i += 16
+        }
+    }
+    w.before = (e & LZW_KEEP) | w.at << 16
+    w.at += len
+    true
+}

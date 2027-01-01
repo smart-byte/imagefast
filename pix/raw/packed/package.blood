@@ -1,0 +1,6 @@
+/// Samples that are not compressed, in the ways cameras pack them.
+Package {
+    name: "pix.raw.packed"
+    caps: [.Scheduler]
+    deps: [Dep { name: "pix" }]
+}

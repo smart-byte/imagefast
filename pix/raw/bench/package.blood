@@ -1,0 +1,16 @@
+/// Benchmark and check programs of pix.raw.
+Package {
+    name: "pix.raw.bench"
+    entry: "pix.raw.bench.main"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.color", caps: [.Scheduler] }
+        Dep { name: "pix.jpeg", caps: [.Scheduler] }
+        Dep { name: "pix.jxl", caps: [.Scheduler] }
+        Dep { name: "pix.raw", caps: [.Scheduler] }
+        Dep { name: "pix.raw.develop", caps: [.Scheduler] }
+        Dep { name: "pix.raw.sensor" }
+        Dep { name: "pix.harness", caps: [.Fs, .Stdio, .Scheduler] }
+    ]
+}

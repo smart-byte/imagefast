@@ -1,0 +1,69 @@
+/// Pages whose blocks are WebP pictures.
+namespace pix.tiff
+
+/// Decodes all blocks to interleaved samples, as many as the page has per pixel.
+pub fn Page.webp_samples(p: view Page, data: [u8]) -> Vec<u8> needs { std.tasks.Tasks } fails { pix.Error } {
+    let line = p.w * p.samples
+    let out = Vec.filled<u8>(line * p.h, 0)
+    let good = std.sync.Atomic.new<u64>(0)
+    std.tasks.par_for_chunks_mut(mut out, line * p.block_h) { band, mut rows =>
+        for x in 0..p.across {
+            let src = p.stored(data, band * p.across + x)
+            let limit = pix.Options { max_pixels: p.block_w * p.block_h }
+            let .Ok(image) = try pix.webp.decode(src, limit) else { continue }
+            let left = x * p.block_w
+            match image.pixels {
+                .Planar(yuv) => for y in 0..std.num.min(yuv.h.to_u64(), rows.len() / line) {
+                    lossy_row(yuv, y, p.samples, mut rows[y * line + left * p.samples..(y + 1) * line])
+                },
+                .Packed(r) => {
+                    let ch = r.layout.channels()
+                    let w = std.num.min(r.w.to_u64(), p.w - left)
+                    for y in 0..std.num.min(r.h.to_u64(), rows.len() / line) {
+                        let (to, from) = (y * line + left * p.samples, y * r.stride())
+                        for i in 0..w {
+                            for c in 0..p.samples { rows[to + i * p.samples + c] = if c < ch { r.data[from + i * ch + c] } else { 255 } }
+                        }
+                    }
+                },
+            }
+            good.store(1, .Relaxed)
+        }
+    }
+    if good.load(.Relaxed) == 0 { fail .Malformed }
+    out
+}
+
+/// One row in RGB or RGBA, bit for bit as libwebp makes it: a TIFF file promises samples, not a picture that looks the same.
+@overflow(wrap)
+priv fn lossy_row(yuv: pix.Yuv, y: u64, ch: u64, mut out: [u8]) {
+    let w = std.num.min(yuv.w.to_u64(), out.len() / ch)
+    let high = yuv.cb.h.to_u64()
+    let near = y / 2
+    let far = if y % 2 == 1 { std.num.min(near + 1, high - 1) } else if near > 0 { near - 1 } else { 0 }
+    let wide = yuv.cb.w.to_u64()
+    let luma = yuv.y.data[y * yuv.y.stride..y * yuv.y.stride + w]
+    let (b0, b1) = (yuv.cb.data[near * yuv.cb.stride..near * yuv.cb.stride + wide], yuv.cb.data[far * yuv.cb.stride..far * yuv.cb.stride + wide])
+    let (r0, r1) = (yuv.cr.data[near * yuv.cr.stride..near * yuv.cr.stride + wide], yuv.cr.data[far * yuv.cr.stride..far * yuv.cr.stride + wide])
+    for x in 0..w {
+        let (at, side) = (x / 2, if x % 2 == 1 { x / 2 + 1 } else if x > 0 { x / 2 - 1 } else { wide })
+        let cb = smooth(b0, b1, at, side)
+        let cr = smooth(r0, r1, at, side)
+        let light = luma[x].to_i32() * 19077 >> 8
+        out[x * ch] = clipped(light + (cr * 26149 >> 8) - 14234)
+        out[x * ch + 1] = clipped(light - (cb * 6419 >> 8) - (cr * 13320 >> 8) + 8708)
+        out[x * ch + 2] = clipped(light + (cb * 33050 >> 8) - 17685)
+        if ch == 4 { out[x * 4 + 3] = if yuv.alpha is .Some(a) { a.data[y * a.stride + x] } else { 255 } }
+    }
+}
+
+/// Chroma between four samples, 9 to 3 to 3 to 1, or between two at the left and right border.
+@inline(always) @overflow(wrap)
+priv fn smooth(near: [u8], far: [u8], at: u64, side: u64) -> i32 {
+    let (a, c) = (near[at].to_i32(), far[at].to_i32())
+    if side >= near.len() { return (a * 3 + c + 2) >> 2 }
+    (a + ((a + near[side].to_i32() * 3 + c * 3 + far[side].to_i32() + 8) >> 3)) >> 1
+}
+
+@inline(always)
+priv fn clipped(v: i32) -> u8 { if v < 0 { 0 } else { std.num.min(v >> 6, 255).to_u8() } }

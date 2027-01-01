@@ -1,0 +1,70 @@
+/// What all tiles of a picture share and only read.
+namespace pix.av1.encode
+
+pub struct Job {
+    f: pix.av1.Frame,
+    source: Source,
+    prices: Box<Prices>,
+    /// The probabilities that tiles start with.
+    start: Box<pix.av1.Cdfs>,
+    /// One more than the scan index of every position, at the offsets of `Frame.scan_at`.
+    ranks: Vec<i16>,
+    /// What contexts have from the position alone, as tokens have them.
+    places: Vec<i16>,
+    /// What the quantiser matrix multiplies the step of a coefficient with: luma, then
+    /// chroma, each at the offsets of `Frame.scan_at`.
+    weights: Vec<f32>,
+    /// `ranks` and `weights` of two transforms of 4 by 4 luma samples side by side, by column.
+    quarter_ranks: [[i32; 8]; 4],
+    quarter_weights: [[f32; 8]; 4],
+    /// Price of each luma mode whatever its neighbours are, in bits.
+    mode_bits: [f32; 16],
+}
+
+/// As many entries as `Frame.scans` has, and eight more for wide loads.
+priv const POSITIONS: u64 = 8200
+
+pub fn Job.new(source: Source, move f: pix.av1.Frame) -> Job {
+    let ranks: Vec<i16> = Vec.filled(POSITIONS, 0)
+    let places: Vec<i16> = Vec.filled(POSITIONS, 0)
+    let weights: Vec<f32> = Vec.filled(2 * POSITIONS, 1.0)
+    let scans = f.scans.view()
+    // Square transforms, the only ones in use.
+    for tx in 0..5u64 {
+        let at = f.scan_at[tx].to_u64()
+        let side = 4u64 << std.num.min(tx, 3)
+        for i in 0..side * side {
+            let entry = scans[at + i]
+            ranks[at + (entry & 1023).to_u64()] = (i + 1).to_i16()
+            if i > 0 { places[at + (entry & 1023).to_u64()] = ((entry >> 10 & 31) + (if entry >> 15 == 1 { 14 } else { 7 }) * 64).to_i16() }
+            for part in 0..2u64 { weights[part * POSITIONS + at + i] = f.matrices[part * 8192 + at + i].to_f32() / 32.0 }
+        }
+    }
+    let (start, prices) = (pix.av1.Cdfs.new(f.header.quant.base), Prices.new())
+    let mode_bits = [0.0f32; 16]
+    for m in 0..13u64 {
+        for ctx in 0..25u64 { mode_bits[m] += prices.view_of()[0].symbol(start.view_of()[0], pix.av1.AT_Y_MODE + ctx * 16, 12, m) / 25.0 }
+    }
+    let (quarter_ranks, quarter_weights) = ([[0i32; 8]; 4], [[0.0f32; 8]; 4])
+    for x in 0..4u64 {
+        for i in 0..8u64 {
+            let at = f.scan_at[0].to_u64() + x * 4 + i % 4
+            quarter_ranks[x][i] = ranks[at].to_i32()
+            quarter_weights[x][i] = weights[at]
+        }
+    }
+    Job { f, source, prices, start, ranks, places, weights, quarter_ranks, quarter_weights, mode_bits }
+}
+
+/// Quantiser steps for luma and for chroma at a quantiser index.
+@derive(Copy)
+priv struct Steps {
+    qidx: u64 = 0,
+    dc: [u64; 2] = [0; 2],
+    ac: [u64; 2] = [0; 2],
+}
+
+pub fn Job.steps(j: Job, qidx: u64) -> Steps {
+    let s = j.f.steps(qidx)
+    Steps { qidx, dc: [s[0].to_u64(), s[2].to_u64()], ac: [s[1].to_u64(), s[3].to_u64()] }
+}

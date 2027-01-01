@@ -1,0 +1,147 @@
+/// Chunk framing, and the pieces of a file that decoding and probing need.
+namespace pix.png
+
+priv const IHDR: u32 = 0x4948_4452
+priv const PLTE: u32 = 0x504c_5445
+priv const TRNS: u32 = 0x7452_4e53
+priv const IDAT: u32 = 0x4944_4154
+priv const IEND: u32 = 0x4945_4e44
+priv const EXIF: u32 = 0x6558_4966
+priv const ICCP: u32 = 0x6943_4350
+priv const CICP: u32 = 0x6349_4350
+priv const SRGB: u32 = 0x7352_4742
+priv const GAMA: u32 = 0x6741_4d41
+priv const CHRM: u32 = 0x6348_524d
+/// The first chunk of the variant that some phones' tools make of the PNGs in an app.
+priv const CGBI: u32 = 0x4367_4249
+/// Set in the types of chunks that a decoder may skip.
+priv const ANCILLARY: u32 = 0x2000_0000
+
+/// A chunk that lies within the file. `at` is where its length field is.
+@derive(Copy)
+priv struct Chunk { at: u64, kind: u32, len: u64 }
+
+priv fn chunk_at(bytes: [u8], at: u64) -> Option<Chunk> {
+    if at > bytes.len() || bytes.len() - at < 12 { return .None }
+    let len = std.bytes.load_u32_be(bytes, at).to_u64()
+    if len > bytes.len() - at - 12 { return .None }
+    .Some(Chunk { at, kind: std.bytes.load_u32_be(bytes, at + 4), len })
+}
+
+priv fn end_of(c: Chunk) -> u64 { c.at + 12 + c.len }
+
+priv fn body_of(c: Chunk, bytes: [u8]) -> [u8] { bytes[c.at + 8..c.at + 8 + c.len] }
+
+/// The checksum covers the type and the body.
+priv fn is_intact(c: Chunk, bytes: [u8]) -> bool {
+    std.hash.crc32(bytes[c.at + 4..c.at + 8 + c.len]) == std.bytes.load_u32_be(bytes, c.at + 8 + c.len)
+}
+
+pub fn sniff(bytes: [u8]) -> bool {
+    bytes.len() >= 8 && std.bytes.load_u64_be(bytes, 0) == 0x8950_4e47_0d0a_1a0a
+}
+
+/// What decoding takes from the file.
+priv struct Parts {
+    header: Header,
+    palette: [u8],
+    trns: [u8],
+    exif: [u8],
+    /// What says how the colours are meant: the chunks cICP, iCCP, gAMA and cHRM as they are, and whether there is one for sRGB.
+    code_points: [u8],
+    profile: [u8],
+    gamma: [u8],
+    chroma: [u8],
+    srgb: bool,
+    /// The chunks with image data, one behind the other in the file.
+    idat: Vec<Chunk>,
+    /// Whether a chunk with image data has been passed, also when probing, which does not keep it.
+    seen_data: bool,
+}
+
+/// Walks through the chunks to the end. Without `pixels` the image data is only skipped. A chunk that runs past the end of
+/// the file ends the walk; whether there is enough image data decides then if that matters.
+priv fn read_parts(bytes: [u8], pixels: bool) -> Parts fails { pix.Error } {
+    if !sniff(bytes) { fail .Malformed }
+    let .Some(first) = chunk_at(bytes, 8) else { fail .Malformed }
+    if first.kind == CGBI { fail .Unsupported }
+    if first.kind != IHDR || !is_intact(first, bytes) { fail .Malformed }
+    let parts = Parts {
+        header: Header.parse(body_of(first, bytes))?,
+        palette: [], trns: [], exif: [],
+        code_points: [], profile: [], gamma: [], chroma: [], srgb: false,
+        idat: [],
+        seen_data: false,
+    }
+    let at = end_of(first)
+    while chunk_at(bytes, at) is .Some(chunk) {
+        at = end_of(chunk)
+        if chunk.kind == IDAT {
+            parts.seen_data = true
+            if !pixels { continue }
+            // Image data after another chunk does not count.
+            let n = parts.idat.len()
+            if n == 0 || end_of(parts.idat[n - 1]) == chunk.at { parts.idat.push(chunk) }
+            continue
+        }
+        if chunk.kind == IEND { break }
+        parts.note(chunk, bytes)?
+    }
+    if parts.header.color == 3 && parts.palette.is_empty() && pixels { fail .Malformed }
+    parts
+}
+
+/// Keeps the body of a chunk that matters. Optional chunks that are damaged or in the wrong place are left out.
+priv fn Parts.note(mut parts: Parts, chunk: Chunk, bytes: [u8]) fails { pix.Error } {
+    let body = body_of(chunk, bytes)
+    let early = !parts.seen_data
+    let indexed = parts.header.color == 3
+    match chunk.kind {
+        PLTE => {
+            let usable = is_intact(chunk, bytes) && chunk.len > 0 && chunk.len % 3 == 0 && chunk.len <= 768 && early && parts.palette.is_empty()
+            if usable { parts.palette = body } else if indexed { fail .Malformed }
+        },
+        TRNS => {
+            let fits = match parts.header.color {
+                0 => chunk.len == 2,
+                2 => chunk.len == 6,
+                3 => chunk.len > 0 && chunk.len <= parts.palette.len() / 3,
+                _ => false,
+            }
+            if fits && early && parts.trns.is_empty() && is_intact(chunk, bytes) { parts.trns = body }
+        },
+        EXIF => if parts.exif.is_empty() && is_intact(chunk, bytes) { parts.exif = body },
+        ICCP => if early && parts.profile.is_empty() && is_intact(chunk, bytes) { parts.profile = body },
+        CICP => if early && chunk.len == 4 && is_intact(chunk, bytes) { parts.code_points = body },
+        GAMA => if early && chunk.len == 4 && is_intact(chunk, bytes) { parts.gamma = body },
+        CHRM => if early && chunk.len == 32 && is_intact(chunk, bytes) { parts.chroma = body },
+        SRGB => if early && is_intact(chunk, bytes) { parts.srgb = true },
+        IHDR => fail .Malformed,
+        // A type without this bit is needed to show the picture.
+        _ => if chunk.kind & ANCILLARY == 0 { fail .Unsupported },
+    }
+}
+
+/// Checks the image data, and copies it into one piece if it is in several.
+priv fn join_data(parts: Parts, bytes: [u8], mut joined: Vec<u8>) fails { pix.Error } {
+    if parts.idat.is_empty() { fail .Malformed }
+    let len: u64 = 0
+    for c in parts.idat {
+        if !is_intact(c, bytes) { fail .Malformed }
+        len += c.len
+    }
+    if parts.idat.len() == 1 { return }
+    joined = Vec.with_capacity(len)
+    for c in parts.idat { joined.push_bytes(body_of(c, bytes)) }
+}
+
+priv fn orientation_of(parts: Parts) -> pix.Orientation {
+    if parts.exif.is_empty() { .Up } else { pix.Orientation.from_tiff(parts.exif) }
+}
+
+/// Size, transparency and orientation, without touching the pixels.
+pub fn probe(bytes: [u8]) -> pix.Info fails { pix.Error } {
+    let parts = read_parts(bytes, false)?
+    let h = parts.header
+    pix.Info { w: h.w, h: h.h, has_alpha: h.color >= 4 || !parts.trns.is_empty(), orientation: orientation_of(parts) }
+}

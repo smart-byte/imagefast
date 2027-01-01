@@ -1,0 +1,106 @@
+/// Prepared conversions and their use on rasters.
+///
+/// The intent is relative colorimetric without black point compensation, as lcms2 does it by default: the white of the
+/// profile becomes white, and colours outside sRGB are clipped.
+namespace pix.icc
+
+/// A conversion from one colour space to sRGB, ready for any number of rasters.
+pub struct Transform { kind: Kind }
+
+/// Pixels per parallel task.
+priv const BAND: u64 = 32768
+
+pub enum Kind { Nothing, Gray([u8; 256]), Matrix(Shaper), Table(Grid) }
+
+/// Prepares the conversion from a gray, RGB or CMYK profile.
+pub fn Transform.new(profile: [u8]) -> Transform needs { std.tasks.Tasks } fails { pix.Error } {
+    // A gray profile that is sRGB still makes the picture gray, so it keeps the identity for gray only.
+    if is_srgb(profile) { return Transform { kind: if is_gray(profile) { .Gray(identity_codes()) } else { .Nothing } } }
+    let p = Profile.parse(profile)?
+    if p.table() is .Some(t) {
+        let lut = Lut.parse(profile[t.at..t.at + t.len], p.lab)?
+        let inputs: u64 = match p.space { SPACE_GRAY => 1, SPACE_RGB => 3, SPACE_CMYK => 4, _ => fail .Unsupported }
+        if lut.inputs != inputs { fail .Malformed }
+        return Transform { kind: lut.prepare()? }
+    }
+    if p.space == SPACE_GRAY {
+        let light = p.curve(profile, TAG_GRAY_CURVE)?.table()
+        // A gray curve of a Lab profile gives lightness.
+        if p.lab { for i in 0..256u64 { light[i] = lab_to_xyz(light[i] * 100.0, 0.0, 0.0)[1] } }
+        return Transform { kind: .Gray(gray_codes(light)) }
+    }
+    if p.space != SPACE_RGB { fail .Unsupported }
+    let tags = [TAG_RED_CURVE, TAG_GREEN_CURVE, TAG_BLUE_CURVE]
+    let curves: [[f64; 256]; 3] = [[0.0; 256]; 3]
+    for c in 0..3u64 { curves[c] = p.curve(profile, tags[c])?.table() }
+    let m = xyz_to_srgb()?.mul(p.colorants(profile)?)
+    Transform { kind: .Matrix(Shaper.new(curves, m, [0.0, 0.0, 0.0])) }
+}
+
+/// True for a profile of gray.
+pub fn is_gray(profile: [u8]) -> bool {
+    match (try Profile.parse(profile)).ok() {
+        .Some(p) => p.space == SPACE_GRAY,
+        .None => false,
+    }
+}
+
+priv fn identity_codes() -> [u8; 256] {
+    let out: [u8; 256] = [0; 256]
+    for i in 0..256u64 { out[i] = i.to_u8() }
+    out
+}
+
+priv fn gray_codes(light: [f64; 256]) -> [u8; 256] {
+    let out: [u8; 256] = [0; 256]
+    for i in 0..256u64 { out[i] = (srgb_encode(light[i]) * 255.0 + 0.5).to_u8() }
+    out
+}
+
+/// Converts gray or RGB pixels in place. Alpha stays as it is. `Unsupported` for colours with a profile for gray, and for
+/// profiles of other channels.
+pub fn Transform.apply(t: Transform, mut raster: pix.Raster) needs { std.tasks.Tasks } fails { pix.Error } {
+    let layout = raster.layout
+    let color = layout == .Rgb || layout == .Rgba
+    // Bands end between pixels, not at rows.
+    let len = layout.channels() * BAND
+    if !color && !(t.kind is .Nothing) {
+        let codes = t.grays()?
+        let step = layout.channels()
+        std.tasks.par_for_chunks_mut<u8>(mut raster.data.view_of_mut(), len) { _, mut band => gray_band(codes, step, mut band) }
+        return
+    }
+    match t.kind {
+        .Nothing => {},
+        .Gray(_) => fail .Unsupported,
+        .Matrix(s) => std.tasks.par_for_chunks_mut<u8>(mut raster.data.view_of_mut(), len) { _, mut band => convert_band(s, layout, mut band) },
+        .Table(g) => {
+            if g.channels != 3 { fail .Unsupported }
+            std.tasks.par_for_chunks_mut<u8>(mut raster.data.view_of_mut(), len) { _, mut band => convert_band(g, layout, mut band) }
+        },
+    }
+}
+
+/// What becomes of each gray. A gray picture may have a profile for colours, too.
+priv fn Transform.grays(t: Transform) -> [u8; 256] needs { std.tasks.Tasks } fails { pix.Error } {
+    if t.kind is .Gray(codes) { return codes }
+    let ramp = pix.Raster { w: 256, h: 1, layout: .Rgb, data: [(i / 3).to_u8() for i in 0..768u64] }
+    t.apply(mut ramp)?
+    let out: [u8; 256] = [0; 256]
+    for i in 0..256u64 { out[i] = ramp.data[i * 3 + 1] }
+    out
+}
+
+/// Converts pixels of cyan, magenta, yellow and black, held in the four channels of an `Rgba` raster, to opaque RGBA in
+/// place. A byte of 255 is full ink, or no ink if `inverted`, as Photoshop writes it.
+pub fn Transform.apply_cmyk(t: Transform, mut raster: pix.Raster, inverted: bool) needs { std.tasks.Tasks } fails { pix.Error } {
+    if raster.layout != .Rgba { fail .Unsupported }
+    match t.kind {
+        .Table(g) => {
+            if g.channels != 4 { fail .Unsupported }
+            let len = 4 * BAND
+            std.tasks.par_for_chunks_mut<u8>(mut raster.data.view_of_mut(), len) { _, mut band => convert_inks(g, inverted, mut band) }
+        },
+        _ => fail .Unsupported,
+    }
+}

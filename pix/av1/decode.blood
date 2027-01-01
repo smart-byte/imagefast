@@ -1,0 +1,118 @@
+/// From a stream to finished pictures.
+namespace pix.av1
+
+/// Which steps after reconstruction run. Small versions of a picture do without some of them.
+@derive(Copy, Eq, Show)
+pub struct Stages {
+    pub deblock: bool = true,
+    pub cdef: bool = true,
+    pub restoration: bool = true,
+    pub grain: bool = true,
+}
+
+/// Decodes one chunk after another. References stay in force between them.
+pub struct Decoder {
+    pub reader: Reader = Reader {},
+    pub history: History = History {},
+    pub stages: Stages = Stages {},
+    /// Limits the size of a frame.
+    pub options: pix.Options = pix.Options {},
+    /// Pixels that all frames together may still have, each counted with at least `LEAST_COST`. A frame can take a few
+    /// bytes, so the length of the data says little about the work it asks for.
+    pub budget: u64 = std.u64.MAX,
+    /// Pictures that later frames may refer to, before film grain.
+    pub slots: Slots<Picture> = Slots {},
+}
+
+/// What the smallest frame takes out of `Decoder.budget`: a superblock.
+priv const LEAST_COST: u64 = 128 * 128
+
+/// All pictures that `data` shows, in order.
+pub fn Decoder.decode(mut d: Decoder, data: [u8]) -> Vec<Picture> needs { std.tasks.Tasks } fails { pix.Error } {
+    let out: Vec<Picture> = []
+    let at: u64 = 0
+    while d.next(data, mut at)? is .Some(p) { out.push(d.shown(p)) }
+    out
+}
+
+/// The last picture that `data` shows, which is the finished one of a still picture stored in several layers.
+pub fn Decoder.decode_last(mut d: Decoder, data: [u8]) -> Option<Picture> needs { std.tasks.Tasks } fails { pix.Error } {
+    let last: Option<Picture> = .None
+    let at: u64 = 0
+    while d.next(data, mut at)? is .Some(p) { last = .Some(p) }
+    match move last { .Some(p) => .Some(d.shown(p)), .None => .None }
+}
+
+/// The next picture that `data` shows from offset `at` on, still without grain.
+priv fn Decoder.next(mut d: Decoder, data: [u8], mut at: u64) -> Option<Picture> needs { std.tasks.Tasks } fails { pix.Error } {
+    while d.reader.next(data, mut at)? is .Some(step) {
+        match step {
+            .Decode { frame } => {
+                let h = frame.frame.header
+                d.pay(d.options.admit(h.upscaled_width.to_u32(), h.height.to_u32())?)?
+                let flags = if frame.frame.seq.still_picture { 0 } else { h.refresh_frame_flags }
+                let show = h.show_frame
+                let p = d.picture(move frame, data)?
+                if show && flags != 0 { d.slots.put(flags, p.clone()) }
+                if show { return .Some(p) }
+                d.slots.put(flags, move p)
+            }
+            .Show { slot, is_key } => {
+                d.history.show(slot, is_key)?
+                let p = d.slots.held[d.slots.find(slot)?].clone()
+                d.pay(p.planes[0].width * p.planes[0].height)?
+                if is_key { d.slots.spread(slot)? }
+                return .Some(p)
+            }
+        }
+    }
+    .None
+}
+
+priv fn Decoder.pay(mut d: Decoder, pixels: u64) fails { pix.Error } {
+    let cost = std.num.max(pixels, LEAST_COST)
+    if cost > d.budget { fail .Unsupported }
+    d.budget -= cost
+}
+
+/// The picture as viewers see it. References stay without grain.
+priv fn Decoder.shown(d: Decoder, move p: Picture) -> Picture {
+    let .Some(g) = p.grain else { return p }
+    if !d.stages.grain { return p }
+    let s = Format { depth: p.depth, planes: p.planes.len(), ss_x: p.ss_x, ss_y: p.ss_y, matrix: p.color.matrix }
+    let layers = g.layers(s)
+    let height = p.planes[0].height
+    add_grain(mut p.planes, layers, g, s, 0, height)
+    p
+}
+
+/// Decodes a frame. What later frames start with goes to `history`.
+priv fn Decoder.picture(mut d: Decoder, move frame: CodedFrame, data: [u8]) -> Picture needs { std.tasks.Tasks } fails { pix.Error } {
+    let start = d.history.inputs(frame.frame)?
+    let boards: Vec<Board> = [Board.new(move frame, move start, Aim { stages: d.stages, deep: true, grain: false })]
+    decode_boards(boards, [Item { data, max_pixels: 0, budget: 0 }], d.slots)
+    let closed = close_all(move boards)?
+    let .Some(done) = closed.try_pop() else { fail .Malformed }
+    d.history.keep(done.f, done.start, done.tiles)
+    Picture.joined(done)
+}
+
+/// The pieces of a frame as one picture.
+priv fn Picture.joined(done: Finished) -> Picture {
+    let f = done.f
+    let p = Picture { planes: [], depth: f.seq.color.bit_depth.to_u64(), ss_x: f.ss_x, ss_y: f.ss_y, color: f.seq.color, grain: f.header.grain.clone() }
+    for i in 0..(if f.layout == 0 { 1u64 } else { 3 }) {
+        let (w, h) = f.plane_size(i)
+        let plane = Plane.part(w, h, 0, h)
+        let y: u64 = 0
+        for piece in done.pieces {
+            let from = piece.deep[i]
+            for r in 0..from.len() / w {
+                std.slice.copy_from(mut plane.data[y * plane.stride..y * plane.stride + w], from[r * w..(r + 1) * w])
+                y += 1
+            }
+        }
+        p.planes.push(move plane)
+    }
+    p
+}

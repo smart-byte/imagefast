@@ -1,0 +1,382 @@
+/// Compressed rows of Phase One files. The file lists where each row starts, so every core takes rows of its own.
+///
+/// Bits come in little-endian words of 32, from the top one down. Samples are coded in groups of eight, those in even
+/// and odd columns apart: each is the difference from the sample two columns before, in a number of bits that a header
+/// sets for each half of the group. The samples after the last whole group are stored plainly.
+namespace pix.raw.misc
+
+priv const IIQ_BAND: u64 = 16
+
+/// Lengths that a header of the first scheme can set, by zeros before its first one and the bit after that.
+priv const IIQ_LENGTHS: [u16; 10] = [8, 7, 6, 9, 11, 10, 5, 12, 14, 13]
+
+/// The code at the top of `bits`, six at most: its length, and the new number of bits or 0 to keep the old one.
+priv fn iiq_length_code(bits: u64) -> (u64, u16) {
+    let zeros: u64 = 0
+    while zeros < 5 && bits >> (63 - zeros) & 1 == 0 { zeros += 1 }
+    if zeros == 0 { return (1, 0) }
+    // Five zeros need no one after them.
+    let used = zeros + (if zeros < 5 { 1 } else { 0 })
+    (used + 1, IIQ_LENGTHS[(zeros - 1) * 2 + (bits >> (63 - used) & 1)])
+}
+
+/// By the next twelve bits, both codes of a header at once: their bits, and from bits 4 and 8 on the length for even and
+/// that for odd columns, 0 to keep the old one.
+priv fn iiq_length_table() -> Box<[u16; 4096]> {
+    let made = Box.new([0u16; 4096])
+    let t = made.view_of_mut()
+    for i in 0..4096u64 {
+        let (a, even) = iiq_length_code(i << 52)
+        let (b, odd) = iiq_length_code(i << (52 + a))
+        t[0][i] = (a + b).to_u16() | even << 4 | odd << 8
+    }
+    made
+}
+
+/// What dcraw calls curve: dark samples of format 5 are stored as roots.
+priv fn iiq_roots() -> [u16; 256] {
+    let out: [u16; 256] = [0; 256]
+    for i in 0..256u64 { out[i] = (i.to_f64() * i.to_f64() / 3.969 + 0.5).to_u16() }
+    out
+}
+
+/// The eight samples behind a header of format 3, 5 or 8, with `n` and `m` bits for even and odd columns: where the next
+/// header is, and the last two samples.
+@inline(always) @overflow(wrap)
+priv fn iiq_length_group(data: [u8], start: u64, n: u64, m: u64, last_a: u32, last_b: u32, mut out: [u16]) -> (u64, u32, u32) requires out.len == 8 {
+    let (pos, a, b) = (start, last_a, last_b)
+    // Length 14 stands for samples of 16 bits that are not differences.
+    let (bits_a, bits_b) = (if n == 14 { 16u64 } else { n }, if m == 14 { 16u64 } else { m })
+    let (keep_a, keep_b) = (if n == 14 { 0u32 } else { 0xffff_ffffu32 }, if m == 14 { 0u32 } else { 0xffff_ffffu32 })
+    let base_a = if n == 14 { 0u32 } else { 1u32 - ((1u32 << n.to_u32()) >> 1) }
+    let base_b = if m == 14 { 0u32 } else { 1u32 - ((1u32 << m.to_u32()) >> 1) }
+    let i: u64 = 0
+    while i < 8 {
+        let v = pix.raw.stream.word_bits(data, pos)
+        a = (a & keep_a) + (v >> 32 >> (32 - bits_a)).to_u32() + base_a
+        b = (b & keep_b) + (v << bits_a >> 32 >> (32 - bits_b)).to_u32() + base_b
+        out[i] = a.to_u16()
+        out[i + 1] = b.to_u16()
+        pos += bits_a + bits_b
+        i += 2
+    }
+    (pos, a, b)
+}
+
+/// Two rows of format 3, 5 or 8 in turns, because each header has to be read before the next one can be found.
+@inline(never) @overflow(wrap)
+priv fn iiq_length_rows(d0: [u8], d1: [u8], t: view [u16; 4096], mut out: [u16]) {
+    let w = out.len() / 2
+    let (p0, p1): (u64, u64) = (0, 0)
+    let (n0, m0, n1, m1): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let (a0, b0, a1, b1): (u32, u32, u32, u32) = (0, 0, 0, 0)
+    let whole = w / 8 * 8
+    let x: u64 = 0
+    while x < whole {
+        let (e0, e1) = (t[pix.raw.stream.word_bits(d0, p0) >> 52].to_u64(), t[pix.raw.stream.word_bits(d1, p1) >> 52].to_u64())
+        if e0 >> 4 & 15 != 0 { n0 = e0 >> 4 & 15 }
+        if e0 >> 8 & 15 != 0 { m0 = e0 >> 8 & 15 }
+        if e1 >> 4 & 15 != 0 { n1 = e1 >> 4 & 15 }
+        if e1 >> 8 & 15 != 0 { m1 = e1 >> 8 & 15 }
+        let (q0, c0, g0) = iiq_length_group(d0, p0 + (e0 & 15), n0, m0, a0, b0, mut out[x..x + 8])
+        let (q1, c1, g1) = iiq_length_group(d1, p1 + (e1 & 15), n1, m1, a1, b1, mut out[w + x..w + x + 8])
+        p0 = q0
+        p1 = q1
+        a0 = c0
+        b0 = g0
+        a1 = c1
+        b1 = g1
+        x += 8
+    }
+    while x < w {
+        out[x] = (pix.raw.stream.word_bits(d0, p0) >> 48).to_u16()
+        out[w + x] = (pix.raw.stream.word_bits(d1, p1) >> 48).to_u16()
+        p0 += 16
+        p1 += 16
+        x += 1
+    }
+}
+
+/// Samples of 14 bits moved up to 16; the smallest of format 5 are places in a table.
+@inline(never) @overflow(wrap)
+priv fn iiq_moved_up(roots: view [u16; 256], rooted: bool, mut out: [u16]) {
+    let (i, two) = (0u64, std.simd.u16x16.splat(2))
+    let small = std.simd.u16x16.splat(0xff00)
+    while i + 16 <= out.len() {
+        let v = std.simd.u16x16.load_slice(out, i)
+        let high = (v & small).to_array()
+        let least: u16 = 0xffff
+        for k in 0..16u64 { least = std.num.min(least, high[k]) }
+        if rooted && least == 0 {
+            for k in i..i + 16 { out[k] = (if out[k] < 256 { roots[out[k].to_u64()] } else { out[k] }) << 2 }
+        } else {
+            std.simd.u16x16.store_slice(v << two, mut out, i)
+        }
+        i += 16
+    }
+    while i < out.len() {
+        out[i] = (if rooted && out[i] < 256 { roots[out[i].to_u64()] } else { out[i] }) << 2
+        i += 1
+    }
+}
+
+/// Number of bits for samples that are not differences, in the states of format 6.
+priv const IIQ_PLAIN: u64 = 14
+
+/// For each state and the next seven bits: the length of the code, and in bits 4.. the next state.
+priv fn iiq_state_table() -> Box<[u16; 4096]> {
+    // By zeros after the first two, and the bit after them.
+    let set: [u64; 10] = [6, 5, 4, 7, 9, 8, 3, 10, 14, 11]
+    let made = Box.new([0u16; 4096])
+    let t = made.view_of_mut()
+    for state in 0..16u64 {
+        for i in 0..128u64 {
+            let (used, next): (u64, u64) = match i >> 5 {
+                1 => (2, if state > 11 { 11 } else { std.num.max(state, 2) - 1 }),
+                2 => (2, state),
+                3 => (2, if state > 10 { IIQ_PLAIN } else { state + 1 }),
+                _ => {
+                    let zeros: u64 = 0
+                    while zeros < 4 && i >> (4 - zeros) & 1 == 0 { zeros += 1 }
+                    let used = 2 + zeros + (if zeros < 4 { 1 } else { 0 })
+                    (used + 1, set[zeros * 2 + (i >> (6 - used) & 1)])
+                },
+            }
+            t[0][state << 7 | i] = (used | next << 4).to_u16()
+        }
+    }
+    made
+}
+
+/// Bytes of a row of format 6 before its first bit.
+priv const IIQ_ROW_HEAD: u64 = 4
+
+/// Where the reading of a row stands: the next bit, state and last sample of even and of odd columns, samples done.
+@derive(Copy)
+priv struct IiqRow { pos: u64, even: u64, odd: u64, a: u32, b: u32, x: u64 }
+
+/// The header of a group of format 6 at the top of `v`: both new states, how many of the upper bits of a difference are
+/// stored, and the bits that the header takes.
+@inline(always) @overflow(wrap)
+priv fn iiq_state_head(v: u64, t: view [u16; 4096], even: u64, odd: u64) -> (u64, u64, u64, u64) {
+    let e = t[(even & 15) << 7 | v >> 57].to_u64()
+    let f = t[(odd & 15) << 7 | (v << (e & 15)) >> 57].to_u64()
+    let used = (e & 15) + (f & 15)
+    let last = v << used >> 61
+    (e >> 4, f >> 4, if last >= 4 { 3 } else { 4 + last }, used + (if last >= 4 { 1u64 } else { 3 }))
+}
+
+/// The eight samples behind a header, of which either half may be plain.
+@inline(never) @overflow(wrap)
+priv fn iiq_any_group(data: [u8], r: IiqRow, bits: u64, mut out: [u16]) -> IiqRow requires out.len == 8 {
+    let (even, odd, a, b, pos) = (r.even, r.odd, r.a, r.b, r.pos)
+    let (plain_a, plain_b) = (even > 11, odd > 11)
+    let (n, m) = (if plain_a { IIQ_PLAIN } else { bits }, if plain_b { IIQ_PLAIN } else { bits })
+    let (keep_a, keep_b) = (if plain_a { 0u32 } else { 0xffff_ffffu32 }, if plain_b { 0u32 } else { 0xffff_ffffu32 })
+    let base_a = if plain_a { 0u32 } else { 1u32 - ((1u32 << even.to_u32()) >> 1) }
+    let base_b = if plain_b { 0u32 } else { 1u32 - ((1u32 << odd.to_u32()) >> 1) }
+    let up_a = if plain_a || even <= bits { 0u32 } else { (even - bits).to_u32() }
+    let up_b = if plain_b || odd <= bits { 0u32 } else { (odd - bits).to_u32() }
+    let i: u64 = 0
+    while i < 8 {
+        let v = pix.raw.stream.word_bits(data, pos)
+        a = (a & keep_a) + ((v >> (64 - n)).to_u32() << up_a) + base_a
+        b = (b & keep_b) + ((v << n >> (64 - m)).to_u32() << up_b) + base_b
+        out[i] = (a << 2).to_u16()
+        out[i + 1] = (b << 2).to_u16()
+        pos += n + m
+        i += 2
+    }
+    IiqRow { pos, even, odd, a, b, x: r.x + 8 }
+}
+
+/// Goes on with a row of format 6 to sample `to`, a multiple of eight or the end. The header of a group moves the state of
+/// each half, which is the range of its differences.
+@inline(never) @overflow(wrap)
+priv fn iiq_state_rest(data: [u8], t: view [u16; 4096], r: IiqRow, to: u64, mut out: [u16]) -> IiqRow {
+    let (pos, even, odd, a, b, x) = (r.pos, r.even, r.odd, r.a, r.b, r.x)
+    let whole = std.num.min(to, out.len() / 8 * 8)
+    while x < whole {
+        let bits: u64 = 0
+        if x == 0 {
+            pos = 1
+        } else {
+            let (p, q, stored, used) = iiq_state_head(pix.raw.stream.word_bits(data, pos), t, even, odd)
+            even = p
+            odd = q
+            bits = stored
+            pos += used
+        }
+        let done = iiq_any_group(data, IiqRow { pos, even, odd, a, b, x }, bits, mut out[x..x + 8])
+        pos = done.pos
+        a = done.a
+        b = done.b
+        x += 8
+    }
+    while x < std.num.min(to, out.len()) {
+        out[x] = (pix.raw.stream.word_bits(data, pos) >> (64 - IIQ_PLAIN)).to_u16() << 2
+        pos += IIQ_PLAIN
+        x += 1
+    }
+    IiqRow { pos, even, odd, a, b, x }
+}
+
+/// 64 bits of the stream from `pos` on.
+@inline(always) @overflow(wrap)
+priv fn iiq_window(data: [u8], pos: u64) -> u64 {
+    let (at, by) = ((pos >> 5) * 4, pos & 31)
+    let v = std.bytes.load_u64_le(data, at)
+    (v << 32 | v >> 32) << by | std.bytes.load_u32_le(data, at + 8).to_u64() << 31 >> (63 - by)
+}
+
+/// How to take eight codes of a number of bits out of a window: for each the two bytes that hold it, how far down it
+/// has to go, and what to keep. For each state (times 8) and number of stored bits: how far the code goes up, and what is
+/// added to it, 16 bits each.
+priv struct IiqCuts { order: [[u8; 16]; 8], down: [[i16; 8]; 8], step: [u32; 128] }
+
+@overflow(wrap)
+priv fn iiq_cuts() -> IiqCuts {
+    let c = IiqCuts { order: [[0; 16]; 8], down: [[0; 8]; 8], step: [0; 128] }
+    for bits in 3..8u64 {
+        for i in 0..8u64 {
+            // The window is stored with its last byte first.
+            let first = 7 - i * bits / 8
+            c.order[bits][i * 2] = (std.num.max(first, 1) - 1).to_u8()
+            c.order[bits][i * 2 + 1] = first.to_u8()
+            c.down[bits][i] = (16 - bits - i * bits % 8).to_i16()
+        }
+        for state in 1..12u64 {
+            let up = if state > bits { state - bits } else { 0 }
+            c.step[state * 8 + bits] = (up | ((1 - (1i64 << (state - 1).to_i64())) & 0xffff).to_u64() << 16).to_u32()
+        }
+    }
+    c
+}
+
+/// Both halves of `pair` in turns, the lower one first.
+@inline(always) @overflow(wrap)
+priv fn in_turns(pair: u32) -> simd<i16, 8> {
+    let t: [u8; 16] = [0; 16]
+    std.simd.i32x4.store(std.simd.i32x4.splat(pair.to_i32()), mut t, 0)
+    std.simd.i16x8.load(t, 0)
+}
+
+/// The eight samples behind a header that are all differences. `last` is the sum so far for even and, in its upper half, for
+/// odd columns, modulo 65536, and so is the result.
+///
+/// Kernel: byte shuffle, shifts by lane and running sums.
+/// Reference: `iiq_any_group`.
+/// Test: "encoded files give back their samples".
+@inline(always) @overflow(wrap)
+priv fn iiq_state_group(window: u64, c: view IiqCuts, even: u64, odd: u64, last: u32, bits: u64, mut out: [u16]) -> u32 requires out.len == 8 {
+    let (n, a, b) = (bits & 7, c.step[(even & 15) * 8 + (bits & 7)], c.step[(odd & 15) * 8 + (bits & 7)])
+    let bytes: [u8; 16] = [0; 16]
+    std.simd.i32x4.store(std.simd.i32x4.from_array([window.to_u32().to_i32(), (window >> 32).to_u32().to_i32(), 0, 0]), mut bytes, 0)
+    std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(bytes, 0), std.simd.u8x16.from_array(c.order[n])), mut bytes, 0)
+    let codes = (std.simd.i16x8.load(bytes, 0) >> std.simd.i16x8.from_array(c.down[n])) & std.simd.i16x8.splat(((1u64 << n) - 1).to_i16())
+    let d = (codes << in_turns(a & 0xffff | b << 16)) + in_turns(a >> 16 | b & 0xffff_0000)
+    let x = d.to_array()
+    let pairs = d + std.simd.i16x8.from_array([0, 0, x[0], x[1], x[2], x[3], x[4], x[5]])
+    let y = pairs.to_array()
+    let sums = pairs + std.simd.i16x8.from_array([0, 0, 0, 0, y[0], y[1], y[2], y[3]]) + in_turns(last)
+    let z = (sums << std.simd.i16x8.splat(2)).to_array()
+    for i in 0..8u64 { out[i] = z[i].to_u16() }
+    let s = sums.to_array()
+    s[6].to_u16().to_u32() | s[7].to_u16().to_u32() << 16
+}
+
+/// Reads groups of two rows in turns, because each header has to be read before the next one can be found. Stops
+/// close to the end of the data.
+///
+/// Kernel: table lookups of two streams, interleaved.
+/// Reference: `iiq_state_rest`.
+/// Test: "encoded files give back their samples".
+@inline(never) @overflow(wrap)
+priv fn iiq_state_pair(d0: [u8], d1: [u8], t: view [u16; 4096], cuts: view IiqCuts, mut r0: IiqRow, mut r1: IiqRow, mut out: [u16]) {
+    let w = out.len() / 2
+    // A group takes 17 + 112 bits at most, and a window is read from 12 bytes.
+    let (last0, last1) = ((std.num.max(d0.len(), 48) - 48) << 3, (std.num.max(d1.len(), 48) - 48) << 3)
+    let (p0, a0, b0, even0, odd0) = (r0.pos, r0.a, r0.b, r0.even, r0.odd)
+    let (p1, a1, b1, even1, odd1) = (r1.pos, r1.a, r1.b, r1.even, r1.odd)
+    let x = r0.x
+    while x + 8 <= w && p0 < last0 && p1 < last1 {
+        let (e0, f0, bits0, used0) = iiq_state_head(iiq_window(d0, p0), t, even0, odd0)
+        let (e1, f1, bits1, used1) = iiq_state_head(iiq_window(d1, p1), t, even1, odd1)
+        let (q0, q1) = (p0 + used0, p1 + used1)
+        let (at0, at1) = (x, w + x)
+        if e0 > 11 || f0 > 11 {
+            let r = iiq_any_group(d0, IiqRow { pos: q0, even: e0, odd: f0, a: a0, b: b0, x }, bits0, mut out[at0..at0 + 8])
+            p0 = r.pos
+            a0 = r.a
+            b0 = r.b
+        } else {
+            let last = iiq_state_group(iiq_window(d0, q0), cuts, e0, f0, a0 & 0xffff | b0 << 16, bits0, mut out[at0..at0 + 8])
+            p0 = q0 + bits0 * 8
+            a0 = last & 0xffff
+            b0 = last >> 16
+        }
+        if e1 > 11 || f1 > 11 {
+            let r = iiq_any_group(d1, IiqRow { pos: q1, even: e1, odd: f1, a: a1, b: b1, x }, bits1, mut out[at1..at1 + 8])
+            p1 = r.pos
+            a1 = r.a
+            b1 = r.b
+        } else {
+            let last = iiq_state_group(iiq_window(d1, q1), cuts, e1, f1, a1 & 0xffff | b1 << 16, bits1, mut out[at1..at1 + 8])
+            p1 = q1 + bits1 * 8
+            a1 = last & 0xffff
+            b1 = last >> 16
+        }
+        even0 = e0
+        odd0 = f0
+        even1 = e1
+        odd1 = f1
+        x += 8
+    }
+    r0 = IiqRow { pos: p0, even: even0, odd: odd0, a: a0, b: b0, x }
+    r1 = IiqRow { pos: p1, even: even1, odd: odd1, a: a1, b: b1, x }
+}
+
+priv fn after_head(row: [u8]) -> [u8] { row[std.num.min(IIQ_ROW_HEAD, row.len())..] }
+
+/// Two rows of format 6.
+priv fn iiq_state_rows(d0: [u8], d1: [u8], t: view [u16; 4096], cuts: view IiqCuts, mut out: [u16]) {
+    let w = out.len() / 2
+    let start = IiqRow { pos: 0, even: IIQ_PLAIN, odd: IIQ_PLAIN, a: 0, b: 0, x: 0 }
+    let (r0, r1) = (iiq_state_rest(d0, t, start, 8, mut out[..w]), iiq_state_rest(d1, t, start, 8, mut out[w..]))
+    while r0.x < w {
+        iiq_state_pair(d0, d1, t, cuts, mut r0, mut r1, mut out)
+        let to = if r0.x + 8 <= w { r0.x + 8 } else { w }
+        r0 = iiq_state_rest(d0, t, r0, to, mut out[..w])
+        r1 = iiq_state_rest(d1, t, r1, to, mut out[w..])
+    }
+}
+
+priv fn iiq_two_rows(d0: [u8], d1: [u8], format: u64, t: view [u16; 4096], cuts: view IiqCuts, mut out: [u16]) {
+    if format == 6 { iiq_state_rows(after_head(d0), after_head(d1), t, cuts, mut out) } else { iiq_length_rows(d0, d1, t, mut out) }
+}
+
+/// Reads all rows. Each entry of `starts` lies inside `data`.
+priv fn iiq_rows(data: [u8], starts: [u64], format: u64, w: u64, h: u64) -> Vec<u16> needs { std.tasks.Tasks } {
+    let made = if format == 6 { iiq_state_table() } else { iiq_length_table() }
+    let table = made.view()
+    let (roots, cuts) = (iiq_roots(), iiq_cuts())
+    let out = Vec.filled<u16>(w * h, 0)
+    std.tasks.par_for_chunks_mut<u16>(mut out.view_of_mut(), w * IIQ_BAND) { band, mut chunk =>
+        let rows = chunk.len() / w
+        let i: u64 = 0
+        while i < rows {
+            let (d0, d1) = (data[starts[band * IIQ_BAND + i]..], data[starts[band * IIQ_BAND + std.num.min(i + 1, rows - 1)]..])
+            if i + 1 < rows {
+                iiq_two_rows(d0, d1, format, table, cuts, mut chunk[i * w..(i + 2) * w])
+            } else {
+                // The last of an odd number of rows is read twice.
+                let both = Vec.filled<u16>(w * 2, 0)
+                iiq_two_rows(d0, d0, format, table, cuts, mut both.view_of_mut())
+                let _ = std.slice.copy_from(mut chunk[i * w..(i + 1) * w], both[..w])
+            }
+            i += 2
+        }
+        if format == 3 || format == 5 { iiq_moved_up(roots, format == 5, mut chunk) }
+    }
+    out
+}

@@ -1,0 +1,55 @@
+namespace pix.av1
+
+@overflow(wrap)
+priv fn next(mut state: u64) -> u64 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    state >> 33
+}
+
+test "the four-value kernel agrees with the general one" {
+    let state: u64 = 7
+    let data: Vec<u8> = [next(mut state).to_u8() for _ in 0..3000]
+    let a = Msac.new(data, true)
+    let b = Msac.new(data, true)
+    let (first, second) = (Cdfs.new(100), Cdfs.new(100))
+    let (p, q) = (first.view_of_mut(), second.view_of_mut())
+    let seen: [u64; 4] = [0; 4]
+    for _ in 0..12000 {
+        let at = AT_COEF_BASE_TOK_2D + next(mut state) % 200 * 4
+        let v = a.symbol4(data, mut p[0], at)
+        assert v == b.symbol(data, mut q[0], at, 3)
+        assert a.window == b.window && a.range == b.range && a.count == b.count
+        for i in 0..4u64 { assert p[0].get(at + i) == q[0].get(at + i) }
+        seen[v] += 1
+    }
+    assert seen.all(|n| n > 100)
+}
+
+test "symbols of 16 values adapt only their own row" {
+    let data: Vec<u8> = [0x5a, 0x13, 0xf7, 0x88, 0x21, 0x09, 0xee, 0x42]
+    let m = Msac.new(data, true)
+    let (made, fresh) = (Cdfs.new(0), Cdfs.new(0))
+    let (c, before) = (made.view_of_mut(), fresh.view_of())
+    let at = AT_Y_MODE + 16
+    let v = m.symbol(data, mut c[0], at, 12)
+    for i in 0..12u64 { assert (c[0].get(at + i) > before[0].get(at + i)) == (i < v) }
+    assert c[0].get(at + 12) == before[0].get(at + 12) + 1
+    for i in 13..40u64 { assert c[0].get(at + i) == before[0].get(at + i) }
+}
+
+test "a fixed table stays fixed" {
+    let data: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    let m = Msac.new(data, false)
+    let made = Cdfs.new(0)
+    let c = made.view_of_mut()
+    let first = c[0].get(AT_Y_MODE)
+    m.symbol(data, mut c[0], AT_Y_MODE, 12)
+    assert c[0].get(AT_Y_MODE) == first
+}
+
+test "the end of the data needs a marker and only zeros after it" {
+    // An untouched reader has used up one bit, so the marker is the first one.
+    assert Msac.new([0x80, 0, 0], true).ends_cleanly([0x80, 0, 0])
+    assert !Msac.new([0x40, 0, 0], true).ends_cleanly([0x40, 0, 0])
+    assert !Msac.new([0x80, 0, 1], true).ends_cleanly([0x80, 0, 1])
+}

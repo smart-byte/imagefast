@@ -1,0 +1,166 @@
+/// Fujifilm's compressed format: strips 768 photosites wide, each coded on its own.
+namespace pix.raw.fuji
+
+priv const STRIP: u64 = 768
+priv const SIGNATURE: u32 = 0x4953
+
+/// The header of the compressed data and where its strips are.
+priv struct Layout {
+    bits: u32,
+    lossless: bool,
+    xtrans: bool,
+    /// Sets of six rows.
+    sets: u64,
+    /// Offset and length of each strip.
+    strips: Vec<(u64, u64)>,
+    /// Quantiser step of every set, `step_pitch` apart per strip; empty in lossless files.
+    steps_at: u64,
+    step_pitch: u64,
+}
+
+priv fn layout(data: [u8], h: Header) -> Layout fails { pix.Error } {
+    if data.len() < 16 || be16(data, 0)? != SIGNATURE { fail .Malformed }
+    let lossless = match data[2] { 0 => false, 1 => true, _ => fail .Unsupported }
+    let xtrans = match data[3] { 0 => false, 16 => true, _ => fail .Unsupported }
+    let bits = data[4].to_u32()
+    if bits != 12 && bits != 14 && bits != 16 { fail .Unsupported }
+    let rows = be16(data, 5)?.to_u64()
+    let width = be16(data, 9)?.to_u64()
+    let count = data[13].to_u64()
+    let sets = be16(data, 14)?.to_u64()
+    if be16(data, 11)?.to_u64() != STRIP { fail .Unsupported }
+    if xtrans != (h.mosaic is .XTrans(_)) || width != h.w.to_u64() || rows != h.h.to_u64() { fail .Malformed }
+    // The last strip is coded at full width too; what lies past the frame is dropped.
+    if width == 0 || rows == 0 || rows != sets * 6 || count != (width + STRIP - 1) / STRIP { fail .Malformed }
+    let steps_at = 16 + (count * 4 + 15) / 16 * 16
+    let step_pitch = if lossless { 0 } else { (sets + 15) / 16 * 16 }
+    let at = steps_at + step_pitch * count
+    let strips: Vec<(u64, u64)> = []
+    for i in 0..count {
+        let len = be32(data, 16 + i * 4)?
+        if at > data.len() || len > data.len() - at { fail .Malformed }
+        // Every odd sample takes a bit at least, so a size that needs more memory than this is a lie.
+        if len * 8 < STRIP * rows / 2 { fail .Malformed }
+        strips.push((at, len))
+        at += len
+    }
+    Layout { bits, lossless, xtrans, sets, strips, steps_at, step_pitch }
+}
+
+/// Decodes a compressed frame, its strips side by side.
+priv fn decompress(data: [u8], h: Header) -> Vec<u16> needs { std.tasks.Tasks } fails { pix.Error } {
+    let count = pix.raw.sensor.admit(h.w.to_u64(), h.h.to_u64())?
+    let l = layout(data, h)?
+    let w = h.w.to_u64()
+    let mosaic = h.mosaic
+    let strips = std.tasks.run_workers<Result<Vec<u16>, pix.Error>>(l.strips.len()) { i =>
+        try decode_strip(data, l, mosaic, i, std.num.min(w - i * STRIP, STRIP))
+    }
+    let parts: Vec<Vec<u16>> = []
+    for s in move strips { parts.push(s?) }
+    let samples: Vec<u16> = Vec.filled<u16>(count, 0)
+    std.tasks.par_for_chunks_mut<u16>(mut samples.view_of_mut(), w * BAND) { band, mut chunk =>
+        for r in 0..chunk.len() / w {
+            for i in 0..parts.len() {
+                let wide = std.num.min(w - i * STRIP, STRIP)
+                let from = (band * BAND + r) * wide
+                let _ = std.slice.copy_from(mut chunk[r * w + i * STRIP..r * w + i * STRIP + wide], parts[i][from..from + wide])
+            }
+        }
+    }
+    samples
+}
+
+priv fn decode_strip(data: [u8], l: Layout, mosaic: pix.raw.sensor.Mosaic, index: u64, wide: u64) -> Vec<u16> fails { pix.Error } {
+    let (from, len) = l.strips[index]
+    let src = data[from..from + len]
+    let coder = Coder.new(l.bits)
+    let c = coder.view_of_mut()
+    let at: u64 = 0
+    let near: u32 = 0
+    let out: Vec<u16> = Vec.filled<u16>(wide * l.sets * 6, 0)
+    for set in 0..l.sets {
+        if !l.lossless {
+            let step = data[l.steps_at + index * l.step_pitch + set].to_u32()
+            if step != near { near = step; c[0].restart(step) }
+        }
+        at = decode_set(mut c[0], at, src, l.xtrans, l.lossless)
+        if at > len * 8 { fail .Malformed }
+        let begin = set * 6 * wide
+        emit(c[0], mosaic, wide, mut out[begin..begin + 6 * wide])
+        c[0].advance()
+    }
+    out
+}
+
+/// Which even samples of a line are not coded but predicted, because X-Trans has no photosite of the
+/// colour there: none, every second one from the first or from the next, or all.
+priv const NONE: u64 = 0
+priv const FIRST: u64 = 1
+priv const SECOND: u64 = 2
+priv const ALL: u64 = 3
+
+/// The twelve lines of six rows, two at a time.
+priv fn decode_set(mut c: Coder, start: u64, src: [u8], xtrans: bool, lossless: bool) -> u64 {
+    let half = if xtrans { STRIP / 3 } else { STRIP / 4 }
+    let pairs: [(u64, u64, u64, u64); 6] = if xtrans {
+        [
+            (RED + 2, ALL, GREEN + 2, NONE), (GREEN + 3, NONE, BLUE + 2, ALL), (RED + 3, FIRST, GREEN + 4, ALL),
+            (GREEN + 5, NONE, BLUE + 3, SECOND), (RED + 4, SECOND, GREEN + 6, NONE), (GREEN + 7, ALL, BLUE + 4, FIRST),
+        ]
+    } else {
+        [
+            (RED + 2, NONE, GREEN + 2, NONE), (GREEN + 3, NONE, BLUE + 2, NONE), (RED + 3, NONE, GREEN + 4, NONE),
+            (GREEN + 5, NONE, BLUE + 3, NONE), (RED + 4, NONE, GREEN + 6, NONE), (GREEN + 7, NONE, BLUE + 4, NONE),
+        ]
+    }
+    let at = start
+    for i in 0..6 {
+        let (first, skip_first, second, skip_second) = pairs[i]
+        c.close_line(first, half)
+        c.close_line(second, half)
+        at = if lossless {
+            lossless_pair(mut c, at, src, half, i % 3, first, skip_first, second, skip_second)
+        } else {
+            lossy_pair(mut c, at, src, half, i % 3, first, skip_first, second, skip_second)
+        }
+    }
+    at
+}
+
+/// Writes the photosites of the current set, `wide` of its columns.
+priv fn emit(c: Coder, mosaic: pix.raw.sensor.Mosaic, wide: u64, mut out: [u16]) {
+    for row in 0..6 {
+        // The row and column in the line buffer of each photosite of a group.
+        let places: [(u64, u64); 6] = [(0, 0); 6]
+        for x in 0..6 {
+            let (color, column): (u8, u64) = match mosaic {
+                .XTrans(tile) => (tile[row * 6 + x], x / 3 * 2 + (x % 3 + 1) / 2),
+                .Bayer(tile) => (tile[(row % 2) * 2 + x % 2], x / 2),
+                _ => (1, 0),
+            }
+            let line = match color {
+                0 => RED + 2 + row / 2,
+                1 => GREEN + 2 + row,
+                _ => BLUE + 2 + row / 2,
+            }
+            places[x] = (line + column % 2 * ODD, column / 2 + column % 2)
+        }
+        if mosaic is .XTrans(_) {
+            emit_row(c, places, 6, 2, mut out[row * wide..(row + 1) * wide])
+        } else {
+            emit_row(c, places, 4, 1, mut out[row * wide..(row + 1) * wide])
+        }
+    }
+}
+
+/// A row made of groups of `period` photosites, each `step` columns of the line buffer further on.
+@inline(always)
+@overflow(wrap)
+priv fn emit_row(c: Coder, places: [(u64, u64); 6], period: u64, step: u64, mut out: [u16]) requires period <= 6 {
+    let groups = out.len() / period
+    for g in 0..groups {
+        for x in 0..period { out[g * period + x] = c.lines[places[x].0][places[x].1 + g * step].to_u16() }
+    }
+    for x in 0..out.len() - groups * period { out[groups * period + x] = c.lines[places[x].0][places[x].1 + groups * step].to_u16() }
+}

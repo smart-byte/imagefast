@@ -1,0 +1,10 @@
+/// WebAssembly module that reads JXL files and nothing else.
+Package {
+    name: "imagefast.web.jxl"
+    caps: [.Scheduler]
+    deps: [
+        Dep { name: "imagefast", caps: [.Scheduler] }
+        Dep { name: "pix.jxl", caps: [.Scheduler] }
+    ]
+    ffi: Ffi { symbols: ["imagefast_*"] }
+}

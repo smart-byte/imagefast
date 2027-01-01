@@ -1,0 +1,61 @@
+/// The zlib entry points on files, for timing and for cross-checks against other libraries.
+namespace pix.flate.bench
+
+priv fn run(op: str, input: [u8], arg: u64, mut out: Vec<u8>) -> u64 needs { std.tasks.Tasks } fails { pix.Error } {
+    match op {
+        "inflate" => pix.flate.unzlib_into(input, mut out.view_of_mut())?,
+        "unzlib-all" => pix.flate.unzlib_parallel_into(input, mut out.view_of_mut())?,
+        "adler32" => pix.flate.adler32(input).to_u64(),
+        "crc32" => std.hash.crc32(input).to_u64(),
+        _ => {
+            out = match op {
+                "runs" => pix.flate.deflate_runs(input, 0, arg.to_u8().to_u64(), true),
+                "deflate" => pix.flate.zlib(input, arg.to_u8()),
+                _ => pix.flate.zlib_parallel(input, arg.to_u8()),
+            }
+            out.len()
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, pix.Error }
+{
+    provide { std.tasks.PoolTasks } {
+        let a = std.os.args()
+        if a.len() < 5 { return 2 }
+        let op = a[1]
+        let input = std.sys.Fs.read(a[2])?
+        if a[3] == "batch" || a[3] == "batch-all" {
+            std.sys.Fs.write(a[4], run_batch(op, a[3] == "batch-all", input))?
+            return 0
+        }
+        let arg = std.num.parse_u64(a[3])?
+        let budget = std.num.parse_u64(a[4])? * 1_000_000
+        let unpacks = op == "inflate" || op == "unzlib-all"
+        let out = Vec.filled<u8>(if unpacks { arg } else { 0 }, 1)
+        let hw = std.perf.HwCounters.open()
+        defer std.perf.HwCounters.close(move hw)
+        let best = std.u64.MAX
+        let cycles = std.u64.MAX
+        let instructions = std.u64.MAX
+        let count: u64 = 0
+        let size: u64 = 0
+        let begin = std.perf.now_ns()
+        while count < (if arg < 10 && !unpacks { 2 } else { 5 }) || std.perf.now_ns() - begin < budget {
+            let before = hw.read()
+            let start = std.perf.now_ns()
+            size = run(op, input, arg, mut out)?
+            let took = std.perf.now_ns() - start
+            let used = std.perf.HwSample.diff(hw.read(), before)
+            best = std.num.min(best, took)
+            cycles = std.num.min(cycles, used.cycles ?? 0)
+            instructions = std.num.min(instructions, used.instructions ?? 0)
+            count += 1
+        }
+        let cost = "best_ms=${best.to_f64() / 1e6} Mcyc=${cycles.to_f64() / 1e6} Minst=${instructions.to_f64() / 1e6}"
+        std.sys.Stdio.write_out("blood      $op ${a[2]} ${a[3]} out=$size iters=$count $cost\n")?
+        if a.len() > 5 { std.sys.Fs.write(a[5], if unpacks { out.slice(0, size) } else { move out })? }
+        0
+    }
+}

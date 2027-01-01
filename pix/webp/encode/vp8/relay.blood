@@ -1,0 +1,128 @@
+/// How rows of macroblocks that are coded at the same time pass on what the next one needs.
+namespace pix.webp.encode
+
+/// Words per macroblock that a row leaves for the next one: its lowest luma row (2), Cb and Cr rows, and `Facts`.
+priv const LINE: u64 = 5
+/// Distance between progress counters, to keep them on cache lines of their own.
+priv const APART: u64 = 16
+
+/// Macroblocks between two gates of a row, and how often a row looks for progress before it sleeps at a gate.
+priv const GATE: u64 = 16
+priv const PATIENCE: u32 = 1000
+
+/// Hand-over between rows. All rows share `line`: a row overwrites an entry only after it has read the next one.
+pub struct Relay {
+    line: Vec<std.sync.Atomic<u64>>,
+    done: Vec<std.sync.Atomic<u64>>,
+    /// Whether anybody has gone to sleep at one of a row's gates.
+    sleepers: Vec<std.sync.Atomic<u64>>,
+    /// Each opens when its `GATE` macroblocks are done, if there are sleepers.
+    gates: Vec<std.sync.Latch>,
+    gates_per_row: u64,
+}
+
+pub fn Relay.new(across: u64, down: u64) -> Relay {
+    let per_row = (across + GATE - 1) / GATE
+    let gates: Vec<std.sync.Latch> = Vec.with_capacity(per_row * down)
+    for _ in 0..per_row * down { gates.push(std.sync.Latch.new(1)) }
+    Relay {
+        line: std.Vec.zeroed_atomic_u64((across + 1) * LINE),
+        done: std.Vec.zeroed_atomic_u64(down * APART),
+        sleepers: std.Vec.zeroed_atomic_u64(down * APART),
+        gates: move gates,
+        gates_per_row: per_row,
+    }
+}
+
+/// Waits until `count` macroblocks of row `y` are ready.
+@inline(always)
+priv fn Relay.wait(r: Relay, y: u64, count: u64) {
+    let done = r.done.view_of()
+    if done[y * APART].load(.Acquire) < count { r.wait_long(y, count) }
+}
+
+@inline(never)
+priv fn Relay.wait_long(r: Relay, y: u64, count: u64) {
+    let done = r.done.view_of()
+    for _ in 0..PATIENCE {
+        if done[y * APART].load(.Acquire) >= count { return }
+        let _ = std.u8.black_box(0)
+    }
+    // Either `report` sees this, or the next load sees what `report` has stored.
+    let sleepers = r.sleepers.view_of()
+    sleepers[y * APART].store(1, .SeqCst)
+    if done[y * APART].load(.SeqCst) >= count { return }
+    let gates = r.gates.view_of()
+    gates[y * r.gates_per_row + (count - 1) / GATE].wait()
+}
+
+/// Tells the row below that `count` macroblocks of row `y` are ready.
+@inline(always)
+priv fn Relay.report(r: Relay, y: u64, count: u64, across: u64) {
+    let done = r.done.view_of()
+    if count % GATE != 0 && count != across {
+        done[y * APART].store(count, .Release)
+        return
+    }
+    done[y * APART].store(count, .SeqCst)
+    let sleepers = r.sleepers.view_of()
+    if sleepers[y * APART].load(.SeqCst) != 0 {
+        let gates = r.gates.view_of()
+        gates[y * r.gates_per_row + (count - 1) / GATE].count_down()
+    }
+}
+
+@inline(always)
+priv fn unpack(word: u64, mut to: [u8], at: u64) {
+    for i in 0..8 { to[at + i] = (word >> (8 * i).to_u32()).to_u8() }
+}
+
+@inline(always)
+priv fn pack(from: [u8], at: u64) -> u64 { std.bytes.load_u64_le(from, at) }
+
+/// What a row knows while it moves from left to right.
+priv struct Cursor {
+    borders: Borders,
+    modes: ModeEdge,
+    coded: Coded,
+    diffusion: Diffusion,
+}
+
+/// Loads what lies above macroblock `x` from the relay.
+@inline(always)
+priv fn look_up(r: Relay, across: u64, x: u64, y: u64, mut c: Cursor) {
+    r.wait(y - 1, std.num.min(x + 2, across))
+    let line = r.line.view_of()
+    c.borders.corner = if x == 0 { [129; 3] } else { [c.borders.top[15], c.borders.top_cb[7], c.borders.top_cr[7]] }
+    let at = x * LINE
+    unpack(line[at].load(.Relaxed), mut c.borders.top, 0)
+    unpack(line[at + 1].load(.Relaxed), mut c.borders.top, 8)
+    unpack(line[at + 2].load(.Relaxed), mut c.borders.top_cb, 0)
+    unpack(line[at + 3].load(.Relaxed), mut c.borders.top_cr, 0)
+    if x + 1 < across {
+        let next = line[at + LINE].load(.Relaxed)
+        for i in 0..4 { c.borders.top[16 + i] = (next >> (8 * i).to_u32()).to_u8() }
+    } else { for i in 0..4 { c.borders.top[16 + i] = c.borders.top[15] } }
+    let facts = line[at + 4].load(.Relaxed)
+    for i in 0..4 {
+        c.modes.top[i] = ((facts >> (4 * i).to_u32()) & 15).to_u8()
+        c.diffusion.top[i] = (facts >> (32 + 8 * i).to_u32()).to_u8().to_i8()
+    }
+    c.coded.top = ((facts >> 16) & 511).to_u32()
+}
+
+/// Leaves the lowest samples and facts of macroblock `x` for the next row.
+@inline(always)
+priv fn hand_down(r: Relay, across: u64, x: u64, y: u64, low: [u8; 32], c: Cursor) {
+    let at = x * LINE
+    let line = r.line.view_of()
+    for i in 0..4 { line[at + i].store(pack(low, 8 * i), .Relaxed) }
+    let facts = c.coded.top.to_u64() << 16
+    for i in 0..4 {
+        facts |= c.modes.top[i].to_u64() << (4 * i).to_u32()
+        facts |= c.diffusion.top[i].to_u8().to_u64() << (32 + 8 * i).to_u32()
+    }
+    line[at + 4].store(facts, .Relaxed)
+    r.report(y, x + 1, across)
+}
+

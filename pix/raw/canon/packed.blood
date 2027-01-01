@@ -1,0 +1,37 @@
+/// The raw files that a firmware hack makes one compact camera write: a directory with DNG tags and a
+/// thumbnail, then packed samples whose size nothing in the file tells.
+namespace pix.raw.canon
+
+priv const PACKED_W: u64 = 2672
+priv const PACKED_H: u64 = 1968
+priv const TAG_DNG_NEUTRAL: u16 = 50728
+priv const TAG_DNG_MATRIX: u16 = 50721
+
+priv fn packed_frame(main: pix.ifd.Directory) -> pix.raw.sensor.Frame fails { pix.Error } {
+    if main.text(TAG_MODEL) != "Canon PowerShot S2 IS" { fail .Unsupported }
+    pix.raw.sensor.Frame { w: PACKED_W, h: PACKED_H, crop: pix.raw.sensor.Area { x: 24, y: 16, w: 2592, h: 1944 }, orientation: main.orientation() }
+}
+
+priv fn read_packed(dir: pix.ifd.Directory) -> pix.raw.sensor.Sensor needs { std.tasks.Tasks } fails { pix.Error } {
+    let f = packed_frame(dir)?
+    let t = dir.tiff
+    // The samples lie behind the thumbnail.
+    let from = (dir.number(TAG_STRIP) ?? { fail .Malformed }) + (dir.number(TAG_STRIP_BYTES) ?? { fail .Malformed })
+    if from > t.data.len() { fail .Malformed }
+    let samples = pix.raw.packed.unpack(t.data[from..], pix.raw.packed.Rows { packing: .High(10) }, PACKED_W, PACKED_H)?
+    let from_xyz = pix.raw.matrix.typical().from_xyz
+    if dir.find(TAG_DNG_MATRIX) is .Some(e) {
+        if e.count == 9 { for i in 0..9u64 { from_xyz[i] = (t.real(e, i) ?? 0.0).to_f32() } }
+    }
+    let gains: [f32; 3] = [1.0, 1.0, 1.0]
+    if dir.find(TAG_DNG_NEUTRAL) is .Some(e) {
+        let r = t.real(e, 0) ?? 0.0
+        let g = t.real(e, 1) ?? 0.0
+        let b = t.real(e, 2) ?? 0.0
+        if r > 0.0 && g > 0.0 && b > 0.0 { gains = [(g / r).to_f32(), 1.0, (g / b).to_f32()] }
+    }
+    pix.raw.sensor.Sensor {
+        w: PACKED_W.to_u32(), h: PACKED_H.to_u32(), samples, mosaic: .Bayer([0, 1, 1, 2]),
+        crop: f.crop, black: [31; 4], white: 1023, gains, from_xyz, orientation: f.orientation,
+    }
+}

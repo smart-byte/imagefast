@@ -1,0 +1,306 @@
+/// DNG: the opcode lists that a reader applies to the samples: bad pixels, tone maps, and factors or
+/// offsets per row and column. `shading.blood` has those for the light that a lens takes, `lens.blood` those for what it bends.
+namespace pix.raw.dng
+
+// The opcodes that a reader applies, by their numbers.
+priv const MEND_VALUE: u64 = 4
+priv const MEND_PLACES: u64 = 5
+priv const MAP_TABLE: u64 = 7
+priv const MAP_POLYNOMIAL: u64 = 8
+priv const OFFSET_ROWS: u64 = 10
+priv const OFFSET_COLUMNS: u64 = 11
+priv const FACTOR_ROWS: u64 = 12
+priv const FACTOR_COLUMNS: u64 = 13
+
+/// Real files have a few opcodes.
+priv const OPCODES_MAX: u64 = 64
+/// How often the second list may go over the picture. Real files have an opcode for each colour, or a few.
+priv const ROUNDS_MAX: u64 = 8
+
+/// Which samples an opcode touches.
+@derive(Copy)
+pub struct Region { top: u64, left: u64, bottom: u64, right: u64, plane: u64, planes: u64, row_step: u64, col_step: u64 }
+
+/// The region that most opcodes begin with, held within the lit area. One that touches nothing has no size.
+priv fn region_of(mut p: Parameters, lit: Lit) -> Region {
+    let r = Region { top: p.u32(), left: p.u32(), bottom: p.u32(), right: p.u32(), plane: p.u32(), planes: p.u32(), row_step: p.u32(), col_step: p.u32() }
+    r.bottom = std.num.min(r.bottom, lit.h)
+    r.right = std.num.min(r.right, lit.w)
+    r
+}
+
+/// How many samples of each plane it touches.
+pub fn Region.size(r: Region) -> u64 {
+    if r.row_step == 0 || r.col_step == 0 || r.top >= r.bottom || r.left >= r.right { return 0 }
+    ((r.bottom - r.top - 1) / r.row_step + 1) * ((r.right - r.left - 1) / r.col_step + 1)
+}
+
+/// What such an opcode does to them.
+priv enum Change {
+    /// A new value for each value.
+    Table(Vec<u16>),
+    /// Numbers to add or factors, for the region's rows or columns. The last one serves all that are left.
+    Numbers { values: Vec<f64>, by_row: bool, factors: bool },
+}
+
+/// Reads the big-endian numbers of an opcode's parameters; past the end it reads zeros.
+@derive(Copy)
+pub struct Parameters { data: [u8], at: u64 }
+
+pub fn Parameters.u32(mut p: Parameters) -> u64 {
+    if p.at + 4 > p.data.len() { return 0 }
+    p.at += 4
+    std.bytes.load_u32_be(p.data, p.at - 4).to_u64()
+}
+
+pub fn Parameters.f64(mut p: Parameters) -> f64 {
+    if p.at + 8 > p.data.len() { return 0.0 }
+    p.at += 8
+    std.f64.from_bits(std.bytes.load_u64_be(p.data, p.at - 8))
+}
+
+pub fn Parameters.f32(mut p: Parameters) -> f64 { std.f32.from_bits(p.u32().to_u32()).to_f64() }
+
+/// The opcodes of a list: their numbers and parameters.
+priv fn opcodes(dir: pix.ifd.Directory, tag: u16) -> Vec<(u64, [u8])> {
+    let e = dir.find(tag) ?? { return [] }
+    let data = dir.tiff.bytes(e)
+    let p = Parameters { data, at: 0 }
+    let out: Vec<(u64, [u8])> = []
+    let replaced = false
+    for _ in 0..p.u32() {
+        let id = p.u32()
+        p.at += 4
+        let optional = p.u32() & 1 != 0
+        let size = p.u32()
+        if p.at > data.len() || size > data.len() - p.at { break }
+        if out.len() == OPCODES_MAX { break }
+        // The new kind of warp may be followed by an old one, for readers that only know that.
+        if !(replaced && id is WARP | WARP_FISHEYE) { out.push((id, data[p.at..p.at + size])) }
+        replaced = id == WARP_LONG && optional
+        p.at += size
+    }
+    out
+}
+
+/// Repairs the bad pixels that the first list names, and maps the stored samples, in order.
+priv fn repair(dir: pix.ifd.Directory, l: Layout, mut samples: Vec<u16>) needs { std.tasks.Tasks } {
+    if l.spp != 1 { return }
+    // Every photosite can be bad once. Lists that name the whole picture many times would take minutes.
+    let left_over = l.w * l.h
+    let maps_left = ROUNDS_MAX * l.w * l.h
+    for (id, data) in opcodes(dir, TAG_OPCODES_STORED) {
+        let p = Parameters { data, at: 0 }
+        if id == MAP_TABLE || id == MAP_POLYNOMIAL {
+            maps_left = map_stored(l, id, mut p, mut samples, maps_left)
+        } else if id == MEND_VALUE {
+            let bad = p.u32()
+            let listed: Vec<u64> = []
+            for i in 0..samples.len() {
+                if samples[i].to_u64() != bad { continue }
+                if left_over == 0 { break }
+                left_over -= 1
+                if listed.is_empty() { listed = Vec.filled((l.w * l.h + 63) / 64, 0) }
+                listed[i >> 6] |= 1u64 << (i & 63)
+            }
+            mend_listed(mut samples, mut listed, l)
+        } else if id == MEND_PLACES {
+            let _ = p.u32()
+            let points = p.u32()
+            let areas = p.u32()
+            let spots: Vec<(u64, u64)> = []
+            for _ in 0..std.num.min(points, data.len() / 8) {
+                let y = p.u32()
+                let x = p.u32()
+                if x < l.w && y < l.h { spots.push((x, y)) }
+            }
+            let boxes: Vec<(u64, u64, u64, u64)> = []
+            for _ in 0..std.num.min(areas, data.len() / 16) {
+                let top = p.u32()
+                let left = p.u32()
+                let bottom = std.num.min(p.u32(), l.h)
+                let right = std.num.min(p.u32(), l.w)
+                if bottom <= top || right <= left { continue }
+                let size = (bottom - top) * (right - left)
+                if size > left_over { break }
+                left_over -= size
+                boxes.push((top, left, bottom, right))
+            }
+            let listed: Vec<u64> = Vec.filled(if spots.is_empty() && boxes.is_empty() { 0 } else { (l.w * l.h + 63) / 64 }, 0)
+            for (x, y) in spots { listed[(y * l.w + x) >> 6] |= 1u64 << ((y * l.w + x) & 63) }
+            for (top, left, bottom, right) in boxes {
+                for y in top..bottom { for x in left..right { listed[(y * l.w + x) >> 6] |= 1u64 << ((y * l.w + x) & 63) } }
+            }
+            mend_listed(mut samples, mut listed, l)
+        }
+    }
+}
+
+/// Repairs the photosites that have a bit in `listed`: one per photosite that is still bad, so that no repair takes a value that
+/// is wrong. Forwards and then backwards reaches the middle of every area from the good ones around it.
+priv fn mend_listed(mut samples: Vec<u16>, mut listed: Vec<u64>, l: Layout) {
+    for back in [false, true] {
+        for i in 0..listed.len() {
+            let word = if back { listed.len() - 1 - i } else { i }
+            if listed[word] == 0 { continue }
+            for j in 0..64 {
+                let bit = if back { 63 - j } else { j }
+                let k = word * 64 + bit
+                if (listed[word] >> bit) & 1 != 0 && mend(mut samples, listed, l, k % l.w, k / l.w) { listed[word] ^= 1u64 << bit }
+            }
+        }
+    }
+}
+
+/// Maps every stored sample of the region through a table or a curve, as far as the budget `left` goes. Returns what is left.
+priv fn map_stored(l: Layout, id: u64, mut p: Parameters, mut samples: Vec<u16>, left: u64) -> u64 needs { std.tasks.Tasks } {
+    let r = region_of(mut p, Lit { x: 0, y: 0, w: l.w, h: l.h })
+    r.planes = std.num.min(r.planes, l.spp.saturating_sub(r.plane))
+    if r.plane != 0 || r.size() == 0 || r.size() > left { return left }
+    let change = change_of(id, mut p) ?? { return left }
+    std.tasks.par_for_chunks_mut<u16>(mut samples.view_of_mut(), l.w) { y, mut row =>
+        if y >= r.top && y < r.bottom && (y - r.top) % r.row_step == 0 {
+            region_row(change, r, l, 0, (y - r.top) / r.row_step, mut row)
+        }
+    }
+    left - r.size()
+}
+
+/// Replaces a photosite by the mean of its neighbours two photosites away, which have its colour in Bayer's pattern,
+/// except those in `listed`, which are bad too. False if none is left.
+priv fn mend(mut samples: Vec<u16>, listed: Vec<u64>, l: Layout, x: u64, y: u64) -> bool {
+    let sum: u64 = 0
+    let n: u64 = 0
+    let at = y * l.w + x
+    for (dx, dy) in [(0u64, 2u64), (4, 2), (2, 0), (2, 4)] {
+        if x + dx < 2 || x + dx >= l.w + 2 || y + dy < 2 || y + dy >= l.h + 2 { continue }
+        let k = at + dy * l.w + dx - 2 * l.w - 2
+        if (listed[k >> 6] >> (k & 63)) & 1 != 0 { continue }
+        sum += samples[k].to_u64()
+        n += 1
+    }
+    if n > 0 { samples[at] = ((sum + n / 2) / n).to_u16() }
+    n > 0
+}
+
+priv fn changes_tone(id: u64) -> bool { id is MAP_TABLE | MAP_POLYNOMIAL | OFFSET_ROWS | OFFSET_COLUMNS | FACTOR_ROWS | FACTOR_COLUMNS }
+
+/// Applies the second list but for its shading. It is defined on values from 0 at black to 1 at white, so the samples
+/// are spread over 16 bits first. Returns whether that happened.
+priv fn tone(dir: pix.ifd.Directory, l: Layout, lit: Lit, black: [u16; 4], white: u16, mut samples: Vec<u16>) -> bool
+    needs { std.tasks.Tasks }
+{
+    let list = opcodes(dir, TAG_OPCODES_LINEAR)
+    if !list.any({ o => changes_tone(o.0) }) { return false }
+    spread(l, black, white, mut samples)
+    let stride = l.w * l.spp
+    let left_over = ROUNDS_MAX * stride * l.h
+    for (id, data) in list {
+        if !changes_tone(id) { continue }
+        let p = Parameters { data, at: 0 }
+        let r = region_of(mut p, lit)
+        r.planes = std.num.min(r.planes, l.spp.saturating_sub(r.plane))
+        let touched = r.size() * r.planes
+        if touched == 0 { continue }
+        if touched > left_over { break }
+        left_over -= touched
+        let change = change_of(id, mut p) ?? { continue }
+        std.tasks.par_for_chunks_mut<u16>(mut samples.view_of_mut(), stride) { sample_y, mut row =>
+            let y = sample_y.saturating_sub(lit.y)
+            if sample_y >= lit.y && y >= r.top && y < r.bottom && (y - r.top) % r.row_step == 0 {
+                region_row(change, r, l, lit.x, (y - r.top) / r.row_step, mut row)
+            }
+        }
+    }
+    true
+}
+
+/// Spreads the samples from black to white over 16 bits.
+priv fn spread(l: Layout, black: [u16; 4], white: u16, mut samples: Vec<u16>) needs { std.tasks.Tasks } {
+    // One table per distinct place of the 2x2 tile; mostly all four are the same. The scale is one for the whole
+    // plane, from its highest black level, so that every photosite is measured on the same range.
+    let highest = std.num.max(std.num.max(black[0], black[1]), std.num.max(black[2], black[3])).to_f64()
+    let scale = 65535.0 / (white.to_f64() - highest)
+    let tables: Vec<Vec<u16>> = []
+    for k in 0..(if black == [black[0]; 4] { 1 } else { 4u64 }) {
+        tables.push(line_table(black[k].to_f64(), scale, 0.0))
+    }
+    std.tasks.par_for_chunks_mut<u16>(mut samples.view_of_mut(), l.w * l.spp) { y, mut row =>
+        if tables.len() == 1 {
+            look_up(tables[0], mut row)
+        } else {
+            for i in 0..row.len() { row[i] = tables[(y & 1) * 2 + ((i / l.spp) & 1)][row[i].to_u64()] }
+        }
+    }
+}
+
+/// For each value `v` the number nearest to `(v - low) * scale + base`.
+@inline(never) @overflow(wrap)
+priv fn line_table(low: f64, scale: f64, base: f64) -> Vec<u16> {
+    let out: Vec<u16> = Vec.filled(65536, 0)
+    for v in 0..out.len() { out[v] = ((v.to_f64() - low) * scale + base).round().to_u16() }
+    out
+}
+
+/// For each value, from 0 to 1 in steps of 1/65535, that of a polynomial.
+@inline(never) @overflow(wrap)
+priv fn curve_table(c: [f64; 9]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.filled(65536, 0)
+    for v in 0..out.len() {
+        let x = v.to_f64() / 65535.0
+        let y: f64 = 0.0
+        for i in 0..9u64 { y = y * x + c[8 - i] }
+        out[v] = (y * 65535.0).to_u16()
+    }
+    out
+}
+
+/// What the parameters behind the region say, `.None` when there are none.
+priv fn change_of(id: u64, mut p: Parameters) -> Option<Change> {
+    let count = p.u32()
+    if id == MAP_POLYNOMIAL {
+        let c: [f64; 9] = [0.0; 9]
+        for i in 0..std.num.min(count + 1, 9) { c[i] = p.f64() }
+        return .Some(.Table(curve_table(c)))
+    }
+    if id == MAP_TABLE {
+        let map: Vec<u16> = Vec.with_capacity(65536)
+        while map.len() < std.num.min(count, 65536) && p.at + 2 <= p.data.len() {
+            map.push(std.bytes.load_u16_be(p.data, p.at))
+            p.at += 2
+        }
+        if map.is_empty() { return .None }
+        return .Some(.Table(Vec.from_fn(65536) { v => map[std.num.min(v, map.len() - 1)] }))
+    }
+    let values: Vec<f64> = []
+    for _ in 0..std.num.min(count, p.data.len() / 4) { values.push(p.f32()) }
+    if values.is_empty() { return .None }
+    .Some(.Numbers { values: move values, by_row: id == OFFSET_ROWS || id == FACTOR_ROWS, factors: id == FACTOR_ROWS || id == FACTOR_COLUMNS })
+}
+
+/// Row `k` of an opcode's region. Rows and columns count from the region's corner, in its steps.
+priv fn region_row(change: Change, r: Region, l: Layout, lit_x: u64, k: u64, mut row: [u16]) {
+    match change {
+        .Table(table) => for s in r.plane..r.plane + r.planes {
+            let at = (lit_x + r.left) * l.spp + s
+            while at < (lit_x + r.right) * l.spp {
+                row[at] = table[row[at].to_u64()]
+                at += r.col_step * l.spp
+            }
+        },
+        .Numbers { values, by_row, factors } => {
+            let x = r.left
+            let col: u64 = 0
+            while x < r.right {
+                let own = values[std.num.min(if by_row { k } else { col }, values.len() - 1)]
+                for s in r.plane..r.plane + r.planes {
+                    let at = (lit_x + x) * l.spp + s
+                    let v = row[at].to_f64()
+                    row[at] = (if factors { v * own } else { v + own * 65535.0 }).round().to_u16()
+                }
+                x += r.col_step
+                col += 1
+            }
+        },
+    }
+}

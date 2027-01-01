@@ -1,0 +1,159 @@
+/// Intra prediction of whole macroblocks and of 4x4 blocks, from reconstructed neighbours.
+namespace pix.webp.encode
+
+/// Modes of whole macroblocks and chroma.
+priv const DC: u64 = 0
+priv const TRUE_MOTION: u64 = 1
+priv const VERTICAL: u64 = 2
+priv const HORIZONTAL: u64 = 3
+
+/// Samples around a macroblock. Outside the picture they are 127 above and 129 to the left.
+priv struct Borders {
+    /// Luma above, with the first four samples of the next macroblock.
+    pub top: [u8; 20],
+    pub top_cb: [u8; 8],
+    pub top_cr: [u8; 8],
+    pub left: [u8; 16],
+    pub left_cb: [u8; 8],
+    pub left_cr: [u8; 8],
+    /// Above and to the left: luma, Cb, Cr.
+    pub corner: [u8; 3],
+    pub has_top: bool,
+    pub has_left: bool,
+}
+
+/// What eight blocks of a macroblock see of its borders, lane by lane.
+priv struct Neighbours {
+    pub top: [simd<i16, 8>; 4],
+    pub left: [simd<i16, 8>; 4],
+    pub corner: simd<i16, 8>,
+    pub mean: simd<i16, 8>,
+}
+
+/// Mean of `n` samples above and to the left, of one side where the other is missing, 128 without both.
+@inline(always) @overflow(wrap)
+priv fn border_mean(top: u32, left: u32, b: Borders, n: u32) -> i16 {
+    let sum = match (b.has_top, b.has_left) {
+        (true, true) => top + left,
+        (true, false) => 2 * top,
+        (false, true) => 2 * left,
+        (false, false) => 256 * n,
+    }
+    ((sum + n) / (2 * n)).to_i16()
+}
+
+/// For the upper (`half` 0) or lower half of the luma.
+@inline(always) @overflow(wrap)
+priv fn luma_neighbours(b: Borders, half: u64) -> Neighbours {
+    let out = Neighbours { top: [splat16(0); 4], left: [splat16(0); 4], corner: splat16(b.corner[0].to_i16()), mean: splat16(0) }
+    let (top, left): (u32, u32) = (0, 0)
+    for i in 0..16 {
+        top += b.top[i].to_u32()
+        left += b.left[i].to_u32()
+    }
+    out.mean = splat16(border_mean(top, left, b, 16))
+    for i in 0..4 {
+        let (t0, t1, t2, t3) = (b.top[i].to_i16(), b.top[4 + i].to_i16(), b.top[8 + i].to_i16(), b.top[12 + i].to_i16())
+        out.top[i] = std.simd.i16x8.from_array([t0, t1, t2, t3, t0, t1, t2, t3])
+        let (l0, l1) = (b.left[(half & 1) * 8 + i].to_i16(), b.left[(half & 1) * 8 + 4 + i].to_i16())
+        out.left[i] = std.simd.i16x8.from_array([l0, l0, l0, l0, l1, l1, l1, l1])
+    }
+    out
+}
+
+@inline(always) @overflow(wrap)
+priv fn chroma_neighbours(b: Borders) -> Neighbours {
+    let (cb, cr) = (b.corner[1].to_i16(), b.corner[2].to_i16())
+    let out = Neighbours { top: [splat16(0); 4], left: [splat16(0); 4], corner: sides(cb, cr), mean: splat16(0) }
+    let (top_cb, left_cb, top_cr, left_cr): (u32, u32, u32, u32) = (0, 0, 0, 0)
+    for i in 0..8 {
+        top_cb += b.top_cb[i].to_u32()
+        left_cb += b.left_cb[i].to_u32()
+        top_cr += b.top_cr[i].to_u32()
+        left_cr += b.left_cr[i].to_u32()
+    }
+    out.mean = sides(border_mean(top_cb, left_cb, b, 8), border_mean(top_cr, left_cr, b, 8))
+    for i in 0..4 {
+        let (u0, u1, v0, v1) = (b.top_cb[i].to_i16(), b.top_cb[4 + i].to_i16(), b.top_cr[i].to_i16(), b.top_cr[4 + i].to_i16())
+        out.top[i] = std.simd.i16x8.from_array([u0, u1, u0, u1, v0, v1, v0, v1])
+        let (p0, p1, q0, q1) = (b.left_cb[i].to_i16(), b.left_cb[4 + i].to_i16(), b.left_cr[i].to_i16(), b.left_cr[4 + i].to_i16())
+        out.left[i] = std.simd.i16x8.from_array([p0, p0, p1, p1, q0, q0, q1, q1])
+    }
+    out
+}
+
+@inline(always)
+priv fn sides(cb: i16, cr: i16) -> simd<i16, 8> { std.simd.i16x8.from_array([cb, cb, cb, cb, cr, cr, cr, cr]) }
+
+@inline(always) @overflow(wrap)
+priv fn predict_blocks(n: Neighbours, mode: u64) -> [simd<i16, 8>; 16] {
+    let out: [simd<i16, 8>; 16] = [n.mean; 16]
+    if mode == TRUE_MOTION {
+        for y in 0..4 {
+            let base = n.left[y] - n.corner
+            for x in 0..4 { out[4 * y + x] = clamp_sample(base + n.top[x]) }
+        }
+    } else if mode == VERTICAL {
+        for i in 0..16 { out[i] = n.top[i & 3] }
+    } else if mode == HORIZONTAL {
+        for i in 0..16 { out[i] = n.left[i >> 2] }
+    }
+    out
+}
+
+/// Which filtered border sample each sample of a directional 4x4 mode copies, modes 2 to 9. `THREE` entries point at
+/// three-tap averages, `TWO` entries at two-tap ones; 255 is none.
+priv const THREE: [[u8; 16]; 8] = [
+    [6, 7, 8, 9, 6, 7, 8, 9, 6, 7, 8, 9, 6, 7, 8, 9],
+    [4, 4, 4, 4, 3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1],
+    [5, 6, 7, 8, 4, 5, 6, 7, 3, 4, 5, 6, 2, 3, 4, 5],
+    [255, 255, 255, 255, 5, 6, 7, 8, 4, 255, 255, 255, 3, 5, 6, 7],
+    [7, 8, 9, 10, 8, 9, 10, 11, 9, 10, 11, 12, 10, 11, 12, 13],
+    [255, 255, 255, 255, 7, 8, 9, 10, 255, 255, 255, 11, 8, 9, 10, 12],
+    [255, 5, 6, 7, 255, 4, 255, 5, 255, 3, 255, 4, 255, 2, 255, 3],
+    [255, 3, 255, 2, 255, 2, 255, 1, 255, 1, 0, 0, 0, 0, 0, 0],
+]
+
+priv const TWO: [[u8; 16]; 8] = [
+    [255; 16],
+    [255; 16],
+    [255; 16],
+    [5, 6, 7, 8, 255, 255, 255, 255, 255, 5, 6, 7, 255, 255, 255, 255],
+    [255; 16],
+    [6, 7, 8, 9, 255, 255, 255, 255, 7, 8, 9, 255, 255, 255, 255, 255],
+    [4, 255, 255, 255, 3, 255, 4, 255, 2, 255, 3, 255, 1, 255, 2, 255],
+    [3, 255, 2, 255, 2, 255, 1, 255, 1, 255, 255, 255, 255, 255, 255, 255],
+]
+
+/// All ten 4x4 predictions in raster order. `edge` runs from the lowest left sample (twice) up to the corner at
+/// position 5 and along the eight samples above, the last one twice.
+@inline(always) @overflow(wrap)
+priv fn predict4(edge: [u8; 16]) -> [simd<u8, 16>; 10] {
+    let here = std.simd.u8x16.from_array(edge)
+    let zero = std.simd.u8x16.splat(0)
+    let next = std.simd.u8x16.alignr(here, zero, 1)
+    let before = std.simd.u8x16.alignr(zero, here, 15)
+    let two = pix.simd.mean_up(here, next)
+    let three = pix.simd.mean_up(here, pix.simd.mean_down(before, next))
+    let raw = three.to_array()
+    raw[0] = edge[0]
+    three = std.simd.u8x16.from_array(raw)
+
+    let sum: u32 = 4
+    for i in 0..4 { sum += edge[1 + i].to_u32() + edge[6 + i].to_u32() }
+    let out: [simd<u8, 16>; 10] = [std.simd.u8x16.splat((sum >> 3).to_u8()); 10]
+    out[1] = true_motion4(edge)
+    for m in 0..8 {
+        out[m + 2] = std.simd.u8x16.swizzle(three, std.simd.u8x16.from_array(THREE[m]))
+            | std.simd.u8x16.swizzle(two, std.simd.u8x16.from_array(TWO[m]))
+    }
+    out
+}
+
+@inline(always) @overflow(wrap)
+priv fn true_motion4(e: [u8; 16]) -> simd<u8, 16> {
+    let top = std.simd.u8x16.from_array([e[6], e[7], e[8], e[9], e[6], e[7], e[8], e[9], e[6], e[7], e[8], e[9], e[6], e[7], e[8], e[9]])
+    let left = std.simd.u8x16.from_array([e[4], e[4], e[4], e[4], e[3], e[3], e[3], e[3], e[2], e[2], e[2], e[2], e[1], e[1], e[1], e[1]])
+    let corner = std.simd.i16x16.splat(e[5].to_i16())
+    pix.simd.narrow_u8(std.simd.i16x16.widen_u8(top) + std.simd.i16x16.widen_u8(left) - corner)
+}

@@ -1,0 +1,152 @@
+// Kernel: undo_cross_color, undo_subtract_green, expand_palette, write_rgba and write_green, each on whole rows.
+// Reference: pix/webp/lossless_kernel_tests.blood#ref_cross_color
+// Test: pix/webp/lossless_kernel_tests.blood#colour transforms equal the reference
+/// The other transforms of VP8L (WebP lossless specification, sections 4.2 to 4.4), undone row by row, and the
+/// conversion of the finished pixels.
+namespace pix.webp
+
+/// One transform as read from the stream: 0 predictor, 1 cross-colour, 2 subtract-green, 3 palette. `width` is the
+/// image width once it is undone, `data` the parameters of the tiles (0 and 1) or the palette, which has an
+/// entry for every index that fits its bits.
+priv struct Vp8lTransform {
+    kind: u32,
+    bits: u32,
+    width: u64,
+    data: Vec<u32>,
+}
+
+/// Undoes the colour transform of one row of pixels under one tile's multipliers `m`.
+@inline(never) @overflow(wrap)
+priv fn cross_color_span(mut px: [u32], m: u32) {
+    let (to_red, green_to_blue, red_to_blue) = (signed8(m), signed8(m >> 8), signed8(m >> 16))
+    // In 16-bit lanes a pixel is blue and green, red and alpha.
+    let green_by = std.simd.i16x8.from_array([green_to_blue, to_red, green_to_blue, to_red, green_to_blue, to_red, green_to_blue, to_red])
+    let red_by = std.simd.i16x8.from_array([red_to_blue, 0, red_to_blue, 0, red_to_blue, 0, red_to_blue, 0])
+    let five = std.simd.i16x8.splat(5)
+    let eight = std.simd.i16x8.splat(8)
+    let keep = std.simd.u32x4.splat(0xff00_ff00)
+    let n = px.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        let p = std.simd.u32x4.load_slice(px, i)
+        let greens = p & std.simd.u32x4.splat(0x0000_ff00)
+        let g = as_shorts(greens | (greens << std.simd.u32x4.splat(16))) >> eight
+        let first = as_shorts(p & std.simd.u32x4.splat(0x00ff_00ff)) + ((g * green_by) >> five)
+        // Red is final now; its low byte moves to the lane of blue.
+        let red = as_shorts((shorts_as_words(first) >> std.simd.u32x4.splat(8)) & std.simd.u32x4.splat(0xff00)) >> eight
+        let second = first + ((red * red_by) >> five)
+        std.simd.u32x4.store_slice((p & keep) | (shorts_as_words(second) & ~keep), mut px, i)
+        i += 4
+    }
+    while i < n {
+        px[i] = cross_color_pixel(px[i], to_red.to_i32(), green_to_blue.to_i32(), red_to_blue.to_i32())
+        i += 1
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn signed8(v: u32) -> i16 { ((v & 255) ^ 128).to_i16() - 128 }
+
+@inline(always) @overflow(wrap)
+priv fn cross_color_pixel(p: u32, to_red: i32, green_to_blue: i32, red_to_blue: i32) -> u32 {
+    let green = signed8(p >> 8).to_i32()
+    let red = (p >> 16).to_i32() + ((to_red * green) >> 5)
+    let blue = (p & 255).to_i32() + ((green_to_blue * green) >> 5) + ((red_to_blue * signed8((red & 255).to_u32()).to_i32()) >> 5)
+    (p & 0xff00_ff00) | ((red & 255).to_u32() << 16) | (blue & 255).to_u32()
+}
+
+/// Undoes the colour transform for `rows` rows from picture row `y` on.
+priv fn undo_cross_color(t: Vp8lTransform, y: u64, rows: u64, mut px: [u32]) {
+    let w = t.width
+    let across = subsample(w, t.bits)
+    for i in 0..rows {
+        let tiles = t.data[((y + i) >> t.bits.to_u64()) * across..][0..across]
+        let tile: u64 = 0
+        while tile < across {
+            let from = tile << t.bits.to_u64()
+            let m = tiles[tile] & 0x00ff_ffff
+            tile += 1
+            while tile < across && tiles[tile] & 0x00ff_ffff == m { tile += 1 }
+            if m != 0 { cross_color_span(mut px[i * w + from..i * w + std.num.min(tile << t.bits.to_u64(), w)], m) }
+        }
+    }
+}
+
+/// Adds green to red and blue.
+@inline(never) @overflow(wrap)
+priv fn undo_subtract_green(mut px: [u32]) {
+    let greens = std.simd.u8x16.from_array([1, 255, 1, 255, 5, 255, 5, 255, 9, 255, 9, 255, 13, 255, 13, 255])
+    let n = px.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        let p = load4(px, i)
+        store4(p + std.simd.u8x16.swizzle(p, greens), mut px, i)
+        i += 4
+    }
+    while i < n {
+        px[i] = green_added(px[i])
+        i += 1
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn green_added(p: u32) -> u32 {
+    let g = (p >> 8) & 255
+    argb_add(p, (g << 16) | g)
+}
+
+/// Replaces palette indices by colours; `1 << bits` of them share the green value of a pixel.
+@inline(never) @overflow(wrap)
+priv fn expand_palette(t: Vp8lTransform, rows: u64, px: [u32], mut out: [u32]) {
+    let w = t.width
+    let packed = subsample(w, t.bits)
+    for y in 0..rows { expand_row(t.data, t.bits, px[y * packed..][0..packed], mut out[y * w..(y + 1) * w]) }
+}
+
+@inline(never) @overflow(wrap)
+priv fn expand_row(palette: [u32], bits: u32, from: [u32], mut to: [u32]) {
+    let w = to.len()
+    let depth = (8u32 >> bits).to_u64()
+    let mask = (1u64 << depth) - 1
+    let per = 1u64 << bits.to_u64()
+    let colours = palette[0..mask + 1]
+    if per == 1 {
+        for x in 0..w { to[x] = colours[(from[x] >> 8).to_u64() & mask] }
+        return
+    }
+    for x in 0..w / per {
+        let v = (from[x] >> 8).to_u64()
+        for k in 0..per { to[x * per + k] = colours[(v >> (k * depth)) & mask] }
+    }
+    for x in w / per * per..w { to[x] = colours[((from[x / per] >> 8).to_u64() >> ((x % per) * depth)) & mask] }
+}
+
+/// Writes pixels as bytes in the order red, green, blue, alpha, adding green to red and blue first if `add_green`.
+@inline(never) @overflow(wrap)
+priv fn write_rgba(px: [u32], add_green: bool, mut out: [u8]) {
+    let n = px.len()
+    if out.len() < n * 4 { return }
+    let greens = if add_green {
+        std.simd.u8x16.from_array([1, 255, 1, 255, 5, 255, 5, 255, 9, 255, 9, 255, 13, 255, 13, 255])
+    } else {
+        std.simd.u8x16.splat(255)
+    }
+    let order = std.simd.u8x16.from_array([2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15])
+    let i: u64 = 0
+    while i + 4 <= n {
+        let p = load4(px, i)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(p + std.simd.u8x16.swizzle(p, greens), order), mut out, i * 4)
+        i += 4
+    }
+    while i < n {
+        let p = if add_green { green_added(px[i]) } else { px[i] }
+        std.bytes.store_u32_le_slice(mut out, i * 4, (p & 0xff00_ff00) | ((p >> 16) & 255) | ((p & 255) << 16))
+        i += 1
+    }
+}
+
+/// Writes the green values alone.
+@inline(never) @overflow(wrap)
+priv fn write_green(px: [u32], mut out: [u8]) {
+    for i in 0..std.num.min(px.len(), out.len()) { out[i] = (px[i] >> 8).to_u8() }
+}

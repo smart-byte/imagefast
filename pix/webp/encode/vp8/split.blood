@@ -1,0 +1,258 @@
+/// Luma prediction in 4x4 blocks: every block's mode is chosen in turn, from the blocks already coded.
+namespace pix.webp.encode
+
+priv struct Luma4 {
+    pub modes: [u8; 16],
+    /// In writing order.
+    pub levels: [[i16; 16]; 16],
+    pub filled: u32,
+    /// The macroblock, 32 bytes per row; its first sample is at 33. The last rows are not used.
+    pub pixels: [u8; 1024],
+}
+
+/// Row length of `Luma4.pixels`, and where its first sample is.
+priv const PITCH: u64 = 32
+priv const ORIGIN: u64 = 33
+
+/// A mode other than DC should leave more AC levels than this, or pays `FLAT_PENALTY`.
+priv const FLAT_BLOCK: i16 = 3
+
+/// The modes of the blocks above and to the left of a macroblock.
+@derive(Copy)
+priv struct ModeEdge { pub top: [u8; 4], pub left: [u8; 4] }
+
+/// Blocks that can be coded at the same time, because none of a pair needs the other. 16 stands for no block.
+priv const PAIRS: [[u8; 2]; 10] = [[0, 16], [1, 16], [2, 4], [3, 5], [6, 8], [7, 9], [10, 12], [11, 13], [14, 16], [15, 16]]
+
+/// One block on its way through a step of `search4`.
+@derive(Copy)
+priv struct Seat {
+    block: u64,
+    ctx: u64,
+    /// Row of the mode cost table.
+    row: u64,
+    modes: [u8; 8],
+}
+
+/// Tries 4x4 modes on every block and keeps the best in `out`. Gives up when they cost more than `limit`. With `fixed`
+/// modes only their levels are chosen. `source` holds the blocks one after the other, `textures`
+/// how much texture each has, if the plan looks at it.
+@inline(never) @overflow(wrap)
+priv fn search4(
+    source: [u8; 256], textures: [i32; 16], b: Borders, edge: ModeEdge, seg: Segment, tables: Tables, coded: Coded, plan: Plan, limit: i64,
+    fixed: Option<[u8; 16]>, mut out: Luma4,
+) -> bool {
+    out.filled = 0
+    let line = border_line(b)
+    // For choosing candidates. Quantisation removes most of the prediction error, but not the cost of the mode.
+    let lambda = std.simd.u32x4.splat(8 * seg.lambda4.to_u32())
+    let total = SPLIT_COST.to_i64() * seg.lambda_mode
+    let mode_bits: u32 = 0
+    let along_trellis = plan.trellis_search || fixed is .Some(_)
+    let alone = plan.candidates > 4
+    let steps: u64 = if alone { 16 } else { 10 }
+    for step in 0..steps {
+        let pair: [u8; 2] = if alone { [step.to_u8(), 16] } else { PAIRS[step] }
+        let seats: u64 = if pair[1] < 16 { 2 } else { 1 }
+        // Lanes per block, and how many of them hold a candidate.
+        let lanes = 8 / seats
+        let n = if fixed is .Some(_) { 1 } else { lanes }
+        let seat = [Seat { block: 0, ctx: 0, row: 0, modes: [0; 8] }; 2]
+        let picked: [simd<u8, 16>; 8] = [std.simd.u8x16.splat(0); 8]
+        for s in 0..seats {
+            let k = pair[s].to_u64() & 15
+            let (x, y) = (k & 3, k >> 2)
+            let above = if y == 0 { edge.top[x] } else { out.modes[(k - 4) & 15] }
+            let before = if x == 0 { edge.left[y] } else { out.modes[(k - 1) & 15] }
+            let row = above.to_u64() * 160 + before.to_u64() * 16
+            let guess = predict4(edge_of(line, k))
+            let modes: [u8; 8] = [0; 8]
+            if fixed is .Some(f) { modes[0] = f[k] } else {
+                modes = most_promising(std.simd.u8x16.load(source, 16 * k), guess, tables.mode4[row..row + 16], lambda, n)
+            }
+            for i in 0..lanes { picked[(s * 4 + i) & 7] = guess[std.num.min(modes[i], 9).to_u64()] }
+            seat[s] = Seat { block: k, ctx: block_context(out.filled, coded, k), row, modes }
+        }
+        let pixels = blocks_to_lanes(picked)
+        let goal = repeat_blocks(source, seat[0].block, if seats == 2 { seat[1].block } else { seat[0].block })
+        let c = forward_dct(subtract(goal, pixels))
+        let levels = c
+        if along_trellis {
+            for s in 0..seats {
+                for i in 0..n {
+                    let lane = s * 4 + i
+                    put_lane(mut c, lane, trellis(take_lane(c, lane), seg.y1, tables.rates, LUMA_4X4, 0, seat[s].ctx, seg.lambda_trellis4))
+                }
+            }
+            c = scale_levels(c, seg.y1, mut levels)
+        } else { quantize(mut c, seg.y1, mut levels) }
+        let result = add_clamped(pixels, inverse_dct(c))
+        let best: [u64; 2] = [0, 4]
+        if fixed is .None {
+            let error = squared_error(goal, result)
+            if plan.texture {
+                let (t0, t1) = (textures[seat[0].block & 15], textures[seat[seats - 1].block & 15])
+                let source_texture = std.simd.i32x8.from_array([t0, t0, t0, t0, t1, t1, t1, t1])
+                let change = texture_change(source_texture, result)
+                error = error + ((change * std.simd.i32x8.splat(seg.texture.to_i32()) + std.simd.i32x8.splat(128)) >> std.simd.i32x8.splat(8))
+            }
+            let (c0, c1) = (seat[0].ctx.to_i16(), (if seats == 2 { seat[1].ctx } else { seat[0].ctx }).to_i16())
+            let rates = estimate(tables.estimates, levels, LUMA_4X4, 0, std.simd.i16x8.from_array([c0, c0, c0, c0, c1, c1, c1, c1])).to_array()
+            let errors = error.to_array()
+            let busy = count_ac(levels).to_array()
+            for s in 0..seats {
+                let costs = tables.mode4[seat[s].row..seat[s].row + 16]
+                let (least, score): (i64, i64) = (DEAD, 0)
+                for i in 0..n {
+                    let lane = (4 * s + i) & 7
+                    let mode = seat[s].modes[i & 7].to_u64()
+                    let rate = costs[mode & 15].to_i64() + 16 * rates[lane].to_i64()
+                    if mode > 0 && busy[lane] <= FLAT_BLOCK { rate += FLAT_PENALTY }
+                    let error = 256 * errors[lane].to_i64()
+                    let weight = rate * seg.lambda4 + error
+                    if weight < least { least = weight; best[s] = lane; score = rate * seg.lambda_mode + error }
+                }
+                total += score
+                mode_bits += costs[seat[s].modes[(best[s] - s * 4) & 7].to_u64() & 15].to_u32()
+            }
+            if total >= limit || mode_bits > plan.mode_budget { return false }
+        }
+        for s in 0..seats {
+            let (k, lane) = (seat[s].block, best[s] & 7)
+            out.modes[k & 15] = seat[s].modes[(lane - s * 4) & 7]
+            let chosen = lane_levels(levels, lane)
+            std.simd.i16x16.store_slice(chosen, mut out.levels[k & 15], 0)
+            if std.simd.boolx16.any(chosen != std.simd.i16x16.splat(0)) { out.filled |= 1 << k.to_u32() }
+            let samples = lane_samples(result, lane)
+            put_block(mut out.pixels, k, samples)
+            advance_line(mut line, k, samples)
+        }
+    }
+    true
+}
+
+/// Puts a block into `Luma4.pixels`.
+@inline(always) @overflow(wrap)
+priv fn put_block(mut pixels: [u8; 1024], k: u64, samples: simd<u8, 16>) {
+    let words: [u8; 16] = [0; 16]
+    std.simd.u8x16.store(samples, mut words, 0)
+    let at = ORIGIN + (k >> 2) * 4 * PITCH + (k & 3) * 4
+    for y in 0..4 { std.bytes.store_u32_le_slice(mut pixels, at + y * PITCH, std.bytes.load_u32_le(words, 4 * y)) }
+}
+
+/// The samples around the blocks that are not coded yet, as one line along the lower right edge of those that are: from
+/// the lowest sample on the left up, over the corner, to those above the macroblock to the right.
+@inline(always) @overflow(wrap)
+priv fn border_line(b: Borders) -> [u8; 48] {
+    let line: [u8; 48] = [0; 48]
+    for i in 0..16 { line[i] = b.left[15 - i] }
+    line[16] = b.corner[0]
+    for i in 0..20 { line[17 + i] = b.top[i] }
+    line
+}
+
+/// Where the first sample above each block is in this line.
+priv const ABOVE: [u8; 16] = [17, 21, 25, 29, 13, 17, 21, 25, 9, 13, 17, 21, 5, 9, 13, 17]
+/// From 5 places before that, the order that `predict4` wants.
+priv const EDGE: [u8; 16] = [0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 12, 255]
+/// The lowest row of a block, then its right column from the third row up.
+priv const TAIL: [u8; 16] = [12, 13, 14, 15, 11, 7, 3, 255, 255, 255, 255, 255, 255, 255, 255, 255]
+
+@inline(always) @overflow(wrap)
+priv fn edge_of(line: [u8; 48], k: u64) -> [u8; 16] {
+    std.simd.u8x16.swizzle(std.simd.u8x16.load(line, ABOVE[k & 15].to_u64() - 5), std.simd.u8x16.from_array(EDGE)).to_array()
+}
+
+/// Lets the lowest row and the right column of a coded block take the place of what it hides.
+@inline(always) @overflow(wrap)
+priv fn advance_line(mut line: [u8; 48], k: u64, samples: simd<u8, 16>) {
+    let place = ABOVE[k & 15].to_u64()
+    let old = std.bytes.load_u64_le(line, place)
+    let tail: [u8; 16] = [0; 16]
+    std.simd.u8x16.store(std.simd.u8x16.swizzle(samples, std.simd.u8x16.from_array(TAIL)), mut tail, 0)
+    let next = if k & 3 == 3 { old >> 32 } else { (old & 0xff00_0000) | std.bytes.load_u32_le(tail, 4).to_u64() }
+    std.bytes.store_u64_le_slice(mut line, place - 4, std.bytes.load_u32_le(tail, 0).to_u64() | (next << 32))
+}
+
+/// The levels of one lane in writing order.
+@inline(always) @overflow(wrap)
+priv fn lane_levels(v: [simd<i16, 8>; 16], lane: u64) -> simd<i16, 16> {
+    let all: [i16; 128] = [0; 128]
+    for i in 0..16 { std.simd.i16x8.store_slice(v[i], mut all, 8 * i) }
+    let k = lane & 7
+    std.simd.i16x16.from_array([
+        all[k], all[8 + k], all[32 + k], all[64 + k], all[40 + k], all[16 + k], all[24 + k], all[48 + k],
+        all[72 + k], all[96 + k], all[104 + k], all[80 + k], all[56 + k], all[88 + k], all[112 + k], all[120 + k],
+    ])
+}
+
+/// Block `a` in lanes 0 to 3 and block `b` in lanes 4 to 7.
+@inline(always)
+priv fn repeat_blocks(source: [u8; 256], a: u64, b: u64) -> [simd<i16, 8>; 16] {
+    let out: [simd<i16, 8>; 16] = [splat16(0); 16]
+    let (low, high) = pix.simd.zip(std.simd.u8x16.load(source, 16 * (a & 15)), std.simd.u8x16.load(source, 16 * (b & 15)))
+    for i in 0..16 {
+        let t: [u8; 16] = [0; 16]
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(if i < 8 { low } else { high }, std.simd.u8x16.load(REPEAT[i & 7], 0)), mut t, 0)
+        out[i] = std.simd.i16x8.load(t, 0)
+    }
+    out
+}
+
+/// Bytes `2 * i` and `2 * i + 1`, four times each, as 16-bit samples.
+priv const REPEAT: [[u8; 16]; 8] = repeat_places()
+
+priv fn repeat_places() -> [[u8; 16]; 8] {
+    let out: [[u8; 16]; 8] = [[255; 16]; 8]
+    for i in 0..8 { for k in 0..8 { out[i][2 * k] = (2 * i + k / 4).to_u8() } }
+    out
+}
+
+/// The `n` modes with the least prediction error, mode costs included, best first.
+@inline(always) @overflow(wrap)
+priv fn most_promising(goal: simd<u8, 16>, guess: [simd<u8, 16>; 10], costs: [u16], lambda: simd<u32, 4>, n: u64) -> [u8; 8] {
+    let s = mode_scores(goal, guess, costs, lambda)
+    let (a, b, c) = (s[0], s[1], s[2])
+    let last = std.simd.u32x4.splat(0xffff_ffff)
+    let out: [u8; 8] = [0; 8]
+    for i in 0..n {
+        let least = std.simd.u32x4.reduce_min(std.simd.u32x4.min(std.simd.u32x4.min(a, b), c))
+        out[i & 7] = (least & 15).to_u8()
+        let gone = std.simd.u32x4.splat(least)
+        a = std.simd.u32x4.select(a == gone, last, a)
+        b = std.simd.u32x4.select(b == gone, last, b)
+        c = std.simd.u32x4.select(c == gone, last, c)
+    }
+    out
+}
+
+/// Sums of neighbouring lanes, of `a` and then of `b`.
+@inline(always) @overflow(wrap)
+priv fn add_pairs(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
+    let (p, q) = (a.to_array(), b.to_array())
+    std.simd.u32x4.from_array([p[0], p[2], q[0], q[2]]) + std.simd.u32x4.from_array([p[1], p[3], q[1], q[3]])
+}
+
+/// Prediction error of all ten 4x4 modes, mode costs included, with the mode's number in the low four bits, which also
+/// breaks ties. Modes 8 and 9 come twice.
+@inline(always) @overflow(wrap)
+priv fn mode_scores(goal: simd<u8, 16>, guess: [simd<u8, 16>; 10], costs: [u16], lambda: simd<u32, 4>) -> [simd<u32, 4>; 3] {
+    let e: [simd<u32, 4>; 10] = [std.simd.u32x4.splat(0); 10]
+    for m in 0..10 {
+        let d = pix.simd.distance(goal, guess[m])
+        e[m] = std.simd.u8x16.udot(e[m], d, d)
+    }
+    let last = add_pairs(e[8], e[9])
+    let sums = [
+        add_pairs(add_pairs(e[0], e[1]), add_pairs(e[2], e[3])), add_pairs(add_pairs(e[4], e[5]), add_pairs(e[6], e[7])),
+        add_pairs(last, last),
+    ]
+    for i in 0..3 {
+        let (m, n) = (4 * i, if i == 2 { 8 } else { 4 * i + 2 })
+        let cost = std.simd.u32x4.from_array([costs[m].to_u32(), costs[m + 1].to_u32(), costs[n].to_u32(), costs[n + 1].to_u32()])
+        let names = std.simd.u32x4.from_array([m.to_u32(), m.to_u32() + 1, n.to_u32(), n.to_u32() + 1])
+        let score = (sums[i] << std.simd.u32x4.splat(8)) + cost * lambda
+        sums[i] = (score & std.simd.u32x4.splat(0xffff_fff0)) | names
+    }
+    sums
+}

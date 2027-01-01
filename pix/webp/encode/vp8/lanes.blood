@@ -1,0 +1,184 @@
+/// The VP8 block transforms on eight 4x4 blocks at once. In a `[simd<i16, 8>; 16]`, vector `i` holds value `i`
+/// (raster order) of all eight blocks, so rows and columns need no transposing and quantising is one step per vector.
+namespace pix.webp.encode
+
+@inline(always)
+priv fn splat16(x: i16) -> simd<i16, 8> { std.simd.i16x8.splat(x) }
+
+@inline(always)
+priv fn widen(v: simd<i16, 8>) -> simd<i32, 8> { pix.simd.widen_i16(v) }
+
+/// `(a * ka + b * kb + round) >> shift`, computed in 32 bits.
+@inline(always) @overflow(wrap)
+priv fn rotate(a: simd<i16, 8>, ka: i16, b: simd<i16, 8>, kb: i16, round: i32, shift: i32) -> simd<i16, 8> {
+    pix.simd.narrow_i16((pix.simd.products(a, ka, b, kb) + std.simd.i32x8.splat(round)) >> std.simd.i32x8.splat(shift))
+}
+
+/// Forward transform of prediction differences.
+@inline(never) @overflow(wrap)
+priv fn forward_dct(d: [simd<i16, 8>; 16]) -> [simd<i16, 8>; 16] {
+    let t = d
+    let three = splat16(3)
+    for i in 0..4 {
+        let (d0, d1, d2, d3) = (d[4 * i], d[4 * i + 1], d[4 * i + 2], d[4 * i + 3])
+        let (a0, a1, a2, a3) = (d0 + d3, d1 + d2, d1 - d2, d0 - d3)
+        t[4 * i] = (a0 + a1) << three
+        t[4 * i + 1] = rotate(a2, 2217, a3, 5352, 1812, 9)
+        t[4 * i + 2] = (a0 - a1) << three
+        t[4 * i + 3] = rotate(a3, 2217, a2, -5352, 937, 9)
+    }
+    let out = t
+    let seven = splat16(7)
+    let four = splat16(4)
+    for i in 0..4 {
+        let (t0, t1, t2, t3) = (t[i], t[4 + i], t[8 + i], t[12 + i])
+        let (a0, a1, a2, a3) = (t0 + t3, t1 + t2, t1 - t2, t0 - t3)
+        out[i] = (a0 + a1 + seven) >> four
+        let one = std.simd.i16x8.select(a3 == splat16(0), splat16(0), splat16(1))
+        out[4 + i] = rotate(a2, 2217, a3, 5352, 12000, 16) + one
+        out[8 + i] = (a0 - a1 + seven) >> four
+        out[12 + i] = rotate(a3, 2217, a2, -5352, 51000, 16)
+    }
+    out
+}
+
+/// High half of a product with a 16-bit constant.
+@inline(always)
+priv fn mul_high(v: simd<i16, 8>, k: i16) -> simd<i16, 8> {
+    pix.simd.narrow_i16(pix.simd.products(v, k, splat16(0), 0) >> std.simd.i32x8.splat(16))
+}
+
+/// `v * 20091 / 65536 + v`.
+@inline(always) @overflow(wrap)
+priv fn mul_cos(v: simd<i16, 8>) -> simd<i16, 8> { mul_high(v, 20091) + v }
+
+/// `v * 35468 / 65536`; the factor does not fit 16 bits, so 65536 is taken off it and `v` added back.
+@inline(always) @overflow(wrap)
+priv fn mul_sin(v: simd<i16, 8>) -> simd<i16, 8> { mul_high(v, -30068) + v }
+
+/// Inverse transform: what the decoder adds to the prediction.
+@inline(never) @overflow(wrap)
+priv fn inverse_dct(c: [simd<i16, 8>; 16]) -> [simd<i16, 8>; 16] {
+    let t = c
+    for i in 0..4 {
+        let (c0, c1, c2, c3) = (c[i], c[4 + i], c[8 + i], c[12 + i])
+        let (a, b) = (c0 + c2, c0 - c2)
+        let (s, d) = (mul_sin(c1) - mul_cos(c3), mul_cos(c1) + mul_sin(c3))
+        t[4 * i] = a + d
+        t[4 * i + 1] = b + s
+        t[4 * i + 2] = b - s
+        t[4 * i + 3] = a - d
+    }
+    let out = t
+    let four = splat16(4)
+    let three = splat16(3)
+    for i in 0..4 {
+        let (t0, t1, t2, t3) = (t[i] + four, t[4 + i], t[8 + i], t[12 + i])
+        let (a, b) = (t0 + t2, t0 - t2)
+        let (s, d) = (mul_sin(t1) - mul_cos(t3), mul_cos(t1) + mul_sin(t3))
+        out[4 * i] = (a + d) >> three
+        out[4 * i + 1] = (b + s) >> three
+        out[4 * i + 2] = (b - s) >> three
+        out[4 * i + 3] = (a - d) >> three
+    }
+    out
+}
+
+@inline(always) @overflow(wrap)
+priv fn subtract(a: [simd<i16, 8>; 16], b: [simd<i16, 8>; 16]) -> [simd<i16, 8>; 16] {
+    let out = a
+    for i in 0..16 { out[i] = a[i] - b[i] }
+    out
+}
+
+/// Prediction plus residual, clamped to a sample.
+@inline(always) @overflow(wrap)
+priv fn add_clamped(a: [simd<i16, 8>; 16], b: [simd<i16, 8>; 16]) -> [simd<i16, 8>; 16] {
+    let out = a
+    for i in 0..16 { out[i] = clamp_sample(a[i] + b[i]) }
+    out
+}
+
+@inline(always)
+priv fn clamp_sample(v: simd<i16, 8>) -> simd<i16, 8> {
+    std.simd.i16x8.min(std.simd.i16x8.max(v, splat16(0)), splat16(255))
+}
+
+/// Sum of squared differences of each block.
+@inline(always) @overflow(wrap)
+priv fn squared_error(a: [simd<i16, 8>; 16], b: [simd<i16, 8>; 16]) -> simd<i32, 8> {
+    let sum = std.simd.i32x8.splat(0)
+    for i in 0..8 {
+        let (d, e) = (a[2 * i] - b[2 * i], a[2 * i + 1] - b[2 * i + 1])
+        sum = sum + pix.simd.sum_of_products(d, d, e, e)
+    }
+    sum
+}
+
+@inline(always) @overflow(wrap)
+priv fn magnitude(v: simd<i16, 8>) -> simd<i16, 8> { std.simd.i16x8.max(v, splat16(0) - v) }
+
+/// How much texture each block has: its Hadamard coefficients, weighted towards the low frequencies. The difference
+/// between source and result tells how much detail was smoothed away or added.
+@inline(never) @overflow(wrap)
+priv fn texture(p: [simd<i16, 8>; 16]) -> simd<i32, 8> {
+    let t = p
+    for i in 0..4 {
+        let (p0, p1, p2, p3) = (p[4 * i], p[4 * i + 1], p[4 * i + 2], p[4 * i + 3])
+        let (a0, a1, a2, a3) = (p0 + p2, p1 + p3, p1 - p3, p0 - p2)
+        t[4 * i] = a0 + a1
+        t[4 * i + 1] = a3 + a2
+        t[4 * i + 2] = a3 - a2
+        t[4 * i + 3] = a0 - a1
+    }
+    let h = t
+    for i in 0..4 {
+        let (t0, t1, t2, t3) = (t[i], t[4 + i], t[8 + i], t[12 + i])
+        let (a0, a1, a2, a3) = (t0 + t2, t1 + t3, t1 - t3, t0 - t2)
+        h[i] = magnitude(a0 + a1)
+        h[4 + i] = magnitude(a3 + a2)
+        h[8 + i] = magnitude(a3 - a2)
+        h[12 + i] = magnitude(a0 - a1)
+    }
+    // The weights are symmetric, so equal ones share a product.
+    pix.simd.products(h[0], 38, h[1] + h[4], 32) + pix.simd.products(h[2] + h[8], 20, h[3] + h[12], 9)
+        + pix.simd.products(h[5], 28, h[6] + h[9], 17) + pix.simd.products(h[7] + h[13], 7, h[10], 10)
+        + pix.simd.products(h[11] + h[14], 4, h[15], 2)
+}
+
+/// Rounds transform coefficients to steps: `levels` are the levels to write, and `c` becomes what the decoder makes of
+/// them.
+@inline(never) @overflow(wrap)
+priv fn quantize(mut c: [simd<i16, 8>; 16], m: Matrix, mut levels: [simd<i16, 8>; 16]) {
+    round_to_steps(
+        mut c[0], mut levels[0], splat16(m.sharpen[0]), splat16(m.inverse[0]), std.simd.i32x8.splat(m.bias[0]), splat16(m.step[0]),
+    )
+    let (inverse, bias, step) = (splat16(m.inverse[1]), std.simd.i32x8.splat(m.bias[1]), splat16(m.step[1]))
+    for i in 1..16 { round_to_steps(mut c[i], mut levels[i], splat16(m.sharpen[i]), inverse, bias, step) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn round_to_steps(mut c: simd<i16, 8>, mut level: simd<i16, 8>, sharpen: simd<i16, 8>, inverse: simd<i16, 8>, bias: simd<i32, 8>, step: simd<i16, 8>) {
+    let sign = c >> splat16(15)
+    let scaled = pix.simd.sum_of_products(magnitude(c) + sharpen, inverse, splat16(0), splat16(0)) + bias
+    let size = pix.simd.narrow_i16(scaled >> std.simd.i32x8.splat(16)) >> splat16(1)
+    level = (size ^ sign) - sign
+    c = level * step
+}
+
+/// Lanes with a level other than zero, one bit each.
+@inline(always)
+priv fn nonzero_lanes(levels: [simd<i16, 8>; 16]) -> u32 {
+    let any = levels[0]
+    for i in 1..16 { any = any | levels[i] }
+    std.simd.boolx8.bitmask(any != splat16(0))
+}
+
+/// Block `lane` in raster order.
+@inline(always)
+priv fn take_lane(v: [simd<i16, 8>; 16], lane: u64) -> [i16; 16] {
+    let out: [i16; 16] = [0; 16]
+    let k = lane & 7
+    for i in 0..16 { out[i] = v[i].to_array()[k] }
+    out
+}

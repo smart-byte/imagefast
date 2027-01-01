@@ -1,0 +1,120 @@
+/// Decompression of one block. A damaged block gives what comes before the damage, as in other TIFF readers.
+namespace pix.tiff
+
+/// What the codecs need beside their input. The tables are made when they are first used.
+pub struct Codec {
+    /// One or none.
+    lzw: Vec<LzwTable> = [],
+    fax: Vec<Fax> = [],
+    jpeg: Vec<PlainJpeg> = [],
+    turned: Vec<u8> = [],
+}
+
+/// Decompresses `src` into `out`, which holds as many rows as the block has, and returns how many bytes that gave.
+pub fn Codec.unpack(mut c: Codec, p: view Page, src: [u8], mut out: [u8]) -> u64 {
+    if p.reversed {
+        c.turned.clear()
+        c.turned.reserve(src.len())
+        for b in src { c.turned.push(b.reverse_bits()) }
+        let turned = std.mem.take(mut c.turned)
+        let n = c.unpack_ordered(p, turned, mut out)
+        c.turned = move turned
+        return n
+    }
+    c.unpack_ordered(p, src, mut out)
+}
+
+priv fn Codec.unpack_ordered(mut c: Codec, p: view Page, src: [u8], mut out: [u8]) -> u64 {
+    match p.compression {
+        NONE => {
+            let n = std.num.min(src.len(), out.len())
+            std.slice.copy_bytes(mut out[0..n], src[0..n])
+            n
+        },
+        LZW => {
+            if c.lzw.is_empty() { c.lzw.push(LzwTable.new()) }
+            unlzw(src, mut c.lzw[0], mut out)
+        },
+        PACK_BITS => unpack_bits(src, mut out),
+        DEFLATE | OLD_DEFLATE => pix.flate.unzlib_part_into(src, mut out),
+        ZSTD => unpack_zstd(src, if p.across * p.down == 1 { std.u64.MAX } else { p.block_bytes(p.block_h).saturating_mul(2).saturating_add(1024) }, mut out),
+        FAX_RLE | FAX_G3 | FAX_G4 | FAX_RLE_WORDS => {
+            if c.fax.is_empty() { c.fax.push(Fax.new()) }
+            c.fax[0].decode(src, p.compression, p.fax_options, p.block_w, mut out)
+        },
+        JPEG => {
+            if c.jpeg.is_empty() { c.jpeg.push(PlainJpeg.new(p.jpeg_tables)) }
+            c.jpeg[0].decode(src, p.block_w, p.most_jpeg_pixels(), p.chunk_samples(), p.bits, mut out)
+        },
+        _ => 0,
+    }
+}
+
+/// Stops where `out` is full: a strip may hold more rows than the picture has left. `most` is what the whole block can hold.
+/// Without it a strip of one pixel costs as much as the 128 KB that a few bytes unpack to.
+priv fn unpack_zstd(src: [u8], most: u64, mut out: [u8]) -> u64 {
+    // No reference reaches further back, up to the end of the block in which `out` ends.
+    let options = std.compress.zstd.DecodeOptions { max_out: most, max_window: out.len() + std.compress.zstd.BLOCK_MAX, reject_large_window: false }
+    let d = std.compress.zstd.Decoder.with_options(options)
+    let plain: Vec<u8> = Vec.with_capacity(out.len())
+    let at: u64 = 0
+    while plain.len() < out.len() {
+        let .Ok((used, got)) = try d.push_bounded(src[at..], out.len() - plain.len(), mut plain) else { break }
+        if used == 0 && got == 0 { break }
+        at += used
+    }
+    std.slice.copy_bytes(mut out[0..plain.len()], plain)
+    plain.len()
+}
+
+/// Byte runs as in Macintosh PackBits: a count, then that many bytes or one byte to repeat.
+pub fn unpack_bits(src: [u8], mut out: [u8]) -> u64 {
+    let (at, to): (u64, u64) = (0, 0)
+    // While there is room for whole vectors, most runs take one, and what they write too much the next run covers.
+    while at + 145 <= src.len() && to + 144 <= out.len() {
+        let head = src[at].to_u64()
+        let is_run = head > 128
+        let n = if is_run { 257 - head } else { head + 1 }
+        if head == 128 {
+            at += 1
+            continue
+        }
+        if is_run {
+            let v = std.simd.u8x16.splat(src[at + 1])
+            std.simd.u8x16.store(v, mut out, to)
+            let k: u64 = 16
+            while k < n {
+                std.simd.u8x16.store(v, mut out, to + k)
+                k += 16
+            }
+            at += 2
+        } else {
+            std.simd.u8x16.store(std.simd.u8x16.load(src, at + 1), mut out, to)
+            let k: u64 = 16
+            while k < n {
+                std.simd.u8x16.store(std.simd.u8x16.load(src, at + 1 + k), mut out, to + k)
+                k += 16
+            }
+            at += 1 + n
+        }
+        to += n
+    }
+    while at < src.len() && to < out.len() {
+        let head = src[at].to_u64()
+        at += 1
+        if head < 128 {
+            let n = std.num.min(head + 1, std.num.min(src.len() - at, out.len() - to))
+            std.slice.copy_bytes(mut out[to..to + n], src[at..at + n])
+            at += n
+            to += n
+        } else if head > 128 {
+            if at >= src.len() { break }
+            let n = std.num.min(257 - head, out.len() - to)
+            let v = src[at]
+            for i in to..to + n { out[i] = v }
+            at += 1
+            to += n
+        }
+    }
+    to
+}

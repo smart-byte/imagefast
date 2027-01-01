@@ -1,240 +1,253 @@
 # imagefast
 
-Image dimensions, thumbnails and RAW previews in the browser, on a worker pool. Zero dependencies, 11 KB gzipped,
-with opt-in decoders for camera RAW, HEIC, TIFF and PSD.
+One library that turns images of 15 formats into smaller ones. It reads camera RAW, JPEG, PNG, WebP, HEIC, AVIF, JPEG
+XL, TIFF, PSD, GIF, BMP, ICO, QOI, PNM and TGA, and writes JPEG, WebP, AVIF, JPEG XL, PNG, GIF, BMP, QOI, PNM and TGA.
+Written in [Blood](https://github.com/anomalyco/blood) without C code and without dependencies, for desktops, servers
+and, as WebAssembly, for browsers. HEIC is [an option](#heic-files), because its decoder may need a patent licence.
 
-[![npm](https://img.shields.io/npm/v/imagefast.svg)](https://www.npmjs.com/package/imagefast)
-[![CI](https://github.com/smart-byte/imagefast/actions/workflows/ci.yml/badge.svg)](https://github.com/smart-byte/imagefast/actions/workflows/ci.yml)
-[![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+```blood
+let picture = imagefast.thumbnail(bytes, imagefast.Box { width: 1024 })?
+let file = imagefast.encode(picture.pixels, .Webp { quality: 80 })?
+```
 
-**[Live demo at imagefast.dev](https://imagefast.dev)**
+The library is new: this is an alpha, and names can still change. For web pages there is the npm package
+[`imagefast`](js/README.md), which leaves most of the work to the browser.
+
+## Use it
+
+**Ready built.** A [release](https://github.com/smart-byte/imagefast/releases) has the program for the shell, the library for C
+and the WebAssembly modules, all without HEIC. `macos-arm64` needs macOS 15, `linux-x64` and `linux-arm64` need glibc 2.34, and
+`web` has the modules.
 
 ```bash
-npm install imagefast
+curl -L https://github.com/smart-byte/imagefast/releases/latest/download/imagefast-macos-arm64.tar.gz | tar xz
+./imagefast-macos-arm64/imagefast convert photo.nef small.webp --width 1024 --quality 80
 ```
 
-```ts
-import { createImageFast } from 'imagefast';
+Use `curl` for it: macOS refuses to start a program that a browser fetched and Apple has not checked.
 
-const fast = createImageFast(); // one instance per app, created in browser code
+Everything else needs [Blood](https://github.com/anomalyco/blood) 0.0.26 and Clang. Apart from the first, all commands run here.
 
-const { width, height } = await fast.dimensions(file); // reads the header: no decode, well under 1 ms
-const { blob } = await fast.thumbnail(file, { width: 1024 }); // decoded, resized and encoded in a worker
+**From Blood.** Add the shared types, the conversion to RGBA and the library to your project, in this order:
+
+```bash
+blood pkg add github:smart-byte/imagefast@v0.1.0 --path pix
+blood pkg add github:smart-byte/imagefast@v0.1.0 --path pix/color --name pix.color --caps Scheduler
+blood pkg add github:smart-byte/imagefast@v0.1.0 --path imagefast --caps Scheduler
 ```
 
-- **Dimensions without decoding.** Width, height and format come from the file header, EXIF orientation applied:
-  0.3 ms for a 12 MP JPEG instead of 54 ms.
-- **The page keeps painting.** 40 twelve-megapixel JPEGs become thumbnails in 303 ms on the worker pool, and no
-  frame arrives late (longest gap 17 ms at 60 Hz).
-- **RAW in tens of milliseconds.** The camera's embedded preview is used before any demosaic: 7 RAW files (160 MB)
-  in 52 ms.
-- **Pay for what you use.** The RAW, HEIC, TIFF and PSD decoders are plugins that download when the first such file
-  arrives.
-- **Safe output.** Thumbnails are oriented, never upscaled and carry no EXIF, so GPS tags do not leak.
+Blood lets fetched packages use several threads only if you allow it, one by one. The last command prints a `Grant` line for
+each: put them into `grants: [...]` of your `workspace.blood`, or of `package.blood` if there is no workspace, and run it again.
+`imagefast` has every format but HEIC. Each one is also a package of its own, so a program that only reads JPEG files takes
+`--path pix/jpeg --name pix.jpeg` instead of `imagefast` and links nothing else.
 
-Measured on an Apple M3 Max in Chromium 156; method and full tables in [BENCHMARKS.md](BENCHMARKS.md).
+The work runs on all cores through `std.tasks.Tasks`, which `main` provides:
 
-## Usage
-
-```ts
-import { createImageFast, isRawFile } from 'imagefast';
-import { raw } from 'imagefast/raw'; // optional decoders: bundled only if you import them
-import { heic } from 'imagefast/heic';
-
-const fast = createImageFast({ plugins: [raw, heic] });
-
-// A square grid tile: fills the box, cropped around the centre
-const tile = await fast.thumbnail(file, { width: 256, height: 256, fit: 'cover', type: 'image/webp' });
-img.src = URL.createObjectURL(tile.blob);
-
-// Pixels for a canvas, without an encode
-const { bitmap } = await fast.bitmap(file, { width: 800 });
-ctx.drawImage(bitmap, 0, 0);
-bitmap.close();
-
-// The camera's own JPEG preview of a RAW file
-if (isRawFile(file)) {
-  const { blob, camera, method } = await fast.decodeRaw(file, { width: 1024 });
+```blood
+provide { std.tasks.PoolTasks } {
+    let info = imagefast.probe(bytes)?                             // size and orientation from the header
+    let image = imagefast.decode(bytes, pix.Options {})?           // every pixel, as stored
+    let tile = imagefast.thumbnail(bytes, imagefast.Box { width: 256, height: 256, fit: .Cover })?  // upright, sRGB
+    let rgba = pix.color.into_rgba(move tile.pixels)               // for a screen; encoders take `tile.pixels` as they are
 }
-
-// Cancel or time out any call
-await fast.thumbnail(file, { signal: AbortSignal.timeout(10_000) });
-
-fast.terminate(); // optional: workers exit on their own after 5 s of idle time
 ```
 
-## API
+`probe` nearly always gets by with the first 64 KB of a file, so it can run while the rest is still arriving. TIFF and RAW
+files have to be complete, and so do WebP and PNG files that carry their orientation behind the image data.
 
-### `createImageFast(options?)`
+Everything fails with a `pix.Error`: `Malformed` for a broken file, `Unsupported` for one that the library does not read, and
+`TooLarge` for more than `max_pixels` or for sides that the format to write has no room for.
 
-| option    | default                           |                                                                     |
-| --------- | --------------------------------- | ------------------------------------------------------------------- |
-| `plugins` | `[]`                              | decoders from `imagefast/raw`, `/heic`, `/tiff`, `/psd`, or your own |
-| `workers` | `hardwareConcurrency - 1`, min 1  | pool size; `0` runs everything on the calling thread                |
-| `idleMs`  | `5000`                            | idle time after which the workers are terminated                    |
+**From the shell.**
 
-Throws `ImageFastError('unsupported')` where `OffscreenCanvas`, `createImageBitmap` or `Worker` is missing. Create the
-instance in browser-only code: after mount when you render on the server, never at module scope.
-
-### Methods
-
-Each takes a `File` or `Blob`, plus an optional `signal` among its options.
-
-| method                      | resolves with                                                                             |                                                                              |
-| --------------------------- | ----------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| `dimensions(file)`          | `{ width, height, format?, method, ms }`                                                  | oriented size; `method` is `'header'`, `'decode'` or `'plugin'`              |
-| `thumbnail(file, options?)` | `{ blob, width, height, sourceWidth, sourceHeight, reusedSource, decodedBy?, raw?, ms }`  | an encoded image that fits the box                                           |
-| `bitmap(file, options?)`    | `{ bitmap, width, height, sourceWidth, sourceHeight, decodedBy?, raw?, ms }`              | the same pixels as a transferred `ImageBitmap`; `close()` it after drawing   |
-| `decodeRaw(file, options?)` | `{ blob, width, height, previewWidth, previewHeight, method, camera, ms }`                | a RAW file's JPEG preview; needs `imagefast/raw`                             |
-| `stats()`                   | `{ size, workers, busy, queued }`                                                         | synchronous                                                                  |
-| `terminate()`               |                                                                                           | kills the workers; pending calls reject, the next call starts new workers    |
-
-`decodedBy` names the plugin that decoded the file. `raw` is the `decodeRaw` result without its `blob`, present for RAW
-inputs. `ms` is the time spent in the worker, without queueing.
-
-### `thumbnail` and `bitmap` options
-
-| option                  | default        |                                                                                                              |
-| ----------------------- | -------------- | ------------------------------------------------------------------------------------------------------------ |
-| `width`                 | `1024`         | box width; the result is never upscaled                                                                      |
-| `height`                | none           | box height                                                                                                   |
-| `fit`                   | `'contain'`    | `'cover'` fills the box and crops around the centre                                                          |
-| `resampling`            | `'medium'`     | scaler filter: `'pixelated'`, `'low'`, `'medium'` or `'high'`                                                |
-| `raw`                   |                | `decodeRaw` options, used for RAW inputs; its `width` can ask for a larger preview than the box, not a smaller |
-| `type`                  | `'image/jpeg'` | `thumbnail` only: or `'image/webp'`, `'image/png'`                                                           |
-| `quality`               | `0.8`          | `thumbnail` only: encoder quality from 0 to 1                                                                |
-| `reuseSourceBelowBytes` | `250000`       | `thumbnail` only: a source of the right type that fits the box, is smaller than this and has no EXIF, XMP or IPTC is returned untouched (`reusedSource: true`); `0` always re-encodes |
-
-`decodeRaw` options: `width` (default 1024; the smallest embedded preview that covers a box this wide is returned,
-otherwise a half-size demosaic) and `quality` (default 0.9; only used when a preview has to be encoded).
-
-### Errors
-
-Calls reject with an `ImageFastError`; branch on its `code`.
-
-| code             | when                                                                                                   |
-| ---------------- | ------------------------------------------------------------------------------------------------------ |
-| `unsupported`    | thrown by `createImageFast` where a required browser API is missing                                    |
-| `no-decoder`     | the file needs a plugin that was not passed in; the message names the import                           |
-| `decode-failed`  | the browser or a plugin could not decode the file                                                      |
-| `aborted`        | the call's `signal` fired: a queued job is dropped, a running job's worker is terminated and replaced  |
-| `terminated`     | `terminate()` was called while the job was pending                                                     |
-| `worker-crashed` | the worker died, or could not start (bad URL, CSP), which fails every queued job                       |
-
-Bad arguments are refused before any work starts: a `file` that is not a `Blob` rejects with a `TypeError`, a `width`
-or `height` that is not a positive number with a `RangeError`, and options that cannot be cloned into a worker (a
-function, say) with the browser's `DataCloneError`. With `workers: 0` a running job cannot be aborted.
-
-### Orientation and metadata
-
-`thumbnail` and `bitmap` rotate the pixels and return no EXIF at all, so the result displays correctly everywhere.
-`decodeRaw` returns the camera's preview with its compressed pixels untouched and the orientation written into its EXIF
-tag: browsers apply it, a consumer that strips EXIF sees the unrotated image. For baked pixels from a RAW file, call
-`thumbnail`.
-
-## Formats
-
-Whatever the browser decodes works without a plugin: JPEG, PNG, WebP, GIF, AVIF, BMP. `dimensions` reads the header
-of JPEG, PNG, GIF, WebP, AVIF, HEIC, JPEG XL, BMP, TIFF and PSD without any plugin or decode.
-
-| plugin           | reads                                                                                         | decoder                         | download (gzip), on first use        |
-| ---------------- | --------------------------------------------------------------------------------------------- | ------------------------------- | ------------------------------------ |
-| `imagefast/raw`  | camera RAW from 1,200+ cameras: CR2, CR3, NEF, ARW, DNG, RAF, ORF, RW2 and more                | LibRaw 0.22.1 as WebAssembly    | 7.5 KB + `libraw.wasm` 402 KB        |
-| `imagefast/heic` | HEIC and HEIF, rotation and mirroring applied; not fetched where the browser decodes HEIC     | libheif-js 1.23.5 (LGPL-3)      | 0.8 KB + `libheif.js` 714 KB         |
-| `imagefast/tiff` | uncompressed, LZW, PackBits, Deflate and JPEG-in-TIFF; 16-bit, CMYK, orientation              | UTIF                            | 30 KB                                |
-| `imagefast/psd`  | the flattened composite (raw or RLE, 8/16-bit, RGB, gray, CMYK), else the embedded thumbnail  | built in                        | 1.5 KB                               |
-
-- RAW files are recognised by file name or MIME type (`isRawFile`), so pass a `File`, or a `Blob` with a `type`.
-- DNG 1.7 with JPEG XL data and Nikon HE/HE\* NEF cannot be demosaiced; their embedded previews still work.
-- A PSD composite above 40 megapixels falls back to the embedded thumbnail. A TIFF above 268 megapixels is rejected.
-- With the RAW plugin each worker holds a LibRaw heap that starts at 64 MB and grows to the largest file it has seen,
-  until the worker goes idle. For large RAW files on many-core machines, set a smaller `workers`.
-
-### Your own plugin
-
-A plugin is one decoder module plus an object that points at it. `src/test/xyz-*.ts` is a complete example that the
-browser tests run.
-
-```ts
-// my-decoder.ts: imported by URL in every worker, and on the calling thread with `workers: 0`
-import type { Decoder } from 'imagefast';
-
-export const container = 'xyz'; // any name; 'raw', 'tiff', 'psd' or 'heic' replaces a built-in decoder
-export const matches = (bytes: Uint8Array) => bytes[0] === 0x58; // sees the first 64 bytes; built-in formats win
-export const configure = (options: Record<string, string>) => {}; // optional: receives the plugin's `options`
-export const decoder: Decoder = {
-  // `box` is { width, height?, fit? }: downscale to fitSize(fullWidth, fullHeight, box), no further
-  decode: async (file, box) => ({ blob, width, height }), // or { bitmap, width, height }
-};
-
-// my-plugin.ts
-import type { ImageFastPlugin } from 'imagefast';
-import moduleUrl from './my-decoder.ts?worker&url'; // Vite; other bundlers have an equivalent
-
-export const xyz: ImageFastPlugin = { module: moduleUrl, options: { wasm: new URL('./my.wasm', import.meta.url).href } };
+```bash
+blood build imagefast.cli.main -o imagefast-cli --opt 3 --lto thin
+./imagefast-cli info photo.nef
+./imagefast-cli convert photo.nef small.webp --width 1024 --quality 80
 ```
 
-Vite builds `?worker&url` modules as standalone scripts and drops their exports. Keep them with
-`worker: { plugins: () => [{ name: 'keep-exports', options: (o) => ({ ...o, preserveEntrySignatures: 'strict' }) }] }`.
-A decoder module shipped pre-built in a package must be a single file: reference anything it fetches through `options`
-URLs.
+**From C, Swift, Python and others.** Functions over buffers that the caller owns, to be called from any thread:
+`imagefast_probe`, `imagefast_thumbnail` and `imagefast_transcode`, and for RAW files `imagefast_camera_jpeg` and
+`imagefast_camera_name`. This writes the library and its header:
 
-## Requirements
+```bash
+blood build imagefast.cabi -o libimagefast.dylib --emit cdylib --emit-header=imagefast.h --opt 3 --lto thin
+```
 
-- **Browsers:** Chrome and Edge 94+, Firefox 114+, Safari 17+. It needs module workers, `OffscreenCanvas` and
-  `createImageBitmap` with `imageOrientation`, and ships as ES2022. There is no polyfill path.
-- **Bundlers:** ESM only, with TypeScript types. Works with any bundler that emits `new URL('./file', import.meta.url)`
-  assets and module workers (Vite, webpack 5, Rollup, Parcel 2, esbuild with `--splitting`), and unbundled from a
-  `<script type="module">`.
+```c
+uint32_t info[6];                                /* width, height, source width and height, orientation, format */
+size_t room = 1024 * 1024 * 4 + 65536;           /* for a picture of up to 1024 by 1024 pixels */
+uint8_t *out = malloc(room);
+int64_t size = imagefast_transcode(bytes, length, 1024, 1024, 0 /* flags */, 1 /* WebP */, 80, out, room, info, 6);
+if (size <= 0) { /* -1 malformed, -2 unsupported, -3 too large, -4 `out` is too small, 0 a wrong pointer or a defect */ }
+```
 
-## Lower-level exports
+[imagefast/cabi/cabi.blood](imagefast/cabi/cabi.blood) lists the flags and encodings, [imagefast/abi.blood](imagefast/abi.blood)
+describes the buffers and results.
 
-Not covered by semver before 1.0.
+**In the browser, in Node, Deno and Bun.** `imagefast.cabi` is also the full WebAssembly module. `imagefast.web.raw`,
+`.heic`, `.avif`, `.jxl`, `.tiff` and `.psd` read one format each, for pages that let the browser do the rest. Apple's Clang
+cannot build them: `brew install llvm lld` first.
 
-| export                                                | what                                                                              |
-| ----------------------------------------------------- | --------------------------------------------------------------------------------- |
-| `probeDimensions(bytes)`                              | `{ format, width, height }` from a file's first bytes, or `null`                  |
-| `jpegOrientation(bytes)`                              | EXIF orientation 1 to 8 of a JPEG, or `null`                                      |
-| `hasMetadata(bytes)`                                  | whether a JPEG, PNG or WebP carries EXIF, XMP or IPTC                             |
-| `fitSize(width, height, box)`                         | the size an image scales to for `{ width, height?, fit? }`; for plugin decoders   |
-| `isRawFile(file)`, `RAW_EXTENSIONS`, `RAW_MIME_TYPES` | RAW detection by MIME type or extension                                           |
+```bash
+blood build imagefast.cabi -o imagefast.wasm --target wasm32-unknown-unknown --emit cdylib --opt 3
+```
 
-Types: `ImageFast`, `ImageFastOptions`, `CallOptions`, `ImageFastError`, `ImageFastErrorCode`, `Dimensions`,
-`ThumbnailOptions`, `ThumbnailResult`, `BitmapOptions`, `BitmapResult`, `RawDecodeOptions`, `RawDecodeResult`,
-`PoolStats`, `Resampling`, `Fit`, `Size`, `ImageFastPlugin`, `PluginModule`, `Decoder`, `Decoded`, `DecodeOptions`,
-`Matcher`, `Container`, `Probed`, `ProbedFormat`.
+```js
+import { load } from './imagefast/web/loader.js';
 
-## Compared with
+const images = await load(fetch('imagefast.wasm')); // or the bytes: `await readFile('imagefast.wasm')` in Node
+const bytes = await (await fetch('photo.nef')).arrayBuffer();
+const { file, width, height } = await images.transcode(bytes, { width: 1024, type: 'image/webp', quality: 80 });
+const { data } = await images.thumbnail(bytes, { width: 256, height: 256, cover: true }); // RGBA, also in the small modules
+```
 
-From each project's README as of September 2026; sizes are min+gzip from bundlephobia; the two timing rows are from
-[BENCHMARKS.md](BENCHMARKS.md), each library with its defaults.
+For RAW files, `cameraJpeg(bytes, 1600)` gives the JPEG that the camera left in the file, its picture untouched and its
+orientation set right, and `cameraName(bytes)` the camera. If that was set to Adobe RGB, browsers show the JPEG a little
+dull; `thumbnail` converts it.
 
-|                             | imagefast                                                     | browser-image-compression 2.0 | pica 10                   | compressorjs 1.4 | blueimp-load-image 5.16 | exifr 7                  | image-size 2    |
-| --------------------------- | ------------------------------------------------------------- | ----------------------------- | ------------------------- | ---------------- | ----------------------- | ------------------------ | --------------- |
-| Off the main thread         | ✅ reused worker pool                                         | ✅ one worker per call        | ✅ resampling only        | ❌               | ❌                      | ✅ manual                | n/a             |
-| Takes a `File` or `Blob`    | ✅                                                            | ✅                            | ❌ needs a canvas         | ✅               | ✅                      | ❌ metadata only         | ❌ headers only |
-| Thumbnails                  | ✅                                                            | ✅                            | ✅ high-quality filters   | ✅               | ✅                      | ❌                       | ❌              |
-| Header-only dimensions      | ✅ 10 formats                                                 | ❌                            | ❌                        | ❌               | ❌                      | partial, from EXIF       | ✅ 20+ formats  |
-| EXIF orientation            | ✅                                                            | ✅                            | ❌                        | ✅ JPEG          | ✅                      | reads it                 | reads it        |
-| Camera RAW                  | ✅ plugin, 1,200+ cameras                                     | ❌                            | ❌                        | ❌               | ❌                      | ❌                       | ❌              |
-| TIFF, PSD, HEIC decode      | ✅ plugins                                                    | ❌                            | ❌                        | ❌               | ❌                      | ❌                       | sizes only      |
-| Runtime dependencies        | 0                                                             | 1                             | 2                         | 2                | 0                       | 0                        | 0               |
-| Size (gzip)                 | 6.8 KB + 4.5 KB worker                                        | 19.6 KB                       | 16.6 KB                   | 4.6 KB           | 9.1 KB                  | 26 KB                    | 4.2 KB          |
-| 40 × 12 MP → 1024 px        | 303 ms                                                        | 501 ms                        | 2,923 ms                  | 2,763 ms         | 2,585 ms                | n/a                      | n/a             |
-| Longest frame gap           | 17 ms                                                         | 18 ms                         | 228 ms                    | 119 ms           | 124 ms                  | n/a                      | n/a             |
-| Runs in                     | browser                                                       | browser                       | browser                   | browser          | browser                 | browser, Node            | Node, browser   |
+`transcode` writes `image/jpeg`, `image/webp`, `image/webp;lossless`, `image/avif`, `image/jxl`, `image/jxl;lossless`,
+`image/png`, `image/png;fast`, `image/gif`, `image/bmp`, `image/qoi`, `image/x-portable-anymap` and `image/x-tga`. Errors
+have a `code` such as `malformed` or `unsupported`. A call keeps its thread busy until it is done, so pages use a worker.
 
-On a server, use [sharp](https://sharp.pixelplumbing.com/). When final-quality downscaling matters more than
-throughput, pica's filters beat the browser's scaler that imagefast uses; the two combine well.
+### HEIC files
 
-## Develop
+Every build recognises them and tells their size, but only packages with `heic` in their name decode them, because you may
+need a licence for the patents on HEVC: see [PATENTS.md](PATENTS.md). Everything else is the same with them, down to the names
+of the functions, and all other files give the same pictures.
 
-Setup, tests and the WebAssembly build are in [CONTRIBUTING.md](CONTRIBUTING.md). New formats go in as plugins, never
-into the core worker.
+| Without HEIC | With HEIC |
+|---|---|
+| `imagefast.decode`, `imagefast.thumbnail` | `imagefast.heic.decode`, `imagefast.heic.thumbnail` |
+| `blood build imagefast.cli.main` | `blood build imagefast.heic.cli.main` |
+| `blood build imagefast.cabi`, for C and for WebAssembly | `blood build imagefast.heic.cabi` |
 
-## Licence
+A page that has the module without HEIC can load the small one, `imagefast.web.heic`, once `probe` says `heic`.
 
-imagefast is [MIT](LICENSE). The distributed files also contain third-party code with their own licences, listed in
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md): LibRaw 0.22.1 (CDDL 1.0) in `imagefast/raw`, UTIF and pako (MIT)
-in `imagefast/tiff`, and libheif with libde265 (LGPL-3), which `imagefast/heic` loads from `dist/libheif.js`, a
-separate and replaceable file with its licence next to it.
+### RAW files
+
+They hold what the sensor saw and nearly always a JPEG that the camera made of it. As usual, decoders and converters
+develop the sensor (`decode`, `convert` in the shell), while thumbnails take the camera's JPEG if it is large enough
+(`thumbnail`, `transcode`), which is two to five times faster. `camera_jpeg` in `pix.Options` and in `imagefast.Box` changes that,
+`--camera-jpeg` in the shell, `cameraJpeg: false` in JavaScript, and 2 among the flags in C.
+
+### Build options
+
+Build native code with `--lto thin`: without it the compiler cannot inline across object files, which costs up to 40 % of the
+speed.
+
+## Platforms
+
+Tested on Apple silicon, on Linux for ARM with glibc and with musl, on macOS and Linux for Intel under Rosetta, and as
+WebAssembly. All write the same bytes, with three exceptions in WebAssembly: developed RAW files, lossy JPEG XL and a few AVIF
+files. It cannot multiply and add without rounding in between, so single samples differ slightly there. Static libraries for
+iOS build and link but have not been run, and Windows is untested.
+
+Intel builds need a processor with AVX2 and FMA, builds for Linux on ARM one with ARMv8.2 and dot product, and browsers need
+SIMD: Chrome 91, Firefox 89, Safari 16.4 or later. With musl, as on Alpine, a picture takes about twice as long as with glibc.
+
+## Speed
+
+Each row names the fastest of 44 other libraries for that job, with its best time on one core or all. "Ours" uses all cores.
+"On one core" compares processor cycles and so leaves out what threads gain. Decoding ends in RGBA pixels. Measured on an
+Apple M3 Max: [bench/RESULTS.md](bench/RESULTS.md) has all jobs, [bench/README.md](bench/README.md) the libraries and rules.
+
+| Job | Fastest other library | Its time | Ours | Faster | On one core |
+|---|---|--:|--:|--:|--:|
+| JPEG decode, 12 MP | ImageIO, with the chip's JPEG decoder | 25.6 ms | 3.42 ms | 7.5x | 1.3x |
+| JPEG decode, 24 MP for 512 px | ImageIO, with the chip's JPEG decoder | 35.9 ms | 1.64 ms | 22x | 3.0x |
+| JPEG encode, 12 MP | libjpeg-turbo | 23.7 ms | 1.64 ms | 14x | 1.3x |
+| PNG decode, 12 MP photo | zune-png | 86.2 ms | 15.2 ms | 5.7x | 1.5x |
+| PNG encode, 12 MP, fastest level | png | 54.1 ms | 4.38 ms | 12x | 1.6x |
+| PNG encode, 12 MP, level 6 | mtpng, level 6 | 307 ms | 46.1 ms | 6.7x | 0.9x |
+| WebP decode, 12 MP lossy | libwebp | 116 ms | 96.2 ms | 1.2x | 1.1x |
+| WebP encode, 12 MP lossy | libwebp, method 4 | 817 ms | 21.1 ms | 39x | 4.1x |
+| AVIF decode, 12 MP | libavif with dav1d | 28.4 ms | 20.9 ms | 1.4x | 0.8x |
+| AVIF decode, 12 MP in 48 tiles | libheif with dav1d | 46.8 ms | 24.8 ms | 1.9x | 0.9x |
+| AVIF encode, 12 MP | libaom, speed 9 | 51.8 ms | 33.1 ms | 1.6x | 1.0x |
+| HEIC decode, 12 MP in 48 tiles | heic-rs | 29.6 ms | 14.1 ms | 2.1x | 1.9x |
+| JPEG XL decode, 12 MP lossy | libjxl | 27.1 ms | 22.6 ms | 1.2x | 1.2x |
+| JPEG XL encode, 12 MP lossless | libjxl, effort 1 | 6.21 ms | 10.5 ms | 0.6x | 0.4x |
+| JPEG XL encode, 12 MP lossless, small files | libjxl, effort 3 | 95.6 ms | 18.2 ms | 5.3x | 11x |
+| GIF decode, 12 MP | wuffs | 34.0 ms | 2.05 ms | 17x | 2.6x |
+| TIFF decode, 12 MP LZW | ImageIO | 105 ms | 11.1 ms | 9.4x | 3.4x |
+| RAW to RGB, CR2, 24 MP | Core Image, with the GPU | 113 ms | 18.7 ms | 6.0x | 6.5x |
+| RAW to RGB, CR3, 32 MP | rawler | 247 ms | 40.3 ms | 6.1x | 3.4x |
+| RAW to RGB, RW2, 20 MP | rawler | 79.7 ms | 8.41 ms | 9.5x | 5.2x |
+| RAW for 1024 px, CR2, from the sensor | Core Image, with the GPU | 85.9 ms | 6.41 ms | 13x | 10x |
+| RAW for 1024 px, CR2, the camera's JPEG | ImageIO | 32.9 ms | 2.42 ms | 14x | 1.9x |
+| Resize 12 MP to 1024 px, Lanczos3 | pic-scale | 2.29 ms | 0.59 ms | 3.9x | 2.6x |
+| 12 MP JPEG to 1024 px JPEG | ImageIO + libjpeg-turbo | 28.0 ms | 2.67 ms | 10x | 1.6x |
+| 24 MP JPEG to 512 px WebP | ImageIO + libwebp | 49.4 ms | 3.70 ms | 13x | 3.1x |
+
+16 of 54 jobs run at least ten times as fast as with the best other library. Most of that comes from using every core
+for one image, where most libraries use one. On one core the lead is mostly 1.1 to 3 times, and 3 to 10 times for
+developing RAW files and for writing lossy WebP; in seven jobs, reading AVIF among them, another library needs fewer cycles.
+A server that keeps every core busy with a file of its own gains that much and no more.
+
+Not every row is a clear win. Reading ordinary WebP photos, JPEG XL and AVIF is less than twice as fast, and libjxl at effort 1
+writes lossless JPEG XL 1.7 times as fast as this library, in files that are 18 % larger. ImageIO reads large JPEG files with
+a decoder in the chip. Against libjpeg-turbo, the fastest one in software, the lead is 11 times. libwebp is set to its
+default method 4. With its fastest, method 0, it needs 315 ms, for files that are 9 % larger than ours.
+
+Sixty files in twelve formats, in random order, become JPEGs of 1024 pixels in 372 ms with the same call for all. The fastest
+library for each step of each file, fourteen in all, takes 1451 ms, although choosing them and handing pixels from one to the
+next costs nothing there. On one core that is 2.3 times as much.
+
+WebAssembly runs on one thread. Against version 0.1.0 of the npm package, in Node:
+
+| File | npm package | These modules | Faster | Resized to 1024 px | To load, gzip: package / module |
+|---|--:|--:|--:|--:|--:|
+| HEIC, 12 MP in 48 tiles | 594 ms | 257 ms | 2.3x | 217 ms | 715 KB / 246 KB |
+| HEIC, 1280x720 | 33 ms | 13 ms | 2.6x | 15 ms | 715 KB / 246 KB |
+| TIFF, 12 MP LZW | 446 ms | 99 ms | 4.5x | 114 ms | 30 KB / 357 KB |
+| TIFF, 1080p Deflate | 97 ms | 16 ms | 6.1x | 24 ms | 30 KB / 357 KB |
+| PSD, 1080p | 28 ms | 6 ms | 4.9x | 13 ms | 1 KB / 198 KB |
+| RAW, CR2, half size | 598 ms | 97 ms | 6.2x | 86 ms | 410 KB / 976 KB |
+| RAW, NEF, half size | 222 ms | 35 ms | 6.3x | 33 ms | 410 KB / 976 KB |
+| RAW, ARW, half size | 112 ms | 33 ms | 3.3x | 30 ms | 410 KB / 976 KB |
+
+## Size
+
+The library for C is one file of 5.4 MB for Apple silicon after `strip -x`, or 2.8 MB with gzip; with HEIC it is 5.6 MB.
+It needs nothing but the system's C library. Seventeen libraries that are usual for the same formats, trimmed to this job and
+linked into one file, take 7.5 MB against 5.6 MB for this library, both with HEIC. Compiled for size, with `--opt s`, it is
+5.7 MB against 4.0 MB ([bench/README.md](bench/README.md#size)). The full WebAssembly module is 5.2 MB, or 2.0 MB with gzip.
+
+## Limits
+
+- Pictures have 8 bits per channel. High dynamic range is toned down to sRGB, deeper samples are rounded.
+- Of an animation or a file with several pages, only the first picture counts. Of an icon it is the largest.
+- Written files carry no metadata: thumbnails are upright and in sRGB, so they need none.
+- Developed RAW files get the camera's white balance and one tone curve for all makers, not the camera's own style. Only
+  the tone maps and tone curves that phones store in their DNG files are applied.
+- RAW files that are not developed give the JPEG inside, which can be small: Nikon's High Efficiency files, compressed files
+  of the Sony A7 V, Hasselblad multi-shot files, and files of the Nikon E5700 and the Sony F828.
+- Not read: video frames in HEIC, PSD files without a merged picture (they give the small preview inside), and TIFF with
+  LogLuv, ThunderScan, LZMA, or arithmetic-coded JPEG in several strips or tiles.
+- JPEG files whose height comes from a DNL marker (zero lines in the frame header) are refused.
+- Not written: HEIC, TIFF, PSD, RAW.
+- Time and memory depend on the size that a file claims for its picture, not on the size of the file. A few hundred bytes of
+  JPEG XL or arithmetic-coded JPEG can take minutes at the limit of 268 million pixels. For files from strangers set a lower
+  `max_pixels`, or call `probe` first.
+
+## Test
+
+```bash
+blood check && blood test
+node --test imagefast/web/loader.test.mjs
+```
+
+[DESIGN.md](DESIGN.md) explains the structure and the contracts, [bench/README.md](bench/README.md) the measurements.
+
+## Licence and patents
+
+The code is under the [MIT licence](LICENSE). Parts were adapted from other projects, which
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists with their licences.
+
+The MIT licence gives no rights under patents of third parties, and that matters for HEIC: its pictures are compressed with
+HEVC, which is covered by patents of many companies. If you distribute a product with the HEIC decoder, or offer it as a
+service, you may need a licence from them. That is why the decoder is [an option](#heic-files). [PATENTS.md](PATENTS.md) says
+which packages contain it, and holds the patent licence for AV1. Pass on these three files with every build.
+
+This product includes DNG technology under license by Adobe.

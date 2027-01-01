@@ -1,0 +1,158 @@
+/// Tables that take a scan decoder several symbols further with one lookup and without branches.
+///
+/// A decoder is in one of a few states: in front of the DC value of block `turn` of the MCU, or among its AC values.
+/// Its state selects a table, the next 11 bits select an entry, and the entry says what they hold.
+namespace pix.jpeg
+
+/// Tables of 2048 entries for each state. The last two are special: `SLOW` sends every symbol through
+/// [[Coder.symbol]], and in `IDLE` nothing happens.
+priv const TABLES: u64 = 8
+priv const SLOW: u64 = 6
+priv const IDLE: u64 = 7
+priv const STEPS: u64 = TABLES << 11
+
+/// The entry covers no symbol: either its code or value is too long, or it does not exist. Added to a position
+/// it sets a bit that valid positions never have. So does a value that would lie behind the end of the block.
+priv const RARE: u64 = 64
+/// Added to a position at the end of a block. Together with a value at the last place, after which no such
+/// symbol comes, it gives a rare position as well.
+priv const DONE: u64 = 129
+/// Most places one entry may move on by before the end of the block. Sums with a valid position stay below 128, so that
+/// the bit of `RARE` tells whether they left the block.
+priv const FAR: u64 = 63
+/// A state is a table, the turn from bit 9 on, and `AT_DC` in front of a block. Its upper half may hold anything.
+priv const AT_DC: u64 = 1 << 16
+priv const IDLE_STATE: u64 = IDLE | 15 << 9
+priv const IDLE_AFTER: u64 = IDLE_STATE | IDLE_STATE << 32
+
+/// Most bits one entry may use, so that three of them fit between two refills.
+priv const MOST: u64 = 18
+
+pub struct Machine {
+    pub steps: Vec<u64>,
+    /// For each turn the state among its AC values, and in the upper half the one in front of the next block.
+    pub after: [u64; 16] = [0; 16],
+    used: u64 = 0,
+}
+
+pub fn Machine.new() -> Machine {
+    let m = Machine { steps: Vec.filled<u64>(STEPS, 0) }
+    // Rare for both kinds of entries.
+    std.slice.fill(mut m.steps[SLOW << 11..IDLE << 11], RARE << 56 | RARE << 8)
+    m.after[15] = IDLE_AFTER
+    m
+}
+
+/// The state in front of block `turn` of an MCU with `count` blocks.
+pub fn Machine.start(m: view Machine, turn: u64, count: u64) -> u64 {
+    m.after[((if turn == 0 { count } else { turn }) - 1) & 15] >> 32
+}
+
+/// Adds a table and returns its number. A machine that is full takes the slow way.
+pub fn Machine.add(mut m: Machine, entry: u64 -> u64 from {}) -> u64 {
+    if m.used == SLOW { return SLOW }
+    let at = m.used << 11
+    for w in 0..2048u64 { m.steps[at + w] = entry(w) }
+    m.used += 1
+    m.used - 1
+}
+
+/// One symbol at the top of a window that has `room` bits left.
+@derive(Copy)
+priv struct Part { len: u64, run: u64, size: u64 }
+
+@overflow(wrap)
+priv fn part(entries: [u16; 6144], window: u64, room: u64) -> Option<Part> {
+    let e = entries[window & 2047].to_u64()
+    if e >= LONG || e == UNUSED || (e >> 8) > room { return .None }
+    .Some(Part { len: e >> 8, run: (e >> 4) & 15, size: e & 15 })
+}
+
+/// An entry for decoding: as many symbols as the window holds, with up to two values.
+///
+/// The value in bits 45..55 belongs at bits 26..33, relative to the position. The other one may have bits behind
+/// the window: they follow on the first `bits 6..11` bits, are left after a right shift by bits 12..17, exceed the
+/// value by bits 34..44, and belong at bits 18..25. The entry uses as many bits as its bits 0..5 say and moves the
+/// position by bits 56..63.
+///
+/// In progressive scans (`runs`) a symbol may declare several blocks empty; no entry covers those.
+///
+/// Both are always stored, the one from the table last. Without a second value the other one gets the same place;
+/// without a first one, a zero goes to a place that is still empty.
+@overflow(wrap)
+priv fn decoding_entry(dc: Option<view [u16; 6144]>, ac: [u16; 6144], window: u64, runs: bool) -> u64 {
+    let used: u64 = 0
+    let by: u64 = 0
+    let in_table: u64 = 1 << 26
+    let behind: u64 = 1 << 18
+    let (first, second) = (false, false)
+    let at_dc = dc is .Some(_)
+    while used < WINDOW {
+        let found = if dc is .Some(t) && at_dc { part(t, window << used, WINDOW - used) } else { part(ac, window << used, WINDOW - used) }
+        let .Some(a) = found else { break }
+        if at_dc && a.run > 0 { break }
+        let start = used + a.len
+        if runs && a.size == 0 && a.run > 0 && a.run < 15 { break }
+        // The place of a value, or of the last zero.
+        let place = if at_dc { 0 } else { by + a.run + 1 }
+        if place > FAR { break }
+        if a.size == 0 {
+            used = start
+            if at_dc {
+                at_dc = false
+            } else if a.run == 15 {
+                by = place
+            } else {
+                by += DONE
+                break
+            }
+            continue
+        }
+        let end = start + a.size
+        if end <= WINDOW && !first && !second {
+            let value = value_at(window << (53 + start), a.size).to_u64() & 2047
+            in_table = value << 45 | place << 26
+            behind = place << 18
+            first = true
+        } else if start < WINDOW && end <= MOST && a.size < 12 && !second {
+            // Its sign is still inside the window. Larger values, of pictures with 12 bits, take the slow way.
+            let negative = (window >> (WINDOW - 1 - start)) & 1 == 0
+            behind = start << 6 | (64 - a.size) << 12 | place << 18 | (if negative { (1 << a.size) - 1 } else { 0 }) << 34
+            if !first { in_table = (place + 1) << 26 }
+            second = true
+        } else {
+            break
+        }
+        used = end
+        by = place
+        at_dc = false
+    }
+    if used == 0 { RARE << 56 } else { used | in_table | behind | by << 56 }
+}
+
+/// An entry for running ahead: as many symbols as the window holds, of which only DC values matter.
+///
+/// Bits 0..5 count the bits, 8..15 say how far the position moves, and the rest is what the lane's sum grows by.
+@overflow(wrap)
+priv fn skipping_entry(dc: Option<view [u16; 6144]>, ac: [u16; 6144], comp: u64, window: u64) -> u64 {
+    let used: u64 = 0
+    let by: u64 = 0
+    let sum: u64 = 0
+    if dc is .Some(t) {
+        let .Some(a) = part(t, window, WINDOW) else { return RARE << 8 }
+        used = a.len + a.size
+        if used > WINDOW || a.run > 0 { return RARE << 8 }
+        sum = 1 + (value_at(window << (53 + a.len), a.size).to_u64() << (8 + comp * 13))
+    }
+    while used < WINDOW {
+        let .Some(a) = part(ac, window << used, WINDOW - used) else { break }
+        if used + a.len + a.size > MOST || by + a.run + 1 > FAR { break }
+        used += a.len + a.size
+        if a.size == 0 && a.run != 15 {
+            by += DONE
+            break
+        }
+        by += a.run + 1
+    }
+    if used == 0 { RARE << 8 } else { used | by << 8 | sum << 16 }
+}

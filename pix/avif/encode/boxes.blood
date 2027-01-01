@@ -1,0 +1,214 @@
+/// The boxes around the streams (ISO/IEC 14496-12, 23008-12 and the AV1 Image File Format).
+namespace pix.avif.encode
+
+priv fn put(mut out: Vec<u8>, value: u64, bytes: u64) { for i in 0..bytes { out.push((value >> (8 * (bytes - 1 - i)) & 255).to_u8()) } }
+
+/// Starts a box and returns its place for `close`.
+priv fn open(mut out: Vec<u8>, name: [u8]) -> u64 {
+    let at = out.len()
+    put(mut out, 0, 4)
+    out.push_bytes(name)
+    at
+}
+
+/// A box with a version and flags.
+priv fn open_full(mut out: Vec<u8>, name: [u8], version: u64) -> u64 {
+    let at = open(mut out, name)
+    put(mut out, version << 24, 4)
+    at
+}
+
+/// Fills in the size of a box that ends here.
+priv fn close(mut out: Vec<u8>, at: u64) {
+    let size = (out.len() - at).to_u32()
+    std.bytes.store_u32_be_slice(mut out, at, size)
+}
+
+/// A coded picture as an item of the file. The first one is the picture itself, the second its alpha channel.
+priv struct Item {
+    stream: pix.av1.encode.Coded,
+    /// Numbers of its properties, counted from 1, with bit 7 for those that a reader must understand.
+    properties: Vec<u8> = [],
+}
+
+priv const ESSENTIAL: u8 = 128
+
+/// How often to turn left by 90 degrees, and then the axis to mirror along: 0 swaps top and bottom, 1 left and right.
+priv fn turns(o: pix.Orientation) -> (u64, Option<u64>) {
+    match o {
+        .Up => (0, .None),
+        .FlipX => (0, .Some(1)),
+        .Rotate180 => (2, .None),
+        .FlipY => (0, .Some(0)),
+        .Transpose => (1, .Some(0)),
+        .Rotate90 => (3, .None),
+        .Transverse => (3, .Some(0)),
+        .Rotate270 => (1, .None),
+    }
+}
+
+/// Bits per sample of each channel.
+priv fn write_depths(mut out: Vec<u8>, c: pix.av1.encode.Coded) {
+    let depths = open_full(mut out, b"pixi", 0)
+    let channels: u64 = if c.color.mono { 1 } else { 3 }
+    put(mut out, channels, 1)
+    for _ in 0..channels { put(mut out, 8, 1) }
+    close(mut out, depths)
+}
+
+/// What a decoder has to be able to do.
+priv fn write_config(mut out: Vec<u8>, c: pix.av1.encode.Coded) {
+    let config = open(mut out, b"av1C")
+    // Version 1, profile 0, 8 bits per sample, half the chroma along both axes, no presentation delay.
+    put(mut out, 0x81, 1)
+    put(mut out, c.level, 1)
+    put(mut out, if c.color.mono { 0x1c } else { 0x0c }, 1)
+    put(mut out, 0, 1)
+    close(mut out, config)
+}
+
+/// Colours by their numbers.
+priv fn write_colors(mut out: Vec<u8>, c: pix.av1.encode.Coded) {
+    let colors = open(mut out, b"colr")
+    out.push_bytes(b"nclx")
+    put(mut out, c.color.primaries.to_u64(), 2)
+    put(mut out, c.color.transfer.to_u64(), 2)
+    put(mut out, c.color.matrix.to_u64(), 2)
+    put(mut out, if c.color.full_range { 0x80 } else { 0 }, 1)
+    close(mut out, colors)
+}
+
+/// The property boxes and which item has which; `n` is the number of the last one.
+priv fn write_properties(mut out: Vec<u8>, mut items: Vec<Item>, w: u32, h: u32, options: Options) {
+    let container = open(mut out, b"ipco")
+    let n: u8 = 0
+    let size = open_full(mut out, b"ispe", 0)
+    put(mut out, w.to_u64(), 4)
+    put(mut out, h.to_u64(), 4)
+    close(mut out, size)
+    n += 1
+    for i in mut items { i.properties.push(n) }
+    for k in 0..items.len() {
+        write_depths(mut out, items[k].stream)
+        write_config(mut out, items[k].stream)
+        items[k].properties.push(n + 1)
+        items[k].properties.push(n + 2 | ESSENTIAL)
+        n += 2
+        if k == 1 {
+            let kind = open_full(mut out, b"auxC", 0)
+            out.push_bytes(b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha\0")
+            close(mut out, kind)
+            n += 1
+            items[k].properties.push(n)
+            continue
+        }
+        if options.icc.len() > 0 {
+            let profile = open(mut out, b"colr")
+            out.push_bytes(b"prof")
+            out.push_bytes(options.icc)
+            close(mut out, profile)
+            n += 1
+            items[k].properties.push(n)
+        }
+        write_colors(mut out, items[k].stream)
+        n += 1
+        items[k].properties.push(n)
+    }
+    let (angle, axis) = turns(options.orientation)
+    if angle > 0 {
+        let turn = open(mut out, b"irot")
+        put(mut out, angle, 1)
+        close(mut out, turn)
+        n += 1
+        for i in mut items { i.properties.push(n | ESSENTIAL) }
+    }
+    if axis is .Some(a) {
+        let mirror = open(mut out, b"imir")
+        put(mut out, a, 1)
+        close(mut out, mirror)
+        n += 1
+        for i in mut items { i.properties.push(n | ESSENTIAL) }
+    }
+    close(mut out, container)
+
+    let table = open_full(mut out, b"ipma", 0)
+    put(mut out, items.len(), 4)
+    for k in 0..items.len() {
+        put(mut out, k + 1, 2)
+        put(mut out, items[k].properties.len(), 1)
+        out.push_bytes(items[k].properties)
+    }
+    close(mut out, table)
+}
+
+/// The whole file. The data of the alpha channel comes first, so that a reader has it with the first rows of the picture.
+priv fn write_file(mut items: Vec<Item>, w: u32, h: u32, options: Options) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(1024 + options.icc.len())
+    let kind = open(mut out, b"ftyp")
+    out.push_bytes(b"avif")
+    put(mut out, 0, 4)
+    out.push_bytes(b"avifmif1miaf")
+    // The baseline profile ends at level 5.1.
+    if items[0].stream.level <= 13 { out.push_bytes(b"MA1B") }
+    close(mut out, kind)
+
+    let meta = open_full(mut out, b"meta", 0)
+    let handler = open_full(mut out, b"hdlr", 0)
+    put(mut out, 0, 4)
+    out.push_bytes(b"pict")
+    for _ in 0..13 { out.push(0) }
+    close(mut out, handler)
+    let primary = open_full(mut out, b"pitm", 0)
+    put(mut out, 1, 2)
+    close(mut out, primary)
+
+    let places = open_full(mut out, b"iloc", 0)
+    // Offsets and lengths have four bytes, and there is no base.
+    put(mut out, 0x4400, 2)
+    put(mut out, items.len(), 2)
+    let offsets: Vec<u64> = []
+    for k in 0..items.len() {
+        put(mut out, k + 1, 2)
+        put(mut out, 0, 2)
+        put(mut out, 1, 2)
+        offsets.push(out.len())
+        put(mut out, 0, 4)
+        put(mut out, items[k].stream.data.len(), 4)
+    }
+    close(mut out, places)
+
+    let infos = open_full(mut out, b"iinf", 0)
+    put(mut out, items.len(), 2)
+    for k in 0..items.len() {
+        let info = open_full(mut out, b"infe", 2)
+        put(mut out, k + 1, 2)
+        put(mut out, 0, 2)
+        out.push_bytes(b"av01\0")
+        close(mut out, info)
+    }
+    close(mut out, infos)
+    if items.len() > 1 {
+        let references = open_full(mut out, b"iref", 0)
+        let link = open(mut out, b"auxl")
+        put(mut out, 2, 2)
+        put(mut out, 1, 2)
+        put(mut out, 1, 2)
+        close(mut out, link)
+        close(mut out, references)
+    }
+    let properties = open(mut out, b"iprp")
+    write_properties(mut out, mut items, w, h, options)
+    close(mut out, properties)
+    close(mut out, meta)
+
+    let data = open(mut out, b"mdat")
+    let k = items.len()
+    while k > 0 {
+        k -= 1
+        let start = out.len().to_u32()
+        std.bytes.store_u32_be_slice(mut out, offsets[k], start)
+        out.push_bytes(items[k].stream.data)
+    }
+    close(mut out, data)
+    out
+}

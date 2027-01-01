@@ -1,0 +1,51 @@
+/// Times resizing on its own, with the filter named by `--filter`: RGBA (`resize`), or the same picture as 4:2:0 planes,
+/// to planes (`planes`) or to RGBA (`planes-to-rgba`).
+namespace pix.resize.bench
+
+priv fn filter_named(name: str) -> pix.resize.Filter fails { pix.harness.Error } {
+    match name {
+        "box" => .Box,
+        "bilinear" => .Bilinear,
+        "bicubic" => .Bicubic,
+        "lanczos3" => .Lanczos3,
+        _ => fail .Usage,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, pix.harness.Error } {
+    provide { std.tasks.PoolTasks } {
+        let job = pix.harness.Job.parse(std.os.args())?
+        let filter = filter_named(job.filter)?
+        let (w, h) = (job.number(4)?, job.number(5)?)
+        let source = pix.harness.read_rgba(job, 1)?
+        match job.args[0] {
+            "resize" => pix.harness.run(job, "pix.resize") {
+                output(pix.resize.resize_samples(.Rgba, source.data.view_of(), source.w, source.h, w, h, filter))
+            }?,
+            "planes" => {
+                let planes = planes_of(source)
+                pix.harness.run(job, "pix.resize") {
+                    match pix.resize.resize(planes, w, h, filter) {
+                        .Planar(yuv) => pix.harness.Output { w, h, bytes: move yuv.y.data },
+                        .Packed(r) => output(move r),
+                    }
+                }?
+            },
+            "planes-to-rgba" => {
+                let planes = planes_of(source)
+                pix.harness.run(job, "pix.resize") { output(pix.resize.resize_to_rgba(planes, w, h, filter)) }?
+            },
+            _ => fail .Usage,
+        }
+        0
+    }
+}
+
+/// Opaque, as from a JPEG file.
+priv fn planes_of(r: pix.Raster) -> pix.Pixels {
+    let yuv = pix.color.rgba_to_yuv(r, .S420, .Bt601, true)
+    yuv.alpha = .None
+    .Planar(move yuv)
+}
+
+priv fn output(move r: pix.Raster) -> pix.harness.Output { pix.harness.Output { w: r.w, h: r.h, bytes: move r.data } }

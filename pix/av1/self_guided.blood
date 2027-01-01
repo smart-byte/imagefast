@@ -1,0 +1,153 @@
+/// The self-guided restoration filter: one or two box filters that keep edges, mixed with the picture (AV1 section 7.17.3).
+namespace pix.av1
+
+/// Weight and scaled mean of the box around each sample, from one before the patch to one after it, and sums along rows.
+priv struct Boxes { sums: [i16; 5600], squares: [i32; 5600], weight: [i16; 5280], mean: [i32; 5280] }
+
+/// Rows of `Boxes` are 80 entries long, and the sample at 0, 0 of the patch lies at 80 + 8.
+priv const ROW: u64 = 80
+
+@overflow(wrap)
+pub fn Patch.self_guided(mut s: Patch, set: u64, weights: [i8; 2], mut out: Plane, x: u64, y: u64) {
+    let (large, small) = (SGR_PARAMS[set * 2 & 31].to_i32(), SGR_PARAMS[set * 2 + 1 & 31].to_i32())
+    if large > 0 {
+        s.find_boxes(2, large)
+        s.large_detail()
+    }
+    if small > 0 {
+        s.find_boxes(1, small)
+        s.small_detail()
+    }
+    // The weight of a filter that did not run is zero.
+    let first = std.simd.i32x8.splat(weights[0].to_i32())
+    let second = std.simd.i32x8.splat(if small > 0 { 128 - weights[0].to_i32() - weights[1].to_i32() } else { 0 })
+    let max = std.simd.i32x8.splat((1i32 << s.depth.to_i32()) - 1)
+    for i in 0..s.h {
+        let to = out.at(x, y + i)
+        let k: u64 = 0
+        while k < s.w {
+            let v = std.simd.i32x8.load_slice(s.detail[0], i * 64 + k) * first + std.simd.i32x8.load_slice(s.detail[1], i * 64 + k) * second
+            let change = (v + std.simd.i32x8.splat(1024)) >> std.simd.i32x8.splat(11)
+            let sum = change + std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(s.p, PATCH_FIRST + i * PATCH_STRIDE + k))
+            let v = std.simd.i32x8.min(std.simd.i32x8.max(sum, std.simd.i32x8.splat(0)), max)
+            put_some(mut out.data, to + k, pix.simd.narrow_i16(v), s.w - k)
+            k += 8
+        }
+    }
+}
+
+/// Works out all boxes of `2 * reach + 1` samples squared; for the larger size only every second row.
+@overflow(wrap)
+priv fn Patch.find_boxes(mut s: Patch, reach: u64, strength: i32) {
+    let size = 2 * reach + 1
+    // Sums and sums of squares along the rows, then down the columns.
+    for row in 2 - reach..s.h + 4 + reach {
+        let k: u64 = 0
+        while k < s.w + 2 {
+            let (sum, square) = (std.simd.i16x8.splat(0), std.simd.i32x8.splat(0))
+            for j in 0..size {
+                let v = std.simd.i16x8.load_slice(s.p, row * PATCH_STRIDE + 7 + k - reach + j)
+                sum = sum + v
+                square = square + std.simd.i32x8.widen_i16(v) * std.simd.i32x8.widen_i16(v)
+            }
+            std.simd.i16x8.store_slice(sum, mut s.boxes.sums, row * ROW + k)
+            std.simd.i32x8.store_slice(square, mut s.boxes.squares, row * ROW + k)
+            k += 8
+        }
+    }
+    let row: u64 = 0
+    while row < s.h + 2 {
+        let k: u64 = 0
+        while k < s.w + 2 {
+            let (sum, square) = (std.simd.i32x8.splat(0), std.simd.i32x8.splat(0))
+            for i in 0..size {
+                let at = (row + 2 - reach + i) * ROW + k
+                sum = sum + std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(s.boxes.sums, at))
+                square = square + std.simd.i32x8.load_slice(s.boxes.squares, at)
+            }
+            s.boxes.finish(row * ROW + 7 + k, sum, square, size, strength, (s.depth - 8).to_i32())
+            k += 8
+        }
+        row += reach
+    }
+}
+
+/// Weight and mean of eight boxes from their sums. Products may need all 32 bits, so shifts drop the copies of the sign.
+@inline(always) @overflow(wrap)
+priv fn Boxes.finish(mut b: Boxes, at: u64, sum: simd<i32, 8>, square: simd<i32, 8>, size: u64, strength: i32, extra: i32) {
+    let zero = std.simd.i32x8.splat(0)
+    let a = (square + std.simd.i32x8.splat((1i32 << (2 * extra)) >> 1)) >> std.simd.i32x8.splat(2 * extra)
+    let m = (sum + std.simd.i32x8.splat((1i32 << extra) >> 1)) >> std.simd.i32x8.splat(extra)
+    let spread = std.simd.i32x8.max(a * std.simd.i32x8.splat((size * size).to_i32()) - m * m, zero)
+    let z = ((spread * std.simd.i32x8.splat(strength) + std.simd.i32x8.splat(1 << 19)) >> std.simd.i32x8.splat(20)) & std.simd.i32x8.splat(0xfff)
+    let weight = box_weights(std.simd.i32x8.min(z, std.simd.i32x8.splat(255)))
+    let one_by_n = std.simd.i32x8.splat(if size == 5 { 164 } else { 455 })
+    let mean = ((weight * sum * one_by_n + std.simd.i32x8.splat(2048)) >> std.simd.i32x8.splat(12)) & std.simd.i32x8.splat(0xfffff)
+    std.simd.i16x8.store_slice(pix.simd.narrow_i16(weight), mut b.weight, at)
+    std.simd.i32x8.store_slice(mean, mut b.mean, at)
+}
+
+/// 256 / (z + 1), rounded, but 255 for 0 and 0 for 255.
+@inline(always) @overflow(wrap)
+priv fn box_weights(z: simd<i32, 8>) -> simd<i32, 8> {
+    let next = (z + std.simd.i32x8.splat(1)).to_f32()
+    let q = (std.simd.f32x8.splat(256.0) / next + std.simd.f32x8.splat(0.5)).to_i32()
+    let q = std.simd.i32x8.min(q, std.simd.i32x8.splat(255))
+    std.simd.i32x8.select(z == std.simd.i32x8.splat(255), std.simd.i32x8.splat(0), q)
+}
+
+/// Eight entries of a row of boxes around an index: the centre times `middle` plus both neighbours times `side`.
+@inline(always) @overflow(wrap)
+priv fn three(v: [i32; 5280], at: u64, middle: i32, side: i32) -> simd<i32, 8> {
+    let ends = std.simd.i32x8.load_slice(v, at - 1) + std.simd.i32x8.load_slice(v, at + 1)
+    std.simd.i32x8.load_slice(v, at) * std.simd.i32x8.splat(middle) + ends * std.simd.i32x8.splat(side)
+}
+
+/// The same for weights.
+@inline(always) @overflow(wrap)
+priv fn three_weights(v: [i16; 5280], at: u64, middle: i16, side: i16) -> simd<i16, 8> {
+    let ends = std.simd.i16x8.load_slice(v, at - 1) + std.simd.i16x8.load_slice(v, at + 1)
+    std.simd.i16x8.load_slice(v, at) * std.simd.i16x8.splat(middle) + ends * std.simd.i16x8.splat(side)
+}
+
+/// The difference between the smoothed and the given samples, in 16ths.
+@inline(always) @overflow(wrap)
+priv fn Patch.difference(s: Patch, i: u64, k: u64, weight: simd<i16, 8>, mean: simd<i32, 8>, bits: i32) -> simd<i32, 8> {
+    let v = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(s.p, PATCH_FIRST + i * PATCH_STRIDE + k))
+    (mean - std.simd.i32x8.widen_i16(weight) * v + std.simd.i32x8.splat(1i32 << (bits - 1))) >> std.simd.i32x8.splat(bits)
+}
+
+@overflow(wrap)
+priv fn Patch.small_detail(mut s: Patch) {
+    for i in 0..s.h {
+        let k: u64 = 0
+        while k < s.w {
+            let at = (i + 1) * ROW + 8 + k
+            let weight = three_weights(s.boxes.weight, at - ROW, 4, 3) + three_weights(s.boxes.weight, at, 4, 4) + three_weights(s.boxes.weight, at + ROW, 4, 3)
+            let mean = three(s.boxes.mean, at - ROW, 4, 3) + three(s.boxes.mean, at, 4, 4) + three(s.boxes.mean, at + ROW, 4, 3)
+            let d = s.difference(i, k, weight, mean, 9)
+            std.simd.i32x8.store_slice(d, mut s.detail[1], i * 64 + k)
+            k += 8
+        }
+    }
+}
+
+/// Even rows lie between two rows of boxes, odd ones on one.
+@overflow(wrap)
+priv fn Patch.large_detail(mut s: Patch) {
+    for i in 0..s.h {
+        let k: u64 = 0
+        while k < s.w {
+            let at = (i + 1) * ROW + 8 + k
+            let d = if i & 1 == 0 {
+                let weight = three_weights(s.boxes.weight, at - ROW, 6, 5) + three_weights(s.boxes.weight, at + ROW, 6, 5)
+                let mean = three(s.boxes.mean, at - ROW, 6, 5) + three(s.boxes.mean, at + ROW, 6, 5)
+                s.difference(i, k, weight, mean, 9)
+            } else {
+                s.difference(i, k, three_weights(s.boxes.weight, at, 6, 5), three(s.boxes.mean, at, 6, 5), 8)
+            }
+            std.simd.i32x8.store_slice(d, mut s.detail[0], i * 64 + k)
+            k += 8
+        }
+    }
+}

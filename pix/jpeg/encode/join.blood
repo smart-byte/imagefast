@@ -1,0 +1,161 @@
+// Kernel: shifts a bit string to its place and stuffs a zero after each 0xFF, sixteen bytes at a time.
+// Reference: pix/jpeg/encode/join_tests.blood#reference_join
+// Test: pix/jpeg/encode/join_tests.blood#bands of any length join like one bit string
+namespace pix.jpeg.encode
+
+/// A range of bits of one band and what stands before and after it in the file.
+@derive(Copy)
+priv struct Piece {
+    band: u64,
+    from: u64,
+    to: u64,
+    /// The last `count` bits before this piece, which did not fill a byte.
+    carry: u64,
+    count: u64,
+    /// The interval or the scan ends here: one bits fill the last byte.
+    ends: bool,
+    /// Restart marker that follows; 0 for none.
+    marker: u8,
+}
+
+/// The bytes of one scan after the other, in parts: one for each band, and one more for each cut in it. Every part is
+/// shifted and stuffed on its own, in parallel.
+priv fn join_bits(bands: [Bits]) -> Vec<Vec<u8>> needs { std.tasks.Tasks } {
+    std.tasks.par_map_dynamic(plan(bands).view_of(), 1) { piece => stuffed(bands[piece.band].bytes, piece) }
+}
+
+/// Bytes that one task copies.
+priv const COPY_CHUNK: u64 = 262_144
+
+/// All parts in one piece. Large files are copied in parallel, for the sake of the page faults more than of the copying.
+priv fn concat(parts: [Vec<u8>]) -> Vec<u8> needs { std.tasks.Tasks } {
+    let ends = Vec.with_capacity<u64>(parts.len())
+    let total: u64 = 0
+    for part in parts {
+        total += part.len()
+        ends.push(total)
+    }
+    let out = Vec.filled<u8>(total, 0)
+    std.tasks.par_for_chunks_mut<u8>(mut out.view_of_mut(), COPY_CHUNK) { c, mut chunk =>
+        let from = c * COPY_CHUNK
+        let to = from + chunk.len()
+        for i in 0..parts.len() {
+            let start = ends[i] - parts[i].len()
+            if ends[i] <= from || start >= to { continue }
+            let (a, b) = (std.num.max(start, from), std.num.min(ends[i], to))
+            std.slice.copy_bytes(mut chunk[a - from..b - from], parts[i][a - start..b - start])
+        }
+    }
+    out
+}
+
+/// Walks over the ends of all pieces, which gives each one the bits that the pieces before it left over.
+priv fn plan(bands: [Bits]) -> Vec<Piece> {
+    let pieces = Vec.with_capacity<Piece>(bands.len())
+    let carry: u64 = 0
+    let count: u64 = 0
+    let restarts: u64 = 0
+    for b in 0..bands.len() {
+        let from: u64 = 0
+        for c in 0..bands[b].cuts.len() + 1 {
+            let cut = c < bands[b].cuts.len()
+            let to = if cut { bands[b].cuts[c] } else { bands[b].len }
+            let ends = cut || bands[b].ends
+            let marker = if cut { 0xD0 + (restarts % 8).to_u8() } else { 0u8 }
+            let piece = Piece { band: b, from, to, carry, count, ends, marker }
+            if cut { restarts += 1 }
+            carry = if ends { 0 } else { piece.leftover(bands[b].bytes) }
+            count = if ends { 0 } else { (count + to - from) % 8 }
+            from = to
+            pieces.push(piece)
+        }
+    }
+    pieces
+}
+
+/// The bits after the last whole byte.
+priv fn Piece.leftover(p: Piece, bytes: [u8]) -> u64 {
+    let count = (p.count + p.to - p.from) % 8
+    let fresh = std.num.min(count, p.to - p.from)
+    ((p.carry << fresh) | peek(bytes, p.to - fresh, fresh)) & ((1u64 << count) - 1)
+}
+
+/// `count` bits, at most 8, from bit `at` on.
+priv fn peek(bytes: [u8], at: u64, count: u64) -> u64 {
+    if count == 0 { return 0 }
+    let first = bytes[at / 8].to_u64() << 8
+    let v = if at % 8 + count > 8 { first | bytes[at / 8 + 1].to_u64() } else { first }
+    (v >> (16 - at % 8 - count)) & ((1u64 << count) - 1)
+}
+
+/// The whole bytes of a piece behind its carry, the filled last byte if it ends, and its marker.
+@overflow(wrap)
+priv fn stuffed(src: [u8], p: Piece) -> Vec<u8> {
+    let bits = p.count + p.to - p.from
+    let whole = bits / 8
+    let out = Vec.with_capacity<u8>(whole + whole / 64 + 16)
+    let stage: [u8; 1024] = [0; 1024]
+    let n: u64 = 0
+    let done: u64 = 0
+    if whole > 0 && p.count > 0 {
+        n = put_stuffed(mut stage, n, (p.carry << (8 - p.count)) | peek(src, p.from, 8 - p.count))
+        done = 1
+    }
+    // From here on every byte comes from the source alone, `skew` bits after a byte boundary.
+    let bit = p.from + 8 * done - p.count
+    let skew = bit % 8
+    let at = bit / 8
+    let left = std.simd.u8x16.splat(skew.to_u8())
+    let right = std.simd.u8x16.splat((7 - skew).to_u8())
+    let one = std.simd.u8x16.splat(1)
+    while done + 16 <= whole && at + 17 <= src.len() {
+        let bytes = (std.simd.u8x16.load(src, at) << left) | ((std.simd.u8x16.load(src, at + 1) >> right) >> one)
+        std.simd.u8x16.store(bytes, mut stage, n)
+        let step: u64 = 16
+        n += 16
+        let full = std.simd.boolx16.bitmask(bytes == std.simd.u8x16.splat(255))
+        if full != 0 {
+            // Only the bytes up to the first 0xFF stay; the rest comes again after its zero.
+            step = full.trailing_zeros().to_u64() + 1
+            n = n - 16 + step
+            stage[n & 1023] = 0
+            n += 1
+        }
+        at += step
+        done += step
+        if n > 1000 {
+            out.push_bytes(stage[..n])
+            n = 0
+        }
+    }
+    for _ in done..whole {
+        if n > 1000 {
+            out.push_bytes(stage[..n])
+            n = 0
+        }
+        n = put_stuffed(mut stage, n, peek(src, at * 8 + skew, 8))
+        at += 1
+    }
+    if p.ends && bits % 8 > 0 {
+        if n > 1000 {
+            out.push_bytes(stage[..n])
+            n = 0
+        }
+        let free = 8 - bits % 8
+        n = put_stuffed(mut stage, n, (p.leftover(src) << free) | ((1u64 << free) - 1))
+    }
+    out.push_bytes(stage[..n])
+    if p.marker != 0 {
+        out.push(0xFF)
+        out.push(p.marker)
+    }
+    out
+}
+
+@inline(always) @overflow(wrap)
+priv fn put_stuffed(mut stage: [u8; 1024], n: u64, b: u64) -> u64 {
+    stage[n & 1023] = b.to_u8()
+    if b != 255 { return n + 1 }
+    stage[(n + 1) & 1023] = 0
+    n + 2
+}

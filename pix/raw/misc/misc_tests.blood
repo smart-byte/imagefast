@@ -1,0 +1,99 @@
+namespace pix.raw.misc
+
+priv fn put_be16(mut out: Vec<u8>, v: u64) {
+    out.push((v >> 8).to_u8())
+    out.push((v & 255).to_u8())
+}
+
+priv fn put_be32(mut out: Vec<u8>, v: u64) {
+    put_be16(mut out, v >> 16)
+    put_be16(mut out, v & 65535)
+}
+
+/// A minimal MRW file: header, PRD and WBG blocks, the image block head, then `data`.
+/// `wb` holds the red, first green, second green and blue gains.
+priv fn mrw_file(w: u64, h: u64, stored: u8, used: u8, wb: [u64], data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let magic: [u8; 4] = [0, 77, 82, 77]
+    let prd: [u8; 4] = [0, 80, 82, 68]
+    let wbg: [u8; 4] = [0, 87, 66, 71]
+    for b in magic { out.push(b) }
+    put_be32(mut out, 8 + 8 + 24 + 8 + 12)
+    for b in prd { out.push(b) }
+    put_be32(mut out, 24)
+    for _ in 0..8 { out.push(0) }
+    put_be16(mut out, h)
+    put_be16(mut out, w)
+    put_be16(mut out, 0)
+    put_be16(mut out, 0)
+    out.push(stored)
+    out.push(used)
+    for _ in 0..6 { out.push(0) }
+    for b in wbg { out.push(b) }
+    put_be32(mut out, 12)
+    for _ in 0..4 { out.push(0) }
+    for g in wb { put_be16(mut out, g) }
+    for _ in 0..8 { out.push(0) }
+    for b in data { out.push(b) }
+    out
+}
+
+test "a packed 12-bit pair unpacks to two samples" {
+    provide { std.tasks.PoolTasks } {
+        let file = mrw_file(2, 2, 12, 12, [408, 256, 256, 450], [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc])
+        assert sniff(file)
+        let r = read(file)?
+        assert r.w == 2 && r.h == 2
+        assert r.samples[0] == 0x123 && r.samples[1] == 0x456
+        assert r.samples[2] == 0x789 && r.samples[3] == 0xabc
+        assert r.white == 4095
+        assert r.gains[0] == 1.59375 && r.gains[1] == 1.0 && r.gains[2] == 1.7578125
+    }
+}
+
+test "16-bit words are big-endian" {
+    provide { std.tasks.PoolTasks } {
+        let file = mrw_file(2, 1, 16, 12, [256, 256, 256, 256], [0x0f, 0xff, 0x00, 0x01])
+        let r = read(file)?
+        assert r.samples[0] == 4095 && r.samples[1] == 1
+    }
+}
+
+test "truncated samples are malformed" {
+    provide { std.tasks.PoolTasks } {
+        let file = mrw_file(2, 2, 12, 12, [256, 256, 256, 256], [0x12, 0x34])
+        let r = try read(file)
+        assert r.err() == .Some(.Malformed)
+    }
+}
+
+test "unknown sample widths are unsupported" {
+    provide { std.tasks.PoolTasks } {
+        let file = mrw_file(2, 1, 14, 12, [256, 256, 256, 256], [0x12, 0x34, 0x56, 0x78])
+        let r = try read(file)
+        assert r.err() == .Some(.Unsupported)
+    }
+}
+
+test "every prefix and a seeded set of byte flips end in a value or an error" {
+    provide { std.tasks.PoolTasks } {
+        let file = mrw_file(
+            4, 3, 12, 12, [408, 256, 256, 450],
+            [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc],
+        )
+        for n in 0..file.len() {
+            let _ = try read(file[0..n])
+        }
+        let seed: u64 = 1
+        for _ in 0..400 {
+            seed = (seed * 75 + 74) % 65537
+            let at = seed % file.len()
+            let saved = file[at]
+            file[at] = (seed % 256).to_u8()
+            let _ = try read(file[0..file.len()])
+            file[at] = saved
+        }
+        let whole = read(file)?
+        assert whole.w == 4 && whole.h == 3
+    }
+}

@@ -1,0 +1,84 @@
+/// DNG: lossy blocks, baseline JPEGs of 8-bit linear RGB or a single plane. The second opcode list
+/// of such files turns the samples back into linear light. Cinema cameras write mosaics with 12 bits.
+namespace pix.raw.dng
+
+priv const FIX_R_CR: i32 = 91881
+priv const FIX_G_CB: i32 = 22554
+priv const FIX_G_CR: i32 = 46802
+priv const FIX_B_CB: i32 = 116130
+
+priv fn decode_lossy(src: [u8], l: Layout, c: Chunk, mut out: [u16], stride: u64) needs { std.tasks.Tasks } fails { pix.Error } {
+    if l.bits > 8 { return decode_deep(src, l, c, mut out, stride)? }
+    let info = pix.jpeg.probe(src)?
+    let w = info.w.to_u64()
+    let h = info.h.to_u64()
+    // The JPEG has at least the visible part of the block and at most the whole block.
+    if w < c.w || h < c.h || w > l.full_w || h > l.full_h || w * h / 1024 > src.len() { fail .Malformed }
+    let image = pix.jpeg.decode_with_tables(src, l.jpeg_tables, false, pix.jpeg.MOST_SCANS_OF_MANY, 1, w * h)?
+    place_lossy(image, l.spp, c.w, c.h, mut out, stride)?
+}
+
+/// A mosaic of 12 bits. A line of the JPEG holds two rows of the block side by side, so that photosites of one colour lie
+/// on top of each other, or just one row.
+priv fn decode_deep(src: [u8], l: Layout, c: Chunk, mut out: [u16], stride: u64) needs { std.tasks.Tasks } fails { pix.Error } {
+    if l.spp != 1 { fail .Malformed }
+    let s = pix.jpeg.samples(src, l.full_w * l.full_h)?
+    if s.w.to_u64() % l.full_w != 0 || s.data.len() < l.full_w * c.h { fail .Malformed }
+    for y in 0..c.h { std.slice.copy_from(mut out[y * stride..y * stride + c.w], s.data[y * l.full_w..y * l.full_w + c.w]) }
+}
+
+/// Writes the first `h` rows of `w` pixels as red, green and blue, or as the single plane.
+priv fn place_lossy(image: pix.Image, spp: u64, w: u64, h: u64, mut out: [u16], stride: u64) fails { pix.Error } {
+    match image.pixels {
+        .Packed(r) => {
+            if spp != 1 || r.layout != .Gray { fail .Malformed }
+            for y in 0..h {
+                for x in 0..w { out[y * stride + x] = r.data[y * r.stride() + x].to_u16() }
+            }
+        },
+        .Planar(p) => {
+            if spp != 3 { fail .Malformed }
+            for y in 0..h {
+                let rows = LossyRows {
+                    luma: p.y.data.view_of()[y * p.y.stride..y * p.y.stride + w],
+                    cb: chroma_row(p.cb, p, y), cr: chroma_row(p.cr, p, y), same: p.cb.w == p.w && p.cr.w == p.w, wide: p.w.to_u64(),
+                }
+                let at = y * stride
+                if p.matrix == .Identity { rgb_row(rows, true, mut out[at..at + w * 3]) } else { rgb_row(rows, false, mut out[at..at + w * 3]) }
+            }
+        },
+    }
+}
+
+/// One row of the three planes. Chroma of another width than `wide` is taken from the nearest sample.
+@derive(Copy)
+priv struct LossyRows { luma: [u8], cb: [u8], cr: [u8], same: bool, wide: u64 }
+
+priv fn chroma_row(c: pix.Plane, p: pix.Yuv, y: u64) -> [u8] {
+    let at = y * c.h.to_u64() / p.h.to_u64() * c.stride
+    c.data.view_of()[at..at + c.w.to_u64()]
+}
+
+@inline(always)
+priv fn rgb_row(r: LossyRows, plain: bool, mut out: [u16]) {
+    for x in 0..r.luma.len() {
+        let u = r.cb[if r.same { x } else { x * r.cb.len() / r.wide }].to_i32()
+        let v = r.cr[if r.same { x } else { x * r.cr.len() / r.wide }].to_i32()
+        let a = r.luma[x].to_i32()
+        let rgb = if plain { [v, a, u] } else { rgb_of(a, u - 128, v - 128) }
+        out[x * 3] = rgb[0].to_u16()
+        out[x * 3 + 1] = rgb[1].to_u16()
+        out[x * 3 + 2] = rgb[2].to_u16()
+    }
+}
+
+/// YCbCr as JFIF defines it, with 16 fractional bits as the common decoders compute it.
+@inline
+priv fn rgb_of(y: i32, u: i32, v: i32) -> [i32; 3] {
+    let half: i32 = 32768
+    [
+        std.num.clamp(y + ((FIX_R_CR * v + half) >> 16), 0, 255),
+        std.num.clamp(y + ((half - FIX_G_CB * u - FIX_G_CR * v) >> 16), 0, 255),
+        std.num.clamp(y + ((FIX_B_CB * u + half) >> 16), 0, 255),
+    ]
+}

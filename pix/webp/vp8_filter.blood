@@ -1,0 +1,149 @@
+// Kernel: filter_wide, filter_narrow and filter_simple adjust the samples across an edge at 16 places at once.
+// Reference: pix/webp/vp8_kernel_tests.blood#ref_filter
+// Test: pix/webp/vp8_kernel_tests.blood#edge filters equal the reference
+/// The loop filters of RFC 6386 section 15, after libwebp's NEON versions. `p3 .. p0` are the samples before
+/// an edge and `q0 .. q3` those after it.
+namespace pix.webp
+
+/// Filter strength of one kind of macroblock. A `limit` of 0 leaves it alone.
+@derive(Copy)
+priv struct Vp8Edge {
+    limit: i32 = 0,
+    ilevel: i32 = 0,
+    hev: i32 = 0,
+}
+
+/// The filter level of a segment and prediction kind, 0 to 63.
+priv fn vp8_level(f: Vp8Frame, seg: u64, i4: bool) -> i32 {
+    if f.filter_level == 0 { return 0 }
+    let level = if !f.segmented {
+        f.filter_level
+    } else if f.seg_abs {
+        f.seg_filter[seg]
+    } else {
+        f.filter_level + f.seg_filter[seg]
+    }
+    if f.lf_delta { level += f.ref_delta[0] + (if i4 { f.mode_delta[0] } else { 0 }) }
+    std.num.clamp(level, 0, 63)
+}
+
+/// Strength for a segment and prediction kind (libwebp's PrecomputeFilterStrengths).
+priv fn vp8_edge(f: Vp8Frame, seg: u64, i4: bool) -> Vp8Edge {
+    let level = vp8_level(f, seg, i4)
+    if level == 0 { return Vp8Edge {} }
+    let ilevel = level
+    if f.sharpness > 0 {
+        ilevel = std.num.min(if f.sharpness > 4 { level >> 2 } else { level >> 1 }, 9 - f.sharpness)
+    }
+    ilevel = std.num.max(ilevel, 1)
+    Vp8Edge { limit: 2 * level + ilevel, ilevel, hev: if level >= 40 { 2 } else if level >= 15 { 1 } else { 0 } }
+}
+
+/// The same bytes read as signed ones, shifted so that 128 becomes 0; and back.
+@inline(always)
+priv fn to_signed(v: simd<u8, 16>) -> simd<i8, 16> {
+    pix.simd.signed(v ^ std.simd.u8x16.splat(128))
+}
+
+@inline(always)
+priv fn to_unsigned(v: simd<i8, 16>) -> simd<u8, 16> {
+    pix.simd.unsigned(v) ^ std.simd.u8x16.splat(128)
+}
+
+@inline(always)
+priv fn as_mask(m: simd<bool, 16>) -> simd<i8, 16> {
+    std.simd.i8x16.select(m, std.simd.i8x16.splat(-1), std.simd.i8x16.splat(0))
+}
+
+/// Whether the step across the edge is small enough to be an artefact: 2 |p0 - q0| + |p1 - q1| / 2 <= limit.
+@inline(always)
+priv fn small_step(p1: simd<u8, 16>, p0: simd<u8, 16>, q0: simd<u8, 16>, q1: simd<u8, 16>, limit: i32) -> simd<i8, 16> {
+    let d = pix.simd.distance(p0, q0)
+    let e = pix.simd.distance(p1, q1) >> std.simd.u8x16.splat(1)
+    as_mask(std.simd.u8x16.sat_add(std.simd.u8x16.sat_add(d, d), e) <= std.simd.u8x16.splat(limit.to_u8()))
+}
+
+/// `small_step`, and all differences within each side are at most `inner`.
+@inline(always)
+priv fn smooth_sides(e: [simd<u8, 16>; 8], limit: i32, inner: i32) -> simd<i8, 16> {
+    let p = std.simd.u8x16.max(pix.simd.distance(e[0], e[1]), std.simd.u8x16.max(pix.simd.distance(e[1], e[2]), pix.simd.distance(e[2], e[3])))
+    let q = std.simd.u8x16.max(pix.simd.distance(e[7], e[6]), std.simd.u8x16.max(pix.simd.distance(e[6], e[5]), pix.simd.distance(e[5], e[4])))
+    small_step(e[2], e[3], e[4], e[5], limit) & as_mask(std.simd.u8x16.max(p, q) <= std.simd.u8x16.splat(inner.to_u8()))
+}
+
+/// Where a side steps by more than `hev` right at the edge.
+@inline(always)
+priv fn high_variance(p1: simd<u8, 16>, p0: simd<u8, 16>, q0: simd<u8, 16>, q1: simd<u8, 16>, hev: i32) -> simd<i8, 16> {
+    as_mask(std.simd.u8x16.max(pix.simd.distance(p1, p0), pix.simd.distance(q1, q0)) > std.simd.u8x16.splat(hev.to_u8()))
+}
+
+/// `(d + bias) >> 3`, saturating.
+@inline(always)
+priv fn eighth(d: simd<i8, 16>, bias: i8) -> simd<i8, 16> {
+    std.simd.i8x16.sat_add(d, std.simd.i8x16.splat(bias)) >> std.simd.i8x16.splat(3)
+}
+
+/// `outer + 3 (q0 - p0)`, saturating at every step.
+@inline(always)
+priv fn step_delta(outer: simd<i8, 16>, p0: simd<i8, 16>, q0: simd<i8, 16>) -> simd<i8, 16> {
+    let d = std.simd.i8x16.sat_sub(q0, p0)
+    std.simd.i8x16.sat_add(d, std.simd.i8x16.sat_add(d, std.simd.i8x16.sat_add(outer, d)))
+}
+
+/// Changes p0 and q0 only; returns p1, p0, q0, q1.
+@inline(always)
+priv fn filter_simple(e: [simd<u8, 16>; 4], limit: i32) -> [simd<u8, 16>; 4] {
+    let mask = small_step(e[0], e[1], e[2], e[3], limit)
+    let (p0, q0) = (to_signed(e[1]), to_signed(e[2]))
+    let d = step_delta(std.simd.i8x16.sat_sub(to_signed(e[0]), to_signed(e[3])), p0, q0) & mask
+    [
+        e[0],
+        to_unsigned(std.simd.i8x16.sat_add(p0, eighth(d, 3))),
+        to_unsigned(std.simd.i8x16.sat_sub(q0, eighth(d, 4))),
+        e[3],
+    ]
+}
+
+/// The filter for edges inside a macroblock: takes p3 .. q3, returns p1, p0, q0, q1.
+@inline(always) @overflow(wrap)
+priv fn filter_narrow(e: [simd<u8, 16>; 8], k: Vp8Edge) -> [simd<u8, 16>; 4] {
+    let mask = smooth_sides(e, k.limit, k.ilevel)
+    let hev = high_variance(e[2], e[3], e[4], e[5], k.hev)
+    let (p1, p0, q0, q1) = (to_signed(e[2]), to_signed(e[3]), to_signed(e[4]), to_signed(e[5]))
+    let d = step_delta(std.simd.i8x16.sat_sub(p1, q1) & hev, p0, q0) & mask
+    let down = eighth(d, 4)
+    let one = std.simd.i8x16.splat(1)
+    let outer = ((down + one) >> one) & ~hev
+    [
+        to_unsigned(std.simd.i8x16.sat_add(p1, outer)),
+        to_unsigned(std.simd.i8x16.sat_add(p0, eighth(d, 3))),
+        to_unsigned(std.simd.i8x16.sat_sub(q0, down)),
+        to_unsigned(std.simd.i8x16.sat_sub(q1, outer)),
+    ]
+}
+
+/// The filter for edges between macroblocks: takes p3 .. q3, returns p2 .. q2.
+@inline(always) @overflow(wrap)
+priv fn filter_wide(e: [simd<u8, 16>; 8], limit: i32, k: Vp8Edge) -> [simd<u8, 16>; 6] {
+    let mask = smooth_sides(e, limit, k.ilevel)
+    let hev = high_variance(e[2], e[3], e[4], e[5], k.hev)
+    let (p2, p1, p0) = (to_signed(e[1]), to_signed(e[2]), to_signed(e[3]))
+    let (q0, q1, q2) = (to_signed(e[4]), to_signed(e[5]), to_signed(e[6]))
+    let d = step_delta(std.simd.i8x16.sat_sub(p1, q1), p0, q0) & mask
+    let sharp = d & hev
+    // 9, 18 and 27 parts of 128; at most 27, so the narrowing never saturates.
+    let nine = std.simd.i16x16.widen_i8(d & ~hev) * std.simd.i16x16.splat(9)
+    let n = std.simd.i16x16.splat(7)
+    let a3 = nine + std.simd.i16x16.splat(63)
+    let a2 = a3 + nine
+    let a1 = a2 + nine
+    let (s1, s2, s3) = (pix.simd.saturate_i8(a1 >> n), pix.simd.saturate_i8(a2 >> n), pix.simd.saturate_i8(a3 >> n))
+    [
+        to_unsigned(std.simd.i8x16.sat_add(p2, s3)),
+        to_unsigned(std.simd.i8x16.sat_add(p1, s2)),
+        to_unsigned(std.simd.i8x16.sat_add(p0, eighth(sharp, 3) + s1)),
+        to_unsigned(std.simd.i8x16.sat_sub(q0, eighth(sharp, 4) + s1)),
+        to_unsigned(std.simd.i8x16.sat_sub(q1, s2)),
+        to_unsigned(std.simd.i8x16.sat_sub(q2, s3)),
+    ]
+}

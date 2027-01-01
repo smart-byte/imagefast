@@ -1,0 +1,187 @@
+namespace pix.jpeg.encode
+
+/// A picture with flat parts, edges and noise.
+priv fn test_picture(w: u32, h: u32, layout: pix.Layout) -> pix.Raster {
+    let seed: u64 = 9
+    let n = layout.channels()
+    let data = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * n)
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let noise = if (x / 24 + y / 16) % 3 == 0 { (seed >> 40) % 256 } else { (seed >> 40) % 4 }
+            for c in 0..n {
+                data.push(if c == 3 || (n == 2 && c == 1) { 255 } else { ((x * (c + 1) * 3 + y * 5 + noise) % 256).to_u8() })
+            }
+        }
+    }
+    pix.Raster { w, h, layout, data }
+}
+
+/// The blocks of a file that hold part of the picture.
+priv fn real_coefs(f: TestFile) -> Vec<i32> {
+    let out = Vec.with_capacity<i32>(4096)
+    for p in f.planes {
+        let bw = (f.w * p.hs + 8 * f.planes[0].hs - 1) / (8 * f.planes[0].hs)
+        let bh = (f.h * p.vs + 8 * f.planes[0].vs - 1) / (8 * f.planes[0].vs)
+        for y in 0..bh {
+            for i in y * p.bw * 64..(y * p.bw + bw) * 64 { out.push(p.coefs[i]) }
+        }
+    }
+    out
+}
+
+test "optimised, progressive and restarted files hold the coefficients of the baseline file" {
+    provide { std.tasks.PoolTasks } {
+        for size in [(1u32, 1u32), (8, 8), (17, 9), (33, 40), (300, 50), (521, 23)] {
+            for sampling in [Sampling.Y420, .Y422, .Y444, .Gray] {
+                for quality in [20u32, 75, 98] {
+                    let pixels = pix.Pixels.Packed(test_picture(size.0, size.1, .Rgba))
+                    let plain = test_decode(encode(pixels, Options { quality, sampling })?)
+                    assert plain.w == size.0.to_u64() && plain.h == size.1.to_u64() && plain.scans == 1
+                    let expected = real_coefs(plain)
+                    let best = test_decode(encode(pixels, Options { quality, sampling, optimize_huffman: true })?)
+                    assert real_coefs(best) == expected
+                    let fine = test_decode(encode(pixels, Options { quality, sampling, progressive: true })?)
+                    assert real_coefs(fine) == expected && fine.scans == (if sampling == .Gray { 6 } else { 10 })
+                    for restart_interval in [1u32, 5] {
+                        let cut = Options { quality, sampling, restart_interval, optimize_huffman: restart_interval == 5 }
+                        assert real_coefs(test_decode(encode(pixels, cut)?)) == expected
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a picture is the same as gray plane, gray pixels, RGB and RGBA" {
+    provide { std.tasks.PoolTasks } {
+        let gray = test_picture(77, 41, .Gray)
+        let options = Options { sampling: .Gray }
+        let expected = encode(.Packed(gray.clone()), options)?
+        for n in 2..5 {
+            let data = Vec.with_capacity<u8>(77 * 41 * n)
+            for v in gray.data {
+                for c in 0..n { data.push(if c == 3 || (n == 2 && c == 1) { 255 } else { v }) }
+            }
+            let layout = match n { 2 => pix.Layout.GrayAlpha, 3 => pix.Layout.Rgb, _ => pix.Layout.Rgba }
+            assert encode(.Packed(pix.Raster { w: 77, h: 41, layout, data }), options)? == expected
+        }
+        let plane = pix.Plane { w: 77, h: 41, stride: 77, data: gray.data.clone() }
+        // A gray file has no use for chroma, whatever it says.
+        assert encode(.Planar(pix.Yuv { w: 77, h: 41, y: plane, cb: flat(9, 9, 1), cr: flat(5, 3, 250) }), options)? == expected
+    }
+}
+
+/// A plane of `w` by `h` samples with `spare` unused bytes behind each row.
+priv fn test_plane(w: u32, h: u32, spare: u64, step: u64) -> pix.Plane {
+    let stride = w.to_u64() + spare
+    let data = Vec.with_capacity<u8>(stride * h.to_u64())
+    for y in 0..h.to_u64() {
+        for x in 0..stride { data.push(if x < w.to_u64() { (x * step + y * y * 3) % 256 } else { 77 }.to_u8()) }
+    }
+    pix.Plane { w, h, stride, data }
+}
+
+test "planes are taken as they are, with any stride, at sizes that do and do not fill the blocks" {
+    provide { std.tasks.PoolTasks } {
+        for size in [(16u32, 16u32), (64, 48), (35, 21)] {
+            let (w, h) = size
+            let (cw, ch) = ((w + 1) / 2, (h + 1) / 2)
+            let files = Vec.with_capacity<Vec<u8>>(2)
+            for spare in [0u64, 13] {
+                let yuv = pix.Yuv { w, h, y: test_plane(w, h, spare, 5), cb: test_plane(cw, ch, spare, 2), cr: test_plane(cw, ch, spare, 7) }
+                files.push(encode(.Planar(yuv), Options { quality: 100 })?)
+            }
+            assert files[0] == files[1]
+            // At quality 100 the DC value of a block is the sum of its samples, less 128 each, divided by 8.
+            let f = test_decode(files[0])
+            let planes = [test_plane(w, h, 0, 5), test_plane(cw, ch, 0, 2), test_plane(cw, ch, 0, 7)]
+            for c in 0..3 {
+                let p = planes[c]
+                for b in 0..p.w.to_u64() / 8 {
+                    let sum: i32 = 0
+                    for i in 0..64 { sum += p.data[i / 8 * p.stride + b * 8 + i % 8].to_i32() - 128 }
+                    let dc = f.planes[c].coefs[b * 64]
+                    assert dc * 8 >= sum - 8 && dc * 8 <= sum + 8
+                }
+            }
+        }
+    }
+}
+
+priv fn flat(w: u32, h: u32, v: u8) -> pix.Plane {
+    pix.Plane { w, h, stride: w.to_u64(), data: Vec.filled(w.to_u64() * h.to_u64(), v) }
+}
+
+test "planes of other sizes are resampled and other matrices converted" {
+    provide { std.tasks.PoolTasks } {
+        let expected = encode(.Planar(pix.Yuv { w: 40, h: 24, y: flat(40, 24, 90), cb: flat(20, 12, 100), cr: flat(20, 12, 160) }), Options {})?
+        let full = pix.Yuv { w: 40, h: 24, y: flat(40, 24, 90), cb: flat(40, 24, 100), cr: flat(10, 24, 160) }
+        assert encode(.Planar(full), Options {})? == expected
+        let gray = pix.Yuv { w: 40, h: 24, y: flat(40, 24, 90), cb: flat(20, 12, 128), cr: flat(20, 12, 128), matrix: .Bt709 }
+        let same = pix.Yuv { w: 40, h: 24, y: flat(40, 24, 90), cb: flat(20, 12, 128), cr: flat(20, 12, 128) }
+        assert encode(.Planar(gray), Options {})? == encode(.Planar(same), Options {})?
+    }
+}
+
+priv fn raster(w: u32, h: u32, len: u64) -> pix.Pixels { .Packed(pix.Raster { w, h, layout: .Gray, data: Vec.filled(len, 1) }) }
+
+test "half-size planes take pairs from the origin, the odd last sample alone" {
+    provide { std.tasks.PoolTasks } {
+        let data: Vec<u8> = []
+        for _ in 0..16 {
+            for x in 0..17 { data.push(if (x / 2) % 2 == 0 { 200 } else { 40 }) }
+        }
+        let r = resample(pix.Plane { w: 17, h: 16, stride: 17, data }, 9, 8)
+        for y in 0..8 {
+            for x in 0..9 { assert r.data[y * 9 + x] == if x % 2 == 0 { 200 } else { 40 } }
+        }
+    }
+}
+
+test "impossible sizes, short data and options without a place in the file are refused" {
+    provide { std.tasks.PoolTasks } {
+        assert (try encode(raster(0, 5, 0), Options {})).err() == .Some(pix.Error.Malformed)
+        assert (try encode(raster(5, 0, 0), Options {})).err() == .Some(pix.Error.Malformed)
+        assert (try encode(raster(5, 5, 24), Options {})).err() == .Some(pix.Error.Malformed)
+        assert (try encode(raster(65536, 1, 65536), Options {})).err() == .Some(pix.Error.TooLarge { w: 65536, h: 1 })
+        assert (try encode(raster(1, 65536, 65536), Options {})).err() == .Some(pix.Error.TooLarge { w: 1, h: 65536 })
+        assert (try encode(raster(8, 8, 64), Options { restart_interval: 65536 })).err() == .Some(pix.Error.Unsupported)
+        assert (try encode(raster(8, 8, 64), Options { restart_interval: 1, progressive: true })).err() == .Some(pix.Error.Unsupported)
+        assert (try encode(raster(8, 8, 64), Options { icc: Vec.filled(255 * 65519 + 1, 0) })).err() == .Some(pix.Error.Unsupported)
+        let long = encode(raster(65535, 1, 65535), Options {})?
+        assert test_decode(long).w == 65535
+        let high = encode(raster(1, 65535, 65535), Options { progressive: true })?
+        assert test_decode(high).h == 65535
+    }
+}
+
+test "planes that are to be converted and hold too few samples are refused" {
+    provide { std.tasks.PoolTasks } {
+        let short = pix.Plane { w: 20, h: 12, stride: 20, data: Vec.filled(10, 0) }
+        let cases = [
+            pix.Yuv { w: 40, h: 24, y: flat(40, 23, 90), cb: flat(20, 12, 128), cr: flat(20, 12, 128), matrix: .Bt709 },
+            pix.Yuv { w: 40, h: 24, y: flat(40, 24, 90), cb: short.clone(), cr: flat(20, 12, 128), full_range: false },
+            pix.Yuv { w: 40, h: 24, y: flat(40, 24, 90), cb: flat(20, 12, 128), cr: flat(20, 12, 128), alpha: .Some(short) },
+        ]
+        for yuv in move cases { assert (try encode(.Planar(move yuv), Options {})).err() == .Some(pix.Error.Malformed) }
+    }
+}
+
+test "orientation and ICC profile are written before the picture" {
+    provide { std.tasks.PoolTasks } {
+        let pixels = pix.Pixels.Packed(test_picture(8, 8, .Rgb))
+        let file = encode(pixels, Options { orientation: .Rotate90, icc: Vec.filled(70000, 42) })?
+        // APP0, then APP1 with orientation 6 in a little-endian TIFF block, then two parts of the profile.
+        assert file[20..24] == [0xFFu8, 0xE1, 0, 34]
+        assert file[24..34] == b"Exif\x00\x00II\x2a\x00"
+        assert file[40..44] == [0x12u8, 1, 3, 0] && file[48] == 6
+        assert test_decode(file).planes.len() == 3
+    }
+}
+
+test "optimal tables of counts that are all zero come out empty" {
+    let book = Huffman.optimal([0u64; 257])
+    assert book.symbols.len() == 0
+    assert book.counts[1] == 0
+}

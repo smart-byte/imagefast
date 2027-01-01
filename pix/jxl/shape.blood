@@ -1,0 +1,90 @@
+/// The kinds of blocks a VarDCT frame is cut into: their sizes, and the order of their coefficients.
+/// Follows libjxl's ac_strategy.{h,cc} and coeff_order_fwd.h (BSD-3).
+namespace pix.jxl
+
+/// A kind of block: how it is transformed, its size in units of 8x8 samples, and which weights and which
+/// scan order it uses.
+@derive(Copy)
+pub struct Shape { pub method: Method, pub cols: u64, pub rows: u64, pub table: u64, pub order: u64 }
+
+@derive(Copy, Eq)
+priv enum Method { Dct, Hornuss, Dct2, Dct4, Dct4x8, Dct8x4, Afv }
+
+priv const SHAPES: u64 = 27
+priv const ORDERS: u64 = 13
+
+/// The shapes by the number that the codestream gives them.
+priv const SHAPE_LIST: [Shape; 32] = [
+    Shape { method: .Dct, rows: 1, cols: 1, table: 0, order: 0 },
+    Shape { method: .Hornuss, rows: 1, cols: 1, table: 1, order: 1 },
+    Shape { method: .Dct2, rows: 1, cols: 1, table: 2, order: 1 },
+    Shape { method: .Dct4, rows: 1, cols: 1, table: 3, order: 1 },
+    Shape { method: .Dct, rows: 2, cols: 2, table: 4, order: 2 },
+    Shape { method: .Dct, rows: 4, cols: 4, table: 5, order: 3 },
+    Shape { method: .Dct, rows: 2, cols: 1, table: 6, order: 4 },
+    Shape { method: .Dct, rows: 1, cols: 2, table: 6, order: 4 },
+    Shape { method: .Dct, rows: 4, cols: 1, table: 7, order: 5 },
+    Shape { method: .Dct, rows: 1, cols: 4, table: 7, order: 5 },
+    Shape { method: .Dct, rows: 4, cols: 2, table: 8, order: 6 },
+    Shape { method: .Dct, rows: 2, cols: 4, table: 8, order: 6 },
+    Shape { method: .Dct4x8, rows: 1, cols: 1, table: 9, order: 1 },
+    Shape { method: .Dct8x4, rows: 1, cols: 1, table: 9, order: 1 },
+    Shape { method: .Afv, rows: 1, cols: 1, table: 10, order: 1 },
+    Shape { method: .Afv, rows: 1, cols: 1, table: 10, order: 1 },
+    Shape { method: .Afv, rows: 1, cols: 1, table: 10, order: 1 },
+    Shape { method: .Afv, rows: 1, cols: 1, table: 10, order: 1 },
+    Shape { method: .Dct, rows: 8, cols: 8, table: 11, order: 7 },
+    Shape { method: .Dct, rows: 8, cols: 4, table: 12, order: 8 },
+    Shape { method: .Dct, rows: 4, cols: 8, table: 12, order: 8 },
+    Shape { method: .Dct, rows: 16, cols: 16, table: 13, order: 9 },
+    Shape { method: .Dct, rows: 16, cols: 8, table: 14, order: 10 },
+    Shape { method: .Dct, rows: 8, cols: 16, table: 14, order: 10 },
+    Shape { method: .Dct, rows: 32, cols: 32, table: 15, order: 11 },
+    Shape { method: .Dct, rows: 32, cols: 16, table: 16, order: 12 },
+    Shape { method: .Dct, rows: 16, cols: 32, table: 16, order: 12 },
+    // Not in use; they round the count up.
+    Shape { method: .Dct, rows: 1, cols: 1, table: 0, order: 0 },
+    Shape { method: .Dct, rows: 1, cols: 1, table: 0, order: 0 },
+    Shape { method: .Dct, rows: 1, cols: 1, table: 0, order: 0 },
+    Shape { method: .Dct, rows: 1, cols: 1, table: 0, order: 0 },
+    Shape { method: .Dct, rows: 1, cols: 1, table: 0, order: 0 },
+]
+
+@inline(always)
+pub fn Shape.of(id: u8) -> Shape { SHAPE_LIST[(id & 31).to_u64()] }
+
+/// How many 8x8 blocks it covers.
+@inline(always)
+pub fn Shape.area(s: Shape) -> u64 { s.cols * s.rows }
+
+/// Sizes in units of 8 of the coefficients that the tables of weights are for, rows and columns. Stored
+/// coefficients never have more rows than columns.
+priv const TABLE_SIZES: [(u64, u64); 17] = [
+    (1, 1), (1, 1), (1, 1), (1, 1), (2, 2), (4, 4), (1, 2), (1, 4), (2, 4), (1, 1), (1, 1), (8, 8), (4, 8), (16, 16), (8, 16),
+    (32, 32), (16, 32),
+]
+/// The scan order that the shapes with a table share.
+priv const TABLE_ORDERS: [u64; 17] = [0, 1, 1, 1, 2, 3, 4, 5, 6, 1, 1, 7, 8, 9, 10, 11, 12]
+/// Sizes of the coefficients that a scan order is for.
+priv const ORDER_SIZES: [(u64, u64); 13] = [
+    (1, 1), (1, 1), (2, 2), (4, 4), (1, 2), (1, 4), (2, 4), (8, 8), (4, 8), (16, 16), (8, 16), (32, 32), (16, 32),
+]
+
+/// The positions of `rows * 8` by `cols * 8` coefficients in their usual order: first those that the image at 1/8
+/// of the size holds, then along the diagonals, whose direction alternates.
+priv fn natural_order(rows: u64, cols: u64) -> Vec<u32> {
+    let side = cols * 8
+    let ratio = cols / rows
+    let out: Vec<u32> = Vec.with_capacity(rows * cols * 64)
+    for y in 0..rows { for x in 0..cols { out.push((y * side + x).to_u32()) } }
+    for d in 0..2 * side - 1 {
+        let first = if d < side { 0 } else { d - side + 1 }
+        for j in first..std.num.min(d, side - 1) + 1 {
+            let (x, y) = if d % 2 == 1 { (d - j, j) } else { (j, d - j) }
+            if y % ratio != 0 { continue }
+            let row = y / ratio
+            if x >= cols || row >= rows { out.push((row * side + x).to_u32()) }
+        }
+    }
+    out
+}

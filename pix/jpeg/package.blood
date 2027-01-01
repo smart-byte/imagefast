@@ -1,0 +1,12 @@
+/// JPEG decoder: every Huffman-coded and arithmetic-coded DCT mode, reduced sizes, on all cores.
+Package {
+    name: "pix.jpeg"
+    caps: [.Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.color", caps: [.Scheduler] }
+        Dep { name: "pix.icc", caps: [.Scheduler] }
+        Dep { name: "pix.jpeg.tables" }
+        Dep { name: "pix.simd" }
+    ]
+}

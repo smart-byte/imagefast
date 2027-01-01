@@ -1,0 +1,176 @@
+// Kernel: forward DCT of 4 to 64 values and the sine transforms of AV1, on eight columns at once in `f32`.
+// Reference: the inverse transforms of `pix.av1`
+// Test: "the forward transforms undo the inverse ones"
+
+/// A DCT splits into two of half the size: one of the sums of mirrored inputs, which gives the even outputs, and one of
+/// their differences over `2 cos`, whose neighbouring outputs add up to the odd ones (Lee's algorithm). Outputs are
+/// `sqrt(N / 2)` times those of the orthonormal transform.
+namespace pix.av1.encode
+
+/// `1 / (2 cos((2 i + 1) pi / 2 N))` at `N / 2 + i`
+priv const HALF_SECANT: [f32; 64] = [
+    0.0, 0.707106781, 0.5411961, 1.30656296, 0.509795579, 0.601344887, 0.899976223, 2.56291545, 0.502419286, 0.522498615,
+    0.566944035, 0.646821783, 0.788154623, 1.06067769, 1.7224471, 5.10114862, 0.500602998, 0.50547096, 0.51544731, 0.531042591,
+    0.553103896, 0.582934968, 0.622504123, 0.674808341, 0.744536271, 0.839349645, 0.972568238, 1.16943993, 1.48416462, 2.05778101,
+    3.40760842, 10.1900081, 0.500150636, 0.501358452, 0.503788726, 0.507471172, 0.512451479, 0.518792713, 0.526577315, 0.535909817,
+    0.546920438, 0.559769813, 0.574655184, 0.591818536, 0.611557348, 0.634238937, 0.660319808, 0.690372128, 0.725120522, 0.765494165,
+    0.812702091, 0.868344715, 0.934583597, 1.01440826, 1.11207162, 1.23383274, 1.38929396, 1.59397228, 1.87467598, 2.28205007,
+    2.92462843, 4.08461108, 6.79675071, 20.3738782,
+]
+
+/// `2 cos((2 i + 1) pi / 4 N)` at `N - 8 + i`, for 8 and 16 values.
+priv const COSINE: [f32; 24] = [
+    1.99036945, 1.91388067, 1.76384253, 1.54602091, 1.26878657, 0.942793474, 0.580569355, 0.196034281, 1.99759091, 1.97835302,
+    1.94006251, 1.88308813, 1.80797859, 1.71545722, 1.60641506, 1.48190225, 1.34311791, 1.19139861, 1.02820549, 0.855110187,
+    0.673779707, 0.48596036, 0.293460949, 0.0981353487,
+]
+
+@inline(always)
+priv fn all(v: f32) -> simd<f32, 8> { std.simd.f32x8.splat(v) }
+
+/// Sums and scaled differences of the inputs, for the two transforms of half the size.
+@inline(always)
+priv fn mirror(x: [simd<f32, 8>], mut s: [simd<f32, 8>], mut d: [simd<f32, 8>]) {
+    let half = s.len()
+    for i in 0..half {
+        s[i] = x[i] + x[2 * half - 1 - i]
+        d[i] = (x[i] - x[2 * half - 1 - i]) * all(HALF_SECANT[half + i])
+    }
+}
+
+@inline(always)
+priv fn weave(e: [simd<f32, 8>], o: [simd<f32, 8>], mut out: [simd<f32, 8>]) {
+    let half = e.len()
+    for i in 0..half {
+        out[2 * i] = e[i]
+        out[2 * i + 1] = if i + 1 < half { o[i] + o[i + 1] } else { o[i] }
+    }
+}
+
+@inline(always)
+priv fn dct4(x: [simd<f32, 8>; 4]) -> [simd<f32, 8>; 4] {
+    let (s0, s1) = (x[0] + x[3], x[1] + x[2])
+    let (d0, d1) = ((x[0] - x[3]) * all(HALF_SECANT[2]), (x[1] - x[2]) * all(HALF_SECANT[3]))
+    let r = all(HALF_SECANT[1])
+    let o = (d0 - d1) * r
+    [s0 + s1, d0 + d1 + o, (s0 - s1) * r, o]
+}
+
+@inline(always)
+priv fn dct8(x: [simd<f32, 8>; 8]) -> [simd<f32, 8>; 8] {
+    let (s, d, out) = ([all(0.0); 4], [all(0.0); 4], [all(0.0); 8])
+    mirror(x, mut s, mut d)
+    weave(dct4(s), dct4(d), mut out)
+    out
+}
+
+@inline(always)
+priv fn dct16(x: [simd<f32, 8>; 16]) -> [simd<f32, 8>; 16] {
+    let (s, d, out) = ([all(0.0); 8], [all(0.0); 8], [all(0.0); 16])
+    mirror(x, mut s, mut d)
+    weave(dct8(s), dct8(d), mut out)
+    out
+}
+
+@inline(never)
+priv fn dct32(x: [simd<f32, 8>; 32]) -> [simd<f32, 8>; 32] {
+    let (s, d, out) = ([all(0.0); 16], [all(0.0); 16], [all(0.0); 32])
+    mirror(x, mut s, mut d)
+    weave(dct16(s), dct16(d), mut out)
+    out
+}
+
+/// DST of type 4 by way of the DCT: the cosine form of it turns the inputs around and flips every other sign. Times
+/// `2 cos` they give sums of neighbouring outputs.
+@inline(always)
+priv fn unsum(z: [simd<f32, 8>], mut out: [simd<f32, 8>]) {
+    let y = z[0] * all(0.5)
+    out[0] = y
+    for k in 1..z.len() {
+        y = z[k] - y
+        out[k] = if k % 2 == 1 { -y } else { y }
+    }
+}
+
+@inline(always)
+priv fn turned_round(x: [simd<f32, 8>], mut z: [simd<f32, 8>]) {
+    let n = z.len()
+    for i in 0..n { z[i] = x[n - 1 - i] * all(COSINE[n - 8 + i]) }
+}
+
+@inline(always)
+priv fn sine4(x: [simd<f32, 8>; 4]) -> [simd<f32, 8>; 4] {
+    let (a, b, c, d) = (all(0.322459684), all(0.60602597), all(0.816496581), all(0.928485654))
+    [
+        x[0] * a + x[1] * b + x[2] * c + x[3] * d,
+        (x[0] + x[1] - x[3]) * c,
+        x[0] * d - x[1] * a - x[2] * c + x[3] * b,
+        x[0] * b - x[1] * d + x[2] * c - x[3] * a,
+    ]
+}
+
+@inline(never)
+priv fn wave4(mut v: [simd<f32, 8>; 64], sine: bool) {
+    let x = [v[0], v[1], v[2], v[3]]
+    let y = if sine { sine4(x) } else { dct4(x) }
+    for i in 0..4 { v[i] = y[i] }
+}
+
+@inline(never)
+priv fn wave8(mut v: [simd<f32, 8>; 64], sine: bool) {
+    let (x, z, out) = ([all(0.0); 8], [all(0.0); 8], [all(0.0); 8])
+    for i in 0..8 { x[i] = v[i] }
+    if sine {
+        turned_round(x, mut z)
+        unsum(dct8(z), mut out)
+    } else {
+        out = dct8(x)
+    }
+    for i in 0..8 { v[i] = out[i] }
+}
+
+@inline(never)
+priv fn wave16(mut v: [simd<f32, 8>; 64], sine: bool) {
+    let (x, z, out) = ([all(0.0); 16], [all(0.0); 16], [all(0.0); 16])
+    for i in 0..16 { x[i] = v[i] }
+    if sine {
+        turned_round(x, mut z)
+        unsum(dct16(z), mut out)
+    } else {
+        out = dct16(x)
+    }
+    for i in 0..16 { v[i] = out[i] }
+}
+
+@inline(never)
+priv fn wave32(mut v: [simd<f32, 8>; 64]) {
+    let x = [all(0.0); 32]
+    for i in 0..32 { x[i] = v[i] }
+    let y = dct32(x)
+    for i in 0..32 { v[i] = y[i] }
+}
+
+/// Only the first half of the outputs is right, because AV1 has no others.
+@inline(never)
+priv fn wave64(mut v: [simd<f32, 8>; 64]) {
+    let (s, d) = ([all(0.0); 32], [all(0.0); 32])
+    mirror(v, mut s, mut d)
+    let (e, o) = (dct32(s), dct32(d))
+    for i in 0..16 {
+        v[2 * i] = e[i]
+        v[2 * i + 1] = o[i] + o[i + 1]
+    }
+}
+
+/// Transforms the first `1 << log2` vectors in place. The first output of a DCT is brought to the scale of the others.
+@inline(always)
+priv fn wave(mut v: [simd<f32, 8>; 64], log2: u64, sine: bool) {
+    match log2 {
+        2 => wave4(mut v, sine),
+        3 => wave8(mut v, sine),
+        4 => wave16(mut v, sine),
+        5 => wave32(mut v),
+        _ => wave64(mut v),
+    }
+    if !sine { v[0] = v[0] * all(0.707106781) }
+}

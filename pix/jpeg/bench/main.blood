@@ -1,0 +1,38 @@
+/// `jpeg LIB decode FILE [--want N]` as RGBA, or `planes FILE` for the decoder on its own. `samples FILE OUT` writes the
+/// components as they are stored, two bytes a sample if they have 12 bits.
+namespace pix.jpeg.bench
+
+/// The first plane, so that nothing but the decoder is timed.
+priv fn luma(data: [u8], want: u32) -> pix.harness.Output needs { std.tasks.Tasks } {
+    match try pix.jpeg.decode(data, pix.Options { long_edge: want }) {
+        .Err(_) => pix.harness.Output { w: 0, h: 0, bytes: [] },
+        .Ok(image) => match image.pixels {
+            .Packed(r) => pix.harness.Output { w: r.w, h: r.h, bytes: r.data },
+            .Planar(p) => pix.harness.Output { w: p.w, h: p.h, bytes: p.y.data },
+        },
+    }
+}
+
+priv fn components(data: [u8]) -> Vec<u8> needs { std.tasks.Tasks } fails { pix.Error } {
+    let h = pix.jpeg.Headers.start(data)?
+    let (planes, _) = h.decode_planes(data, pix.Options {})?
+    let out: Vec<u8> = []
+    for p in planes { out.push_bytes(p.data[0..p.stride * p.h.to_u64()]) }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, pix.harness.Error } {
+    provide { std.tasks.PoolTasks } {
+        let job = pix.harness.Job.parse(std.os.args())?
+        if job.args[0] == "planes" {
+            let data = std.sys.Fs.read(job.args[1])?
+            pix.harness.run(job, "pix.jpeg") { luma(data, job.want) }?
+        } else if job.args[0] == "samples" {
+            let .Ok(out) = try components(std.sys.Fs.read(job.args[1])?) else { return 1 }
+            std.sys.Fs.write(job.args[2], out)?
+        } else {
+            pix.harness.decode(job, "pix.jpeg") { data, options => try pix.jpeg.decode(data, options) }?
+        }
+        0
+    }
+}

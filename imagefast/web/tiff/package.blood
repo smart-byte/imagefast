@@ -1,0 +1,10 @@
+/// WebAssembly module that reads TIFF files and nothing else.
+Package {
+    name: "imagefast.web.tiff"
+    caps: [.Scheduler]
+    deps: [
+        Dep { name: "imagefast", caps: [.Scheduler] }
+        Dep { name: "pix.tiff", caps: [.Scheduler] }
+    ]
+    ffi: Ffi { symbols: ["imagefast_*"] }
+}

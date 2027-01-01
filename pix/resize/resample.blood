@@ -1,0 +1,218 @@
+/// Separable resampling of 8-bit samples.
+///
+/// The picture goes through in small portions that stay in the cache. A few source rows at a time are halved as often as
+/// the filter allows, packed, and filtered to the new width. The results wait in a ring of rows, from which the second
+/// pass takes two output rows at a time.
+namespace pix.resize
+
+/// What becomes what. `lanes` is the number of channels during the passes: 1 for a plane, and 4 for all else.
+pub struct Job {
+    sw: u64,
+    sh: u64,
+    ch: u64,
+    lanes: u64,
+    dw: u64,
+    dh: u64,
+    /// Colour counts as much as its alpha, which is the last channel.
+    weigh: bool,
+    /// How often the source is halved first.
+    times: u64,
+    /// Empty where a side stays as it is.
+    across: Pairs,
+    down: Pairs,
+}
+
+/// For the width `x` and the height `y`.
+pub fn Job.of(x: Side, y: Side, ch: u64, filter: Filter, weigh: bool) -> Job requires x.src > 0 && y.src > 0 && x.dst > 0 && y.dst > 0 {
+    let times = halvings(filter, std.f64.min(x.rate.0.to_f64() / x.rate.1.to_f64(), y.rate.0.to_f64() / y.rate.1.to_f64()))
+    Job {
+        sw: x.src, sh: y.src, ch, dw: x.dst, dh: y.dst, weigh, times,
+        lanes: if ch == 1 { 1 } else { 4 },
+        across: if x.idle() { Pairs.none() } else { Pairs.of(Axis.of(x, filter, times), 4) },
+        down: if y.idle() { Pairs.none() } else { Pairs.of(Axis.of(y, filter, times), 2) },
+    }
+}
+
+/// Resamples `src`, whose rows are `stride` bytes apart.
+pub fn Job.run(job: Job, src: [u8], stride: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let row = job.dw * job.ch
+    let out = Vec.filled<u8>(row * job.dh, 0)
+    if job.idle() {
+        for y in 0..job.dh { let _ = std.slice.copy_bytes(mut out[y * row..(y + 1) * row], src[y * stride..y * stride + row]) }
+        return out
+    }
+    let rows = job.band_rows(std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut<u8>(mut out.view_of_mut(), row * rows) { i, mut chunk =>
+        if job.down.groups == 0 { job.band_across(src, stride, i * rows, mut chunk) } else { job.band(src, stride, i * rows, mut chunk) }
+    }
+    out
+}
+
+/// Whether everything stays as it is.
+pub fn Job.idle(job: Job) -> bool { job.across.groups == 0 && job.down.groups == 0 }
+
+/// Output rows for a worker at a time, whole groups of four. The source rows around a band are filtered twice, so it
+/// should have several times as many of its own.
+pub fn Job.band_rows(job: Job, width: u64) -> u64 {
+    let around = (job.down.groups * 4) << job.times
+    let least = std.num.max(around * 4, pix.rows_per_task(job.sw))
+    let rows = if width < 2 { job.dh } else { std.num.max(job.dh / (width * 2), least * job.dh / job.sh) }
+    std.num.min(rows, job.dh) / 4 * 4 + 4
+}
+
+/// Bytes in a group of four filtered rows, whole vectors for each.
+pub fn Job.span(job: Job) -> u64 { (job.dw * job.lanes + 15) / 16 * 64 }
+
+/// How many groups of four rows go through the first pass together. A plane needs 16 rows for that, and when rows are
+/// halved more than once, the more at a time the fewer are halved again for the next ones.
+priv fn Job.batch(job: Job) -> u64 { if job.lanes == 1 || job.times > 1 { 4 } else { 1 } }
+
+/// Makes the output rows from `top` on.
+pub fn Job.band(job: Job, src: [u8], stride: u64, top: u64, mut out: [u8]) {
+    let row = job.dw * job.ch
+    let span = job.span()
+    let groups = job.down.groups
+    let batch = job.batch()
+    let slots = (groups + 2 * batch - 2) / batch * batch
+    let ring = Vec.filled<u8>(slots * span, 0)
+    let room = Room.of(job)
+    let places = Vec.filled<u64>(groups, 0)
+    let (upper, lower) = (Vec.filled<u8>(span / 4, 0), Vec.filled<u8>(span / 4, 0))
+    let inverse: Vec<i32> = []
+    let next: u64 = 0
+    let weights = (groups + 1) / 2 * 4
+    for i in 0..(out.len() / row + 1) / 2 {
+        let p = top / 2 + i
+        let first = job.down.first[p].to_u64()
+        if next < first { next = first / batch * batch }
+        while next < first + groups {
+            let slot = next % slots * span
+            let as_is = job.fill(src, stride, next, mut room, mut ring[slot..slot + batch * span])
+            if !as_is && inverse.len() == 0 { inverse = inverses() }
+            next += batch
+        }
+        for g in 0..groups { places[g] = (first + g) % slots * span }
+        down(ring, places, job.down.weight[p * weights..(p + 1) * weights], job.down.scale[p * 4..p * 4 + 4], inverse.len() > 0, mut upper, mut lower)
+        let at = i * 2 * row
+        gather_row(upper, job.ch, inverse, mut out[at..at + row])
+        if at + 2 * row <= out.len() { gather_row(lower, job.ch, inverse, mut out[at + row..at + 2 * row]) }
+    }
+}
+
+/// The same where the height stays, so that the first pass is all there is to do.
+priv fn Job.band_across(job: Job, src: [u8], stride: u64, top: u64, mut out: [u8]) {
+    let row = job.dw * job.ch
+    let span = job.span()
+    let batch = job.batch()
+    let groups = Vec.filled<u8>(batch * span, 0)
+    let rows = Vec.filled<u8>(span, 0)
+    let room = Room.of(job)
+    let inverse: Vec<i32> = []
+    for i in 0..(out.len() / row + 3) / 4 {
+        if i % batch == 0 && !job.fill(src, stride, top / 4 + i, mut room, mut groups) && inverse.len() == 0 { inverse = inverses() }
+        unweave(groups[i % batch * span..(i % batch + 1) * span], mut rows)
+        for k in 0..std.num.min(4, out.len() / row - i * 4) {
+            gather_row(rows[k * span / 4..(k + 1) * span / 4], job.ch, inverse, mut out[(i * 4 + k) * row..(i * 4 + k + 1) * row])
+        }
+    }
+}
+
+/// Buffers for the source rows on their way to the first pass.
+pub struct Room {
+    /// RGBA, weighted by alpha.
+    spread: Vec<u8>,
+    small: Halvings,
+    cells: Vec<u8>,
+    /// Whether some pixel was transparent among the last rows.
+    clear: bool,
+}
+
+/// Rows that were halved, and room to halve them again.
+priv struct Halvings { now: Vec<u8>, then: Vec<u8> }
+
+pub fn Room.of(job: Job) -> Room {
+    let small: u64 = 0
+    let rows = job.batch() * 4
+    for _ in 0..job.times {
+        small = rows
+        rows = rows * 2 + 2
+    }
+    let half = halved(job.sw, 1) * job.lanes
+    Room {
+        spread: Vec.filled<u8>(if job.ch == job.lanes && !job.weigh { 0 } else { rows * job.wide() }, 0),
+        small: Halvings { now: Vec.filled<u8>(small * half, 0), then: Vec.filled<u8>(if job.times > 1 { small * half } else { 0 }, 0) },
+        cells: Vec.filled<u8>(cells_len(halved(job.sw, job.times) * job.lanes, job.lanes), 0),
+        clear: false,
+    }
+}
+
+/// Bytes in a source row as RGBA, whole vectors.
+pub fn Job.wide(job: Job) -> u64 { (job.sw + 3) / 4 * 16 }
+
+/// The rows after `level` halvings of the source that its fully halved rows `first` up to `end` are made of.
+pub fn Job.reach(job: Job, first: u64, end: u64, level: u64) -> (u64, u64) {
+    let (a, b) = (first, std.num.min(end, halved(job.sh, job.times)))
+    let at = job.times
+    while at > level {
+        at -= 1
+        a = if a == 0 { 0 } else { a * 2 - 1 }
+        b = std.num.min(b * 2 + 1, halved(job.sh, at))
+    }
+    (a, b)
+}
+
+/// Filters the groups of rows from `group` on to the new width. Tells whether their colour is as in the source, not weighted.
+pub fn Job.fill(job: Job, src: [u8], stride: u64, group: u64, mut room: Room, mut out: [u8]) -> bool {
+    if job.ch == job.lanes && !room.clear {
+        let rows = Rows { data: src, stride, first: 0, h: job.sh }
+        if job.pass(rows, group, job.weigh, mut room.small, mut room.cells, mut out) { return true }
+    }
+    let (from, to) = job.reach(group * 4, (group + job.batch()) * 4, 0)
+    let wide = job.wide()
+    let opaque = true
+    for y in from..to {
+        let row = src[y * stride..y * stride + job.sw * job.ch]
+        opaque = spread_row(row, job.ch, job.weigh, mut room.spread[(y - from) * wide..(y - from + 1) * wide]) && opaque
+    }
+    room.clear = job.weigh && !opaque
+    let rows = Rows { data: room.spread, stride: wide, first: from, h: job.sh }
+    let _ = job.pass(rows, group, false, mut room.small, mut room.cells, mut out)
+    !room.clear
+}
+
+/// Halves rows as often as is due and runs the first pass. With `check`, gives up at a transparent pixel and returns false.
+pub fn Job.pass(job: Job, rows: Rows, group: u64, check: bool, mut small: Halvings, mut cells: [u8], mut out: [u8]) -> bool {
+    if job.times == 0 { return job.filter(rows, group, check, mut cells, mut out) }
+    let (first, end) = (group * 4, (group + job.batch()) * 4)
+    let (from, to) = job.reach(first, end, 1)
+    if !halve(rows, from, to, job.sw * job.lanes, job.lanes, false, mut small.now) && check { return false }
+    for level in 1..job.times {
+        let n = halved(job.sw, level) * job.lanes
+        let last = Rows { data: small.now, stride: n, first: from, h: halved(job.sh, level) }
+        let (a, b) = job.reach(first, end, level + 1)
+        let _ = halve(last, a, b, n, job.lanes, level % 2 == 1, mut small.then)
+        std.mem.swap(mut small.now, mut small.then)
+        from = a
+    }
+    let last = Rows { data: small.now, stride: halved(job.sw, job.times) * job.lanes, first: from, h: halved(job.sh, job.times) }
+    job.filter(last, group, check, mut cells, mut out)
+}
+
+/// Packs rows and filters them, or only puts them side by side if the width stays.
+pub fn Job.filter(job: Job, rows: Rows, group: u64, check: bool, mut cells: [u8], mut out: [u8]) -> bool {
+    let n = halved(job.sw, job.times) * job.lanes
+    let span = job.span()
+    let wide = job.across.groups == 0
+    if job.lanes == 1 && !wide {
+        let _ = pack(rows, group * 4, n, 1, mut cells)
+        across_plane(cells, job.across, span, mut out)
+        return true
+    }
+    for k in 0..job.batch() {
+        let first = (group + k) * 4
+        let opaque = if wide { weave(rows, first, n, mut out[k * span..(k + 1) * span]) } else { pack(rows, first, n, 4, mut cells) }
+        if !opaque && check { return false }
+        if !wide { across_pixels(cells, job.across, job.weigh && !check, mut out[k * span..(k + 1) * span]) }
+    }
+    true
+}

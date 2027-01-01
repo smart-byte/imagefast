@@ -1,0 +1,357 @@
+/// The second look at a sequential scan: every core takes a row of MCUs, whose starting points are known by now,
+/// and turns it into pixels, four stretches of it side by side.
+namespace pix.jpeg
+
+/// Everything about a scan that its decoder needs.
+pub struct Job {
+    pub coder: Coder,
+    pub grid: Grid,
+    /// Per component, reduced to the grid's `side`.
+    pub quant: [[i16; 64]; 4],
+}
+
+/// Consecutive blocks for one lane.
+@derive(Copy)
+priv struct Segment {
+    /// The blocks that are wanted.
+    from: u64,
+    to: u64,
+    /// The block that the lane starts in, maybe an earlier one, maybe in its middle.
+    block: u64,
+    at: u64,
+    bit: u8,
+    turn: u8,
+    k: u16,
+    whole: bool,
+    dc: [i16; 4],
+    /// File offset behind the last byte that the lane may need.
+    end: u64,
+    /// The first block of its span, and whether the span has no other segments.
+    span: u64,
+    alone: bool,
+}
+
+/// Coefficients of each lane, and blocks that it may touch behind its stop: one for each step between two checks, the one
+/// that it then works on, and the one after that.
+priv const REGION: u64 = COEFS / 4
+priv const LATE: u64 = 14
+
+/// What a lane is doing.
+@derive(Copy)
+priv struct Work {
+    /// Index of its segment.
+    segment: u64,
+    /// The block at the start of the lane's region, and the DC values before it.
+    block: u64,
+    dc: [i16; 4],
+    /// The DC values before the first block that is wanted, once the lane is there.
+    before: [i16; 4] = [0; 4],
+}
+
+/// The DC values in front of blocks `from` and `to`, after a lane has decoded what is between them. `span` is the first
+/// block of their span.
+@derive(Copy)
+priv struct Joint { span: u64, from: u64, to: u64, before: [i16; 4], after: [i16; 4] }
+
+/// What is missing from the DC values with which the segment starts whose first wanted block is `from`.
+@derive(Copy)
+priv struct Fix { from: u64, dc: [i16; 4] }
+
+/// Compares the end of each segment with the start of the next. They only differ in broken data, see [[Tally]].
+@overflow(wrap)
+priv fn fixes(move joints: Vec<Joint>) -> Vec<Fix> {
+    joints.sort_by { a, b => a.from.cmp(b.from) }
+    let out: Vec<Fix> = []
+    for i in 1..joints.len() {
+        let (a, b) = (joints[i - 1], joints[i])
+        if a.span != b.span || a.to != b.from || a.after == b.before { continue }
+        let fix = Fix { from: b.from, dc: [0; 4] }
+        for c in 0..4u64 {
+            fix.dc[c] = a.after[c] - b.before[c]
+            joints[i].after[c] += fix.dc[c]
+        }
+        out.push(fix)
+    }
+    out
+}
+
+/// The first block that can be decoded completely from here.
+pub fn Point.first(p: Point) -> u64 { p.block.to_u64() + if p.whole { 0 } else { 1 } }
+
+/// Numbers of the piece's first block and of the one behind its last. Broken data may hold more blocks than its span has
+/// room for: those do not count.
+pub fn Piece.blocks(p: view Piece) -> (u64, u64) {
+    let most = p.span.first + p.span.count
+    (std.num.min(p.before.blocks, most), std.num.min(p.before.blocks + p.total.blocks, most))
+}
+
+/// Index of the first piece that ends behind block `from`.
+priv fn piece_with(pieces: [Piece], from: u64) -> u64 { pieces.partition_point { p => p.blocks().1 <= from } }
+
+/// Cuts blocks `from..to` into about four stretches that take equally long.
+@overflow(wrap)
+priv fn segments(pieces: [Piece], from: u64, to: u64) -> Vec<Segment> {
+    let lo = piece_with(pieces, from)
+    // Points come at regular intervals of work.
+    let ranges: Vec<(u64, u64, u64)> = []
+    let work: u64 = 0
+    for i in lo..pieces.len() {
+        let p = pieces[i]
+        let (before, end) = p.blocks()
+        if before >= to { break }
+        if end <= from || end <= before { continue }
+        let a = from.saturating_sub(before)
+        let b = std.num.min(to, end) - before
+        let first = p.points.view_of().partition_point { x => x.first() <= a }.saturating_sub(1)
+        let last = std.num.max(p.points.view_of().partition_point { x => x.block.to_u64() < b }, first + 1)
+        ranges.push((i, first, last))
+        work += last - first
+    }
+    let share = (work + 3) / 4
+    let out: Vec<Segment> = []
+    for (i, first, last) in ranges {
+        let p = pieces[i]
+        let (before, behind) = p.blocks()
+        let end = std.num.min(to, behind)
+        let at = first
+        while at < last {
+            let next = std.num.min(at + share, last)
+            let x = p.points[at]
+            let wanted = std.num.max(from, before + x.first())
+            let stop = if next == last { end } else { std.num.min(end, before + p.points[next].first()) }
+            if wanted < stop {
+                out.push(Segment {
+                    from: wanted, to: stop, block: before + x.block.to_u64(),
+                    at: p.offset((x.bit >> 3).to_u64()), bit: (x.bit & 7).to_u8(), turn: x.turn, k: x.k,
+                    whole: x.whole, dc: p.before.plus(Tally { dc: x.dc }).dc,
+                    end: std.num.min(SLACK * 2 + if next < p.points.len() { p.offset((p.points[next].bit >> 3).to_u64()) } else { p.to }, p.span.to),
+                    span: p.span.first, alone: stop - wanted == p.span.count,
+                })
+            }
+            at = next
+        }
+    }
+    out
+}
+
+/// Draws blocks `first..first + count`, which are whole rows of MCUs, from their DC values alone.
+@overflow(wrap)
+priv fn Job.draw_values(job: view Job, pieces: [Piece], first: u64, count: u64, mut canvas: [u8]) {
+    std.slice.fill(mut canvas, 128)
+    for p in pieces[piece_with(pieces, first)..pieces.len()] {
+        let (before, end) = p.blocks()
+        if before >= first + count { break }
+        let (from, to) = (std.num.max(before, first), std.num.min(end, first + count))
+        if from >= to { continue }
+        let place = job.grid.place(from, first)
+        for v in p.values[from - before..to - before] {
+            let spot = job.grid.spots[place.turn & 15]
+            let comp = spot.comp & 3
+            canvas[place.base + spot.at + place.mcu * spot.step] = level((v + p.before.dc[comp]).to_i32() * job.quant[comp][0].to_i32())
+            place.advance(job.grid)
+        }
+    }
+}
+
+/// Decodes blocks `first..first + count`, which are whole rows of MCUs. Those that the data lacks are gray.
+@overflow(wrap)
+priv fn Job.decode_rows(job: view Job, bytes: [u8], pieces: [Piece], fixes: [Fix], first: u64, count: u64, mut scratch: Scratch) {
+    let c = job.coder
+    let size = room(job.grid.side)
+    let todo = segments(pieces, first, first + count)
+    let starts = Vec.with_capacity<u64>(todo.len())
+    let covered: u64 = 0
+    scratch.clean.used = 0
+    scratch.drops.clear()
+    for s in todo {
+        starts.push(scratch.clean.add(bytes[s.at..s.end], mut scratch.drops))
+        covered += s.to - s.from
+    }
+    if scratch.coef.len() == 0 { scratch.coef = Vec.filled<i16>(COEFS, 0) }
+    if covered < count { std.slice.fill(mut scratch.canvas, 128) }
+    // A lane without work still writes zeros to its region.
+    let lanes: [Lane; 4] = [Lane {}; 4]
+    for i in 0..4u64 { lanes[i].out = i * REGION }
+    let works: [Option<Work>; 4] = [.None; 4]
+    let stop: [u64; 4] = [std.u64.MAX; 4]
+    let next: u64 = 0
+    loop {
+        let busy = false
+        for i in 0..4u64 {
+            if works[i] is .None && next < todo.len() {
+                let s = todo[next]
+                works[i] = .Some(Work { segment: next, block: s.block, dc: fixed(s, fixes) })
+                let turn = s.turn.to_u64()
+                let state = if s.whole { c.decoding.start(turn, c.count) } else { c.decoding.after[turn & 15] }
+                lanes[i] = c.decoding.lane(starts[next], s.bit.to_u64(), s.k.to_u64(), state)
+                lanes[i].out = i * REGION
+                next += 1
+            }
+            if works[i] is .Some(w) {
+                stop[i] = i * REGION + std.num.min(todo[w.segment].to - w.block, REGION / size - LATE) * size
+                busy = true
+            }
+        }
+        if !busy { break }
+        c.decode(scratch.clean.bytes[0..scratch.clean.used], stop, mut lanes, mut scratch.coef, job.grid.side)
+        for i in 0..4u64 {
+            let .Some(w) = works[i] else { continue }
+            let s = todo[w.segment]
+            let base = i * REGION
+            let done = (lanes[i].out - base) / size
+            job.take(s, done, first, mut w, mut scratch.coef[base..base + REGION], mut scratch.canvas, mut scratch.joints)
+            // The block in progress goes on at the start of the region.
+            if done > 0 {
+                std.slice.copy_within(mut scratch.coef, base, base + done * size, size)
+                std.slice.fill(mut scratch.coef[base + size..base + done * size + size], 0)
+            }
+            works[i] = .Some(w)
+            lanes[i].out = base
+            if w.block >= s.to || lanes[i].at + AHEAD > scratch.clean.used {
+                std.slice.fill(mut scratch.coef[base..base + size], 0)
+                if w.block < s.to { job.blank(first, std.num.max(w.block, s.from), s.to, mut scratch.canvas) }
+                works[i] = .None
+                lanes[i] = Lane { out: base }
+                stop[i] = std.u64.MAX
+            }
+        }
+    }
+}
+
+/// The DC values with which a segment starts.
+@overflow(wrap)
+priv fn fixed(s: Segment, fixes: [Fix]) -> [i16; 4] {
+    let i = fixes.partition_point { f => f.from < s.from }
+    if i == fixes.len() || fixes[i].from != s.from { return s.dc }
+    let dc = s.dc
+    for c in 0..4u64 { dc[c] += fixes[i].dc[c] }
+    dc
+}
+
+/// Goes past the `done` blocks whose coefficients `coef` holds, and draws those that are wanted.
+@overflow(wrap)
+priv fn Job.take(
+    job: view Job, s: Segment, done: u64, first: u64, mut w: Work, mut coef: [i16], mut canvas: [u8], mut joints: Vec<Joint>,
+) {
+    // Blocks in front of the wanted ones only count for their DC values.
+    let early = std.num.min(s.from.saturating_sub(w.block), done)
+    let size = room(job.grid.side)
+    for n in 0..early { w.dc[job.grid.spots[(w.block + n) % job.grid.blocks & 15].comp & 3] += coef[n * size] }
+    let from = w.block + early
+    if from == s.from { w.before = w.dc }
+    let count = std.num.min(done - early, s.to - from)
+    if count > 0 { job.draw(first, from, count, mut w.dc, mut coef[early * size..], mut canvas) }
+    w.block += done
+    if w.block >= s.to && !s.alone {
+        joints.push(Joint { span: s.span, from: s.from, to: s.to, before: w.before, after: w.dc })
+    }
+}
+
+/// Draws `count` blocks from number `from` on, whose coefficients `coef` holds. The canvas starts with block `first`.
+priv fn Job.draw(job: view Job, first: u64, from: u64, count: u64, mut dc: [i16; 4], mut coef: [i16], mut canvas: [u8]) {
+    match job.grid.side {
+        8 => job.draw_blocks(8, first, from, count, mut dc, mut coef, mut canvas),
+        4 => job.draw_blocks(4, first, from, count, mut dc, mut coef, mut canvas),
+        _ => job.draw_blocks(2, first, from, count, mut dc, mut coef, mut canvas),
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn Job.draw_blocks(job: view Job, side: u64, first: u64, from: u64, count: u64, mut dc: [i16; 4], mut coef: [i16], mut canvas: [u8]) {
+    let size = room(side)
+    let place = job.grid.place(from, first)
+    for n in 0..count {
+        let spot = job.grid.spots[place.turn & 15]
+        let comp = spot.comp & 3
+        dc[comp] += coef[n * size]
+        coef[n * size] = dc[comp]
+        let at = place.base + spot.at + place.mcu * spot.step
+        draw_block(coef[n * size..n * size + side * side], job.quant[comp], side, mut canvas[at..at + (side - 1) * spot.stride + side], spot.stride)
+        place.advance(job.grid)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn draw_block(block: [i16], quant: [i16; 64], side: u64, mut out: [u8], stride: u64) {
+    if side == 1 {
+        out[0] = level(block[0].to_i32() * quant[0].to_i32())
+    } else if side == 2 {
+        idct2(block, quant, mut out, stride)
+    } else if only_dc(block) {
+        flat(block[0].to_i32() * quant[0].to_i32(), side, mut out, stride)
+    } else if side == 4 {
+        idct4(block, quant, mut out, stride)
+    } else {
+        idct8(block, quant, mut out, stride)
+    }
+}
+
+/// Makes the blocks `from..to` gray.
+@overflow(wrap)
+priv fn Job.blank(job: view Job, first: u64, from: u64, to: u64, mut canvas: [u8]) {
+    let side = job.grid.side
+    let place = job.grid.place(from, first)
+    for _ in from..to {
+        let spot = job.grid.spots[place.turn & 15]
+        let at = place.base + spot.at + place.mcu * spot.step
+        for y in 0..side { std.slice.fill(mut canvas[at + y * spot.stride..at + y * spot.stride + side], 128) }
+        place.advance(job.grid)
+    }
+}
+
+/// Decodes the scan into the planes of its components, `batch` rows of MCUs at a time on each core.
+pub fn Job.run(job: view Job, bytes: [u8], pieces: [Piece], batch: u64, mut planes: Vec<pix.Plane>, pool: Pool) needs { std.tasks.Tasks } {
+    let wrong = fixes(job.run_with([], bytes, pieces, batch, mut planes, pool))
+    if !wrong.is_empty() { let _ = job.run_with(wrong, bytes, pieces, batch, mut planes, pool) }
+}
+
+/// Decodes the scan once and returns the joints of its segments.
+@overflow(wrap)
+priv fn Job.run_with(job: view Job, fixes: [Fix], bytes: [u8], pieces: [Piece], batch: u64, mut planes: Vec<pix.Plane>, pool: Pool) -> Vec<Joint>
+    needs { std.tasks.Tasks }
+{
+    // Each worker gets its rows of the first component for itself. The others it copies while it holds their lock.
+    let lead = job.grid.shares[0]
+    let locks = std.sync.Mutex.new(std.mem.take(mut planes))
+    let own = locks.with { mut all => std.mem.take(mut all[lead.comp].data) }
+    let w = locks.with { mut all => all[lead.comp].stride }
+    let per_row = job.grid.across * job.grid.blocks
+    std.tasks.par_for_chunks_mut(mut own, batch * lead.rows * w) { n, mut out =>
+        let s = pool.take()
+        let rows = out.len() / (lead.rows * w)
+        if s.canvas.len() < batch * job.grid.canvas { s.canvas = Vec.filled<u8>(batch * job.grid.canvas, 128) }
+        if job.coder.noting {
+            job.draw_values(pieces, n * batch * per_row, rows * per_row, mut s.canvas)
+        } else {
+            job.decode_rows(bytes, pieces, fixes, n * batch * per_row, rows * per_row, mut s)
+        }
+        for r in 0..rows {
+            let size = lead.rows * w
+            copy_rows(s.canvas[r * job.grid.canvas..s.canvas.len()], lead, mut out[r * size..r * size + size], w)
+        }
+        for share in job.grid.shares[1..job.grid.shares.len()] { job.hand_over(s.canvas, share, n * batch, rows, locks) }
+        pool.put(move s)
+    }
+    planes = std.sync.Mutex.into_inner(move locks)
+    planes[lead.comp].data = move own
+    pool.joints()
+}
+
+/// Copies a component from the canvas to its plane.
+@overflow(wrap)
+pub fn Job.hand_over(job: view Job, canvas: [u8], share: Share, first: u64, rows: u64, planes: std.sync.Mutex<Vec<pix.Plane>>) {
+    planes.with { mut all =>
+        let w = all[share.comp].stride
+        let size = share.rows * w
+        for r in 0..rows {
+            let to = (first + r) * size
+            copy_rows(canvas[r * job.grid.canvas..canvas.len()], share, mut all[share.comp].data[to..to + size], w)
+        }
+    }
+}
+
+priv fn copy_rows(canvas: [u8], share: Share, mut out: [u8], w: u64) {
+    for y in 0..out.len() / w {
+        std.slice.copy_bytes(mut out[y * w..y * w + w], canvas[share.at + y * share.stride..share.at + y * share.stride + w])
+    }
+}

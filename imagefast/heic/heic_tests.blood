@@ -1,0 +1,13 @@
+namespace imagefast.heic
+
+test "HEIC files become pictures, and other files the same as without this package" {
+    let file = provide { std.sys.SystemFs } { std.sys.Fs.read("pix/heic/fixtures/turned.heic")? }
+    provide { std.tasks.PoolTasks } {
+        let p = thumbnail(file, imagefast.Box { width: 60 })?
+        assert (p.w, p.h, p.source_w, p.source_h) == (60, 44, 120, 88)
+        let png = imagefast.encode(p.pixels, .Png { level: 1 })?
+        let (ours, plain) = (decode(png, pix.Options {})?, imagefast.decode(png, pix.Options {})?)
+        let (.Packed(a), .Packed(b)) = (ours.pixels, plain.pixels) else { fail pix.Error.Malformed }
+        assert (a.w, a.h) == (60, 44) && a.data == b.data
+    }
+}

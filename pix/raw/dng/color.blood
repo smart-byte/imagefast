@@ -1,0 +1,159 @@
+/// DNG: the colour matrix for the light of the shot, and the as-shot white balance.
+///
+/// A file's matrices hold for its own lights. What comes out here goes from D65 to the camera, as for all other
+/// cameras: colours are first adapted from D65 to the light of the shot, or to D50, where forward matrices end.
+namespace pix.raw.dng
+
+@derive(Copy)
+priv struct Color { from_xyz: [f32; 9], gains: [f32; 3] }
+
+/// XYZ to the cone responses of Bradford, in which colours are adapted from one white to another.
+priv const BRADFORD: pix.icc.Mat3 = pix.icc.Mat3 { m: [0.8951, 0.2664, -0.1614, -0.7502, 1.7135, 0.0367, 0.0389, -0.0685, 1.0296] }
+priv const D65: [f64; 3] = [0.95047, 1.0, 1.08883]
+priv const D50: [f64; 3] = [0.96422, 1.0, 0.82521]
+
+/// D65 in CIE 1931 chromaticity.
+priv const D65_X: f64 = 0.3127
+priv const D65_Y: f64 = 0.3290
+
+/// Colour temperature of an EXIF light source, 0 for one without.
+priv fn kelvin(light: u64) -> f64 {
+    match light {
+        3 | 17 => 2856.0,
+        24 => 3200.0,
+        15 => 3450.0,
+        2 | 14 => 4150.0,
+        18 => 4874.0,
+        13 | 23 => 5000.0,
+        1 | 4 | 9 | 20 => 5500.0,
+        12 | 19 => 6500.0,
+        10 | 21 => 6504.0,
+        11 | 22 => 7504.0,
+        _ => 0.0,
+    }
+}
+
+/// Correlated colour temperature by McCamy's formula, limited to where it holds.
+priv fn kelvin_of(x: f64, y: f64) -> f64 {
+    let n = (x - 0.3320) / (0.1858 - y)
+    let k = ((449.0 * n + 3525.0) * n + 6823.3) * n + 5520.33
+    if k > 1500.0 && k < 25000.0 { k } else if k >= 25000.0 { 25000.0 } else { 1500.0 }
+}
+
+priv fn matrix(dir: pix.ifd.Directory, tag: u16) -> Option<pix.icc.Mat3> {
+    let c = tag_reals(dir, tag)
+    if c.len() != 9 { return .None }
+    .Some(pix.icc.Mat3 { m: [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8]] })
+}
+
+/// The camera calibration belongs to the profile only if both were made for the same reference camera.
+priv fn calibrated(dir: pix.ifd.Directory) -> bool { dir.text(TAG_CAMERA_SIGNATURE) == dir.text(TAG_PROFILE_SIGNATURE) }
+
+/// XYZ to camera under one of the two calibration lights: ColorMatrix, CameraCalibration, AnalogBalance.
+priv fn matrix_of(dir: pix.ifd.Directory, color: u16, calibration: u16) -> Option<pix.icc.Mat3> {
+    let m = matrix(dir, color)?
+    if calibrated(dir) && matrix(dir, calibration) is .Some(own) && own.m[0] > 0.0 && own.m[4] > 0.0 && own.m[8] > 0.0 { m = own.mul(m) }
+    let balance = tag_reals(dir, TAG_ANALOG_BALANCE)
+    if balance.len() == 3 && balance[0] > 0.0 && balance[1] > 0.0 && balance[2] > 0.0 {
+        for i in 0..9u64 { m.m[i] = m.m[i] * balance[i / 3] }
+    }
+    .Some(m)
+}
+
+/// `.None` for a matrix that has no inverse.
+priv fn inverse(m: pix.icc.Mat3) -> Option<pix.icc.Mat3> { (try m.inverse()).ok() }
+
+/// XYZ under one white to what looks the same under another; `.None` if one is no light.
+priv fn adapted(from: [f64; 3], to: [f64; 3]) -> Option<pix.icc.Mat3> {
+    let (a, b) = (BRADFORD.apply(from), BRADFORD.apply(to))
+    let scale = pix.icc.Mat3 { m: [0.0; 9] }
+    for i in 0..3u64 {
+        scale.m[i * 4] = b[i] / a[i]
+        if !(scale.m[i * 4] > 0.05 && scale.m[i * 4] < 20.0) { return .None }
+    }
+    .Some(inverse(BRADFORD)?.mul(scale.mul(BRADFORD)))
+}
+
+priv fn blend(a: pix.icc.Mat3, b: pix.icc.Mat3, share: f64) -> pix.icc.Mat3 {
+    let out = pix.icc.Mat3 { m: [0.0; 9] }
+    for i in 0..9u64 { out.m[i] = a.m[i] * share + b.m[i] * (1.0 - share) }
+    out
+}
+
+/// One of the two matrices, or the mean of both of which `a` has this share.
+priv fn mixed(a: Option<pix.icc.Mat3>, b: Option<pix.icc.Mat3>, share: f64) -> Option<pix.icc.Mat3> {
+    if a is .Some(x) && b is .Some(y) { return .Some(blend(x, y, share)) }
+    if a.is_some() { a } else { b }
+}
+
+/// The share of `a`, for a light of temperature `warm`, in the matrix for the light of the shot; the rest is `b`, for
+/// one of `cool`. The light is given by its chromaticity, or else by the neutral.
+priv fn share_between(a: pix.icc.Mat3, b: pix.icc.Mat3, warm: f64, cool: f64, light: Option<(f64, f64)>, neutral: Option<[f64; 3]>) -> f64 {
+    let (x, y) = light ?? (D65_X, D65_Y)
+    let share: f64 = 1.0
+    // The matrix depends on the light and the light, seen through the matrix, on the neutral; a few rounds settle both.
+    for _ in 0..30 {
+        share = std.num.clamp((1.0 / kelvin_of(x, y) - 1.0 / cool) / (1.0 / warm - 1.0 / cool), 0.0, 1.0)
+        if light.is_some() { break }
+        let n = neutral ?? { break }
+        let xyz = (inverse(blend(a, b, share)) ?? { break }).apply(n)
+        let sum = xyz[0] + xyz[1] + xyz[2]
+        if !(sum > 0.0) || !(xyz[0] > 0.0) || !(xyz[1] > 0.0) { break }
+        x = xyz[0] / sum
+        y = xyz[1] / sum
+    }
+    share
+}
+
+/// XYZ under D65 to the camera under the light of the shot. `m` starts from XYZ under that light, and `share` tells
+/// how it was mixed.
+priv fn from_d65(dir: pix.ifd.Directory, m: pix.icc.Mat3, share: f64, neutral: Option<[f64; 3]>) -> pix.icc.Mat3 {
+    // Forward matrices, from the balanced camera to D50, come closer to the pictures of the makers. Profiles that add
+    // tables of hues rely on those, and without them give pale colours.
+    if dir.find(TAG_HUE_TABLE).is_none() && dir.find(TAG_LOOK_TABLE).is_none()
+        && mixed(matrix(dir, TAG_FORWARD_1), matrix(dir, TAG_FORWARD_2), share) is .Some(forward)
+        && inverse(forward) is .Some(back) && adapted(D65, D50) is .Some(a) { return back.mul(a) }
+    let n = neutral ?? { return m }
+    let white = (inverse(m) ?? { return m }).apply(n)
+    let a = adapted(D65, [white[0] / white[1], 1.0, white[2] / white[1]]) ?? { return m }
+    m.mul(a)
+}
+
+/// The camera's answer to a light, from its chromaticity.
+priv fn neutral_of(m: pix.icc.Mat3, light: (f64, f64)) -> [f64; 3] {
+    let (x, y) = light
+    m.apply([x / y, 1.0, (1.0 - x - y) / y])
+}
+
+priv fn color_of(dir: pix.ifd.Directory) -> Color {
+    let shot = tag_reals(dir, TAG_NEUTRAL)
+    let neutral: Option<[f64; 3]> = .None
+    if shot.len() >= 3 && shot[0] > 0.0 && shot[1] > 0.0 && shot[2] > 0.0 { neutral = .Some([shot[0], shot[1], shot[2]]) }
+    let white = tag_reals(dir, TAG_WHITE_XY)
+    let light: Option<(f64, f64)> = .None
+    if white.len() >= 2 && white[0] > 0.0 && white[1] > 0.0 { light = .Some((white[0], white[1])) }
+
+    let first = matrix_of(dir, TAG_MATRIX_1, TAG_CALIBRATION_1)
+    let second = matrix_of(dir, TAG_MATRIX_2, TAG_CALIBRATION_2)
+    let share: f64 = 1.0
+    if first is .Some(a) && second is .Some(b) {
+        let warm = kelvin(dir.number(TAG_LIGHT_1) ?? 0)
+        let cool = kelvin(dir.number(TAG_LIGHT_2) ?? 0)
+        if warm > 0.0 && cool > 0.0 && warm != cool {
+            share = share_between(a, b, warm, cool, light, neutral)
+        } else if cool > 0.0 {
+            share = 0.0
+        }
+    }
+
+    let color = Color { from_xyz: pix.raw.matrix.typical().from_xyz, gains: [1.0, 1.0, 1.0] }
+    if mixed(first, second, share) is .Some(m) {
+        if neutral.is_none() && light is .Some(l) { neutral = .Some(neutral_of(m, l)) }
+        let shown = from_d65(dir, m, share, neutral)
+        for i in 0..9u64 { color.from_xyz[i] = shown.m[i].to_f32() }
+    }
+    if neutral is .Some(n) {
+        if n[0] > 0.0 && n[1] > 0.0 && n[2] > 0.0 { color.gains = [(n[1] / n[0]).to_f32(), 1.0, (n[1] / n[2]).to_f32()] }
+    }
+    color
+}

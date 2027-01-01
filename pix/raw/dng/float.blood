@@ -1,0 +1,37 @@
+/// DNG: floating point samples, which merged exposures use.
+namespace pix.raw.dng
+
+/// Unpacks one row of 16, 24 or 32-bit floats and rounds them to integers.
+priv fn unpack_float(src: [u8], l: Layout, mut out: [u16]) {
+    let size = l.bits / 8
+    // The whole stored row takes part in the prediction, also what lies outside the image.
+    let bytes: Vec<u8> = src.to_vec()
+    let n = l.full_w * l.spp
+    let split = l.predictor != 1
+    if split {
+        let step = l.spp * (match l.predictor { 34894 => 2, 34895 => 4, _ => 1 })
+        for i in step..std.num.max(bytes.len(), step) { bytes[i] = bytes[i].wrapping_add(bytes[i - step]) }
+    }
+    for i in 0..out.len() {
+        let v: u32 = 0
+        for k in 0..size {
+            // The predictor puts all first bytes of the row before all second ones, top byte first.
+            let at = if split { k * n + i } else if l.big_endian { i * size + k } else { i * size + size - 1 - k }
+            v = (v << 8) | bytes[at].to_u32()
+        }
+        let f = match size { 2 => float_of(v, 5, 10), 3 => float_of(v, 7, 16), _ => std.f32.from_bits(v) }
+        out[i] = (f.to_f64() * l.scale).round().to_u16()
+    }
+}
+
+/// The value of a float with a sign, `exponent` and `fraction` bits.
+priv fn float_of(v: u32, exponent: u32, fraction: u32) -> f32 {
+    let e = (v >> fraction) & ((1u32 << exponent) - 1)
+    let m = v & ((1u32 << fraction) - 1)
+    let bias = (1i32 << (exponent - 1).to_i32()) - 1
+    let unit = 1.0f32 / (1u32 << fraction).to_f32()
+    let size = if e == 0 { m.to_f32() * unit * power_of_two(1 - bias) } else { (1.0 + m.to_f32() * unit) * power_of_two(e.to_i32() - bias) }
+    if (v >> (exponent + fraction)) != 0 { -size } else { size }
+}
+
+priv fn power_of_two(n: i32) -> f32 { std.f32.from_bits((n + 127).to_u32() << 23) }

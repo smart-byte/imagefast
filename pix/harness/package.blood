@@ -1,0 +1,9 @@
+/// The command line of every benchmark program. The reference tools share it except for `fuzz` and `tags`.
+Package {
+    name: "pix.harness"
+    caps: [.Fs, .Stdio, .Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.color", caps: [.Scheduler] }
+    ]
+}

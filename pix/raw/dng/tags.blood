@@ -1,0 +1,65 @@
+/// DNG: the numbers of the TIFF fields that describe a raw image. The DNG specification calls some of them otherwise:
+/// PATTERN is CFAPattern, NEUTRAL is AsShotNeutral, LIGHT_1 is CalibrationIlluminant1, for example.
+namespace pix.raw.dng
+
+/// 0 for a picture of full size.
+priv const TAG_SUBFILE_TYPE: u16 = 254
+priv const TAG_WIDTH: u16 = 256
+priv const TAG_HEIGHT: u16 = 257
+priv const TAG_BITS: u16 = 258
+priv const TAG_COMPRESSION: u16 = 259
+priv const TAG_PHOTOMETRIC: u16 = 262
+priv const TAG_STRIPS: u16 = 273
+priv const TAG_SAMPLES_PER_PIXEL: u16 = 277
+priv const TAG_ROWS_PER_STRIP: u16 = 278
+priv const TAG_STRIP_BYTES: u16 = 279
+priv const TAG_PLANAR: u16 = 284
+priv const TAG_PREDICTOR: u16 = 317
+priv const TAG_TILE_WIDTH: u16 = 322
+priv const TAG_TILE_HEIGHT: u16 = 323
+priv const TAG_TILES: u16 = 324
+priv const TAG_TILE_BYTES: u16 = 325
+/// 3 for floating point numbers.
+priv const TAG_SAMPLE_FORMAT: u16 = 339
+priv const TAG_JPEG_TABLES: u16 = 347
+priv const TAG_PATTERN_SIZE: u16 = 33421
+priv const TAG_PATTERN: u16 = 33422
+
+priv const TAG_VERSION: u16 = 50706
+priv const TAG_PATTERN_LAYOUT: u16 = 50711
+priv const TAG_LINEARIZATION: u16 = 50712
+priv const TAG_BLACK_REPEAT: u16 = 50713
+priv const TAG_BLACK: u16 = 50714
+priv const TAG_BLACK_PER_COLUMN: u16 = 50715
+priv const TAG_BLACK_PER_ROW: u16 = 50716
+priv const TAG_WHITE: u16 = 50717
+priv const TAG_CROP_ORIGIN: u16 = 50719
+priv const TAG_CROP_SIZE: u16 = 50720
+priv const TAG_MATRIX_1: u16 = 50721
+priv const TAG_MATRIX_2: u16 = 50722
+priv const TAG_CALIBRATION_1: u16 = 50723
+priv const TAG_CALIBRATION_2: u16 = 50724
+priv const TAG_CAMERA_SIGNATURE: u16 = 50931
+priv const TAG_PROFILE_SIGNATURE: u16 = 50932
+priv const TAG_ANALOG_BALANCE: u16 = 50727
+priv const TAG_NEUTRAL: u16 = 50728
+priv const TAG_WHITE_XY: u16 = 50729
+priv const TAG_BASELINE_EXPOSURE: u16 = 50730
+priv const TAG_LIGHT_1: u16 = 50778
+priv const TAG_LIGHT_2: u16 = 50779
+priv const TAG_ACTIVE_AREA: u16 = 50829
+priv const TAG_HUE_TABLE: u16 = 50937
+priv const TAG_TONE_CURVE: u16 = 50940
+priv const TAG_FORWARD_1: u16 = 50964
+priv const TAG_FORWARD_2: u16 = 50965
+priv const TAG_SUB_TILE: u16 = 50974
+priv const TAG_ROW_INTERLEAVE: u16 = 50975
+priv const TAG_LOOK_TABLE: u16 = 50981
+/// Opcodes for the samples as they are stored, for those in linear light, and for pixels that have all their colours.
+priv const TAG_OPCODES_STORED: u16 = 51008
+priv const TAG_OPCODES_LINEAR: u16 = 51009
+priv const TAG_OPCODES_COLORED: u16 = 51022
+/// ProfileGainTableMap and ProfileGainTableMap2.
+priv const TAG_TONES: u16 = 52525
+priv const TAG_TONES_2: u16 = 52544
+priv const TAG_COLUMN_INTERLEAVE: u16 = 52547

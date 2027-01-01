@@ -1,0 +1,14 @@
+/// JPEG XL encoding, lossy and lossless. Both share `header`, `bits` and the coder in `tree`, `histogram`, `codes` and
+/// `lanes`. Lossless coding goes from pixels to numbers in `source` and `residual`, lossy coding in `vardct`: `light` for the
+/// colours, `dct` and `shapes` for the blocks, `levels`, `scan` and `group` for the coefficients, `coarse` for all else.
+Package {
+    name: "pix.jxl.encode"
+    caps: [.Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.color", caps: [.Scheduler] }
+        Dep { name: "pix.icc", caps: [.Scheduler] }
+        Dep { name: "pix.simd" }
+    ]
+    test_deps: [Dep { name: "pix.jxl", caps: [.Scheduler] }]
+}

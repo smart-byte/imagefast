@@ -1,0 +1,154 @@
+/// Lossy files (ARW 2): 16 bytes for 16 samples of one colour. A block holds its largest and smallest value in 11 bits,
+/// their places, and 7 bits for each of the others: how far above the smallest it lies, in steps that grow with the range.
+namespace pix.raw.sony
+
+/// Decodes `h` rows of `w` samples at a byte each.
+priv fn read_blocks(data: [u8], c: Curve, w: u64, h: u64) -> Vec<u16> needs { std.tasks.Tasks } fails { pix.Error } {
+    if w % 32 != 0 { fail .Unsupported }
+    if data.len() < w * h { fail .Malformed }
+    let out = Vec.filled<u16>(w * h, 0)
+    let spread = spread_table()
+    std.tasks.par_for_chunks_mut<u16>(mut out.view_of_mut(), w * BLOCK_ROWS) { band, mut chunk =>
+        for i in 0..chunk.len() / w {
+            let y = band * BLOCK_ROWS + i
+            let row = data[y * w..(y + 1) * w]
+            if c.lines { block_row(row, c, spread, mut chunk[i * w..(i + 1) * w]) } else { plain_row(row, c, mut chunk[i * w..(i + 1) * w]) }
+        }
+    }
+    out
+}
+
+priv const BLOCK_ROWS: u64 = 16
+
+/// One block by the letter of the format. Where the two places are the same, no difference is left for the last sample.
+@overflow(wrap)
+priv fn plain_block(b: [u8], c: Curve, mut out: [u16], at: u64) requires b.len == 16 {
+    let lo = std.bytes.load_u64_le(b, 0)
+    let hi = std.bytes.load_u64_le(b, 8)
+    let largest = lo & 0x7ff
+    let smallest = lo >> 11 & 0x7ff
+    let (top, bottom) = (lo >> 22 & 15, lo >> 26 & 15)
+    let step: u64 = 0
+    while step < 4 && (0x80 << step) + smallest <= largest { step += 1 }
+    let bit: u64 = 30
+    for i in 0..16u64 {
+        let v = if i == top { largest } else if i == bottom { smallest } else {
+            let delta = (if bit < 64 { lo >> bit | (hi << 1) << (63 - bit) } else if bit < 128 { hi >> (bit - 64) } else { 0 }) & 0x7f
+            bit += 7
+            std.num.min((delta << step) + smallest, 0x7ff)
+        }
+        out[at + i * 2] = c.at[v & 2047]
+    }
+}
+
+priv fn plain_row(row: [u8], c: Curve, mut out: [u16]) {
+    for i in 0..row.len() / 32 {
+        plain_block(row[i * 32..i * 32 + 16], c, mut out, i * 32)
+        plain_block(row[i * 32 + 16..i * 32 + 32], c, mut out, i * 32 + 1)
+    }
+}
+
+/// For each place of the largest value (high 4 bits) and the smallest one: which of the 14 differences goes to each
+/// sample. The two themselves get 15, a difference of 0.
+priv fn spread_table() -> [u8; 4096] {
+    let t: [u8; 4096] = [0; 4096]
+    for key in 0..256u64 {
+        let next: u8 = 0
+        for i in 0..16u64 {
+            let own = i != key >> 4 && i != (key & 15)
+            t[key * 16 + i] = if own { std.num.min(next, 15) } else { 15 }
+            if own { next += 1 }
+        }
+    }
+    t
+}
+
+/// The two bytes that hold difference `i`, then the factor that moves its 7 bits to the top of 16.
+priv const PICK: [u8; 32] = [
+    3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 9, 10,
+    10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 16, 16, 16,
+]
+priv const LIFT: [u16; 16] = [8, 16, 32, 64, 128, 256, 512, 4, 8, 16, 32, 64, 128, 256, 0, 0]
+priv const PLACES: [u16; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+/// A row of `out.len()` samples.
+///
+/// Kernel: shuffles bring each difference to its sample; the curve is a sum of four lines.
+/// Reference: `plain_row`.
+/// Test: "the kernel equals the plain decoder on random blocks".
+@overflow(wrap)
+priv fn block_row(row: [u8], c: Curve, spread: [u8; 4096], mut out: [u16]) requires row.len == out.len {
+    let n = row.len() / 32
+    for i in 0..n {
+        let from = i * 32
+        let even = block(row[from..from + 16], c.bends, spread)
+        let odd = block(row[from + 16..from + 32], c.bends, spread)
+        store_pair(even, odd, mut out[from..from + 32])
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn block(b: [u8], bends: [u16; 4], spread: [u8; 4096]) -> simd<u16, 16> requires b.len == 16 {
+    let head = std.bytes.load_u32_le(b, 0)
+    let largest = head & 0x7ff
+    let smallest = head >> 11 & 0x7ff
+    let range = largest.saturating_sub(smallest)
+    let step = 32 - (range >> 7).leading_zeros()
+    let v = std.simd.u8x16.load(b, 0)
+    let both: [u8; 32] = [0; 32]
+    std.simd.u8x16.store(v, mut both, 0)
+    std.simd.u8x16.store(v, mut both, 16)
+    let picked: [u8; 32] = [0; 32]
+    std.simd.u8x32.store(std.simd.u8x32.swizzle(std.simd.u8x32.load(both, 0), std.simd.u8x32.load(PICK, 0)), mut picked, 0)
+    let lifted = std.simd.u16x16.load(picked, 0) * std.simd.u16x16.load_slice(LIFT, 0)
+    let key = ((head >> 22 & 15) << 4 | (head >> 26 & 15)).to_u64()
+    let placed = std.simd.u8x16.swizzle(high_sevens(lifted), std.simd.u8x16.load(spread, key * 16))
+    let above = widen(placed) << step.to_u16()
+    let level = std.simd.u16x16.splat(smallest.to_u16())
+    let most = std.simd.u16x16.splat(0x7ff)
+    let sum = above + level
+    sum = std.simd.u16x16.select(sum < most, sum, most)
+    let is_top = std.simd.u16x16.load_slice(PLACES, 0) == std.simd.u16x16.splat((head >> 22 & 15).to_u16())
+    let x = std.simd.u16x16.select(is_top, std.simd.u16x16.splat(largest.to_u16()), sum)
+    let twice = x + x
+    let y = twice
+    for k in 0..4u64 {
+        y = y + (std.simd.u16x16.sat_sub(twice, std.simd.u16x16.splat(bends[k])) << k.to_u16())
+    }
+    y
+}
+
+/// The bytes at odd places go to one half, the rest becomes 0.
+priv const ODD_LOW: [u8; 16] = [1, 3, 5, 7, 9, 11, 13, 15, 255, 255, 255, 255, 255, 255, 255, 255]
+priv const ODD_HIGH: [u8; 16] = [255, 255, 255, 255, 255, 255, 255, 255, 1, 3, 5, 7, 9, 11, 13, 15]
+
+/// The highest 7 bits of each. Taking single lanes instead ends in as many instructions.
+@inline(always)
+priv fn high_sevens(v: simd<u16, 16>) -> simd<u8, 16> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.u16x16.store(v, mut t, 0)
+    let low = std.simd.u8x16.swizzle(std.simd.u8x16.load(t, 0), std.simd.u8x16.load(ODD_LOW, 0))
+    let high = std.simd.u8x16.swizzle(std.simd.u8x16.load(t, 16), std.simd.u8x16.load(ODD_HIGH, 0))
+    (low | high) >> 1
+}
+
+@inline(always)
+priv fn widen(v: simd<u8, 16>) -> simd<u16, 16> {
+    let x = v.to_array()
+    std.simd.u16x16.from_array([
+        x[0].to_u16(), x[1].to_u16(), x[2].to_u16(), x[3].to_u16(), x[4].to_u16(), x[5].to_u16(), x[6].to_u16(), x[7].to_u16(),
+        x[8].to_u16(), x[9].to_u16(), x[10].to_u16(), x[11].to_u16(), x[12].to_u16(), x[13].to_u16(), x[14].to_u16(), x[15].to_u16(),
+    ])
+}
+
+/// The samples of `a` and `b` in turns.
+@inline(always)
+priv fn store_pair(a: simd<u16, 16>, b: simd<u16, 16>, mut out: [u16]) requires out.len == 32 {
+    let (x, y) = (a.to_array(), b.to_array())
+    std.simd.u16x16.store_slice(std.simd.u16x16.from_array([
+        x[0], y[0], x[1], y[1], x[2], y[2], x[3], y[3], x[4], y[4], x[5], y[5], x[6], y[6], x[7], y[7],
+    ]), mut out, 0)
+    std.simd.u16x16.store_slice(std.simd.u16x16.from_array([
+        x[8], y[8], x[9], y[9], x[10], y[10], x[11], y[11], x[12], y[12], x[13], y[13], x[14], y[14], x[15], y[15],
+    ]), mut out, 16)
+}

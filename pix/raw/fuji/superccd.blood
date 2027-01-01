@@ -1,0 +1,179 @@
+/// Super CCD: photosites on the points of an upright grid whose x + y is even.
+///
+/// On that grid the sites with even x and y are red where x + y is a multiple of four and blue
+/// elsewhere, and all sites with odd x and y are green. Turned by 45 degrees this is a Bayer pattern.
+namespace pix.raw.fuji
+
+/// Width and height of the grid that holds a stored frame.
+priv fn grid_size(l: Lattice, w: u64, h: u64) -> (u64, u64) {
+    match l {
+        .Square => (w, h),
+        .Zigzag => (w, h * 2),
+        .Staggered => (w * 2, h),
+    }
+}
+
+/// Rows of the picture a task finishes at once, and what it needs around them.
+priv const TILE_ROWS: u64 = 64
+priv const MARGIN: u64 = 8
+
+/// The frame, seen as the grid it was taken on.
+priv struct Grid {
+    samples: [u16],
+    lattice: Lattice,
+    stored_w: u64,
+    w: u64,
+    h: u64,
+    /// Level of no light of red, green and blue.
+    black: [f32; 3],
+    gains: [f32; 3],
+}
+
+/// Reflects a coordinate that lies outside 0..n about the first or the last even one, which keeps the
+/// colour of a site.
+@inline(always)
+priv fn inside(at: i64, n: i64) -> u64 {
+    let v = if at < 0 { -at } else if at >= n { (n - 1) / 2 * 4 - at } else { at }
+    v.to_u64()
+}
+
+/// Colour of a site.
+@inline(always)
+priv fn site_color(x: u64, y: u64) -> u64 { if y % 2 == 1 { 1 } else if (x + y) % 4 == 0 { 0 } else { 2 } }
+
+/// One grid row of working values, `MARGIN` more on each side: white-balanced light at its sites, zero
+/// between them.
+priv fn Grid.sites(g: Grid, y: i64, from: u64, mut out: [f32]) {
+    let row = inside(y, g.h.to_i64())
+    let odd = row % 2
+    for i in 0..out.len() {
+        let x = inside(from.to_i64() + i.to_i64() - MARGIN.to_i64(), g.w.to_i64())
+        if x % 2 != odd { out[i] = 0.0; continue }
+        let v = match g.lattice {
+            .Staggered => g.samples[row * g.stored_w + x / 2],
+            _ => g.samples[row / 2 * g.stored_w + x],
+        }
+        let c = site_color(x, row)
+        out[i] = (v.to_f32() - g.black[c]) * g.gains[c]
+    }
+}
+
+/// Fills in what a frame lacks: every point of the crop gets red, green and blue, and stored samples stay
+/// as they are but for the difference of their black level to `base`.
+priv fn upright(g: Grid, crop: pix.raw.sensor.Area, base: u16) -> Vec<u16> needs { std.tasks.Tasks } {
+    let w = crop.w.to_u64()
+    let out: Vec<u16> = Vec.filled<u16>(w * crop.h.to_u64() * 3, 0)
+    std.tasks.par_for_chunks_mut<u16>(mut out.view_of_mut(), w * 3 * TILE_ROWS) { tile, mut chunk =>
+        fill_rows(g, crop, crop.y.to_u64() + tile * TILE_ROWS, base, mut chunk)
+    }
+    out
+}
+
+/// The rows of `out`, the first of which is grid row `top`.
+priv fn fill_rows(g: Grid, crop: pix.raw.sensor.Area, top: u64, base: u16, mut out: [u16]) {
+    let w = crop.w.to_u64()
+    let left = crop.x.to_u64()
+    let rows = out.len() / (w * 3)
+    // One more row and column than the margins, so that both begin on an even grid point.
+    let (x0, y0) = (left - left % 2, top - top % 2)
+    let pitch = (left + w - x0 + 1) / 2 * 2 + 2 * MARGIN
+    let height = (top + rows - y0 + 1) / 2 * 2 + 2 * MARGIN
+    let light: Vec<f32> = Vec.filled<f32>(pitch * height, 0.0)
+    for r in 0..height {
+        g.sites(y0.to_i64() + r.to_i64() - MARGIN.to_i64(), x0, mut light[r * pitch..(r + 1) * pitch])
+    }
+    let green = light.clone()
+    green_at_colors(light, mut green, pitch, height)
+    green_between(mut green, pitch, height)
+    let red = differences(light, green, pitch, height, (x0 + y0) % 4 / 2)
+    let blue = differences(light, green, pitch, height, (x0 + y0) % 4 / 2 ^ 1)
+    let half = pitch / 2
+    let lowest = base.to_f32()
+    for r in 0..rows {
+        let y = top - y0 + MARGIN + r
+        for i in 0..w {
+            let x = left - x0 + MARGIN + i
+            let at = y * pitch + x
+            let v = green[at]
+            let rgb = [
+                v + between(red, half, x, y),
+                v,
+                v + between(blue, half, x, y),
+            ]
+            for c in 0..3 { out[(r * w + i) * 3 + c] = level(rgb[c] / g.gains[c] + lowest) }
+        }
+    }
+}
+
+@inline(always)
+priv fn level(v: f32) -> u16 { std.num.max(std.num.min(v + 0.5, 65535.0), 0.0).to_u16() }
+
+/// Green at red and blue sites: along the diagonal that changes less, corrected by the second difference
+/// of the site's own colour.
+priv fn green_at_colors(light: [f32], mut green: [f32], pitch: u64, height: u64) {
+    for y in 2..height - 2 {
+        if y % 2 == 1 { continue }
+        let x: u64 = 2
+        while x < pitch - 2 {
+            let at = y * pitch + x
+            let v = light[at] * 2.0
+            let (a, b) = (light[at - pitch - 1], light[at + pitch + 1])
+            let (c, d) = (light[at - pitch + 1], light[at + pitch - 1])
+            let falling = v - light[at - 2 * pitch - 2] - light[at + 2 * pitch + 2]
+            let rising = v - light[at - 2 * pitch + 2] - light[at + 2 * pitch - 2]
+            let along = (a - b).abs() + falling.abs()
+            let across = (c - d).abs() + rising.abs()
+            green[at] = if along < across {
+                (a + b) * 0.5 + falling * 0.25
+            } else if across < along {
+                (c + d) * 0.5 + rising * 0.25
+            } else {
+                (a + b + c + d) * 0.25 + (falling + rising) * 0.125
+            }
+            x += 2
+        }
+    }
+}
+
+/// Green at the points without a photosite, mostly from the two of the four neighbours that agree better.
+priv fn green_between(mut green: [f32], pitch: u64, height: u64) {
+    for y in 3..height - 3 {
+        let x = 3 + y % 2
+        while x < pitch - 3 {
+            let at = y * pitch + x
+            let (l, r, u, d) = (green[at - 1], green[at + 1], green[at - pitch], green[at + pitch])
+            let level_change = (l - r).abs()
+            let steep_change = (u - d).abs()
+            let share = if level_change + steep_change > 0.0 { steep_change / (level_change + steep_change) } else { 0.5 }
+            green[at] = (l + r) * 0.5 * share + (u + d) * 0.5 * (1.0 - share)
+            x += 2
+        }
+    }
+}
+
+/// Red or blue less green at every second point of every second row. The colour is measured where the sum
+/// of the halved coordinates has the parity `phase`; the points between take the mean of their neighbours.
+priv fn differences(light: [f32], green: [f32], pitch: u64, height: u64, phase: u64) -> Vec<f32> {
+    let half = pitch / 2
+    let out: Vec<f32> = Vec.filled<f32>(half * (height / 2), 0.0)
+    for j in 1..height / 2 - 1 {
+        for i in 1..half - 1 {
+            if (i + j) % 2 == phase { out[j * half + i] = light[j * 2 * pitch + i * 2] - green[j * 2 * pitch + i * 2] }
+        }
+    }
+    for j in 2..height / 2 - 2 {
+        for i in 2..half - 2 {
+            let at = j * half + i
+            if (i + j) % 2 != phase { out[at] = (out[at - 1] + out[at + 1] + out[at - half] + out[at + half]) * 0.25 }
+        }
+    }
+    out
+}
+
+/// A plane of `differences` at any point.
+@inline(always)
+priv fn between(plane: [f32], half: u64, x: u64, y: u64) -> f32 {
+    let at = y / 2 * half + x / 2
+    let (right, down) = (x % 2, y % 2 * half)
+    (plane[at] + plane[at + right] + plane[at + down] + plane[at + down + right]) * 0.25
+}

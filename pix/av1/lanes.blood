@@ -1,0 +1,175 @@
+/// Arithmetic of the inverse transforms on eight columns at once, in 32 bits and in 16.
+///
+/// Pictures with 8 bits per sample, and the second pass of those with 10, are defined so that 16 bits hold every value
+/// between two steps. The 16-bit form saturates where the 32-bit one clips, so both give the same for all valid streams.
+namespace pix.av1
+
+/// The range that intermediate values are clipped to.
+@derive(Copy)
+pub struct Limits { low: i32, high: i32 }
+
+pub fn Limits.new(bits: u64) -> Limits {
+    let high = (1i32 << (bits - 1).to_i32()) - 1
+    Limits { low: -high - 1, high }
+}
+
+priv trait Lanes {
+    fn zero() -> Self;
+    fn from_long(v: simd<i32, 8>) -> Self;
+    fn long(v: Self) -> simd<i32, 8>;
+    /// Rows become columns.
+    fn turned(v: [simd<i32, 8>; 8]) -> [Self; 8];
+    /// The clipped sum.
+    fn sum(a: Self, b: Self, l: Limits) -> Self;
+    /// The clipped difference.
+    fn difference(a: Self, b: Self, l: Limits) -> Self;
+    fn less(a: Self, b: Self) -> Self;
+    /// Turns `(x, y)` by an angle whose cosine and sine count in 4096ths: `(x * c - y * s, x * s + y * c)`.
+    fn turn(x: Self, y: Self, c: i32, s: i32) -> (Self, Self);
+    /// `(v * factor + 2^(bits - 1)) >> bits`
+    fn scaled(v: Self, factor: i32, bits: i32) -> Self;
+    /// `(v * whole + (v * part >> bits)) >> shift`, with rounding in both shifts, clipped.
+    fn stretched(v: Self, whole: i32, part: i32, bits: i32, shift: i32, l: Limits) -> Self;
+    /// `v >> shift`, rounded and clipped.
+    fn finished(v: Self, shift: i32, l: Limits) -> Self;
+    /// As samples to add; more than 16 bits saturate.
+    fn short(v: Self) -> simd<i16, 8>;
+    /// Four products each.
+    fn sine4(v: [Self; 4]) -> [Self; 4];
+}
+
+/// `turn` by an eighth: difference and sum over the square root of two.
+@inline(always)
+priv fn eighth_turn<V: Lanes + std.Copy>(x: V, y: V) -> (V, V) { x.turn(y, 2896, 2896) }
+
+@inline(always) @overflow(wrap)
+priv fn round_shift(v: simd<i32, 8>, bits: i32) -> simd<i32, 8> { (v + std.simd.i32x8.splat((1i32 << bits) >> 1)) >> std.simd.i32x8.splat(bits) }
+
+@inline(always)
+priv fn clipped(v: simd<i32, 8>, l: Limits) -> simd<i32, 8> {
+    std.simd.i32x8.min(std.simd.i32x8.max(v, std.simd.i32x8.splat(l.low)), std.simd.i32x8.splat(l.high))
+}
+
+@inline(always) @overflow(wrap)
+priv fn long_stretched(v: simd<i32, 8>, whole: i32, part: i32, bits: i32, shift: i32) -> simd<i32, 8> {
+    round_shift(v * std.simd.i32x8.splat(whole) + round_shift(v * std.simd.i32x8.splat(part), bits), shift)
+}
+
+@inline(always) @overflow(wrap)
+priv fn long_sine4(v: [simd<i32, 8>; 4]) -> [simd<i32, 8>; 4] {
+    let (a, b, c, d) = (std.simd.i32x8.splat(1321), std.simd.i32x8.splat(3803), std.simd.i32x8.splat(2482), std.simd.i32x8.splat(3344))
+    [
+        round_shift(v[0] * a + v[2] * b + v[3] * c + v[1] * d, 12),
+        round_shift(v[0] * c - v[2] * a - v[3] * b + v[1] * d, 12),
+        round_shift(v[0] * d - v[2] * d + v[3] * d, 12),
+        round_shift(v[0] * b + v[2] * c - v[3] * a - v[1] * d, 12),
+    ]
+}
+
+/// 32 bits per value.
+@derive(Copy)
+priv struct Long { v: simd<i32, 8> }
+
+/// 16 bits per value.
+@derive(Copy)
+priv struct Short { v: simd<i16, 8> }
+
+impl Lanes for Long {
+    @inline(always)
+    fn zero() -> Long { Long { v: std.simd.i32x8.splat(0) } }
+    @inline(always)
+    fn from_long(v: simd<i32, 8>) -> Long { Long { v } }
+    @inline(always)
+    fn long(a: Long) -> simd<i32, 8> { a.v }
+    @inline(always)
+    fn short(a: Long) -> simd<i16, 8> { pix.simd.saturate_i16(a.v) }
+    fn turned(v: [simd<i32, 8>; 8]) -> [Long; 8] {
+        let rows: [[i32; 8]; 8] = [[0; 8]; 8]
+        for i in 0..8 {
+            let column = v[i].to_array()
+            for j in 0..8 { rows[j][i] = column[j] }
+        }
+        let out = [Long.zero(); 8]
+        for i in 0..8 { out[i].v = std.simd.i32x8.from_array(rows[i]) }
+        out
+    }
+    @inline(always) @overflow(wrap)
+    fn sum(a: Long, b: Long, l: Limits) -> Long { Long { v: clipped(a.v + b.v, l) } }
+    @inline(always) @overflow(wrap)
+    fn difference(a: Long, b: Long, l: Limits) -> Long { Long { v: clipped(a.v - b.v, l) } }
+    @inline(always) @overflow(wrap)
+    fn less(a: Long, b: Long) -> Long { Long { v: a.v - b.v } }
+    @inline(always) @overflow(wrap)
+    fn turn(x: Long, y: Long, c: i32, s: i32) -> (Long, Long) {
+        let (cos, sin) = (std.simd.i32x8.splat(c), std.simd.i32x8.splat(s))
+        (Long { v: round_shift(x.v * cos - y.v * sin, 12) }, Long { v: round_shift(x.v * sin + y.v * cos, 12) })
+    }
+    @inline(always) @overflow(wrap)
+    fn scaled(a: Long, factor: i32, bits: i32) -> Long { Long { v: round_shift(a.v * std.simd.i32x8.splat(factor), bits) } }
+    @inline(always)
+    fn stretched(a: Long, whole: i32, part: i32, bits: i32, shift: i32, l: Limits) -> Long { Long { v: clipped(long_stretched(a.v, whole, part, bits, shift), l) } }
+    @inline(always)
+    fn finished(a: Long, shift: i32, l: Limits) -> Long { Long { v: clipped(round_shift(a.v, shift), l) } }
+    @inline(always)
+    fn sine4(a: [Long; 4]) -> [Long; 4] {
+        let q = long_sine4([a[0].v, a[1].v, a[2].v, a[3].v])
+        [Long { v: q[0] }, Long { v: q[1] }, Long { v: q[2] }, Long { v: q[3] }]
+    }
+}
+
+impl Lanes for Short {
+    @inline(always)
+    fn zero() -> Short { Short { v: std.simd.i16x8.splat(0) } }
+    @inline(always)
+    fn from_long(v: simd<i32, 8>) -> Short { Short { v: pix.simd.narrow_i16(v) } }
+    @inline(always)
+    fn long(a: Short) -> simd<i32, 8> { std.simd.i32x8.widen_i16(a.v) }
+    @inline(always)
+    fn short(a: Short) -> simd<i16, 8> { a.v }
+    @inline(always)
+    fn turned(v: [simd<i32, 8>; 8]) -> [Short; 8] {
+        let q = pix.simd.transpose8([
+            pix.simd.narrow_i16(v[0]), pix.simd.narrow_i16(v[1]), pix.simd.narrow_i16(v[2]), pix.simd.narrow_i16(v[3]),
+            pix.simd.narrow_i16(v[4]), pix.simd.narrow_i16(v[5]), pix.simd.narrow_i16(v[6]), pix.simd.narrow_i16(v[7]),
+        ])
+        [
+            Short { v: q[0] }, Short { v: q[1] }, Short { v: q[2] }, Short { v: q[3] },
+            Short { v: q[4] }, Short { v: q[5] }, Short { v: q[6] }, Short { v: q[7] },
+        ]
+    }
+    @inline(always)
+    fn sum(a: Short, b: Short, l: Limits) -> Short { Short { v: std.simd.i16x8.sat_add(a.v, b.v) } }
+    @inline(always)
+    fn difference(a: Short, b: Short, l: Limits) -> Short { Short { v: std.simd.i16x8.sat_sub(a.v, b.v) } }
+    @inline(always)
+    fn less(a: Short, b: Short) -> Short { Short { v: std.simd.i16x8.sat_sub(a.v, b.v) } }
+    @inline(always) @overflow(wrap)
+    fn turn(x: Short, y: Short, c: i32, s: i32) -> (Short, Short) {
+        let (cos, sin) = (std.simd.i32x8.splat(c), std.simd.i32x8.splat(s))
+        let first = round_shift(std.simd.i32x8.widen_i16(x.v) * cos - std.simd.i32x8.widen_i16(y.v) * sin, 12)
+        let second = round_shift(std.simd.i32x8.widen_i16(x.v) * sin + std.simd.i32x8.widen_i16(y.v) * cos, 12)
+        (Short { v: pix.simd.saturate_i16(first) }, Short { v: pix.simd.saturate_i16(second) })
+    }
+    @inline(always) @overflow(wrap)
+    fn scaled(a: Short, factor: i32, bits: i32) -> Short { Short { v: pix.simd.narrow_i16(round_shift(a.long() * std.simd.i32x8.splat(factor), bits)) } }
+    @inline(always)
+    fn stretched(a: Short, whole: i32, part: i32, bits: i32, shift: i32, l: Limits) -> Short {
+        Short { v: pix.simd.saturate_i16(long_stretched(a.long(), whole, part, bits, shift)) }
+    }
+    @inline(always) @overflow(wrap)
+    fn finished(a: Short, shift: i32, l: Limits) -> Short {
+        if shift == 0 { return a }
+        // Without room for the usual addend.
+        let twice = a.v >> std.simd.i16x8.splat((shift - 1).to_i16())
+        let one = std.simd.i16x8.splat(1)
+        Short { v: (twice >> one) + (twice & one) }
+    }
+    @inline(always)
+    fn sine4(a: [Short; 4]) -> [Short; 4] {
+        let q = long_sine4([a[0].long(), a[1].long(), a[2].long(), a[3].long()])
+        [
+            Short { v: pix.simd.saturate_i16(q[0]) }, Short { v: pix.simd.saturate_i16(q[1]) },
+            Short { v: pix.simd.saturate_i16(q[2]) }, Short { v: pix.simd.saturate_i16(q[3]) },
+        ]
+    }
+}

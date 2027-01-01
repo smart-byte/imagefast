@@ -1,0 +1,155 @@
+/// Samples of any depth and kind to 8 bits.
+///
+/// Unsigned samples of n bits become `round(v * 255 / (2^n - 1))`. Signed ones do so counted from the lowest value of their
+/// type. Real ones run from 0 to 1, or between the bounds that the file names.
+namespace pix.tiff
+
+pub struct Depth {
+    pub bits: u64,
+    pub format: Format,
+    pub big_endian: bool,
+    /// Real numbers: what becomes 0, and the factor that brings the highest value to 1.
+    pub lowest: f64,
+    pub scale: f64,
+    /// The result for each value of fewer than 16 bits.
+    priv table: Vec<u8>,
+    /// Eight results for each byte of one-bit samples, the first one lowest.
+    priv eights: Vec<u64>,
+}
+
+pub fn Depth.new(bits: u64, format: Format, big_endian: bool, lowest: f64, highest: f64) -> Depth {
+    let real = format == .Real && highest > lowest
+    let d = Depth {
+        bits, format, big_endian, lowest: if real { lowest } else { 0.0 },
+        scale: if real { 1.0 / (highest - lowest) } else { 1.0 }, table: [], eights: [],
+    }
+    if format != .Real && bits < 16 && bits != 8 {
+        let top = (1u64 << bits) - 1
+        let flip: u64 = if format == .Signed { 1u64 << (bits - 1) } else { 0 }
+        d.table = [((((v ^ flip) * 510 + top) / (2 * top)).to_u8()) for v in 0..top + 1]
+    }
+    if bits == 1 {
+        for byte in 0..256u64 {
+            let all: u64 = 0
+            for i in 0..8u64 { all |= d.table[byte >> (7 - i) & 1].to_u64() << (i * 8) }
+            d.eights.push(all)
+        }
+    }
+    d
+}
+
+/// Converts the first `n` samples of `src`.
+pub fn Depth.to_bytes(d: Depth, src: [u8], n: u64, mut out: [u8]) requires src.len() * 8 >= n * d.bits && out.len() >= n {
+    if d.format == .Real { return d.reals(src, n, mut out) }
+    let flip: u32 = if d.format == .Signed { 0x8000_0000 } else { 0 }
+    match d.bits {
+        8 => if d.format == .Signed {
+            for i in 0..n { out[i] = src[i] ^ 128 }
+        } else {
+            let _ = std.slice.copy_bytes(mut out[0..n], src[0..n])
+        },
+        16 => words(src, n, d.big_endian, flip >> 16, mut out),
+        24 => for i in 0..n { out[i] = from_word(d.whole(src, i).to_u32() << 8 ^ flip, 24) },
+        32 => for i in 0..n { out[i] = from_word(d.whole(src, i).to_u32() ^ flip, 32) },
+        // The lower half would change the result only where it lies within a millionth of a border.
+        64 => for i in 0..n { out[i] = from_word((d.whole(src, i) >> 32).to_u32() ^ flip, 32) },
+        1 => d.single_bits(src, n, mut out),
+        _ => {
+            let table = d.table.view_of()
+            if d.bits < 16 {
+                for i in 0..n { out[i] = table[packed(src, i * d.bits, d.bits)] }
+            } else {
+                for i in 0..n { out[i] = from_word((packed(src, i * d.bits, d.bits) << (32 - d.bits)).to_u32() ^ flip, d.bits) }
+            }
+        },
+    }
+}
+
+/// The first `n` samples as they are, for colour maps.
+pub fn Depth.codes(d: Depth, src: [u8], n: u64, mut out: [u16]) requires src.len() * 8 >= n * d.bits && out.len() >= n {
+    match d.bits {
+        8 => for i in 0..n { out[i] = src[i].to_u16() },
+        16 => for i in 0..n { out[i] = d.whole(src, i).to_u16() },
+        _ => for i in 0..n { out[i] = packed(src, i * d.bits, d.bits).to_u16() },
+    }
+}
+
+/// `v` holds a sample of `bits` bits in its highest places.
+@inline
+priv fn from_word(v: u32, bits: u64) -> u8 {
+    let top = (1u64 << bits) - 1
+    (((v.to_u64() >> (32 - bits)) * 510 + top) / (2 * top)).to_u8()
+}
+
+/// `bits` bits at bit `at`, the first one highest.
+@inline
+priv fn packed(src: [u8], at: u64, bits: u64) -> u64 {
+    let byte = at / 8
+    let window: u64 = 0
+    for k in 0..5u64 { window = window << 8 | (if byte + k < src.len() { src[byte + k].to_u64() } else { 0 }) }
+    window >> (40 - at % 8 - bits) & ((1u64 << bits) - 1)
+}
+
+/// Sample `i` of 16, 24, 32 or 64 bits in the byte order of the file.
+@inline
+priv fn Depth.whole(d: Depth, src: [u8], i: u64) -> u64 {
+    match d.bits {
+        16 => (if d.big_endian { std.bytes.load_u16_be(src, i * 2) } else { std.bytes.load_u16_le(src, i * 2) }).to_u64(),
+        32 => (if d.big_endian { std.bytes.load_u32_be(src, i * 4) } else { std.bytes.load_u32_le(src, i * 4) }).to_u64(),
+        64 => if d.big_endian { std.bytes.load_u64_be(src, i * 8) } else { std.bytes.load_u64_le(src, i * 8) },
+        _ => {
+            let (a, b, c) = (src[i * 3].to_u64(), src[i * 3 + 1].to_u64(), src[i * 3 + 2].to_u64())
+            if d.big_endian { a << 16 | b << 8 | c } else { c << 16 | b << 8 | a }
+        },
+    }
+}
+
+priv fn words(src: [u8], n: u64, big_endian: bool, flip: u32, mut out: [u8]) {
+    if big_endian {
+        for i in 0..n { out[i] = word_byte(std.bytes.load_u16_be(src, i * 2).to_u32() ^ flip) }
+    } else {
+        for i in 0..n { out[i] = word_byte(std.bytes.load_u16_le(src, i * 2).to_u32() ^ flip) }
+    }
+}
+
+/// `round(v / 257)`.
+@inline(always) @overflow(wrap)
+priv fn word_byte(v: u32) -> u8 { ((v * 255 + 32895) >> 16).to_u8() }
+
+priv fn Depth.single_bits(d: Depth, src: [u8], n: u64, mut out: [u8]) {
+    let whole = n / 8
+    for i in 0..whole { std.bytes.store_u64_le_slice(mut out, i * 8, d.eights[src[i].to_u64()]) }
+    for i in whole * 8..n { out[i] = (d.eights[src[whole].to_u64()] >> (i % 8 * 8)).to_u8() }
+}
+
+priv fn Depth.reals(d: Depth, src: [u8], n: u64, mut out: [u8]) {
+    for i in 0..n {
+        let v = d.whole(src, i)
+        let x = match d.bits {
+            16 => small_real(v, 5, 10),
+            24 => small_real(v, 7, 16),
+            32 => std.f32.from_bits(v.to_u32()).to_f64(),
+            _ => std.f64.from_bits(v),
+        }
+        let y = (x - d.lowest) * d.scale
+        // This order makes 0 of what is not a number.
+        out[i] = if y >= 1.0 { 255 } else if y > 0.0 { (y * 255.0 + 0.5).to_u8() } else { 0 }
+    }
+}
+
+/// A number of fewer bits than the machine knows: a sign, `exponent` bits and `fraction` bits.
+@overflow(wrap)
+priv fn small_real(v: u64, exponent: u64, fraction: u64) -> f64 {
+    let negative = v >> (exponent + fraction) & 1 == 1
+    let e = v >> fraction & ((1u64 << exponent) - 1)
+    let f = v & ((1u64 << fraction) - 1)
+    let bias = (1u64 << (exponent - 1)) - 1
+    let size = if e == 0 {
+        f.to_f64() * std.f64.from_bits((1023 + 1 - bias - fraction) << 52)
+    } else if e == (1u64 << exponent) - 1 {
+        std.f64.from_bits(2047u64 << 52 | f << (52 - fraction))
+    } else {
+        std.f64.from_bits((e + 1023 - bias) << 52 | f << (52 - fraction))
+    }
+    if negative { -size } else { size }
+}

@@ -1,0 +1,178 @@
+// Kernel: baseline Huffman coding with codes and value bits joined in one table, two coefficients for each store.
+// Reference: pix/jpeg/encode/writer_tests.blood#reference_bits
+// Test: pix/jpeg/encode/writer_tests.blood#the block writer equals a bit by bit coder for runs and values of every size
+namespace pix.jpeg.encode
+
+/// Huffman codes laid out for the block writer. Entries are `bits << 8 | length`.
+priv struct BlockCodes {
+    /// Code and value bits of the coefficients from -64 to 63 that follow the one before them at a distance of 1..=16.
+    joined: [u32; 2176],
+    /// The same for DC differences from -2048 to 2047.
+    dc: [u32; 4096],
+    ac: [u32; 256],
+}
+
+priv fn BlockCodes.new(dc_table: Huffman, ac_table: Huffman) -> BlockCodes {
+    let (dc, ac) = (Huffman.codes(dc_table), Huffman.codes(ac_table))
+    let out = BlockCodes { joined: [0; 2176], dc: [0; 4096], ac: [0; 256] }
+    for i in 0u64..256 { out.ac[i] = (ac.code[i] << 8) | ac.len[i].to_u32() }
+    for i in 0u64..4096 { out.dc[i] = joined_code(dc, 0, i.to_i32() - 2048) }
+    for run in 0u64..16 {
+        for i in 0u64..128 {
+            if i != 64 { out.joined[((run + 1) << 7) | i] = joined_code(ac, run, i.to_i32() - 64) }
+        }
+    }
+    out
+}
+
+/// The codes of `standard_tables` for luma and chroma, made by the compiler.
+priv const STANDARD_CODES: [BlockCodes; 2] = standard_codes()
+
+priv fn standard_codes() -> [BlockCodes; 2] {
+    let t = standard_tables()
+    [BlockCodes.new(t[0], t[1]), BlockCodes.new(t[2], t[3])]
+}
+
+/// The code of a zero run and a value's size, followed by the value's bits.
+priv fn joined_code(codes: Codes, run: u64, v: i32) -> u32 {
+    let size = value_size(v)
+    let symbol = (run << 4) | size.to_u64()
+    (((codes.code[symbol] << size) | value_bits(v, size)) << 8) | (codes.len[symbol].to_u32() + size)
+}
+
+/// Bits that a coefficient needs beside its Huffman code: its magnitude's bit length.
+@inline(always)
+priv fn value_size(v: i32) -> u32 { 32 - v.abs().to_u32().leading_zeros() }
+
+/// Those bits: the value itself, or for negative ones its low bits less one.
+@inline(always) @overflow(wrap)
+priv fn value_bits(v: i32, size: u32) -> u32 { (v + (v >> 31)).to_u32() & ((1u32 << size) - 1) }
+
+/// Bits in file order, without stuffing. The first `len` bits of `bytes` count.
+priv struct Bits {
+    pub bytes: Vec<u8>,
+    pub len: u64,
+    /// Bit positions where a restart interval ends.
+    pub cuts: Vec<u64>,
+    /// Nothing of the same scan follows.
+    pub ends: bool,
+}
+
+/// The most bytes one block takes: 64 coefficients with a 16-bit code and 11 value bits.
+priv const BLOCK_BYTES: u64 = 216
+
+/// Writes blocks into a buffer that `flush_to` empties.
+pub struct BlockWriter {
+    stage: Vec<u8>,
+    at: u64,
+    /// The low `held` bits wait for more; the bits above them are old.
+    acc: u64,
+    held: u64,
+    /// DC value of the last block of each component.
+    pub last: [i32; 3],
+}
+
+pub fn BlockWriter.new(last: [i32; 3]) -> BlockWriter {
+    BlockWriter { stage: Vec.filled(STRIP_BLOCKS * BLOCK_BYTES + 16, 0), at: 0, acc: 0, held: 0, last }
+}
+
+/// Moves the whole bytes to `out`. It must run after at most `STRIP_BLOCKS` blocks.
+pub fn BlockWriter.flush_to(mut w: BlockWriter, mut out: Bits) {
+    out.bytes.push_bytes(w.stage[..w.at])
+    out.len = out.bytes.len() * 8 + w.held
+    w.at = 0
+}
+
+/// Moves everything to `out`, which ends with zero bits up to the next whole byte.
+pub fn BlockWriter.finish(mut w: BlockWriter, mut out: Bits) {
+    w.flush_to(mut out)
+    if w.held > 0 { out.bytes.push(((w.acc << (8 - w.held)) & 255).to_u8()) }
+}
+
+/// Bits on their way to the stage. The low `n` bits of `acc` wait; only the low six bits of `n` count until a flush.
+@derive(Copy)
+pub struct Pending { acc: u64, n: u64, at: u64 }
+
+@inline(always) @overflow(wrap)
+pub fn Pending.add(mut p: Pending, entry: u32) {
+    p.acc = (p.acc << (entry.to_u64() & 63)) | (entry >> 8).to_u64()
+    p.n += entry.to_u64()
+}
+
+/// Stores the whole bytes, which leaves fewer than eight bits.
+@inline(always) @overflow(wrap)
+pub fn Pending.flush(mut p: Pending, mut stage: [u8]) {
+    std.bytes.store_u64_be_slice(mut stage, p.at, p.acc << ((0 - p.n) & 63))
+    p.at += (p.n & 63) >> 3
+    p.n &= 7
+}
+
+/// Adds coefficient `v` that follows the one before it at `distance`. Leaves at most 34 more bits than a flush does.
+@inline(always) @overflow(wrap)
+priv fn Pending.coefficient(mut p: Pending, mut stage: [u8], codes: BlockCodes, v: i32, distance: u64) {
+    let place = (v + 64).to_u32().to_u64()
+    if place < 128 && distance <= 16 {
+        p.add(codes.joined[(distance << 7) + place])
+        return
+    }
+    p.flush(mut stage)
+    let run = distance - 1
+    while run > 15 {
+        p.add(codes.ac[0xF0])
+        run -= 16
+    }
+    p.flush(mut stage)
+    let size = value_size(v)
+    p.add(codes.ac[((run << 4) | size.to_u64()) & 255])
+    p.add((value_bits(v, size) << 8) | size)
+}
+
+/// Writes whole MCUs: coefficients in natural order, and for every block a mask with one bit per coefficient that is
+/// not zero, in zigzag order.
+@inline(never) @overflow(wrap)
+pub fn BlockWriter.blocks(mut w: BlockWriter, coefs: [i16], masks: [u64], l: Layout, codes: [BlockCodes]) {
+    let (per, lumas) = (l.blocks(), l.hs * l.vs)
+    let p = Pending { acc: w.acc, n: w.held, at: w.at }
+    let last = w.last
+    let b: u64 = 0
+    for i in 0..masks.len() {
+        let c = if b < lumas { 0 } else { b - lumas + 1 }
+        b = if b + 1 == per { 0 } else { b + 1 }
+        write_block(mut p, mut w.stage, coefs[i * 64..i * 64 + 64], masks[i], mut last[c], codes[std.num.min(c, 1)])
+    }
+    w.acc = p.acc
+    w.held = p.n
+    w.at = p.at
+    w.last = last
+}
+
+@inline(always) @overflow(wrap)
+priv fn write_block(mut p: Pending, mut stage: [u8], coefs: [i16], mask: u64, mut last: i32, codes: BlockCodes) requires coefs.len == 64 {
+    let dc = coefs[0].to_i32()
+    p.add(codes.dc[(dc - last + 2048).to_u32().to_u64() & 4095])
+    last = dc
+    let left = Left { mask: mask & (0 - 2), last: 0 }
+    // Between two flushes there is room for a DC code or an AC code and one more AC code.
+    if left.mask != 0 { left.step(mut p, mut stage, coefs, codes) }
+    p.flush(mut stage)
+    while left.mask != 0 {
+        left.step(mut p, mut stage, coefs, codes)
+        if left.mask == 0 { break }
+        left.step(mut p, mut stage, coefs, codes)
+        p.flush(mut stage)
+    }
+    if left.last < 63 { p.add(codes.ac[0]) }
+    p.flush(mut stage)
+}
+
+/// The coefficients of a block that are still to come, and the position of the last one written.
+@derive(Copy)
+priv struct Left { mask: u64, last: u64 }
+
+@inline(always) @overflow(wrap)
+priv fn Left.step(mut left: Left, mut p: Pending, mut stage: [u8], coefs: [i16], codes: BlockCodes) requires coefs.len == 64 {
+    let at = left.mask.trailing_zeros()
+    left.mask &= left.mask - 1
+    p.coefficient(mut stage, codes, coefs[ZIGZAG[at & 63].to_u64() & 63].to_i32(), at - left.last)
+    left.last = at
+}

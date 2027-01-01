@@ -1,0 +1,245 @@
+/// One macroblock row at a time: modes, tokens, reconstruction, loop filter, output. Rows run on several
+/// cores at once, each one a little behind the row above it.
+///
+/// Modes form a chain through all rows, and so do the tokens of each partition (vp8_parse.blood); reconstruction
+/// follows the row above at a distance of two macroblocks. A row only ever waits for rows above it, so rows may
+/// be handed out to any number of workers in order.
+namespace pix.webp
+
+/// What a row leaves for the next one, in 8-byte words for each macroblock: the last four luma rows after the
+/// loop filter, the same for chroma (Cb, Cr by turns), and the last row of each before the filter.
+priv const VP8_EDGE_WORDS: u64 = 20
+
+/// What one row needs on its way, in buffers that are used again for later rows.
+priv struct Vp8Scratch {
+    mbs: Vec<Vp8Mb>,
+    coefs: Vec<i16>,
+    /// Samples of one row, for reduced decodes only.
+    y: Vec<u8>,
+    cb: Vec<u8>,
+    cr: Vec<u8>,
+}
+
+/// Everything the workers share.
+priv struct Vp8Job {
+    /// The mode partition and the token partitions, and who parses them; see `vp8_take_chain`.
+    modes: std.sync.Mutex<Vp8ModeState>,
+    modes_holder: std.sync.Atomic<u64>,
+    parts: Vec<std.sync.Mutex<Vp8TokenState>>,
+    part_holders: Vec<std.sync.Atomic<u64>>,
+    /// Parsed rows that wait for the next stage: none or one for each row.
+    parsed: Vec<std.sync.Mutex<Vec<Vp8Scratch>>>,
+    /// Tracks: modes of a row (one step), tokens and pixels.
+    modes_track: Vp8Track,
+    token_track: Vp8Track,
+    pixel_track: Vp8Track,
+    /// Whether to run the loop filter.
+    deblock: bool,
+    /// Rings of `slots` rows: `vp8_residuals` flags, and `VP8_EDGE_WORDS`.
+    slots: u64,
+    nz: Vec<std.sync.Atomic<u64>>,
+    edges: Vec<std.sync.Atomic<u64>>,
+    spare: std.sync.Mutex<Vec<Vp8Scratch>>,
+    /// 1 after a partition ended too early.
+    failed: std.sync.Atomic<u64>,
+    /// Filter strengths by segment, for whole blocks and for sub-blocks.
+    strengths: [[Vp8Edge; 2]; 4],
+}
+
+priv fn vp8_job(f: Vp8Frame, reader: BoolReader, workers: u64, deblock: bool) -> Vp8Job {
+    let slots = std.num.min(workers + 2, f.mbh)
+    let parts: Vec<std.sync.Mutex<Vp8TokenState>> = []
+    for i in 0..f.parts.len() { parts.push(std.sync.Mutex.new(Vp8TokenState { reader: bool_reader(), next: i })) }
+    let parsed: Vec<std.sync.Mutex<Vec<Vp8Scratch>>> = []
+    for _ in 0..f.mbh { parsed.push(std.sync.Mutex.new([])) }
+    let strengths = [[Vp8Edge {}; 2]; 4]
+    for seg in 0..4 { strengths[seg] = [vp8_edge(f, seg, false), vp8_edge(f, seg, true)] }
+    Vp8Job {
+        modes: std.sync.Mutex.new(Vp8ModeState { reader, above: Vec.filled<u8>(f.mbw * 4, 0), next: 0 }),
+        modes_holder: std.sync.Atomic.new<u64>(0),
+        parts: move parts,
+        part_holders: Vec.zeroed_atomic_u64(f.parts.len()),
+        parsed: move parsed,
+        modes_track: vp8_track(f.mbh, 1),
+        token_track: vp8_track(f.mbh, f.mbw),
+        pixel_track: vp8_track(f.mbh, f.mbw + 1),
+        deblock,
+        slots,
+        nz: Vec.zeroed_atomic_u64(slots * f.mbw),
+        edges: Vec.zeroed_atomic_u64(slots * f.mbw * VP8_EDGE_WORDS),
+        spare: std.sync.Mutex.new([]),
+        failed: std.sync.Atomic.new<u64>(0),
+        strengths,
+    }
+}
+
+/// Frees the job. True when the frame was broken.
+priv fn vp8_close(move job: Vp8Job) -> bool {
+    let Vp8Job {
+        modes, modes_holder: _, parts, part_holders: _, parsed, modes_track, token_track, pixel_track,
+        deblock: _, slots: _, nz: _, edges: _, spare, failed, strengths: _,
+    } = move job
+    std.sync.Mutex.into_inner(move modes)
+    for part in move parts { std.sync.Mutex.into_inner(move part) }
+    for row in move parsed { std.sync.Mutex.into_inner(move row) }
+    std.sync.Mutex.into_inner(move spare)
+    vp8_untrack(move modes_track)
+    vp8_untrack(move token_track)
+    vp8_untrack(move pixel_track)
+    std.sync.Atomic.into_inner(move failed) != 0
+}
+
+/// The part of a plane that a row completes: `rows` rows from 3 above the macroblock row on, without the
+/// first `skip` (3 for the first row of the picture).
+@derive(Copy)
+priv struct Vp8Span {
+    skip: u64,
+    rows: u64,
+    stride: u64,
+}
+
+/// Reconstructs and filters one row. `y`, `cb` and `cr` receive the samples that are final after it: without the
+/// filter those of the row itself, otherwise rows 3 above it (0 for the first row) to 3 above its end, or to
+/// its end if they have room for that.
+@inline(never) @overflow(wrap)
+priv fn vp8_pixel_row(f: Vp8Frame, job: Vp8Job, row: u64, s: Vp8Scratch, mut y: [u8], mut cb: [u8], mut cr: [u8]) {
+    let mbw = f.mbw
+    if row >= job.slots { vp8_wait(job.pixel_track, row + 1 - job.slots, mbw + 1) }
+    let words = mbw * VP8_EDGE_WORDS
+    let above = job.edges.view_of()[(row + job.slots - 1) % job.slots * words..][0..words]
+    let below = job.edges.view_of()[row % job.slots * words..][0..words]
+    let skip: u64 = if row == 0 { 3 } else { 0 }
+    let ys = Vp8Span { skip, rows: y.len() / (16 * mbw), stride: 16 * mbw }
+    let cs = Vp8Span { skip, rows: cb.len() / (8 * mbw), stride: 8 * mbw }
+    let mbs = s.mbs[0..mbw]
+    let w = Vp8Window { y: [0; 640], c: [0; 384] }
+    let p = vp8_pixels()
+    if row > 0 {
+        p.corner_y = 129
+        p.corner_u = 129
+        p.corner_v = 129
+    }
+    let used: u64 = 0
+    let seen: u64 = 0
+    for x in 0..mbw {
+        let half = (x & 1) * 16
+        if row > 0 {
+            if seen < x + 2 {
+                seen = vp8_reached(job.pixel_track, row - 1)
+                if seen < x + 2 { seen = vp8_wait(job.pixel_track, row - 1, x + 2) }
+            }
+            vp8_load_above(mut p, above, x)
+            if job.deblock { vp8_load_window(mut w, above[x * VP8_EDGE_WORDS..][0..16], half) }
+        }
+        let mb = mbs[x]
+        vp8_reconstruct(mb, mut p, s.coefs, mut used, row > 0, x > 0)
+        vp8_store_below(p, below, x)
+        if !job.deblock {
+            vp8_store_raw(p, x, mut y, mut cb, mut cr, mbw)
+            p.left_y = last_column(p.y)
+            p.left_c = transpose_halves(p.c)[7]
+            vp8_step_right(mut p)
+            vp8_publish(job.pixel_track, row, x + 1)
+            continue
+        }
+        let k = job.strengths[(mb.seg & 3).to_u64()][if mb.i4 { 1 } else { 0 }]
+        let inside = mb.i4 || (mb.nz_y | mb.nz_uv) != 0
+        p.left_y = vp8_deblock_luma(mut w.y, p.y, half, k, f.simple, inside, row > 0, x > 0)
+        p.left_c = vp8_deblock_chroma(mut w.c, p.c, half / 2, k, f.simple, inside, row > 0, x > 0)
+        vp8_step_right(mut p)
+        if x > 0 { vp8_emit(w, half ^ 16, x - 1, below, mut y, ys, mut cb, mut cr, cs) }
+        vp8_publish(job.pixel_track, row, x + 1)
+    }
+    if job.deblock { vp8_emit(w, ((mbw - 1) & 1) * 16, mbw - 1, below, mut y, ys, mut cb, mut cr, cs) }
+    vp8_publish(job.pixel_track, row, mbw + 1)
+}
+
+/// Writes a macroblock as it is.
+@inline(always) @overflow(wrap)
+priv fn vp8_store_raw(p: Vp8Pixels, x: u64, mut y: [u8], mut cb: [u8], mut cr: [u8], mbw: u64) {
+    for i in 0..16 { std.simd.u8x16.store(p.y[i], mut y, i * 16 * mbw + 16 * x) }
+    for i in 0..8 {
+        let (u, v) = pair_words(p.c[i])
+        std.bytes.store_u64_le_slice(mut cb, i * 8 * mbw + 8 * x, u)
+        std.bytes.store_u64_le_slice(mut cr, i * 8 * mbw + 8 * x, v)
+    }
+}
+
+/// The corners of the next macroblock are the last samples above this one.
+@inline(always)
+priv fn vp8_step_right(mut p: Vp8Pixels) {
+    p.corner_y = p.above_y.lane(15)
+    p.corner_u = p.above_c.lane(7)
+    p.corner_v = p.above_c.lane(15)
+}
+
+@inline(always)
+priv fn words_pair(lo: u64, hi: u64) -> simd<u8, 16> {
+    let t: [u8; 16] = [0; 16]
+    std.bytes.store_u64_le_slice(mut t, 0, lo)
+    std.bytes.store_u64_le_slice(mut t, 8, hi)
+    std.simd.u8x16.load(t, 0)
+}
+
+@inline(always)
+priv fn pair_words(v: simd<u8, 16>) -> (u64, u64) {
+    let t: [u8; 16] = [0; 16]
+    std.simd.u8x16.store(v, mut t, 0)
+    (std.bytes.load_u64_le(t, 0), std.bytes.load_u64_le(t, 8))
+}
+
+/// Takes the unfiltered samples above macroblock `x`.
+@inline(always) @overflow(wrap)
+priv fn vp8_load_above(mut p: Vp8Pixels, above: [std.sync.Atomic<u64>], x: u64) {
+    let e = above[x * VP8_EDGE_WORDS + 16..][0..4]
+    let hi = e[1].load(.Relaxed)
+    p.above_y = words_pair(e[0].load(.Relaxed), hi)
+    p.above_c = words_pair(e[2].load(.Relaxed), e[3].load(.Relaxed))
+    let next = (x + 1) * VP8_EDGE_WORDS + 16
+    p.right_y = if next < above.len() { above[next].load(.Relaxed).to_u32() } else { (hi >> 56).to_u32() * 0x0101_0101 }
+}
+
+@inline(always) @overflow(wrap)
+priv fn vp8_store_below(p: Vp8Pixels, below: [std.sync.Atomic<u64>], x: u64) {
+    let e = below[x * VP8_EDGE_WORDS + 16..][0..4]
+    let (y0, y1) = pair_words(p.y[15])
+    let (u, v) = pair_words(p.c[7])
+    e[0].store(y0, .Relaxed)
+    e[1].store(y1, .Relaxed)
+    e[2].store(u, .Relaxed)
+    e[3].store(v, .Relaxed)
+}
+
+/// Fills the rows above the window's half at `column` with filtered samples.
+@inline(always) @overflow(wrap)
+priv fn vp8_load_window(mut w: Vp8Window, e: [std.sync.Atomic<u64>], column: u64) {
+    let half = column & 16
+    for i in 0..4 {
+        std.bytes.store_u64_le_slice(mut w.y, i * 32 + half, e[i * 2].load(.Relaxed))
+        std.bytes.store_u64_le_slice(mut w.y, i * 32 + half + 8, e[i * 2 + 1].load(.Relaxed))
+        std.bytes.store_u64_le_slice(mut w.c, i * 16 + half / 2, e[i * 2 + 8].load(.Relaxed))
+        std.bytes.store_u64_le_slice(mut w.c, VP8_WINDOW_CR + i * 16 + half / 2, e[i * 2 + 9].load(.Relaxed))
+    }
+}
+
+/// Moves macroblock `x`, now final, out of the window: to the planes, and its last rows to the next row.
+@inline(always) @overflow(wrap)
+priv fn vp8_emit(w: Vp8Window, column: u64, x: u64, below: [std.sync.Atomic<u64>], mut y: [u8], ys: Vp8Span, mut cb: [u8], mut cr: [u8], cs: Vp8Span) {
+    let half = column & 16
+    for i in 0..ys.rows {
+        let from = (32 * (1 + ys.skip + i) + half) & 1023
+        std.simd.u8x16.store(std.simd.u8x16.load(w.y, from), mut y, i * ys.stride + 16 * x)
+    }
+    for i in 0..cs.rows {
+        let from = (16 * (1 + cs.skip + i) + half / 2) & 255
+        std.bytes.store_u64_le_slice(mut cb, i * cs.stride + 8 * x, std.bytes.load_u64_le(w.c, from))
+        std.bytes.store_u64_le_slice(mut cr, i * cs.stride + 8 * x, std.bytes.load_u64_le(w.c, VP8_WINDOW_CR + from))
+    }
+    let e = below[x * VP8_EDGE_WORDS..][0..16]
+    for i in 0..4 {
+        e[i * 2].store(std.bytes.load_u64_le(w.y, 512 + i * 32 + half), .Relaxed)
+        e[i * 2 + 1].store(std.bytes.load_u64_le(w.y, 520 + i * 32 + half), .Relaxed)
+        e[i * 2 + 8].store(std.bytes.load_u64_le(w.c, 128 + i * 16 + half / 2), .Relaxed)
+        e[i * 2 + 9].store(std.bytes.load_u64_le(w.c, VP8_WINDOW_CR + 128 + i * 16 + half / 2), .Relaxed)
+    }
+}

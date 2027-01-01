@@ -1,0 +1,280 @@
+// Kernel: libjpeg's accurate forward DCT (jfdctint) in 16-bit lanes with 32-bit products, and quantisation by reciprocals.
+// Reference: pix/jpeg/encode/fdct_tests.blood#reference_block
+// Test: pix/jpeg/encode/fdct_tests.blood#the transform and quantiser equal libjpeg's scalar arithmetic
+namespace pix.jpeg.encode
+
+/// The weights of the transform with 13 fraction bits, first those of the odd outputs, from 16 on those of the even
+/// ones. They live in memory so that LLVM multiplies by lanes of two registers; as constants in the code it would
+/// rewrite some of the 16-bit products into slower 32-bit ones.
+priv const WEIGHTS: [i16; 32] = [
+    11363, 9633, 6437, 2260, -2259, -11362, -6436, 2261, 0, 0, 0, 0, 0, 0, 0, 0,
+    10703, 4433, -10704, -11363, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+/// Division by a quantisation table: `(|x| >> 2) + bias`, times `reciprocal`, the high half shifted right by `shift`.
+/// This is exact for every value that the transform can produce, which a test checks for all qualities.
+pub struct Quantizer {
+    pub bias: [i16; 64],
+    pub reciprocal: [u16; 64],
+    pub shift: i16,
+    /// The same with 20 fraction bits for any table, where processors have no high halves of products.
+    wide: [i32; 64],
+    weights: [i16; 32],
+}
+
+/// Prepares division by 8 times each entry, because the transform returns 8 times the orthonormal DCT.
+pub fn Quantizer.new(table: [u32; 64]) -> Quantizer {
+    let least: u32 = 255
+    for q in table { least = std.num.min(least, q) }
+    // The largest shift whose reciprocals still fit 16 bits.
+    let shift: u32 = 0
+    while (65536u32 << (shift + 1)) / (2 * least) < 65536 { shift += 1 }
+    let out = Quantizer { bias: [0; 64], reciprocal: [0; 64], shift: shift.to_i16(), wide: [0; 64], weights: WEIGHTS }
+    for i in 0..64 {
+        let d = 2 * table[i]
+        out.bias[i] = table[i].to_i16()
+        out.reciprocal[i] = (((65536u32 << shift) + d - 1) / d).to_u16()
+        out.wide[i] = (((1u32 << 20) + d - 1) / d).to_i32()
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Weights { odd: simd<i16, 8>, even: simd<i16, 8> }
+
+/// Loads the weights in a way that LLVM cannot move out of the loop over the blocks. There it would give every weight
+/// a register of its own, and then there are too few of them.
+@inline(always)
+priv fn Quantizer.weights(q: Quantizer) -> Weights {
+    let at = 0u64.black_box() & 8
+    Weights { odd: std.simd.i16x8.load_slice(q.weights, at), even: std.simd.i16x8.load_slice(q.weights, at + 16) }
+}
+
+/// Sums and differences of the inputs that mirror each other: `s[i] = x[i] + x[7 - i]`, `d[i] = x[i] - x[7 - i]`.
+priv struct Folded { s: [simd<i16, 8>; 4], d: [simd<i16, 8>; 4] }
+
+@inline(always) @overflow(wrap)
+priv fn fold(v: [simd<i16, 8>; 8]) -> Folded {
+    Folded {
+        s: [v[0] + v[7], v[1] + v[6], v[2] + v[5], v[3] + v[4]],
+        d: [v[0] - v[7], v[1] - v[6], v[2] - v[5], v[3] - v[4]],
+    }
+}
+
+/// `x` times lane `i` of `weights` and `y` times lane `j`, added up in 32 bits.
+@inline(always)
+priv fn weighed(x: simd<i16, 8>, y: simd<i16, 8>, weights: simd<i16, 8>, i: u64, j: u64) -> simd<i32, 8> {
+    pix.simd.products(x, weights.lane(i), y, weights.lane(j))
+}
+
+@inline(always) @overflow(wrap)
+priv fn descale(sum: simd<i32, 8>, first: bool) -> simd<i16, 8> {
+    let bits: i32 = if first { 11 } else { 15 }
+    pix.simd.narrow_i16((sum + std.simd.i32x8.splat(1 << (bits - 1))) >> std.simd.i32x8.splat(bits))
+}
+
+/// Transforms the columns. libjpeg's sums of shared products are multiplied out here and in the rows: every output is a
+/// sum with 13-bit weights, rounded once, so the results are the same. `first` is the pass over the rows, which stand
+/// upright then and keep two bits more.
+@inline(always) @overflow(wrap)
+priv fn columns(f: Folded, w: Weights, first: bool) -> [simd<i16, 8>; 8] {
+    let d = f.d
+    let (t0, t3) = (f.s[0] + f.s[3], f.s[0] - f.s[3])
+    let (t1, t2) = (f.s[1] + f.s[2], f.s[1] - f.s[2])
+    let two = std.simd.i16x8.splat(2)
+    // Samples count from the middle gray, 128, which only the sum of all eight feels.
+    let sum = if first { (t0 + t1 - std.simd.i16x8.splat(1024)) << two } else { (t0 + t1 + two) >> two }
+    let difference = if first { (t0 - t1) << two } else { (t0 - t1 + two) >> two }
+    let last = pix.simd.products(d[2], w.odd.lane(1), d[3], w.even.lane(3))
+    [
+        sum,
+        descale(weighed(d[0], d[1], w.odd, 0, 1) + weighed(d[2], d[3], w.odd, 2, 3), first),
+        descale(weighed(t3, t2, w.even, 0, 1), first),
+        descale(weighed(d[0], d[1], w.odd, 1, 4) + weighed(d[2], d[3], w.odd, 5, 6), first),
+        difference,
+        descale(weighed(d[0], d[1], w.odd, 2, 5) + weighed(d[2], d[3], w.odd, 7, 1), first),
+        descale(weighed(t3, t2, w.even, 1, 2), first),
+        descale(weighed(d[0], d[1], w.odd, 3, 6) + last, first),
+    ]
+}
+
+/// `(a * b) >> 16` with `b` unsigned and `a` not negative.
+@inline(always) @overflow(wrap)
+priv fn high_product(a: simd<i16, 8>, b: [u16; 64], at: u64) -> simd<i16, 8> {
+    let x = a.to_array()
+    std.simd.i16x8.from_array([
+        high_half(x[0], b[at]), high_half(x[1], b[at + 1]), high_half(x[2], b[at + 2]), high_half(x[3], b[at + 3]),
+        high_half(x[4], b[at + 4]), high_half(x[5], b[at + 5]), high_half(x[6], b[at + 6]), high_half(x[7], b[at + 7]),
+    ])
+}
+
+@inline(always) @overflow(wrap)
+priv fn high_half(a: i16, b: u16) -> i16 { ((a.to_u16().to_u32() * b.to_u32()) >> 16).to_i16() }
+
+/// Transforms and quantises the 8x8 samples at `at` of rows `stride` bytes apart into natural order. It reads 16 bytes
+/// of each row. Returns one bit per coefficient that is not zero, in zigzag order with the first one lowest.
+/// `upright` is the way for WebAssembly, which lacks dot products of bytes, high halves of products and permutations
+/// of four vectors.
+@inline(always) @overflow(wrap)
+priv fn transform(samples: [u8], at: u64, stride: u64, q: Quantizer, shift: simd<i16, 8>, upright: bool, mut out: [i16]) -> u64 requires out.len == 64 {
+    let s = samples[at..at + 7 * stride + 16]
+    let w = q.weights()
+    let v = columns(fold(if upright { rows_upright(s, stride, w) } else { rows(s, stride) }), w, false)
+    let any: [u8; 64] = [0; 64]
+    for i in 0..4 {
+        let a = quantize(v[2 * i], q, shift, upright, 16 * i, mut out)
+        let b = quantize(v[2 * i + 1], q, shift, upright, 16 * i + 8, mut out)
+        std.simd.u8x16.store(pix.simd.narrow_u8(pix.simd.join(a, b)), mut any, 16 * i)
+    }
+    if upright { zigzag_by_swizzles(any) } else { zigzag_mask(any) }
+}
+
+/// Swizzles that take each quarter of a block to its places in each quarter of the zigzag order. 255 gives zero. The last
+/// row is spare.
+priv const SWIZZLES: [[u8; 16]; 17] = swizzles()
+
+priv fn swizzles() -> [[u8; 16]; 17] {
+    let out = [[255u8; 16]; 17]
+    for i in 0..64u64 {
+        let from = ZIGZAG[i].to_u64()
+        out[i / 16 * 4 + from / 16][i % 16] = (from % 16).to_u8()
+    }
+    out
+}
+
+@inline(always) @overflow(wrap)
+priv fn zigzag_by_swizzles(any: [u8; 64]) -> u64 {
+    // Zero, which LLVM must not know: it would build all sixteen constants anew for every block.
+    let at = 0u64.black_box() & 1
+    let mask: u64 = 0
+    for k in 0..4u64 {
+        let v = std.simd.u8x16.splat(0)
+        for j in 0..4u64 { v = v | std.simd.u8x16.swizzle(std.simd.u8x16.load(any, 16 * j), std.simd.u8x16.load(SWIZZLES[at + 4 * k + j], 0)) }
+        mask |= std.simd.boolx16.bitmask(v != std.simd.u8x16.splat(0)).to_u64() << (16 * k)
+    }
+    mask
+}
+
+/// One bit for each byte that is not zero; the bytes come in natural order, the bits in zigzag order.
+@inline(always)
+priv fn zigzag_mask(any: [u8; 64]) -> u64 {
+    let x = std.simd.u8x64.load(any, 0).to_array()
+    let zigzag = std.simd.u8x64.from_array([
+        x[0], x[1], x[8], x[16], x[9], x[2], x[3], x[10], x[17], x[24], x[32], x[25], x[18], x[11], x[4], x[5],
+        x[12], x[19], x[26], x[33], x[40], x[48], x[41], x[34], x[27], x[20], x[13], x[6], x[7], x[14], x[21], x[28],
+        x[35], x[42], x[49], x[56], x[57], x[50], x[43], x[36], x[29], x[22], x[15], x[23], x[30], x[37], x[44], x[51],
+        x[58], x[59], x[52], x[45], x[38], x[31], x[39], x[46], x[53], x[60], x[61], x[54], x[47], x[55], x[62], x[63],
+    ])
+    std.simd.boolx64.bitmask(zigzag != std.simd.u8x64.splat(0))
+}
+
+/// One bit in zigzag order for each coefficient whose magnitude has bits from position `low` on.
+@inline(always) @overflow(wrap)
+priv fn magnitude_mask(coefs: [i16], low: i16) -> u64 requires coefs.len == 64 {
+    let any: [u8; 64] = [0; 64]
+    for i in 0..4 {
+        let v = std.simd.i16x16.load_slice(coefs, 16 * i)
+        let size = std.simd.i16x16.select(v < std.simd.i16x16.splat(0), std.simd.i16x16.splat(0) - v, v)
+        std.simd.u8x16.store(pix.simd.narrow_u8(size >> std.simd.i16x16.splat(low)), mut any, 16 * i)
+    }
+    zigzag_mask(any)
+}
+
+/// Stores the quantised row and returns its magnitudes.
+@inline(always) @overflow(wrap)
+priv fn quantize(v: simd<i16, 8>, q: Quantizer, shift: simd<i16, 8>, upright: bool, at: u64, mut out: [i16]) -> simd<i16, 8> requires out.len == 64 {
+    let sign = v >> std.simd.i16x8.splat(15)
+    let size = std.simd.i16x8.select(v < std.simd.i16x8.splat(0), std.simd.i16x8.splat(0) - v, v)
+    let n = (size >> std.simd.i16x8.splat(2)) + std.simd.i16x8.load_slice(q.bias, at)
+    let size = if upright {
+        pix.simd.narrow_i16((pix.simd.widen_i16(n) * std.simd.i32x8.load_slice(q.wide, at)) >> std.simd.i32x8.splat(20))
+    } else {
+        high_product(n, q.reciprocal, at) >> shift
+    }
+    std.simd.i16x8.store_slice((size ^ sign) - sign, mut out, at)
+    size
+}
+
+/// Transforms the rows. Every output is a sum of eight products of a signed sample with a 14-bit weight, which two dot
+/// products with bytes make: the low halves of the weights first, then the high ones on top of what is left of them.
+@inline(always) @overflow(wrap)
+priv fn rows(s: [u8], stride: u64) -> [simd<i16, 8>; 8] {
+    let w = [
+        std.simd.i8x16.from_array(ROW_WEIGHTS[0]), std.simd.i8x16.from_array(ROW_WEIGHTS[1]),
+        std.simd.i8x16.from_array(ROW_WEIGHTS[2]), std.simd.i8x16.from_array(ROW_WEIGHTS[3]),
+        std.simd.i8x16.from_array(ROW_WEIGHTS[4]), std.simd.i8x16.from_array(ROW_WEIGHTS[5]),
+        std.simd.i8x16.from_array(ROW_WEIGHTS[6]), std.simd.i8x16.from_array(ROW_WEIGHTS[7]),
+    ]
+    // LLVM would build a constant anew for every sum; copying a register is free.
+    let round = 1024i32.black_box()
+    [
+        row(s, 0, w, round), row(s, stride, w, round), row(s, 2 * stride, w, round), row(s, 3 * stride, w, round),
+        row(s, 4 * stride, w, round), row(s, 5 * stride, w, round), row(s, 6 * stride, w, round), row(s, 7 * stride, w, round),
+    ]
+}
+
+@inline(always)
+priv fn rows_upright(s: [u8], stride: u64, w: Weights) -> [simd<i16, 8>; 8] {
+    let v: [simd<i16, 8>; 8] = [std.simd.i16x8.splat(0); 8]
+    for y in 0..8u64 { v[y] = pix.simd.split(std.simd.i16x16.widen_u8(std.simd.u8x16.load(s, y * stride))).0 }
+    pix.simd.transpose8(columns(fold(pix.simd.transpose8(v)), w, true))
+}
+
+@inline(always) @overflow(wrap)
+priv fn row(s: [u8], at: u64, w: [simd<i8, 16>; 8], round: i32) -> simd<i16, 8> {
+    let x = (std.simd.i32x4.load(s, at) ^ std.simd.i32x4.splat(0x8080_8080u32.to_i32())).to_array()
+    let (left, right) = (four_times(x[0]), four_times(x[1]))
+    let first = weigh(left, right, w[0], w[1], w[2], w[3], round)
+    let second = weigh(left, right, w[4], w[5], w[6], w[7], round)
+    pix.simd.narrow_i16(join32(first, second))
+}
+
+/// Four outputs from the left and right four samples of a row.
+@inline(always) @overflow(wrap)
+priv fn weigh(
+    left: simd<i8, 16>, right: simd<i8, 16>, low_left: simd<i8, 16>, low_right: simd<i8, 16>,
+    high_left: simd<i8, 16>, high_right: simd<i8, 16>, round: i32,
+) -> simd<i32, 4> {
+    let low = std.simd.i8x16.sdot(std.simd.i8x16.sdot(std.simd.i32x4.splat(round), low_left, left), low_right, right)
+    let rest = low >> std.simd.i32x4.splat(8)
+    std.simd.i8x16.sdot(std.simd.i8x16.sdot(rest, high_left, left), high_right, right) >> std.simd.i32x4.splat(3)
+}
+
+@inline(always)
+priv fn four_times(x: i32) -> simd<i8, 16> {
+    let t: [u8; 16] = [0; 16]
+    std.simd.i32x4.store(std.simd.i32x4.splat(x), mut t, 0)
+    std.simd.i8x16.load(t, 0)
+}
+
+@inline(always)
+priv fn join32(a: simd<i32, 4>, b: simd<i32, 4>) -> simd<i32, 8> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.i32x4.store(a, mut t, 0)
+    std.simd.i32x4.store(b, mut t, 16)
+    std.simd.i32x8.load(t, 0)
+}
+
+/// The weights of the row transform as signed bytes: for outputs 0..4 the low halves for samples 0..4 and 4..8, then the
+/// high halves; then the same for outputs 4..8.
+priv const ROW_WEIGHTS: [[i8; 16]; 8] = row_weights()
+
+@overflow(wrap)
+priv fn row_weights() -> [[i8; 16]; 8] {
+    // The weights of samples 0..4. The other four mirror them, with opposite signs for odd outputs.
+    let half: [[i32; 4]; 8] = [
+        [8192, 8192, 8192, 8192], [11363, 9633, 6437, 2260], [10703, 4433, -4433, -10703], [9633, -2259, -11362, -6436],
+        [8192, -8192, -8192, 8192], [6437, -11362, 2261, 9633], [4433, -10704, 10704, -4433], [2260, -6436, 9633, -11363],
+    ]
+    let out = [[0i8; 16]; 8]
+    for k in 0u64..8 {
+        for i in 0u64..8 {
+            let v = if i < 4 { half[k][i] } else if k % 2 == 0 { half[k][7 - i] } else { 0 - half[k][7 - i] }
+            let low = v.to_i8()
+            let place = k / 4 * 4 + i / 4
+            out[place][k % 4 * 4 + i % 4] = low
+            out[place + 2][k % 4 * 4 + i % 4] = ((v - low.to_i32()) >> 8).to_i8()
+        }
+    }
+    out
+}

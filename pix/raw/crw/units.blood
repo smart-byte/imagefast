@@ -1,0 +1,176 @@
+/// The samples of a stream: shares it out to all threads and puts the pieces together.
+namespace pix.raw.crw
+
+/// Bytes that a thread reads at once.
+priv const LONG_UNIT: u64 = 1048576
+/// The least that makes a task.
+priv const SHORT_UNIT: u64 = 65536
+/// Bytes behind a unit in which it has to fall into step with the next one.
+priv const OVERLAP: u64 = 32768
+
+/// What a unit has to do.
+@derive(Copy)
+priv struct Task {
+    /// The bytes, and the bit of the first block from there on.
+    from: u64,
+    to: u64,
+    first: u64,
+    /// Go on until in step with a reader that starts at the next unit's first bit.
+    meet: bool = false,
+    /// Read with one lane, which gets all the memory.
+    alone: bool = false,
+}
+
+/// What a thread made of a part of the stream. The buffers go from use to use.
+priv struct Unit {
+    shares: Shares,
+    clean: Vec<u8> = [],
+    /// Whether all of the unit is read. If so the next bit counts from the start of the next unit, otherwise of this one.
+    done: bool = false,
+    next: u64 = 0,
+    /// Blocks that a reader of the next unit finds before it falls into step, `.None` if it does not.
+    skip: Option<u64> = .None,
+    /// Whether the stream ends in this unit.
+    last: bool = false,
+}
+
+priv fn Unit.new() -> Unit { Unit { shares: Shares { pieces: [], old: [], per_bit: 0.0, left: 0 } } }
+
+/// The first place at or behind `at` that is not the 00 after an FF.
+priv fn past_stuffing(data: [u8], at: u64) -> u64 { if at > 0 && at < data.len() && data[at - 1] == 0xff { at + 1 } else { at } }
+
+/// Reads a unit into the buffers of an old one.
+priv fn read_unit(c: Codes, s: Stream, t: Task, mut u: Unit) {
+    let data = s.data
+    let size = t.to - t.from + OVERLAP + SLACK
+    if u.clean.len() < size { u.clean = Vec.zeroed_u8(size) }
+    let bytes = u.clean.view_of_mut()
+    let (own, last) = unstuff(data[t.from..t.to], mut bytes)
+    let all = own
+    // The last block goes on behind the unit, and a join up to one more. Half of the bytes may be the 00 behind FF.
+    let more = std.num.min(t.to + if t.meet { OVERLAP } else { 2 * SLACK }, data.len())
+    if !last { all += unstuff(data[t.to..more], mut bytes[own..]).0 }
+    std.slice.fill(mut bytes[all..all + SLACK], 0)
+    let clean = u.clean.view_of()[..all + SLACK]
+    let end = own * 8
+
+    retire(mut u.shares, 0)
+    u.shares.per_bit = (s.w * s.h).to_f64() / (data.len() * 8).to_f64()
+    // Four times what the blocks of the unit need if they are like the others.
+    u.shares.left = 65536 + (end.to_f64() * u.shares.per_bit * 4.0).to_u64()
+    read_bits(mut u.shares, c, clean, t.first, std.num.max(end, t.first), t.alone)
+
+    let tail = u.shares.pieces.len() - 1
+    u.last = last
+    u.done = !u.shares.pieces[tail].full
+    u.skip = .None
+    if u.done && t.meet && !last {
+        let next = Piece { start: end, pos: end, ..none_piece() }
+        // Two blocks short of the copy, or the join would read blocks from the zeros behind it.
+        let limit = (all * 8).saturating_sub(2 * BLOCK * LONGEST)
+        if join(c, clean, mut u.shares.pieces[tail], mut next, limit, mut u.shares.left) { u.skip = .Some(next.skip) }
+    }
+    u.next = u.shares.pieces[tail].pos - if u.done { end } else { 0 }
+    for p in mut u.shares.pieces { add_up(mut p) }
+}
+
+/// Copies `src` without the 00 behind each FF and returns the length of the copy, and whether the stream ends there.
+@inline(never) @overflow(wrap)
+priv fn unstuff(src: [u8], mut dst: [u8]) -> (u64, bool) requires dst.len >= src.len + 16 {
+    let ff = std.simd.u8x16.splat(0xff)
+    let (from, to) = (0u64, 0u64)
+    while from + 17 <= src.len() {
+        let v = std.simd.u8x16.load(src, from)
+        std.simd.u8x16.store(v, mut dst, to)
+        let marks = v == ff
+        if !marks.any() {
+            from += 16
+            to += 16
+            continue
+        }
+        let n = marks.bitmask().trailing_zeros().to_u64()
+        if src[from + n + 1] != 0 { return (to + n, true) }
+        from += n + 2
+        to += n + 1
+    }
+    while from < src.len() {
+        let b = src[from]
+        if b == 0xff && from + 1 < src.len() {
+            if src[from + 1] != 0 { return (to, true) }
+            from += 1
+        }
+        dst[to] = b
+        from += 1
+        to += 1
+    }
+    (to, false)
+}
+
+/// Decodes all samples. Fails if the stream has fewer blocks than the picture.
+priv fn samples_of(s: Stream, kind: u64) -> Vec<u16> needs { std.tasks.Tasks } fails { pix.Error } {
+    let total = s.w * s.h / BLOCK
+    // A block has two codes of two bits or more.
+    if s.data.len() * 2 < total { fail .Malformed }
+    let c = codes_of(kind)
+    let out = Vec.filled<u16>(s.w * s.h, 0)
+    let g = Progress { from: 0, first: 0, blocks: 0, chain: Chain { even: 0, odd: 0, sum: 0 } }
+    let units = std.num.min(std.tasks.Tasks.width() * 2, s.data.len() / SHORT_UNIT)
+    if std.tasks.Tasks.width() > 1 && units > 1 { read_all(s, c, units, mut g, mut out.view_of_mut()) }
+    let u = Unit.new()
+    let alone = false
+    while g.blocks < total {
+        if g.from >= s.data.len() { fail .Malformed }
+        let to = past_stuffing(s.data, std.num.min(g.from + LONG_UNIT, s.data.len()))
+        read_unit(c, s, Task { from: g.from, to, first: g.first, alone }, mut u)
+        link(mut u.shares.pieces, mut g.chain.sum)
+        let count = std.num.min(count_blocks(u.shares.pieces), total - g.blocks)
+        let place = Place { piece: 0, block: 0 }
+        fill(s, u.shares.pieces, mut place, mut g.chain, g.blocks * BLOCK, mut out[g.blocks * BLOCK..(g.blocks + count) * BLOCK])
+        g.blocks += count
+        if u.done { g.from = if u.last { s.data.len() } else { to } }
+        g.first = u.next
+        alone = !u.done
+    }
+    out
+}
+
+/// How far a stream is decoded: the byte where the next unit starts, the bit of its first block, and the state behind the
+/// blocks before.
+@derive(Copy)
+priv struct Progress { from: u64, first: u64, blocks: u64, chain: Chain }
+
+/// Reads the stream with all threads. If a unit does not follow from the one before, all from there on is left to do.
+priv fn read_all(s: Stream, c: Codes, units: u64, mut g: Progress, mut out: [u16]) needs { std.tasks.Tasks } {
+    let total = out.len() / BLOCK
+    let cuts = [past_stuffing(s.data, s.data.len() * i / units) for i in 0..=units]
+    let numbers = [i for i in 0..units]
+    let found = std.tasks.par_map_dynamic<u64, Unit>(numbers, 1) { i =>
+        let u = Unit.new()
+        read_unit(c, s, Task { from: cuts[i], to: cuts[i + 1], first: 0, meet: i + 1 < units }, mut u)
+        u
+    }
+    let pieces: Vec<Piece> = []
+    let skip: Option<u64> = .Some(0)
+    let have: u64 = 0
+    let i: u64 = 0
+    for u in move found {
+        let .Some(first) = skip else { break }
+        if first > blocks_of(u.shares.pieces[0]) { break }
+        u.shares.pieces[0].skip = first
+        have += count_blocks(u.shares.pieces)
+        g.from = if !u.done { cuts[i] } else if u.last { s.data.len() } else { cuts[i + 1] }
+        g.first = u.next
+        skip = if u.last || !u.done { .None } else { u.skip }
+        for p in move u.shares.pieces { pieces.push(move p) }
+        i += 1
+    }
+    link(mut pieces, mut g.chain.sum)
+    g.blocks = std.num.min(have, total)
+    write_bands(s, pieces, mut g.chain, mut out[..g.blocks * BLOCK])
+}
+
+priv fn count_blocks(pieces: [Piece]) -> u64 {
+    let n: u64 = 0
+    for p in pieces { n += blocks_of(p) - p.skip }
+    n
+}

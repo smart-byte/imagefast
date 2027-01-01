@@ -1,0 +1,82 @@
+/// Quality of the demosaicing.
+///
+///     PROGRAM LIB psnr IN.rgba W H bayer|xtrans [N]     mosaics a picture in linear light, develops the mosaic (at 1/N of
+///                                                       its size) and compares the result with the picture
+namespace pix.raw.develop.bench
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, pix.harness.Error, pix.Error } {
+    provide { std.tasks.PoolTasks } {
+        let job = pix.harness.Job.parse(std.os.args())?
+        if job.args[0] != "psnr" { fail .Usage }
+        psnr(job)?
+        0
+    }
+}
+
+priv const XTRANS: [u8; 36] = [
+    1, 2, 1, 1, 0, 1,
+    0, 1, 0, 2, 1, 2,
+    1, 2, 1, 1, 0, 1,
+    1, 0, 1, 1, 2, 1,
+    2, 1, 2, 0, 1, 0,
+    1, 0, 1, 1, 2, 1,
+]
+
+priv fn linear(code: u8) -> f64 {
+    let s = code.to_f64() / 255.0
+    if s <= 0.04045 { s / 12.92 } else { std.f64.pow((s + 0.055) / 1.055, 2.4) }
+}
+
+/// A 14-bit sensor that saw the picture `rgba`, whose camera RGB is linear sRGB.
+priv fn mosaic(rgba: pix.Raster, xtrans: bool) -> pix.raw.sensor.Sensor {
+    let w = rgba.w.to_u64()
+    let light: Vec<u16> = [(linear(i.to_u8()) * 16383.0 + 0.5).to_u16() for i in 0..256]
+    let samples: Vec<u16> = Vec.with_capacity(w * rgba.h.to_u64())
+    for i in 0..w * rgba.h.to_u64() {
+        let (y, x) = (i / w, i % w)
+        let c = if xtrans { XTRANS[y % 6 * 6 + x % 6].to_u64() } else { y % 2 + x % 2 }
+        samples.push(light[rgba.data[i * 4 + c].to_u64()])
+    }
+    pix.raw.sensor.Sensor {
+        w: rgba.w, h: rgba.h, samples,
+        mosaic: if xtrans { .XTrans(XTRANS) } else { .Bayer([0, 1, 1, 2]) },
+        crop: pix.raw.sensor.Area { x: 0, y: 0, w: rgba.w, h: rgba.h },
+        black: [0; 4], white: 16383, gains: [1.0; 3], from_xyz: pix.raw.matrix.srgb().from_xyz,
+    }
+}
+
+/// Prints the PSNR of each channel and of all, leaving out a border of 8 pixels.
+priv fn psnr(job: pix.harness.Job) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, pix.harness.Error, pix.Error } {
+    let picture = pix.harness.read_rgba(job, 1)?
+    let shrink: u64 = if job.args.len() > 5 { job.number(5)?.to_u64() } else { 1 }
+    let sensor = mosaic(picture, job.args.len() > 4 && job.args[4] == "xtrans")
+    let edge = std.num.max(picture.w, picture.h).to_u64() / shrink
+    let look = pix.raw.develop.Look { metering: .Fixed, curve: .Srgb }
+    let got = pix.raw.develop.develop_as(sensor, pix.Options { long_edge: if shrink == 1 { 0 } else { edge.to_u32() } }, look)?
+    let (w, h) = (got.w.to_u64(), got.h.to_u64())
+    let n = std.num.max(picture.w, picture.h).to_u64() / std.num.max(w, h)
+    let light: Vec<f64> = [linear(i.to_u8()) for i in 0..256]
+    let sum: [f64; 3] = [0.0; 3]
+    for y in 8..h - 8 {
+        for x in 8..w - 8 {
+            for c in 0..3u64 {
+                let want: f64 = 0.0
+                if n == 1 {
+                    want = picture.data[(y * w + x) * 4 + c].to_f64()
+                } else {
+                    // The reference is the average light of the block.
+                    for k in 0..n * n { want += light[picture.data[((y * n + k / n) * picture.w.to_u64() + x * n + k % n) * 4 + c].to_u64()] }
+                    want = (pix.raw.develop.Curve.Srgb.at(want / (n * n).to_f64(), 1.0) * 255.0).round()
+                }
+                let d = got.data[(y * w + x) * 3 + c].to_f64() - want
+                sum[c] += d * d
+            }
+        }
+    }
+    let count = (w - 16).to_f64() * (h - 16).to_f64()
+    let all = decibels((sum[0] + sum[1] + sum[2]) / 3.0 / count)
+    std.sys.Stdio.write_out("${job.args[1]} 1/$n  R ${decibels(sum[0] / count)} G ${decibels(sum[1] / count)} B ${decibels(sum[2] / count)}  all $all\n")?
+    if job.dump.len() > 0 { std.sys.Fs.write_atomic(job.dump, pix.color.into_rgba(.Packed(move got)).data)? }
+}
+
+priv fn decibels(mse: f64) -> f64 { if mse > 0.0 { (1000.0 * std.f64.log10(65025.0 / mse)).round() / 100.0 } else { 99.0 } }

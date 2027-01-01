@@ -1,0 +1,110 @@
+/// The sections of a frame: the tree and the codes, which hold for the whole picture, then a section for each group.
+namespace pix.jxl.encode
+
+/// Groups are 256 by 256 pixels; an eighth of the picture's size would go into sections for 8 by 8 of them.
+priv const GROUPS_PER_SECTION: u64 = 8
+
+/// What a stream of samples begins with, and in how many bits: the tree is the common one, the weighted predictor has its
+/// default settings, and there are no transforms to undo.
+priv const STREAM_HEAD: (u64, u64) = (0b11, 4)
+
+/// The symbols that a worker has found, by group, and how often each occurs.
+priv struct Found { groups: Vec<(u64, Vec<u16>)>, counts: Vec<u32> }
+
+priv fn Source.group(s: Source, i: u64) -> Area {
+    let across = ceil_div(s.w, GROUP)
+    let (x, y) = (i % across * GROUP, i / across * GROUP)
+    Area { x, y, w: std.num.min(GROUP, s.w - x), h: std.num.min(GROUP, s.h - y) }
+}
+
+/// Codes the picture.
+priv fn write_sections(s: Source) -> Vec<Vec<u8>> needs { std.tasks.Tasks } {
+    let (across, down) = (ceil_div(s.w, GROUP), ceil_div(s.h, GROUP))
+    let n = across * down
+    let (symbols, counts) = find_symbols(s, n)
+    let listed: Vec<u16> = []
+    if s.list is .Some(l) {
+        let samples = l.samples(s.channels)
+        let own = Source.of_list(samples, s.channels)
+        listed = Vec.filled(samples.len(), 0)
+        own.symbols(own.group(0), mut listed, mut counts)
+    }
+    let tree = Tree.new(counts, [Part { base: CLASSES * c, limit: c } for c in 0..s.coded()])
+    let codes = Codes.new(counts, tree.map)
+    let b = Bits {}
+    // Default factors for the picture at an eighth of its size, which there is none of, and a tree.
+    b.put(0b11, 2)
+    tree.write(mut b, codes)
+    // The common tree and default settings for the global part, too, but then the transforms.
+    b.put(0b11, 2)
+    s.write_transform(mut b)
+    if n == 1 {
+        listed.append_copy(symbols[0])
+        codes.append(mut b, listed)
+        b.align()
+        return [b.out]
+    }
+    if listed.len() > 0 { codes.append(mut b, listed) }
+    b.align()
+    let out: Vec<Vec<u8>> = [b.out]
+    let empty = 1 + squares(across, down, GROUPS_PER_SECTION)
+    for _i in 0..empty { out.push([]) }
+    let next = std.sync.Atomic.new(0u64)
+    let workers = std.num.min(n, std.tasks.Tasks.width())
+    let done = std.tasks.run_workers<Vec<(u64, Bits)>>(workers) { _ =>
+        codes.code_lists(symbols, STREAM_HEAD, next, std.num.min(n / workers, 4))
+    }
+    let first = out.len()
+    for _i in 0..n { out.push([]) }
+    for i in 0..done.len() {
+        for k in 0..done[i].len() {
+            done[i][k].1.align()
+            out[first + done[i][k].0] = std.mem.take(mut done[i][k].1.out)
+        }
+    }
+    out
+}
+
+/// Says how the samples were changed: not at all, by a list of colours or by taking colours from each other.
+priv fn Source.write_transform(s: Source, mut b: Bits) {
+    if s.list is .Some(l) {
+        b.put(1, 2)
+        // A list, from channel 0 on.
+        b.put(1, 2)
+        b.put(0, 5)
+        b.choose(s.channels, [Field { offset: 1, n: 0 }, Field { offset: 3, n: 0 }, Field { offset: 4, n: 0 }, Field { offset: 1, n: 13 }])
+        b.choose(l.colors.len(), [Field { offset: 0, n: 8 }, Field { offset: 256, n: 10 }, Field { offset: 1280, n: 12 }, Field { offset: 5376, n: 16 }])
+        // No differences in the list, and the predictor for these.
+        return b.put(0, 2 + 4)
+    }
+    let kind = 7 * s.colors.order + s.colors.kind
+    if s.channels < 3 || kind == 0 { return b.put(0, 2) }
+    b.put(1, 2)
+    b.put(0, 2 + 5)
+    b.choose(kind, [Field { offset: 6, n: 0 }, Field { offset: 0, n: 2 }, Field { offset: 2, n: 4 }, Field { offset: 10, n: 6 }])
+}
+
+/// The symbols of `n` groups, and how often each occurs.
+@overflow(wrap)
+priv fn find_symbols(s: Source, n: u64) -> (Vec<Vec<u16>>, Vec<u32>) needs { std.tasks.Tasks } {
+    let next = std.sync.Atomic.new(0u64)
+    let found = std.tasks.run_workers<Found>(std.num.min(n, std.tasks.Tasks.width())) { _ =>
+        let own = Found { groups: [], counts: Vec.filled(SYMBOLS, 0) }
+        let i = next.fetch_add(1, .Relaxed)
+        while i < n {
+            let a = s.group(i)
+            let symbols: Vec<u16> = Vec.filled(a.w * a.h * s.coded(), 0)
+            s.symbols(a, mut symbols, mut own.counts)
+            own.groups.push((i, move symbols))
+            i = next.fetch_add(1, .Relaxed)
+        }
+        own
+    }
+    let groups: Vec<Vec<u16>> = Vec.from_fn(n) { _ => [] }
+    let counts: Vec<u32> = Vec.filled(SYMBOLS, 0)
+    for k in 0..found.len() {
+        for i in 0..counts.len() { counts[i] += found[k].counts[i] }
+        for i in 0..found[k].groups.len() { groups[found[k].groups[i].0] = std.mem.take(mut found[k].groups[i].1) }
+    }
+    (groups, counts)
+}

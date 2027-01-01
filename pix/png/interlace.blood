@@ -1,0 +1,102 @@
+/// Interlaced pictures: seven small pictures, whose pixels are put together at the end.
+namespace pix.png
+
+priv const PASSES: u64 = 7
+
+/// Decodes an interlaced picture into `out`, reduced by `k`. False if the data is damaged.
+priv fn render_passes(source: Source, plan: Plan, k: u64, mut out: [u8]) -> bool needs { std.tasks.Tasks } {
+    let h = plan.header
+    let ch = plan.layout.channels()
+    let passes = Vec.with_capacity<Vec<u8>>(PASSES)
+    let start: u64 = 0
+    for i in 0..PASSES {
+        let (w, rows) = h.pass_size(ADAM7[i])
+        let pixels = Vec.zeroed_u8(w * rows * ch)
+        if w > 0 && rows > 0 {
+            let sheet = sheet_of(h, start, w, rows)
+            if !render(source, plan, sheet, 1, mut pixels) { return false }
+            start += rows * (sheet.row_bytes + 1)
+        }
+        passes.push(move pixels)
+    }
+    let (w, rows) = (h.w.to_u64(), h.h.to_u64())
+    let stride = (w + k - 1) / k * ch
+    let some = STRIP_BYTES / (w * ch * k) + 1
+    std.tasks.par_for_chunks_mut(mut out, some * stride) { i, mut chunk =>
+        // The rows that become one, and of a single row the pixels in the first five and in the first three passes.
+        let lines = Vec.zeroed_u8(if k > 1 { std.num.min(k, rows) * w * ch + 16 } else { 0 })
+        let half = Vec.zeroed_u8((w + 1) / 2 * ch)
+        let quarter = Vec.zeroed_u8((w + 3) / 4 * ch)
+        for r in 0..chunk.len() / stride {
+            let y = (i * some + r) * k
+            if k == 1 {
+                weave_row(passes, h, ch, y, mut half, mut quarter, mut chunk[r * stride..(r + 1) * stride])
+                continue
+            }
+            let n = std.num.min(k, rows - y)
+            for j in 0..n { weave_row(passes, h, ch, y + j, mut half, mut quarter, mut lines[j * w * ch..(j + 1) * w * ch]) }
+            pix.resize.average_rows(plan.layout, lines, w * ch, w, n, k, mut chunk[r * stride..(r + 1) * stride])
+        }
+    }
+    true
+}
+
+/// Row `y` of a pass.
+priv fn pass_row(passes: [Vec<u8>], h: Header, ch: u64, pass: u64, y: u64) -> [u8] {
+    let (w, _) = h.pass_size(ADAM7[pass])
+    passes[pass][y * w * ch..(y + 1) * w * ch]
+}
+
+/// Puts row `y` of the picture together from the passes that have pixels in it.
+priv fn weave_row(passes: [Vec<u8>], h: Header, ch: u64, y: u64, mut half: [u8], mut quarter: [u8], mut out: [u8]) {
+    if y % 2 == 1 {
+        std.slice.copy_bytes(mut out, pass_row(passes, h, ch, 6, y / 2))
+        return
+    }
+    let odd = pass_row(passes, h, ch, 5, y / 2)
+    if y % 4 == 2 {
+        weave(pass_row(passes, h, ch, 4, y / 4), odd, ch, mut out)
+        return
+    }
+    let between = pass_row(passes, h, ch, 3, y / 4)
+    if y % 8 == 4 {
+        weave(pass_row(passes, h, ch, 2, y / 8), between, ch, mut half)
+    } else {
+        weave(pass_row(passes, h, ch, 0, y / 8), pass_row(passes, h, ch, 1, y / 8), ch, mut quarter)
+        weave(quarter, between, ch, mut half)
+    }
+    weave(half, odd, ch, mut out)
+}
+
+/// Pixels of `even` and `odd` by turns.
+priv fn weave(even: [u8], odd: [u8], ch: u64, mut out: [u8]) {
+    match ch {
+        1 => weave_pixels(even, odd, 1, mut out),
+        2 => weave_pixels(even, odd, 2, mut out),
+        3 => weave_pixels(even, odd, 3, mut out),
+        _ => weave_pixels(even, odd, 4, mut out),
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn weave_pixels(even: [u8], odd: [u8], ch: u64, mut out: [u8]) {
+    let pairs = odd.len() / ch
+    let x: u64 = 0
+    if ch == 3 {
+        while x + 2 <= pairs {
+            std.bytes.store_u32_le_slice(mut out, 6 * x, std.bytes.load_u32_le(even, 3 * x))
+            std.bytes.store_u32_le_slice(mut out, 6 * x + 3, std.bytes.load_u32_le(odd, 3 * x))
+            x += 1
+        }
+    }
+    while x < pairs {
+        for c in 0..ch {
+            out[2 * x * ch + c] = even[x * ch + c]
+            out[(2 * x + 1) * ch + c] = odd[x * ch + c]
+        }
+        x += 1
+    }
+    if even.len() > odd.len() {
+        for c in 0..ch { out[2 * x * ch + c] = even[x * ch + c] }
+    }
+}

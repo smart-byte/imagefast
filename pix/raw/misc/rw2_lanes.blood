@@ -1,0 +1,203 @@
+/// Panasonic's packets with predictions, eight at a time.
+///
+/// Every number has a fixed place in its packet as long as the first two samples are not 0. So the numbers are cut out
+/// of each packet, turned so that a vector holds the same one of eight packets, and predicted side by side.
+namespace pix.raw.misc
+
+/// For the sixteen numbers of a packet: the two bytes that hold each, how far down it has to go, and which bits it has.
+priv struct PacketCuts { order: [[u8; 16]; 2], down: [[i16; 8]; 2], keep: [[i16; 8]; 2] }
+
+/// Place, counted from the last bit, and length of each number. The 2 bits of a shift stand in front of every third
+/// sample and are taken together with it.
+priv const CUTS_12: [(u64, u64); 14] = [
+    (0, 12), (12, 12), (24, 10), (34, 8), (42, 8), (50, 10), (60, 8), (68, 8), (76, 10), (86, 8), (94, 8), (102, 10), (112, 8), (120, 8),
+]
+/// The second sample is the only one that lies in three bytes, so it comes in two parts.
+priv const CUTS_14: [(u64, u64); 12] = [
+    (0, 14), (14, 8), (28, 12), (40, 10), (50, 10), (60, 12), (72, 10), (82, 10), (92, 12), (104, 10), (114, 10), (22, 6),
+]
+
+priv fn packet_cuts(places: [(u64, u64)]) -> PacketCuts {
+    let c = PacketCuts { order: [[0; 16]; 2], down: [[0; 8]; 2], keep: [[0; 8]; 2] }
+    for i in 0..places.len() {
+        let (at, len) = places[i]
+        let first = 15 - at / 8
+        c.order[i / 8][i % 8 * 2] = (std.num.max(first, 1) - 1).to_u8()
+        c.order[i / 8][i % 8 * 2 + 1] = first.to_u8()
+        c.down[i / 8][i % 8] = (16 - at % 8 - len).to_i16()
+        c.keep[i / 8][i % 8] = ((1u64 << len) - 1).to_i16()
+    }
+    c
+}
+
+@inline(always) @overflow(wrap)
+priv fn cut_out(bytes: simd<u8, 16>, c: view PacketCuts, half: u64) -> simd<i16, 8> requires half < 2 {
+    let t: [u8; 16] = [0; 16]
+    std.simd.u8x16.store(std.simd.u8x16.swizzle(bytes, std.simd.u8x16.from_array(c.order[half])), mut t, 0)
+    (std.simd.i16x8.load(t, 0) >> std.simd.i16x8.from_array(c.down[half])) & std.simd.i16x8.from_array(c.keep[half])
+}
+
+/// All bits set in the lanes that are 0, of lanes that are not negative.
+@inline(always) @overflow(wrap)
+priv fn where_zero(v: simd<i16, 8>) -> simd<i16, 8> { (v - std.simd.i16x8.splat(1)) >> std.simd.i16x8.splat(15) }
+
+/// The packet at `at`, whose halves only lie apart where a part of a split block ends.
+@inline(always) @overflow(wrap)
+priv fn packet_bytes(data: [u8], at: u64, split: bool) -> simd<u8, 16> {
+    let from = stored_at(at, split)
+    if (!split || from & (BLOCK - 1) <= BLOCK - 16) && from + 16 <= data.len() { return std.simd.u8x16.load_slice(data, from) }
+    let (low, high) = (word(data, from), word(data, stored_at(at + 8, split)))
+    let t: [u8; 16] = [0; 16]
+    let parts = [low.to_u32().to_i32(), (low >> 32).to_u32().to_i32(), high.to_u32().to_i32(), (high >> 32).to_u32().to_i32()]
+    std.simd.i32x4.store(std.simd.i32x4.from_array(parts), mut t, 0)
+    std.simd.u8x16.load(t, 0)
+}
+
+/// Reads as many packets of a row as go in eights and returns how many. Samples stand in lanes of 16 bits with a sign, for
+/// which there is room: a packet starts from 14 bits and no step adds more than 2044.
+///
+/// Kernel: predictions in vectors across packets.
+/// Reference: `predicted12` and `paired`.
+/// Test: "packets in lanes give the samples of one packet at a time".
+@inline(never) @overflow(wrap)
+priv fn packets_in_lanes(data: [u8], p: Packet, c: view PacketCuts, split: bool, from: u64, mut out: [u16]) -> u64 {
+    let (per, bits) = (samples_of(p), if p == .Paired14 { 14u64 } else { 12 })
+    let small: u64 = if p == .Paired14 { 10 } else { 8 }
+    let zero = std.simd.i16x8.splat(0)
+    let n: u64 = 0
+    // The last vector of a packet reaches beyond it.
+    while (n + 8) * per + 16 <= out.len() {
+        let (upper, lower): ([simd<i16, 8>; 8], [simd<i16, 8>; 8]) = ([zero; 8], [zero; 8])
+        for j in 0..8u64 {
+            let at = from + (n + j) * 16
+            let bytes = packet_bytes(data, at, split)
+            upper[j] = cut_out(bytes, c, 0)
+            lower[j] = cut_out(bytes, c, 1)
+        }
+        let (a, b) = (pix.simd.transpose8(upper), pix.simd.transpose8(lower))
+        let numbers: [simd<i16, 8>; 16] = [a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]
+        if bits == 14 { numbers[1] = numbers[1] << std.simd.i16x8.splat(6) | numbers[11] }
+        let odd_ones = if p == .Predicted12 {
+            let four = std.simd.i16x8.splat(4)
+            let bad = where_zero(numbers[0] >> four) | where_zero(numbers[1] >> four)
+            predict_kept(mut numbers)
+            bad
+        } else {
+            let bad = where_zero(numbers[0]) | where_zero(numbers[1])
+            predict_paired(mut numbers, per, small)
+            bad
+        }
+        let x = pix.simd.transpose8([numbers[0], numbers[1], numbers[2], numbers[3], numbers[4], numbers[5], numbers[6], numbers[7]])
+        let y = pix.simd.transpose8([numbers[8], numbers[9], numbers[10], numbers[11], numbers[12], numbers[13], numbers[14], numbers[15]])
+        let again = odd_ones.to_array()
+        for j in 0..8u64 {
+            let t: [u8; 32] = [0; 32]
+            std.simd.i16x8.store(x[j], mut t, 0)
+            std.simd.i16x8.store(y[j], mut t, 16)
+            std.simd.u16x16.store_slice(std.simd.u16x16.load(t, 0), mut out, (n + j) * per)
+        }
+        for j in 0..8u64 { if again[j] != 0 { one_packet(data, p, split, from + (n + j) * 16, mut out[(n + j) * per..(n + j + 1) * per]) } }
+        n += 8
+    }
+    n
+}
+
+/// Turns the numbers of formats 3 and 4 into samples. A number of 0 repeats the sample before it in its colour.
+@inline(always) @overflow(wrap)
+priv fn predict_kept(mut v: [simd<i16, 8>; 16]) {
+    let (one, fifteen) = (std.simd.i16x8.splat(1), std.simd.i16x8.splat(15))
+    let (step, coarse, fine) = (one, one, one)
+    for i in 2..14u64 {
+        let code = v[i]
+        if i % 3 == 2 {
+            let s = code >> std.simd.i16x8.splat(8)
+            code = code & std.simd.i16x8.splat(255)
+            // 3 stands for a shift by 4.
+            let three = where_zero(std.simd.i16x8.splat(3) - s)
+            step = s - three
+            coarse = three
+            fine = (one << step) - one
+        }
+        let base = v[i - 2] - (std.simd.i16x8.splat(128) << step)
+        let part = base & (fine | ~(base >> fifteen | coarse))
+        let kept = where_zero(code)
+        v[i] = v[i - 2] & kept | part + (code << step) & ~kept
+    }
+}
+
+/// The same for format 6, whose samples are stored `RAISED` above their value.
+@inline(always) @overflow(wrap)
+priv fn predict_paired(mut v: [simd<i16, 8>; 16], per: u64, small: u64) {
+    let (fifteen, zero) = (std.simd.i16x8.splat(15), std.simd.i16x8.splat(0))
+    let (step, coarse, half) = (zero, zero, zero)
+    for i in 2..per {
+        let code = v[i]
+        if i % 3 == 2 {
+            let s = code >> std.simd.i16x8.splat(small.to_i16())
+            code = code & std.simd.i16x8.splat(((1u64 << small) - 1).to_i16())
+            let three = where_zero(std.simd.i16x8.splat(3) - s)
+            step = s - three
+            coarse = three
+            half = std.simd.i16x8.splat((1u64 << (small - 1)).to_i16()) << step
+        }
+        let base = v[i - 2] - half
+        v[i] = (base & ~(base >> fifteen | coarse)) + (code << step)
+    }
+    for i in 0..per {
+        let value = v[i] - std.simd.i16x8.splat(15)
+        v[i] = value & ~(value >> fifteen)
+    }
+}
+
+/// How to cut the first eight samples out of a packet that holds nothing else: two bytes and the one above them, how far
+/// down and up they go, and the bits that count after each shift.
+priv struct PlainCuts { low: [u8; 16], high: [u8; 16], down: [i16; 8], up: [i16; 8], under: [i16; 8], keep: i16 }
+
+priv fn plain_cuts(bits: u64) -> PlainCuts {
+    let c = PlainCuts { low: [0; 16], high: [0xff; 16], down: [0; 8], up: [0; 8], under: [0; 8], keep: ((1u64 << bits) - 1).to_i16() }
+    for i in 0..8u64 {
+        let (at, shift) = (i * bits / 8, i * bits % 8)
+        c.low[i * 2] = at.to_u8()
+        c.low[i * 2 + 1] = (at + 1).to_u8()
+        c.down[i] = shift.to_i16()
+        c.under[i] = ((1u64 << (if shift == 0 { 15 } else { 16 - shift })) - 1).to_i16()
+        if shift + bits > 16 {
+            c.high[i * 2] = (at + 2).to_u8()
+            c.up[i] = (16 - shift).to_i16()
+        }
+    }
+    c
+}
+
+/// Reads packets of plain samples and returns how many; the last ones of a row are left over.
+///
+/// Kernel: byte shuffles and shifts by lane.
+/// Reference: `plain12` and `plain14`.
+/// Test: "packets in lanes give the samples of one packet at a time".
+@inline(never) @overflow(wrap)
+priv fn plain_in_lanes(data: [u8], p: Packet, split: bool, from: u64, mut out: [u16]) -> u64 {
+    let (per, bits) = (samples_of(p), if p == .Plain14 { 14u64 } else { 12 })
+    let c = plain_cuts(bits)
+    let (low_bytes, high_bytes) = (std.simd.u8x16.from_array(c.low), std.simd.u8x16.from_array(c.high))
+    let (down, up, under, keep) = (std.simd.i16x8.from_array(c.down), std.simd.i16x8.from_array(c.up), std.simd.i16x8.from_array(c.under), std.simd.i16x8.splat(c.keep))
+    let n: u64 = 0
+    while n * per + 16 <= out.len() {
+        let at = from + n * 16
+        let high = word(data, stored_at(at + 8, split))
+        let t: [u8; 32] = [0; 32]
+        let bytes = packet_bytes(data, at, split)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(bytes, low_bytes), mut t, 0)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(bytes, high_bytes), mut t, 16)
+        let v = (std.simd.i16x8.load(t, 0) >> down & under | std.simd.i16x8.load(t, 16) << up) & keep
+        std.simd.i16x8.store(v, mut t, 0)
+        std.simd.u16x16.store_slice(std.simd.u16x16.load(t, 0), mut out, n * per)
+        if bits == 14 {
+            out[n * per + 8] = (high >> 48).to_u16() & 0x3fff
+        } else {
+            out[n * per + 8] = (high >> 32).to_u16() & 0xfff
+            out[n * per + 9] = (high >> 44).to_u16() & 0xfff
+        }
+        n += 1
+    }
+    n
+}

@@ -1,0 +1,517 @@
+namespace pix.basic
+
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn Dice.below(mut d: Dice, n: u64) -> u64 {
+    d.state = d.state * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407
+    (d.state >> 33) % n
+}
+
+/// A picture with flat parts, small steps, noise, and few colours in between.
+priv fn drawing(mut dice: Dice, w: u64, h: u64, layout: pix.Layout) -> pix.Raster {
+    let channels = layout.channels()
+    let data = Vec.filled<u8>(w * h * channels, 0)
+    let kind: u64 = 0
+    let old: Vec<u8> = [7, 200, 3, 255]
+    for i in 0..w * h {
+        if dice.below(9) == 0 { kind = dice.below(4) }
+        for c in 0..channels {
+            let v = old[c]
+            if kind == 1 && c < 3 { v = v ^ dice.below(4).to_u8() }
+            if kind == 2 { v = dice.below(256).to_u8() }
+            if kind == 3 { v = (dice.below(2) * 255).to_u8() }
+            old[c] = v
+            data[i * channels + c] = v
+        }
+    }
+    pix.Raster { w: w.to_u32(), h: h.to_u32(), layout, data: move data }
+}
+
+priv fn rgba(r: pix.Raster) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n = r.layout.channels()
+    for i in 0..r.w.to_u64() * r.h.to_u64() {
+        for c in 0..3u64 { out.push(r.data[i * n + if n < 3 { 0 } else { c }]) }
+        out.push(if n % 2 == 0 { r.data[i * n + n - 1] } else { 255 })
+    }
+    out
+}
+
+priv fn decoded(bytes: [u8], options: pix.Options) -> pix.Raster needs { std.tasks.Tasks } fails { pix.Error } {
+    let image = if pix.basic.bmp.sniff(bytes) { pix.basic.bmp.decode(bytes, options)? }
+        else if pix.basic.qoi.sniff(bytes) { pix.basic.qoi.decode(bytes, options)? }
+        else if pix.basic.pnm.sniff(bytes) { pix.basic.pnm.decode(bytes, options)? }
+        else if pix.basic.ico.sniff(bytes) { pix.basic.ico.decode(bytes, options)? }
+        else { pix.basic.tga.decode(bytes, options)? }
+    let pix.Image { pixels, .. } = move image
+    match move pixels {
+        .Packed(r) => move r,
+        .Planar(_) => fail .Unsupported,
+    }
+}
+
+/// The picture in every format that can hold it, written with every option.
+priv fn encoded(move r: pix.Raster) -> Vec<Vec<u8>> needs { std.tasks.Tasks } fails { pix.Error } {
+    let color = r.layout is .Rgb || r.layout is .Rgba
+    let small = r.w <= 256 && r.h <= 256
+    let deep = r.layout is .GrayAlpha || r.layout is .Rgba
+    let p = pix.Pixels.Packed(move r)
+    let all: Vec<Vec<u8>> = []
+    for flip in [false, true] {
+        all.push(pix.basic.bmp.encode(p, pix.basic.bmp.Options { top_down: flip })?)
+        for rle in [false, true] { all.push(pix.basic.tga.encode(p, pix.basic.tga.Options { rle, top_left: flip })?) }
+        if !deep || !flip { all.push(pix.basic.pnm.encode(p, pix.basic.pnm.Options { ascii: flip })?) }
+        if small { all.push(pix.basic.ico.encode(p, pix.basic.ico.Options { cursor: flip })?) }
+    }
+    if color { all.push(pix.basic.qoi.encode(p, pix.basic.qoi.Options {})?) }
+    all
+}
+
+test "what the encoders write decodes to the same picture" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let dice = Dice { state: seed }
+        for layout in [pix.Layout.Gray, pix.Layout.GrayAlpha, pix.Layout.Rgb, pix.Layout.Rgba] {
+            let (w, h) = (dice.below(90) + 1, dice.below(40) + 1)
+            let r = drawing(mut dice, w, h, layout)
+            let want = rgba(r)
+            for file in encoded(move r)? { assert rgba(decoded(file, pix.Options {})?) == want }
+        }
+    }
+}
+
+test "large files, which are decoded side by side, too" {
+    provide { std.tasks.PoolTasks } {
+        let dice = Dice { state: 1 }
+        for layout in [pix.Layout.Gray, pix.Layout.Rgba] {
+            let r = drawing(mut dice, 611, 700, layout)
+            let want = rgba(r)
+            for file in encoded(move r)? { assert rgba(decoded(file, pix.Options {})?) == want }
+        }
+    }
+}
+
+test "a smaller picture has the averages of its cells" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let dice = Dice { state: seed }
+        let (w, h) = (dice.below(60) + 20, dice.below(60) + 20)
+        let r = drawing(mut dice, w, h, if seed % 2 == 0 { pix.Layout.Rgba } else { pix.Layout.Gray })
+        let full = rgba(r)
+        let long_edge = dice.below(10) + 3
+        let step = std.num.max(w, h) / long_edge
+        let want: Vec<u8> = []
+        let y: u64 = 0
+        while y < h {
+            let x: u64 = 0
+            while x < w {
+                let (alpha, count) = (0u64, 0u64)
+                let sums: [u64; 3] = [0; 3]
+                for i in y..std.num.min(y + step, h) {
+                    for k in x..std.num.min(x + step, w) {
+                        let at = (i * w + k) * 4
+                        let a = full[at + 3].to_u64()
+                        for c in 0..3u64 { sums[c] += full[at + c].to_u64() * a }
+                        alpha += a
+                        count += 1
+                    }
+                }
+                let by = std.num.max(alpha, 1)
+                for c in 0..3u64 { want.push(((sums[c] + by / 2) / by).to_u8()) }
+                want.push(((alpha + count / 2) / count).to_u8())
+                x += step
+            }
+            y += step
+        }
+        for file in encoded(move r)? { assert rgba(decoded(file, pix.Options { long_edge: long_edge.to_u32() })?) == want }
+    }
+}
+
+priv fn bmp_file(w: u32, h: u32, bits: u32, kind: u32, extra: [u8], pixels: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [66, 77]
+    let at = 54 + extra.len().to_u32()
+    for v in [at + pixels.len().to_u32(), 0, at, 40, w, h, 1 | (bits << 16), kind, 0, 0, 0, 0, 0] { put_le32(mut out, v) }
+    out.push_bytes(extra)
+    out.push_bytes(pixels)
+    out
+}
+
+test "BMP: runs, pixels one by one, moves, and rows that stop short" {
+    provide { std.tasks.PoolTasks } {
+        // Colour i is (i, i, i).
+        let gray: Vec<u8> = []
+        for i in 0..256u64 { gray.push_bytes([i.to_u8(), i.to_u8(), i.to_u8(), 0]) }
+        let runs: [u8; 26] = [3, 9, 0, 3, 1, 2, 4, 0, 0, 0, 1, 5, 0, 2, 2, 1, 200, 8, 0, 0, 2, 6, 0, 1, 9, 9]
+        let r = decoded(bmp_file(6, 5, 8, 1, gray, runs), pix.Options {})?
+        let want: [i32; 30] = [
+            -1, -1, -1, -1, -1, -1,
+            6, 6, -1, -1, -1, -1,
+            -1, -1, -1, 8, 8, 8,
+            5, -1, -1, -1, -1, -1,
+            9, 9, 9, 1, 2, 4,
+        ]
+        for i in 0..30u64 {
+            let v = want[i]
+            assert le32(r.data, i * 4) == if v < 0 { 0 } else { v.to_u32() * 0x01_0101 | OPAQUE }
+        }
+        let four = decoded(bmp_file(7, 1, 4, 2, gray[0..64], [5, 0x12, 0, 3, 0x34, 0x50, 0, 1]), pix.Options {})?
+        for i in 0..7u64 { assert four.data[i * 4] == [1u8, 2, 1, 2, 1, 3, 4][i] }
+    }
+}
+
+test "BMP: bit fields of any width" {
+    provide { std.tasks.PoolTasks } {
+        let masks: Vec<u8> = []
+        for v in [0xf800u32, 0x07e0, 0x001f] { put_le32(mut masks, v) }
+        let r = decoded(bmp_file(9, 1, 16, 3, masks, [0, 0xf8, 0xe0, 7, 0x1f, 0, 0, 0x80, 0x20, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0xf8, 0, 0]), pix.Options {})?
+        let want = [0xff00_00ffu32, 0xff00_ff00, 0xffff_0000, 0xff00_0084, 0xff00_0400, 0xffff_ffff, OPAQUE, OPAQUE, 0xff00_00ff]
+        for i in 0..9u64 { assert le32(r.data, i * 4) == want[i] }
+        let holes: Vec<u8> = []
+        for v in [0x500u32, 0xe0, 0x1f] { put_le32(mut holes, v) }
+        assert (try decoded(bmp_file(1, 1, 16, 3, holes, [0, 0, 0, 0]), pix.Options {})) is .Err(.Unsupported)
+    }
+}
+
+test "BMP: masks for bits that a pixel does not have, and alpha of less than a byte" {
+    provide { std.tasks.PoolTasks } {
+        // With compression 6 there is a fourth mask. A third of the red one and all of the alpha one lie above 16 bits.
+        let high: Vec<u8> = []
+        for v in [0x3_f000u32, 0x07e0, 0x001f, 0xff00_0000] { put_le32(mut high, v) }
+        let pixels: Vec<u8> = []
+        for _ in 0..10 { pixels.push_bytes([0x01, 0x80]) }
+        let r = decoded(bmp_file(10, 1, 16, 6, high, pixels), pix.Options {})?
+        for i in 0..10u64 { assert le32(r.data, i * 4) == 0xff08_0088 }
+        let low: Vec<u8> = []
+        for v in [0xff_0000u32, 0xff00, 0xff, 0x0f00_0000] { put_le32(mut low, v) }
+        let r = decoded(bmp_file(1, 1, 32, 6, low, [1, 2, 3, 0xf8]), pix.Options {})?
+        assert r.data == [3, 2, 1, 0x88]
+    }
+}
+
+priv fn tga_file(kind: u8, w: u8, h: u8, depth: u8, corner: u8, map: [u8], pixels: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0, if map.is_empty() { 0 } else { 1 }, kind, 1, 0, (map.len() / 2).to_u8(), 0, 16, 0, 0, 0, 0, w, 0, h, 0, depth, corner]
+    out.push_bytes(map)
+    out.push_bytes(pixels)
+    out
+}
+
+test "TGA: every corner, runs over row ends, 16 bits and colour maps" {
+    provide { std.tasks.PoolTasks } {
+        // Six gray pixels, 1 1 1 1 2 3, in rows of three.
+        for (corner, want) in [(0u8, [1u8, 2, 3, 1, 1, 1]), (16, [3, 2, 1, 1, 1, 1]), (32, [1, 1, 1, 1, 2, 3]), (48, [1, 1, 1, 3, 2, 1])] {
+            assert decoded(tga_file(11, 3, 2, 8, corner, [], [131, 1, 1, 2, 3]), pix.Options {})?.data == want.to_vec()
+            assert decoded(tga_file(3, 3, 2, 8, corner, [], [1, 1, 1, 1, 2, 3]), pix.Options {})?.data == want.to_vec()
+        }
+        // A set top bit makes a hole; five bits grow as v * 255 / 31.
+        let half = decoded(tga_file(2, 2, 1, 16, 33, [], [0x1f, 0x7c, 0x00, 0x84]), pix.Options {})?
+        assert half.data == [255, 0, 255, 255, 8, 0, 0, 0]
+        // The same bits in a file that has none for alpha.
+        assert decoded(tga_file(2, 2, 1, 16, 32, [], [0x1f, 0x7c, 0x00, 0x84]), pix.Options {})?.data[7] == 255
+        // The map starts with colour 1.
+        let mapped = decoded(tga_file(1, 3, 1, 8, 32, [0x1f, 0, 0, 0x7c], [2, 1, 0]), pix.Options {})?
+        assert mapped.data == [255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 0, 255]
+        // Indices need a map. A short run at the end of the data does not reach the pixels behind it.
+        assert (try decoded(tga_file(1, 3, 1, 8, 32, [], [2, 1, 0]), pix.Options {})) is .Err(.Malformed)
+        assert decoded(tga_file(10, 9, 1, 24, 32, [], [129, 1, 2, 3]), pix.Options {})?.data[..12] == [3, 2, 1, 255, 3, 2, 1, 255, 0, 0, 0, 0]
+    }
+}
+
+test "TGA: packets are no longer than the rows allow, whatever repeats" {
+    provide { std.tasks.PoolTasks } {
+        for (run, single) in [(2u64, 1u64), (2, 2), (3, 1), (2, 130), (300, 1), (1, 1)] {
+            for (layout, size) in [(pix.Layout.Gray, 1u64), (.Rgb, 3)] {
+                let data = [(if i / size % (run + single) < run { 9 } else { i / size % 251 }).to_u8() for i in 0..400 * 3 * size]
+                let r = pix.Raster { w: 400, h: 3, layout, data }
+                let file = pix.basic.tga.encode(.Packed(r.clone()), pix.basic.tga.Options { rle: true })?
+                assert file.len() <= 18 + 3 * (400 * size + 4)
+                assert rgba(decoded(file, pix.Options {})?) == rgba(r)
+            }
+        }
+    }
+}
+
+test "PNM: text, comments, deep samples and bits" {
+    provide { std.tasks.PoolTasks } {
+        assert decoded(b"P2 # a\n3 2 #b\n1000\n0 500 1000 # c 7\n  999\t2 0004\n", pix.Options {})?.data == [0, 128, 255, 255, 1, 1]
+        assert decoded(b"P1\n9 2\n010000001 1 1 1 1 0 0 0 0 0", pix.Options {})?.data == [255, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255]
+        assert decoded(b"P4\n9 1\n\x81\x80", pix.Options {})?.data == [0, 255, 255, 255, 255, 255, 255, 0, 0]
+        assert decoded(b"P5\n3 1\n65535\n\x00\x80\x00\x81\xff\xff", pix.Options {})?.data == [0, 1, 255]
+        assert decoded(b"P7\nWIDTH 1\nHEIGHT 2\nDEPTH 2\nMAXVAL 1\nENDHDR\n\x01\x00\x00\x01", pix.Options {})?.data == [255, 255, 255, 0, 0, 0, 0, 255]
+        for bad in [b"P2 2 1 9 1 10".to_vec(), b"P2 2 1 9 1".to_vec(), b"P2 1 1 9 x".to_vec(), b"P1 2 1 12".to_vec(), b"P5 2 1 255 a".to_vec()] {
+            assert (try decoded(bad, pix.Options {})) is .Err(.Malformed)
+        }
+    }
+}
+
+test "PNM: a picture of opaque pixels is written without alpha" {
+    provide { std.tasks.PoolTasks } {
+        for (layout, data, start, len) in [
+            (pix.Layout.Rgba, [1u8, 2, 3, 255, 4, 5, 6, 255].to_vec(), "P6\n2 1\n255\n", 6u64), (pix.Layout.Rgba, [1u8, 2, 3, 255, 4, 5, 6, 254].to_vec(), "P7\n", 8),
+            (pix.Layout.GrayAlpha, [7u8, 255, 8, 255].to_vec(), "P5\n2 1\n255\n", 2), (pix.Layout.GrayAlpha, [7u8, 0, 8, 255].to_vec(), "P7\n", 4),
+        ] {
+            let source = pix.Raster { w: 2, h: 1, layout, data: data.clone() }
+            let file = pix.basic.pnm.encode(.Packed(source.clone()), pix.basic.pnm.Options {})?
+            assert file.view_of().starts_with(std.bytes.of_str(start))
+            if !start.starts_with("P7") { assert file.len() == start.len() + len }
+            assert rgba(decoded(file, pix.Options {})?) == rgba(source)
+        }
+    }
+}
+
+test "icons: the largest entry, then the deepest, and PNG files as they are" {
+    provide { std.tasks.PoolTasks } {
+        let file = pix.basic.ico.encode(.Packed(pix.Raster { w: 1, h: 1, layout: .Rgba, data: [1, 2, 3, 4] }), pix.basic.ico.Options {})?
+        assert decoded(file, pix.Options {})?.data == [1, 2, 3, 4]
+        assert pix.basic.ico.png_payload(file) is .None
+        // Without any alpha the mask alone tells what is transparent.
+        let clear = pix.basic.ico.encode(.Packed(pix.Raster { w: 2, h: 1, layout: .Rgba, data: [1, 2, 3, 0, 4, 5, 6, 0] }), pix.basic.ico.Options {})?
+        assert decoded(clear, pix.Options {})?.data == [1, 2, 3, 0, 4, 5, 6, 0]
+        clear[clear.len() - 4] = 0x80
+        assert decoded(clear, pix.Options {})?.data == [1, 2, 3, 0, 4, 5, 6, 255]
+        // The bitmap itself knows its size better than the directory.
+        let wrong = file.clone()
+        wrong[6] = 9
+        assert pix.basic.ico.probe(wrong)? == (pix.Info { w: 1, h: 1, has_alpha: true })
+        // The same picture and a larger entry with the start of a PNG file, which says that it is larger still.
+        let png = b"\x89PNG\r\n\x1a\n....IHDR\0\0\x01\x2c\0\0\x01\0"
+        let two = file[0..22].to_vec()
+        two[4] = 2
+        two[18] = 38
+        two.push_bytes([2, 2, 0, 0, 1, 0, 32, 0, 24, 0, 0, 0, (16 + file.len()).to_u8(), 0, 0, 0])
+        two.push_bytes(file[22..])
+        two.push_bytes(png)
+        assert pix.basic.ico.png_payload(two) == .Some(png)
+        assert pix.basic.ico.probe(two)? == (pix.Info { w: 300, h: 256, has_alpha: true })
+        assert (try decoded(two, pix.Options {})) is .Err(.Unsupported)
+        // Cut off, the directory still knows the larger entry, but only the small picture is left.
+        let cut = two[0..two.len() - 1]
+        assert pix.basic.ico.probe(cut)? == (pix.Info { w: 2, h: 2, has_alpha: true })
+        assert decoded(cut, pix.Options {})?.data == [1, 2, 3, 4]
+    }
+}
+
+test "a picture without all its pixels, or too large for the format, is not written" {
+    provide { std.tasks.PoolTasks } {
+        for (w, h, count) in [(2u32, 2u32, 11u64), (0, 5, 0)] {
+            let p = pix.Pixels.Packed(pix.Raster { w, h, layout: .Rgb, data: Vec.filled<u8>(count, 0) })
+            assert (try pix.basic.bmp.encode(p, pix.basic.bmp.Options {})) is .Err(.Malformed)
+            assert (try pix.basic.tga.encode(p, pix.basic.tga.Options {})) is .Err(.Malformed)
+            assert (try pix.basic.ico.encode(p, pix.basic.ico.Options {})) is .Err(.Malformed)
+            assert (try pix.basic.pnm.encode(p, pix.basic.pnm.Options {})) is .Err(.Malformed)
+            assert (try pix.basic.qoi.encode(p, pix.basic.qoi.Options {})) is .Err(.Malformed)
+        }
+        let long = pix.Pixels.Packed(pix.Raster { w: 1, h: 65536, layout: .Gray, data: Vec.filled<u8>(65536, 0) })
+        assert (try pix.basic.tga.encode(long, pix.basic.tga.Options {})) is .Err(.TooLarge)
+        assert (try pix.basic.ico.encode(long, pix.basic.ico.Options {})) is .Err(.TooLarge)
+    }
+}
+
+test "damaged files give a picture or an error" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let dice = Dice { state: seed }
+        let r = drawing(mut dice, 13, 9, if seed % 2 == 0 { pix.Layout.Rgba } else { pix.Layout.Rgb })
+        let options = pix.Options { max_pixels: 1_000_000 }
+        for file in encoded(move r)? {
+            for n in 0..file.len() { let _ = try decoded(file[0..n], options) }
+            for _ in 0..60 {
+                let bad = file.clone()
+                for _ in 0..dice.below(4) + 1 {
+                    let at = if dice.below(2) == 0 { dice.below(bad.len()) } else { dice.below(std.num.min(bad.len(), 60)) }
+                    bad[at] = dice.below(256).to_u8()
+                }
+                let _ = try decoded(bad, options)
+            }
+        }
+    }
+}
+
+test "icons of equal size go by their depth, which a PNG has in its header" {
+    provide { std.tasks.PoolTasks } {
+        let dib = pix.basic.ico.encode(.Packed(pix.Raster { w: 16, h: 16, layout: .Rgba, data: Vec.filled<u8>(1024, 255) }), pix.basic.ico.Options {})?
+        let body: Vec<u8> = []
+        body.push_bytes(dib[22..dib.len()])
+        let png: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 16, 0, 0, 0, 16, 1, 3, 0, 0, 0]
+        for png_first in [true, false] {
+            let file: Vec<u8> = [0, 0, 1, 0, 2, 0]
+            let (first, second) = if png_first { ([16u8, 16, 0, 0, 1, 0, 1, 0], [16u8, 16, 0, 0, 1, 0, 32, 0]) } else { ([16u8, 16, 0, 0, 1, 0, 32, 0], [16u8, 16, 0, 0, 1, 0, 1, 0]) }
+            // The PNG lies first in the file, whichever is first in the directory.
+            let (at_png, at_body) = (38u32, 38 + png.len().to_u32())
+            file.push_bytes(first)
+            put_le32(mut file, if png_first { png.len().to_u32() } else { body.len().to_u32() })
+            put_le32(mut file, if png_first { at_png } else { at_body })
+            file.push_bytes(second)
+            put_le32(mut file, if png_first { body.len().to_u32() } else { png.len().to_u32() })
+            put_le32(mut file, if png_first { at_body } else { at_png })
+            file.push_bytes(png.view_of())
+            file.push_bytes(body.view_of())
+            assert pix.basic.ico.png_payload(file) is .None
+        }
+    }
+}
+
+test "icon masks come right after the picture, top-down icons are as tall as they are, and 565 masks in V4 headers hold" {
+    provide { std.tasks.PoolTasks } {
+        for padding in [0u64, 16] {
+            let dib: Vec<u8> = []
+            for v in [40u32, 2, 4] { put_le32(mut dib, v) }
+            dib.push_bytes([1, 0, 24, 0])
+            for _ in 0..6 { put_le32(mut dib, 0) }
+            dib.push_bytes([0, 0, 255, 0, 255, 0, 0, 0, 255, 0, 0, 255, 0, 0, 0, 0])
+            dib.push_bytes([0x80, 0, 0, 0, 0, 0, 0, 0])
+            for _ in 0..padding { dib.push(0) }
+            let .Packed(r) = pix.basic.bmp.decode_icon(dib, pix.Options {})?.pixels else { fail pix.Error.Unsupported }
+            assert r.data[11] == 0 && r.data[3] == 255 && r.data[7] == 255 && r.data[15] == 255
+        }
+        let tall: Vec<u8> = []
+        for v in [40u32, 2] { put_le32(mut tall, v) }
+        put_le32(mut tall, 0xffff_fffc)
+        tall.push_bytes([1, 0, 24, 0])
+        for _ in 0..6 { put_le32(mut tall, 0) }
+        for _ in 0..16 { tall.push(0) }
+        for _ in 0..8 { tall.push(0) }
+        let image = pix.basic.bmp.decode_icon(tall, pix.Options {})?
+        assert image.full_w == 2 && image.full_h == 2
+        assert (try pix.basic.bmp.decode_icon(tall, pix.Options { max_pixels: 3 })).err() == .Some(pix.Error.TooLarge { w: 2, h: 2 })
+        let v4: Vec<u8> = []
+        for v in [108u32, 1, 2] { put_le32(mut v4, v) }
+        v4.push_bytes([1, 0, 16, 0])
+        for v in [3u32, 0, 0, 0, 0, 0, 0xf800, 0x7e0, 0x1f, 0] { put_le32(mut v4, v) }
+        for _ in 0..52 { v4.push(0) }
+        v4.push_bytes([0, 4, 0, 0, 0, 0, 0, 0])
+        let .Packed(green) = pix.basic.bmp.decode_icon(v4, pix.Options {})?.pixels else { fail pix.Error.Unsupported }
+        assert green.data[0] == 0 && green.data[1] != 0 && green.data[2] == 0
+        // Four masks behind a header of 40 bytes.
+        let four: Vec<u8> = []
+        for v in [40u32, 1, 2] { put_le32(mut four, v) }
+        four.push_bytes([1, 0, 32, 0])
+        for v in [6u32, 0, 0, 0, 0, 0, 0xff, 0xff00, 0xff_0000, 0xff00_0000] { put_le32(mut four, v) }
+        four.push_bytes([10, 20, 30, 255, 0, 0, 0, 0])
+        let .Packed(r) = pix.basic.bmp.decode_icon(four, pix.Options {})?.pixels else { fail pix.Error.Unsupported }
+        assert r.data == [10, 20, 30, 255]
+    }
+}
+
+test "a comment right behind the last number of a PNM header is no pixel" {
+    provide { std.tasks.PoolTasks } {
+        for (text, samples, wanted) in [
+            ("P5\n2 1\n255#a comment\n\n", [10u8, 200], [10u8, 200]),
+            ("P2\n2 1\n255#a comment\n10 200\n", [32u8, 32], [10u8, 200]),
+            ("P5\n2 1\n255#a comment\n#another\n#and one more\n\n", [10u8, 200], [10u8, 200]),
+            ("P2\n2 1\n255#a comment\n#another\n10 200\n", [32u8, 32], [10u8, 200]),
+            ("P1\n2 1#a comment\n1 0\n", [32u8, 32], [0u8, 255]),
+            ("P4\n2 1#a comment\n\n", [0x80u8, 0], [0u8, 255]),
+        ] {
+            let file: Vec<u8> = []
+            file.push_bytes(std.bytes.of_str(text))
+            file.push_bytes(samples)
+            let .Packed(r) = pix.basic.pnm.decode(file, pix.Options {})?.pixels else { fail pix.Error.Unsupported }
+            assert r.data == wanted
+        }
+        let short = b"P5\n2 1\n255#a comment\n\x0a\xc8".to_vec()
+        assert (try pix.basic.pnm.decode(short, pix.Options {})).err() == .Some(pix.Error.Malformed)
+    }
+}
+
+test "OS/2 headers of 20 bytes say whether their bitmap is run-length encoded" {
+    provide { std.tasks.PoolTasks } {
+        let file: Vec<u8> = [66, 77]
+        for v in [1100u32, 0, 1058] { put_le32(mut file, v) }
+        for v in [20u32, 4, 1] { put_le32(mut file, v) }
+        file.push_bytes([1, 0, 8, 0])
+        put_le32(mut file, 1)
+        file.push_bytes([0, 0, 255, 0])
+        for _ in 0..1020 { file.push(0) }
+        file.push_bytes([4, 0, 0, 1])
+        let .Packed(r) = pix.basic.bmp.decode(file, pix.Options {})?.pixels else { fail pix.Error.Unsupported }
+        assert r.data == [255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255]
+    }
+}
+
+test "a linear QOI file says that its samples are linear" {
+    provide { std.tasks.PoolTasks } {
+        let file: Vec<u8> = []
+        file.push_bytes(b"qoif")
+        for v in [1u32, 1] { file.push_u32_be(v) }
+        file.push_bytes([3, 1, 0xfe, 128, 128, 128, 0, 0, 0, 0, 0, 0, 0, 1])
+        let image = pix.basic.qoi.decode(file.clone(), pix.Options {})?
+        assert image.icc == pix.icc.SRGB.profile(.Gamma(1.0))
+        let srgb = file.clone()
+        srgb[13] = 0
+        assert pix.basic.qoi.decode(srgb, pix.Options {})?.icc.is_empty()
+    }
+}
+
+test "PNM comments may follow a number or end with a carriage return, PAM's ENDHDR line may carry more" {
+    provide { std.tasks.PoolTasks } {
+        for k in 0..2u64 {
+            let file: Vec<u8> = []
+            if k == 0 { file.push_bytes(b"P5\n1 1#comment\n255\n") } else { file.push_bytes(b"P5\x0d#comment\x0d1 1\x0d255\x0d") }
+            file.push(200)
+            let .Packed(r) = pix.basic.pnm.decode(file, pix.Options {})?.pixels else { fail pix.Error.Unsupported }
+            assert r.data == [200]
+        }
+        let pam: Vec<u8> = []
+        pam.push_bytes(b"P7\nWIDTH 1\nHEIGHT 1\nDEPTH 3\nMAXVAL 255\nTUPLTYPE RGB\nENDHDR \n")
+        pam.push_bytes([200, 100, 50])
+        let .Packed(p) = pix.basic.pnm.decode(pam, pix.Options {})?.pixels else { fail pix.Error.Unsupported }
+        assert p.data == [200, 100, 50, 255]
+    }
+}
+
+test "a V5 bitmap keeps its embedded profile" {
+    provide { std.tasks.PoolTasks } {
+        let file: Vec<u8> = [66, 77]
+        for v in [158u32, 0, 138] { put_le32(mut file, v) }
+        for v in [124u32, 1, 1] { put_le32(mut file, v) }
+        file.push_bytes([1, 0, 24, 0])
+        for _ in 0..10 { put_le32(mut file, 0) }
+        put_le32(mut file, 0x4d42_4544)
+        for _ in 0..13 { put_le32(mut file, 0) }
+        for v in [128u32, 16, 0] { put_le32(mut file, v) }
+        file.push_bytes([128, 128, 128, 0])
+        for _ in 0..16 { file.push(7) }
+        let image = pix.basic.bmp.decode(file.clone(), pix.Options {})?
+        assert image.icc == [7u8; 16]
+        let .Packed(r) = image.pixels else { fail pix.Error.Unsupported }
+        assert r.data == [128, 128, 128, 255]
+    }
+}
+
+/// Appends a PNG chunk with its length and checksum.
+priv fn put_chunk(mut out: Vec<u8>, kind: str, body: [u8]) {
+    out.push_u32_be(body.len().to_u32())
+    let from = out.len()
+    out.push_bytes(std.bytes.of_str(kind))
+    out.push_bytes(body)
+    out.push_u32_be(std.hash.crc32(out[from..out.len()]))
+}
+
+test "an icon with a PNG oriented by its eXIf chunk probes with that orientation" {
+    provide { std.tasks.PoolTasks } {
+        let png: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+        let head: Vec<u8> = []
+        for v in [3u32, 2] { head.push_u32_be(v) }
+        head.push_bytes([8, 6, 0, 0, 0])
+        put_chunk(mut png, "IHDR", head)
+        put_chunk(mut png, "eXIf", [77, 77, 0, 42, 0, 0, 0, 8, 0, 1, 1, 18, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0])
+        put_chunk(mut png, "IDAT", [1, 2, 3, 4])
+        let file: Vec<u8> = [0, 0, 1, 0, 1, 0, 3, 2, 0, 0, 1, 0, 32, 0]
+        put_le32(mut file, png.len().to_u32())
+        put_le32(mut file, 22)
+        file.push_bytes(png)
+        assert pix.basic.ico.probe(file)? == (pix.Info { w: 3, h: 2, has_alpha: true, orientation: .Rotate90 })
+    }
+}
+
+test "OS/2 headers of 20 bytes take no bit masks, whatever their compression field says" {
+    provide { std.tasks.PoolTasks } {
+        let file: Vec<u8> = [66, 77]
+        for v in [38u32, 0, 34] { put_le32(mut file, v) }
+        for v in [20u32, 1, 1] { put_le32(mut file, v) }
+        file.push_bytes([1, 0, 32, 0])
+        put_le32(mut file, 3)
+        file.push_bytes([0, 0, 255, 0])
+        let .Packed(r) = pix.basic.bmp.decode(file, pix.Options {})?.pixels else { fail pix.Error.Unsupported }
+        assert r.data == [255, 0, 0, 255]
+    }
+}

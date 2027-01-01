@@ -1,0 +1,175 @@
+/// ANS histograms: the coded counts and the alias tables made from them. Follows libjxl's dec_ans.cc
+/// and ans_common.cc (BSD-3).
+///
+/// A histogram has 1 << log_alpha slots. A slot covers `ANS_RANGE >> log_alpha` states: those below a
+/// cutoff belong to the slot's own symbol, the rest to another one. `entry_of` tells what the entries of both hold.
+namespace pix.jxl
+
+priv const ANS_LOG_RANGE: u64 = 12
+priv const ANS_RANGE: u64 = 4096
+priv const ANS_FINAL_STATE: u64 = 0x130000
+
+/// Reads one histogram and appends its alias table.
+priv fn read_ans(mut r: Bits, log_alpha: u64, config: TokenConfig, first_copy: u64, mut slots: Vec<[u64; 2]>) fails { pix.Error } {
+    let counts: [i32; 260] = [0; 260]
+    let n = read_counts(mut r, mut counts)?
+    if n > 1 << log_alpha { fail .Malformed }
+    // What an entry says about its symbol.
+    let entries: [u64; 256] = [0; 256]
+    for i in 0..n { entries[i] = entry_of(config, i, first_copy, ANS_VALUES) | (counts[i].to_u64() << COUNT_AT) }
+    alias_table(counts[0..256], entries, log_alpha, mut slots)
+}
+
+/// A number below 256: a flag for zero, the bit count, then the bits below the leading one.
+priv fn read_u8(mut r: Bits) -> u64 fails { pix.Error } {
+    if !r.flag()? { return 0 }
+    let n = r.take(3)?
+    r.take(n)? + (1 << n)
+}
+
+/// The counts of the symbols, `ANS_RANGE` in total. Returns how many entries are described.
+priv fn read_counts(mut r: Bits, mut counts: [i32; 260]) -> u64 fails { pix.Error } {
+    let range = ANS_RANGE.to_i32()
+    if r.flag()? {
+        let two = r.flag()?
+        let a = read_u8(mut r)?
+        if !two {
+            counts[a] = range
+            return a + 1
+        }
+        let b = read_u8(mut r)?
+        if a == b { fail .Malformed }
+        let c = r.take(ANS_LOG_RANGE)?.to_i32()
+        counts[a] = c
+        counts[b] = range - c
+        return std.num.max(a, b) + 1
+    }
+    if r.flag()? {
+        let n = read_u8(mut r)? + 1
+        for i in 0..n { counts[i] = (ANS_RANGE / n + (if i < ANS_RANGE % n { 1 } else { 0 })).to_i32() }
+        return n
+    }
+    let log: u64 = 0
+    while log < 3 && r.flag()? { log += 1 }
+    let shift = (r.take(log)? | (1 << log)) - 1
+    if shift > ANS_LOG_RANGE + 1 { fail .Malformed }
+    read_exact_counts(mut r, shift, mut counts)?
+}
+
+/// Counts as a logarithm each, with runs, followed by some of the bits below the leading one. The
+/// first symbol with the largest logarithm gets what is missing from the total.
+priv fn read_exact_counts(mut r: Bits, shift: u64, mut counts: [i32; 260]) -> u64 fails { pix.Error } {
+    let n = read_u8(mut r)? + 3
+    let logs: [i32; 260] = [0; 260]
+    let runs: [u64; 260] = [0; 260]
+    let best: i32 = -1
+    let rest: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        r.refill()
+        let peek = r.buf & 127
+        r.drop(COUNT_BITS[peek].to_u64())
+        logs[i] = COUNT_CODE[peek].to_i32() - 1
+        if logs[i] == 12 {
+            let run = read_u8(mut r)? + 4
+            runs[i] = run
+            i += run
+            continue
+        }
+        if logs[i] > best {
+            best = logs[i]
+            rest = i
+        }
+        i += 1
+    }
+    if best < 0 || r.overrun() { fail .Malformed }
+    if rest + 1 < n && logs[rest + 1] == 12 { fail .Malformed }
+    let previous: i32 = 0
+    let same: u64 = 0
+    let total: i32 = 0
+    for k in 0..n {
+        if runs[k] != 0 {
+            same = runs[k]
+            previous = if k > 0 { counts[k - 1] } else { 0 }
+        }
+        if same > 0 {
+            counts[k] = previous
+            same -= 1
+        } else if k != rest && logs[k] >= 0 {
+            let log = logs[k].to_u64()
+            let precise = shift.to_i64() - ((ANS_LOG_RANGE - log) >> 1).to_i64()
+            let extra = std.num.min(std.num.max(precise, 0).to_u64(), log)
+            counts[k] = ((1 << log) + (r.take(extra)? << (log - extra))).to_i32()
+        }
+        total += counts[k]
+    }
+    counts[rest] = ANS_RANGE.to_i32() - total
+    if counts[rest] <= 0 { fail .Malformed }
+    n
+}
+
+@overflow(wrap)
+priv fn alias_table(counts: [i32], entries: [u64; 256], log_alpha: u64, mut out: Vec<[u64; 2]>) {
+    let slots = 1u64 << log_alpha
+    let width = (ANS_RANGE >> log_alpha).to_i32()
+    let cutoffs: [i32; 256] = [0; 256]
+    // The symbol of the rest of a slot, and where its states there begin.
+    let others: [u64; 256] = [0; 256]
+    let offsets: [i32; 256] = [0; 256]
+    let (over, under): ([u8; 256], [u8; 256]) = ([0; 256], [0; 256])
+    let (many, few): (u64, u64) = (0, 0)
+    for i in 0..slots {
+        if counts[i] == ANS_RANGE.to_i32() {
+            for _k in 0..slots { out.push([0, entries[i]]) }
+            return
+        }
+        cutoffs[i] = counts[i]
+        others[i] = i
+        if counts[i] > width {
+            over[many] = i.to_u8()
+            many += 1
+        } else if counts[i] < width {
+            under[few] = i.to_u8()
+            few += 1
+        }
+    }
+    while many > 0 {
+        many -= 1
+        let o = over[many].to_u64()
+        // There is always one, as the counts are `width` on average.
+        few = (few - 1) & 255
+        let u = under[few].to_u64()
+        cutoffs[o] -= width - cutoffs[u]
+        others[u] = o
+        offsets[u] = cutoffs[o] - cutoffs[u]
+        if cutoffs[o] < width {
+            under[few] = o.to_u8()
+            few += 1
+        } else if cutoffs[o] > width {
+            over[many] = o.to_u8()
+            many += 1
+        }
+    }
+    for i in 0..slots {
+        let base = i.to_i32() * width
+        let end = if cutoffs[i] == 0 || cutoffs[i] == width { 0u64 } else { (base + cutoffs[i]).to_u64() }
+        out.push([entries[i] | end | move_by(-base), entries[others[i]] | move_by(offsets[i] - base)])
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn move_by(n: i32) -> u64 { n.to_i64().to_u64() << MOVE_AT }
+
+priv const COUNT_BITS: [u8; 128] = [
+    3, 7, 3, 4, 3, 3, 3, 4, 3, 4, 3, 4, 3, 3, 3, 4, 3, 5, 3, 4, 3, 3, 3, 4, 3, 4, 3, 4, 3, 3, 3, 4,
+    3, 6, 3, 4, 3, 3, 3, 4, 3, 4, 3, 4, 3, 3, 3, 4, 3, 5, 3, 4, 3, 3, 3, 4, 3, 4, 3, 4, 3, 3, 3, 4,
+    3, 7, 3, 4, 3, 3, 3, 4, 3, 4, 3, 4, 3, 3, 3, 4, 3, 5, 3, 4, 3, 3, 3, 4, 3, 4, 3, 4, 3, 3, 3, 4,
+    3, 6, 3, 4, 3, 3, 3, 4, 3, 4, 3, 4, 3, 3, 3, 4, 3, 5, 3, 4, 3, 3, 3, 4, 3, 4, 3, 4, 3, 3, 3, 4,
+]
+
+priv const COUNT_CODE: [u8; 128] = [
+    10, 12, 7, 3, 6, 8, 9, 5, 10, 4, 7, 1, 6, 8, 9, 2, 10, 0, 7, 3, 6, 8, 9, 5, 10, 4, 7, 1, 6, 8, 9, 2,
+    10, 11, 7, 3, 6, 8, 9, 5, 10, 4, 7, 1, 6, 8, 9, 2, 10, 0, 7, 3, 6, 8, 9, 5, 10, 4, 7, 1, 6, 8, 9, 2,
+    10, 13, 7, 3, 6, 8, 9, 5, 10, 4, 7, 1, 6, 8, 9, 2, 10, 0, 7, 3, 6, 8, 9, 5, 10, 4, 7, 1, 6, 8, 9, 2,
+    10, 11, 7, 3, 6, 8, 9, 5, 10, 4, 7, 1, 6, 8, 9, 2, 10, 0, 7, 3, 6, 8, 9, 5, 10, 4, 7, 1, 6, 8, 9, 2,
+]

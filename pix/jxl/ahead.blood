@@ -1,0 +1,193 @@
+/// What the rows above say about each sample of a row, for the loops in `lanes`. All of it is made ready before the row
+/// is read, so that a loop has little left to do between two samples. The weighted predictor follows libjxl's context_predict.h (BSD-3).
+namespace pix.jxl
+
+/// What the rows above say about a sample. Directions are as seen from it. What the weighted predictor needs from the west,
+/// the sample and its errors, is still missing here.
+@derive(Copy)
+priv struct Ahead {
+    /// The four guesses without the sample to the west, and the sums of errors that will be taken from them.
+    base: [i32; 4],
+    pull: [i32; 4],
+    /// Sums of `Memory.misses`.
+    misses: [u32; 4],
+    /// The larger and the smaller one of north and north-east, in 1/8 steps; then the error with the largest size, and
+    /// the one to the north.
+    bounds: [i32; 4],
+    /// The error to the north combined with the one to the north-west, to tell whether their signs differ; then north,
+    /// north-east, and the sample above the one to the north.
+    sides: [i32; 4],
+    /// Ranks for the tree, see `Chooser`: of north-west minus north, north minus north-east, then the first five of `OTHERS`.
+    ranks: [u16; 8],
+    /// The ways out of the first block that they leave open.
+    open: u64,
+}
+
+priv const NOTHING_AHEAD: Ahead = Ahead { base: [0; 4], pull: [0; 4], misses: [0; 4], bounds: [0; 4], sides: [0; 4], ranks: [0; 8], open: 0 }
+
+/// The size of a number. The smallest one stays as it is.
+@inline(always) @overflow(wrap)
+priv fn size_of(v: i32) -> i32 { if v < 0 { 0 - v } else { v } }
+
+/// Samples and errors below these limits never make the predictor's sums leave 32 bits, or those of `Ahead.misses` 24.
+priv const TAME_VALUE: u32 = 1 << 19
+priv const TAME_ERROR: u32 = 1 << 22
+
+/// Whether a row and the errors of its predictions are within the limits. The first number that is not was still computed
+/// correctly.
+@overflow(wrap)
+priv fn is_tame(row: [i32], errors: [i32]) -> bool {
+    let (all, all_errors): (u32, u32) = (0, 0)
+    for v in row { all = all | (v ^ (v >> 31)).to_u32() }
+    for e in errors { all_errors = all_errors | (e ^ (e >> 31)).to_u32() }
+    all < TAME_VALUE && all_errors < TAME_ERROR
+}
+
+/// What the rows above hold around four samples: both rows and the memory of the predictor begin at the sample before.
+@derive(Copy)
+priv struct Above { row: [i32], row2: [i32], errors: [i32], misses: [[u32; 4]] }
+
+@inline(always) @overflow(wrap)
+priv fn Above.at(r: Above, x: u64) -> Above { Above { row: r.row[x - 1..x + 5], row2: r.row2[x - 1..x + 5], errors: r.errors[x..x + 6], misses: r.misses[x..x + 6] } }
+
+/// Fills in what the weighted predictor needs for four samples.
+@inline(always) @overflow(wrap)
+priv fn weigh_four(k: Mixer, r: Above, mut out: [Ahead]) {
+    let (nw, n, ne) = (std.simd.i32x4.load_slice(r.row, 0), std.simd.i32x4.load_slice(r.row, 1), std.simd.i32x4.load_slice(r.row, 2))
+    let nn = std.simd.i32x4.load_slice(r.row2, 1)
+    let (e_nw, e_n, e_ne) = (std.simd.i32x4.load_slice(r.errors, 0), std.simd.i32x4.load_slice(r.errors, 1), std.simd.i32x4.load_slice(r.errors, 2))
+    let three = std.simd.i32x4.splat(3)
+    let (n8, ne8, nw8, nn8) = (n << three, ne << three, nw << three, nn << three)
+    let zero = std.simd.i32x4.splat(0)
+    let errors = e_nw * std.simd.i32x4.splat(k.c[0].to_i32()) + e_n * std.simd.i32x4.splat(k.c[1].to_i32()) + e_ne * std.simd.i32x4.splat(k.c[2].to_i32())
+    let steps = (nn8 - n8) * std.simd.i32x4.splat(k.c[3].to_i32()) + nw8 * std.simd.i32x4.splat(k.c[4].to_i32())
+    // Among errors of equal size the one that was looked at first counts: north, north-west, north-east.
+    let worst = std.simd.i32x4.select(sizes_of(e_nw) > sizes_of(e_n), e_nw, e_n)
+    worst = std.simd.i32x4.select(sizes_of(e_ne) > sizes_of(worst), e_ne, worst)
+    let base = turned(ne8 - n8, n8, zero, n8)
+    let pull = turned(zero, (e_n + e_ne) * std.simd.i32x4.splat(k.a.to_i32()), (e_n + e_nw) * std.simd.i32x4.splat(k.b.to_i32()), errors + steps)
+    let bounds = turned(std.simd.i32x4.max(n8, ne8), std.simd.i32x4.min(n8, ne8), worst, e_n)
+    let sides = turned(e_n ^ e_nw, n, ne, nn)
+    for i in 0..4 {
+        out[i].base = base[i].to_array()
+        out[i].pull = pull[i].to_array()
+        out[i].bounds = bounds[i].to_array()
+        out[i].sides = sides[i].to_array()
+        let sum = std.simd.u32x4.from_array(r.misses[i]) + std.simd.u32x4.from_array(r.misses[i + 1]) + std.simd.u32x4.from_array(r.misses[i + 2])
+        out[i].misses = sum.to_array()
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn sizes_of(v: simd<i32, 4>) -> simd<i32, 4> { std.simd.i32x4.max(v, std.simd.i32x4.splat(0) - v) }
+
+/// Rows to columns.
+@inline(always)
+priv fn turned(a: simd<i32, 4>, b: simd<i32, 4>, c: simd<i32, 4>, d: simd<i32, 4>) -> [simd<i32, 4>; 4] {
+    let (ab_low, ab_high) = meshed(a, b)
+    let (cd_low, cd_high) = meshed(c, d)
+    let (first, second) = half_pairs(ab_low, cd_low)
+    let (third, fourth) = half_pairs(ab_high, cd_high)
+    [first, second, third, fourth]
+}
+
+@inline(always)
+priv fn meshed(a: simd<i32, 4>, b: simd<i32, 4>) -> (simd<i32, 4>, simd<i32, 4>) {
+    let (p, q) = (a.to_array(), b.to_array())
+    (std.simd.i32x4.from_array([p[0], q[0], p[1], q[1]]), std.simd.i32x4.from_array([p[2], q[2], p[3], q[3]]))
+}
+
+@inline(always)
+priv fn half_pairs(a: simd<i32, 4>, b: simd<i32, 4>) -> (simd<i32, 4>, simd<i32, 4>) {
+    let (p, q) = (a.to_array(), b.to_array())
+    (std.simd.i32x4.from_array([p[0], p[1], q[0], q[1]]), std.simd.i32x4.from_array([p[2], p[3], q[2], q[3]]))
+}
+
+/// What the rows above hold around the single sample `x`, with zeros where they end.
+priv struct Edge { row: [i32; 6], row2: [i32; 6], errors: [i32; 6], misses: [[u32; 4]; 6] }
+
+priv fn Edge.at(r: Above, x: u64) -> Edge {
+    let e = Edge { row: [0; 6], row2: [0; 6], errors: [0; 6], misses: [[0; 4]; 6] }
+    e.row = [r.row[if x > 0 { x - 1 } else { 0 }], r.row[x], r.row[x + 1], 0, 0, 0]
+    e.row2[1] = r.row2[x]
+    for i in 0..3 {
+        e.errors[i] = r.errors[x + i]
+        e.misses[i] = r.misses[x + i]
+    }
+    e
+}
+
+priv fn Edge.view(e: Edge) -> Above { Above { row: e.row[0..], row2: e.row2[0..], errors: e.errors[0..], misses: e.misses[0..] } }
+
+/// Fills in a row for the kinds with a `Lookup`.
+@inline(always) @overflow(wrap)
+priv fn look_ahead_by(k: Mixer, lookup: Lookup, r: Above, mut out: [Ahead], by_error: bool) {
+    let w = out.len()
+    let x: u64 = 0
+    while x < w {
+        if x > 0 && x + 4 <= w {
+            weigh_four(k, r.at(x), mut out[x..x + 4])
+            if !by_error { lookup.note_four(r.at(x), mut out[x..x + 4]) }
+            x += 4
+            continue
+        }
+        let edge = Edge.at(r, x)
+        let few: [Ahead; 4] = [NOTHING_AHEAD; 4]
+        weigh_four(k, edge.view(), mut few[0..])
+        if !by_error { lookup.note_four(edge.view(), mut few[0..]) }
+        out[x] = few[0]
+        x += 1
+    }
+}
+
+/// What stays the same in all rows: the rank of the column, and the ways out that it leaves open.
+@overflow(wrap)
+priv fn note_columns(c: Chooser, mut out: [Ahead], mut ways: [u64]) {
+    if !c.wide { return }
+    for x in 0..out.len() {
+        let rank = c.ranks[rank_at(x.to_i32(), c.range)][6]
+        out[x].ranks[3] = rank
+        ways[x] = c.masks[c.start + rank.to_u64()]
+    }
+}
+
+/// Fills in row `y` for the other kinds. `columns` comes from `note_columns`.
+@overflow(wrap)
+priv fn look_ahead(k: Mixer, c: Chooser, y: u64, r: Above, columns: [u64], mut out: [Ahead], weighted: bool) {
+    let w = out.len()
+    let ways = columns[0..w]
+    let table = c.ranks.view_of()
+    let first = c.masks[c.start..]
+    let range = c.range
+    let by_row = c.ranks[rank_at(y.to_i32(), range)][5]
+    let row_ways = first[by_row.to_u64()]
+    // What north minus north-east is here, north-west minus north is at the next sample.
+    let before = rank_at(0, range)
+    let x: u64 = 0
+    while x < w {
+        let some: u64 = if x > 0 && x + 4 <= w { 4 } else { 1 }
+        if weighted {
+            if some == 4 {
+                weigh_four(k, r.at(x), mut out[x..x + 4])
+            } else {
+                let few: [Ahead; 4] = [NOTHING_AHEAD; 4]
+                let edge = Edge.at(r, x)
+                weigh_four(k, edge.view(), mut few[0..])
+                few[0].ranks = out[x].ranks
+                out[x] = few[0]
+            }
+        } else {
+            for i in x..x + some { out[i].sides = [0, r.row[i], r.row[i + 1], r.row2[i]] }
+        }
+        for i in x..x + some {
+            let (n, ne, nn) = (r.row[i], r.row[i + 1], r.row2[i])
+            let here = rank_at(n - ne, range)
+            let (r11, r12) = (table[before][2], table[here][3])
+            before = here
+            let (r4, r6, r13) = (table[rank_at(size_of(n), range)][7], table[rank_at(n, range)][8], table[rank_at(n - nn, range)][9])
+            out[i].ranks = [r11, r12, by_row, out[i].ranks[3], r4, r6, r13, 0]
+            out[i].open = (first[r11.to_u64()] & first[r12.to_u64()]) & (row_ways & ways[i]) & (first[r4.to_u64()] & first[r6.to_u64()]) & first[r13.to_u64()]
+        }
+        x += some
+    }
+}

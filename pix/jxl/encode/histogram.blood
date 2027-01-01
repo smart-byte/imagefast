@@ -1,0 +1,199 @@
+/// How the states of an ANS code are shared out among the tokens: the choice, its description in the file, and the way
+/// back from a token to a state. The alias table and the description follow libjxl's ans_common.cc and enc_ans.cc (BSD-3).
+namespace pix.jxl.encode
+
+priv const TOKENS: u64 = 64
+priv const LOG_TOKENS: u64 = 6
+priv const RANGE: u64 = 4096
+
+/// Numbers below 16 are tokens of their own; larger ones share a token with those that have the same bit count and the
+/// same two bits below the leading one. Returns the token, and how many bits have to follow.
+@inline(always) @overflow(wrap)
+priv fn token_of(value: u64) -> (u64, u64) {
+    if value < 16 { return (value, 0) }
+    let n = 61 - value.leading_zeros()
+    (16 + ((n - 2) << 2) + ((value >> n) & 3), n)
+}
+
+/// The smallest number with this token.
+@inline(always) @overflow(wrap)
+priv fn first_of(token: u64) -> u64 { if token < 16 { token } else { (4 + (token & 3)) << ((token >> 2) - 2) } }
+
+/// The states of each token, `RANGE` in total. They are written with a precision of about `precision` bits, except for
+/// the token `rest`, which gets what the others leave.
+pub struct Shares { pub of: [u32; 64], precision: u64 = 0, rest: u64 = 0, used: u64 = 0 }
+
+/// Shares after the counts, with the precision that makes description and data smallest.
+pub fn Shares.new(counts: [u32; 64]) -> Shares {
+    let (total, used, rest) = (0u64, 0u64, 0u64)
+    for i in 0..TOKENS {
+        total += counts[i].to_u64()
+        if counts[i] > 0 { used += 1 }
+        if counts[i] > counts[rest] { rest = i }
+    }
+    let best = Shares { of: [0; 64], rest, used }
+    best.of[rest] = RANGE.to_u32()
+    if used <= 1 { return best }
+    let least: f32 = 1e30
+    for precision in [0u64, 3, 6, 11] {
+        let s = Shares { of: [0; 64], precision, rest, used }
+        if !s.share_out(counts, total, true) { s.share_out(counts, total, false) }
+        let b = Bits {}
+        s.write(mut b)
+        let size = (8 * b.out.len()).to_f32()
+        for i in 0..TOKENS { if counts[i] > 0 { size += counts[i].to_f32() * (12.0 - s.of[i].to_f32().log2()) } }
+        if size < least {
+            least = size
+            best = s
+        }
+    }
+    best
+}
+
+/// How many bits of a share follow the leading one, which is bit `log`.
+priv fn bits_below(precision: u64, log: u64) -> u64 { std.num.min(std.num.max(precision, (12 - log) >> 1) - ((12 - log) >> 1), log) }
+
+/// Rounds every share to what can be written, up or down if `nearest`. Returns false if nothing is left for `rest` then.
+priv fn Shares.share_out(mut s: Shares, counts: [u32; 64], total: u64, nearest: bool) -> bool {
+    let left = RANGE.to_i64()
+    for i in 0..TOKENS {
+        if counts[i] == 0 || i == s.rest { continue }
+        // In 1/4096.
+        let ideal = std.num.max((counts[i].to_u64() * RANGE * RANGE) / total, RANGE)
+        let log = 51 - ideal.leading_zeros()
+        let step = log + 12 - bits_below(s.precision, log)
+        let share = ((ideal + (if nearest { (1 << step) >> 1 } else { 0 })) >> step) << (step - 12)
+        // A share of half the states that is not the rest could not be told from it.
+        if share == RANGE / 2 { share = std.num.max(((share - 1) >> (step - 12)) << (step - 12), RANGE / 4) }
+        s.of[i] = share.to_u32()
+        left -= s.of[i].to_i64()
+    }
+    s.of[s.rest] = std.num.max(left, 1).to_u32()
+    left > 0
+}
+
+/// The bit count of a share, in a fixed prefix code: length, then code.
+priv const WIDTHS: [[u8; 2]; 14] = [[5, 17], [4, 11], [4, 15], [4, 3], [4, 9], [4, 7], [3, 4], [3, 2], [3, 5], [3, 6], [3, 0], [6, 33], [7, 1], [7, 65]]
+priv const RUN: u64 = 13
+
+pub fn Shares.write(s: Shares, mut b: Bits) {
+    if s.used <= 2 {
+        b.flag(true)
+        b.flag(s.used == 2)
+        let first: u64 = 0
+        while s.of[first] == 0 { first += 1 }
+        b.small(first)
+        if s.used < 2 { return }
+        let second = first + 1
+        while s.of[second] == 0 { second += 1 }
+        b.small(second)
+        return b.put(s.of[first].to_u64(), 12)
+    }
+    b.put(0, 2)
+    let log = 63 - (s.precision + 1).leading_zeros()
+    b.put((1 << log) - 1, log)
+    if log < 3 { b.flag(false) }
+    b.put(s.precision + 1, log)
+    let end = TOKENS
+    while s.of[end - 1] == 0 { end -= 1 }
+    b.small(end - 3)
+    // The first of the largest bit counts marks the rest.
+    let widths: [u64; 64] = [0; 64]
+    let widest: u64 = 10
+    for i in 0..end {
+        if i == s.rest || s.of[i] == 0 { continue }
+        widths[i] = 32 - s.of[i].leading_zeros().to_u64()
+        widest = std.num.max(widest, widths[i] + (if i < s.rest { 1 } else { 0 }))
+    }
+    widths[s.rest] = widest
+    let i: u64 = 0
+    while i < end {
+        put_width(mut b, widths[i])
+        let run = s.run_at(i, end)
+        if run >= 5 {
+            put_width(mut b, RUN)
+            b.small(run - 5)
+        }
+        i += if run >= 5 { run } else { 1 }
+    }
+    i = 0
+    while i < end {
+        let run = s.run_at(i, end)
+        if i != s.rest && widths[i] > 1 {
+            let n = bits_below(s.precision, widths[i] - 1)
+            b.put(s.of[i].to_u64() >> (widths[i] - 1 - n), n)
+        }
+        i += if run >= 5 { run } else { 1 }
+    }
+}
+
+priv fn put_width(mut b: Bits, width: u64) { b.put(WIDTHS[width][1].to_u64(), WIDTHS[width][0].to_u64()) }
+
+/// How many tokens from `i` on have the same share. `rest` is never part of a longer run.
+priv fn Shares.run_at(s: Shares, i: u64, end: u64) -> u64 {
+    let k = i + 1
+    while k < end && k != s.rest && i != s.rest && s.of[k] == s.of[i] { k += 1 }
+    k - i
+}
+
+/// The state that each place within a token's share stands for, the tokens one after the other.
+pub fn Shares.states(s: Shares, mut out: [u16]) {
+    let starts: [u64; 64] = [0; 64]
+    for i in 1..TOKENS { starts[i] = starts[i - 1] + s.of[i - 1].to_u64() }
+    if s.of[s.rest] == RANGE.to_u32() {
+        for i in 0..RANGE { out[i] = i.to_u16() }
+        return
+    }
+    let width = RANGE / TOKENS
+    let (own, others, offsets): ([u64; 64], [u64; 64], [u64; 64]) = ([0; 64], [0; 64], [0; 64])
+    let (over, under): (Vec<u64>, Vec<u64>) = ([], [])
+    for i in 0..TOKENS {
+        own[i] = s.of[i].to_u64()
+        others[i] = i
+        if own[i] > width { over.push(i) } else if own[i] < width { under.push(i) }
+    }
+    while (try over.pop()).ok() is .Some(o) {
+        let u = (try under.pop()).ok() ?? 0
+        own[o] -= width - own[u]
+        others[u] = o
+        offsets[u] = own[o]
+        if own[o] < width { under.push(o) } else if own[o] > width { over.push(o) }
+    }
+    for i in 0..TOKENS {
+        let (at, n) = (i * width, std.num.min(own[i], width))
+        number(at, mut out[starts[i]..starts[i] + n])
+        let from = starts[others[i]] + offsets[i]
+        if n < width { number(at + n, mut out[from + n - own[i]..from + width - own[i]]) }
+    }
+}
+
+/// Numbers places in a row, from `first` on.
+@inline(always) @overflow(wrap)
+priv fn number(first: u64, mut out: [u16]) { for i in 0..out.len() { out[i] = (first + i).to_u16() } }
+
+test "tokens" {
+    for v in 0..1024u64 {
+        let (token, n) = token_of(v)
+        assert first_of(token) <= v && v < first_of(token) + (1 << n)
+        assert token < TOKENS
+    }
+}
+
+test "every state belongs to one place" {
+    let counts: [u32; 64] = [0; 64]
+    for i in 0..40 { counts[i] = (100000 / (i * i + 1)).to_u32() }
+    let s = Shares.new(counts)
+    let out: Vec<u16> = Vec.filled(RANGE, 0)
+    s.states(mut out)
+    out.sort()
+    for i in 0..RANGE { assert out[i].to_u64() == i }
+}
+
+test "tokens that occur equally often get shares" {
+    for n in [2u64, 3, 64] {
+        let counts: [u32; 64] = [0; 64]
+        for i in 0..n { counts[i] = 5 }
+        let s = Shares.new(counts)
+        for i in 0..n { assert s.of[i] > 0 }
+    }
+}

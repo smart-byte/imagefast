@@ -1,0 +1,24 @@
+/// DNG: blocks that hold every second row or column first and then the others, or more fields than two. Encoders for
+/// pictures do better with a mosaic when each field has one colour.
+namespace pix.raw.dng
+
+priv fn is_mixed(l: Layout) -> bool { l.row_fields > 1 || l.column_fields > 1 }
+
+/// A block with what it has past the image, where a part of a mixed one may be.
+priv fn whole(c: Chunk, l: Layout) -> Chunk { Chunk { w: l.full_w, h: c.rows, ..c } }
+
+/// Where row or column `i` of a block of `size` is stored, when there are `fields`.
+priv fn stored_at(i: u64, size: u64, fields: u64) -> u64 {
+    let field = i % fields
+    // The first `size % fields` fields are one longer than the others.
+    field * (size / fields) + std.num.min(field, size % fields) + i / fields
+}
+
+/// Takes the pixels of a row, `spp` samples each, from where its fields are.
+priv fn join_fields(row: [u16], spp: u64, fields: u64, mut out: [u16]) {
+    let pixels = row.len() / spp
+    for x in 0..out.len() / spp {
+        let from = stored_at(x, pixels, fields) * spp
+        for c in 0..spp { out[x * spp + c] = row[from + c] }
+    }
+}

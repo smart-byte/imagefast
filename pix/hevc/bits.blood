@@ -1,0 +1,62 @@
+/// Header bits: fixed-length and Exp-Golomb codes read from a unit whose emulation prevention bytes are gone.
+namespace pix.hevc
+
+/// A cursor over the bits of `data`, most significant bit first. Reading past the end is malformed.
+pub struct Bits {
+    data: Vec<u8>,
+    at: u64 = 0,
+}
+
+/// `n` bits, at most 32, as a number.
+pub fn Bits.take(mut b: Bits, n: u32) -> u32 fails { pix.Error } {
+    if b.at + n.to_u64() > b.data.len() * 8 { fail .Malformed }
+    let v: u64 = 0
+    let left = n.to_u64()
+    while left > 0 {
+        let free = 8 - (b.at & 7)
+        let now = std.num.min(free, left)
+        let byte = b.data[b.at >> 3].to_u64()
+        v = (v << now) | ((byte >> (free - now)) & ((1 << now) - 1))
+        b.at += now
+        left -= now
+    }
+    v.to_u32()
+}
+
+pub fn Bits.flag(mut b: Bits) -> bool fails { pix.Error } { b.take(1)? == 1 }
+
+/// Advances past bits whose value does not matter.
+pub fn Bits.skip(mut b: Bits, n: u64) fails { pix.Error } {
+    if n > b.data.len() * 8 - b.at { fail .Malformed }
+    b.at += n
+}
+
+/// An unsigned Exp-Golomb code no larger than `most`.
+pub fn Bits.ue(mut b: Bits, most: u32) -> u32 fails { pix.Error } {
+    let zeros: u32 = 0
+    while !b.flag()? {
+        zeros += 1
+        if zeros > 31 { fail .Malformed }
+    }
+    let v = (1u32 << zeros) - 1 + b.take(zeros)?
+    if v > most { fail .Malformed }
+    v
+}
+
+/// A signed Exp-Golomb code between `-most` and `most`.
+pub fn Bits.se(mut b: Bits, most: i32) -> i32 fails { pix.Error } {
+    let k = b.ue(0xffff_fffe)?
+    let half = (k >> 1).to_i32()
+    let v = if k & 1 == 1 { half + 1 } else { -half }
+    if v > most || v < -most { fail .Malformed }
+    v
+}
+
+/// The first byte after the current position, which must sit on a stop bit followed by zeros.
+pub fn Bits.align(mut b: Bits) -> u64 fails { pix.Error } {
+    if !b.flag()? { fail .Malformed }
+    while b.at & 7 != 0 {
+        if b.flag()? { fail .Malformed }
+    }
+    b.at >> 3
+}

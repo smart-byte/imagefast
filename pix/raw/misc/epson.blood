@@ -1,0 +1,76 @@
+/// Epson ERF and Mamiya MEF files: plain TIFF directories with packed samples of 12 bits.
+namespace pix.raw.misc
+
+/// Size of the picture in the middle of the frame, black levels and a block with the gains, in Epson's note.
+priv const TAG_ERF_SIZE: u16 = 0x20b
+/// A JPEG in the note. Its first byte is not 0xff: `jpeg_of` puts that back.
+priv const TAG_ERF_PREVIEW: u16 = 0x280
+priv const TAG_ERF_BLACK: u16 = 0x401
+priv const TAG_ERF_GAINS: u16 = 0xe80
+
+priv fn epson_sniff(d: pix.ifd.Directory) -> bool {
+    let maker = d.text(TAG_MAKE)
+    (maker.starts_with("SEIKO EPSON") || maker.starts_with("Mamiya")) && sensor_directory(d).is_some()
+}
+
+/// Red and blue. The factors turn the camera's numbers into those that other programs show.
+priv fn erf_gains(note: pix.ifd.Directory) -> [f32; 3] {
+    let .Some(e) = note.find(TAG_ERF_GAINS) else { return [1.0, 1.0, 1.0] }
+    if e.count != 256 { return [1.0, 1.0, 1.0] }
+    let (red, blue) = (note.tiff.u16_at(e.at + 48) ?? 0, note.tiff.u16_at(e.at + 50) ?? 0)
+    gains_of(red.to_f64() * 567.0 / 65536.0, 1.0, blue.to_f64() * 431.0 / 65536.0)
+}
+
+priv fn epson_preview(first: pix.ifd.Directory) -> Option<(u64, u64)> {
+    let e = erf_note(first)?.find(TAG_ERF_PREVIEW)?
+    .Some((e.at, e.at + e.count))
+}
+
+priv fn erf_note(first: pix.ifd.Directory) -> Option<pix.ifd.Directory> {
+    let e = first.maker_note()?
+    if first.tiff.bytes(e).starts_with(b"EPSON\0") { first.tiff.directory(e.at + 8) } else { .None }
+}
+
+priv fn epson_packing(s: pix.ifd.Directory, strips: Strips, w: u64, h: u64) -> pix.raw.packed.Rows fails { pix.Error } {
+    if (s.number(TAG_BITS) ?? 12) != 12 || strips.second.is_some() { fail .Unsupported }
+    fitted(if strips.len * 5 == w * h * 8 { .High12Filled } else { .High(12) }, w)?
+}
+
+priv fn epson_frame(d: pix.ifd.Directory) -> pix.raw.sensor.Frame fails { pix.Error } {
+    let s = sensor_directory(d) ?? { fail .Malformed }
+    let (w, h) = size_of(s)?
+    let _ = epson_packing(s, strips_of(s)?, w, h)?
+    framed_by(erf_crop(d, w, h), w, h, d.orientation())
+}
+
+priv fn erf_crop(first: pix.ifd.Directory, w: u64, h: u64) -> Option<pix.raw.sensor.Area> {
+    let note = erf_note(first)?
+    let (wide, high) = (note.number(TAG_ERF_SIZE)?, note.number(TAG_ERF_SIZE + 1)?)
+    pix.raw.sensor.Area.inside(w, h, w.saturating_sub(wide) / 4 * 2, h.saturating_sub(high) / 4 * 2, wide, high)
+}
+
+priv fn epson_read(d: pix.ifd.Directory, f: pix.raw.sensor.Frame) -> pix.raw.sensor.Sensor needs { std.tasks.Tasks } fails { pix.Error } {
+    let s = sensor_directory(d) ?? { fail .Malformed }
+    let strips = strips_of(s)?
+    let samples = pix.raw.packed.unpack(samples_from(d.tiff.data, strips.at)?, epson_packing(s, strips, f.w, f.h)?, f.w, f.h)?
+    let tile: [u8; 4] = [0, 1, 1, 2]
+    let black: [u64; 4] = [0; 4]
+    let gains: [f32; 3] = [1.0; 3]
+    if erf_note(d) is .Some(note) {
+        black = four(note, TAG_ERF_BLACK) ?? black
+        gains = erf_gains(note)
+    }
+    let camera = camera_of(if d.text(TAG_MAKE).starts_with("Mamiya") { "Mamiya" } else { "Epson" }, d.text(TAG_MODEL))
+    pix.raw.sensor.Sensor {
+        w: f.w.to_u32(),
+        h: f.h.to_u32(),
+        samples,
+        mosaic: .Bayer(tile),
+        crop: f.crop,
+        black: placed(tile, black),
+        white: 4095,
+        gains: or_daylight(gains, camera.from_xyz),
+        from_xyz: camera.from_xyz,
+        orientation: f.orientation,
+    }
+}

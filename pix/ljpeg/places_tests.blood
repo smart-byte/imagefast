@@ -1,0 +1,166 @@
+namespace pix.ljpeg
+
+test "columns come out where the camera cut them, whatever the frame calls a row" {
+    provide { std.tasks.PoolTasks } {
+        // Frame, then picture and columns: whole, cut in three, cut with filler left out, and columns narrower than a row of the frame.
+        for (job, w, h, cut) in [
+            (Job { w: 300, h: 80, nf: 2 }, 600u64, 80u64, Columns { count: 0, width: 0 }),
+            (Job { w: 300, h: 80, nf: 2 }, 600, 80, Columns { count: 2, width: 200 }),
+            (Job { w: 300, h: 80, nf: 4 }, 590, 160, Columns { count: 3, width: 160 }),
+            (Job { w: 250, h: 900, nf: 2, two_tables: true }, 750, 600, Columns { count: 5, width: 146 }),
+            (Job { w: 60, h: 500, nf: 3, lumas: 2 }, 240, 500, Columns { count: 3, width: 64 }),
+            (Job { w: 100, h: 90, predictor: 6 }, 100, 90, Columns { count: 3, width: 30 }),
+            (Job { w: 100, h: 90, interval: 7 }, 100, 90, Columns { count: 1, width: 70 }),
+        ] {
+            let src = walk_samples(job.w * (job.nf + job.lumas - 1) * job.h, 14, w + cut.count)
+            let out: Vec<u16> = Vec.filled<u16>(w * h, 0)
+            decode_columns_into(encode(job, src), mut out.view_of_mut(), w, h, cut)?
+            let at: u64 = 0
+            for s in 0..cut.count + 1 {
+                let left = s * cut.width
+                let right = if s < cut.count { left + cut.width } else { w }
+                for y in 0..h {
+                    for x in left..right {
+                        assert out[y * w + x] == src[at]
+                        at += 1
+                    }
+                }
+            }
+        }
+        let small = encode(Job { w: 4, h: 6 }, walk_samples(24, 14, 1))
+        let out = [0u16; 64]
+        for (w, h, cut) in [
+            (5u64, 6u64, Columns { count: 0, width: 0 }), (4, 6, Columns { count: 2, width: 3 }), (0, 6, Columns { count: 0, width: 0 }),
+            (4, 6, Columns { count: 5, width: 0 }),
+        ] {
+            assert (try decode_columns_into(small, mut out, w, h, cut)).err() == .Some(pix.Error.Malformed)
+        }
+    }
+}
+
+test "columns leave what lies behind the picture alone" {
+    provide { std.tasks.PoolTasks } {
+        let src = walk_samples(24, 14, 1)
+        let out: Vec<u16> = Vec.filled<u16>(26, 3)
+        decode_columns_into(encode(Job { w: 4, h: 6, shift: 2 }, src), mut out.view_of_mut(), 4, 6, Columns { count: 0, width: 0 })?
+        for i in 0..24u64 { assert out[i] == (src[i] >> 2) << 2 }
+        assert out[24] == 3 && out[25] == 3
+    }
+}
+
+test "many short streams take no more room for samples than their bytes can hold" {
+    let u = unit_empty()
+    unit_reserve(mut u, 3000, 1000)
+    assert u.out.len() == 24000
+}
+
+/// A part of a picture as a test makes it: the frame, what its rows hold, and what the picture shows of them.
+priv struct Tile { job: Job, row: u64, w: u64, h: u64 }
+
+test "tiles decoded side by side give their own samples and touch nothing else" {
+    let plain = Job { w: 40, h: 32, nf: 2 }
+    for tiles in [
+        // Alike, some cut off by the edge of the picture.
+        Vec.from_fn(45) { i => Tile { job: plain, row: 80, w: if i % 5 == 4 { 33 } else { 80 }, h: if i > 39 { 9 } else { 32 } } },
+        // Tables that differ between components, and frames that call half a row a row.
+        Vec.from_fn(20) { i => Tile { job: Job { w: 40, h: 32, nf: 3, two_tables: true }, row: 120, w: 100 + i, h: 32 } },
+        Vec.from_fn(11) { i => Tile { job: Job { w: 20, h: 64, nf: 2 }, row: 80, w: 80 - i, h: 30 } },
+        // Kinds that cannot share a batch.
+        Vec.from_fn(24) { i => Tile { job: Job { w: 40, h: 32, nf: 1 + i / 2 % 4, two_tables: i % 3 == 0 }, row: 40 * (1 + i / 2 % 4), w: 40, h: 32 } },
+        // Rows that need the one above, and restart intervals.
+        Vec.from_fn(16) { i => Tile {
+            job: Job { w: 41, h: 33, nf: 1 + i / 8, predictor: 1 + (i % 7).to_u8(), shift: (i % 3).to_u32() }, row: 41 * (1 + i / 8),
+            w: 41 * (1 + i / 8) - i % 2, h: 33 - i,
+        } },
+        Vec.from_fn(9) { i => Tile { job: Job { w: 40, h: 32, nf: 2, interval: 1 + i }, row: 80, w: 70 + i, h: 32 - i } },
+    ] {
+        let stride: u64 = 130
+        let sources = Vec.from_fn(tiles.len()) { i => walk_samples(tiles[i].job.w * tiles[i].job.nf * tiles[i].job.h, 14, i + 1) }
+        let streams = Vec.from_fn(tiles.len()) { i => encode(tiles[i].job, sources[i]) }
+        let parts: Vec<Part> = []
+        for i in 0..tiles.len() { parts.push(Part { bytes: streams[i], at: 3 + i * 32 * stride, row: tiles[i].row, w: tiles[i].w, h: std.num.min(tiles[i].h, 32) }) }
+        let out: Vec<u16> = Vec.filled<u16>(tiles.len() * 32 * stride, 7)
+        decode_parts_into(parts, mut out.view_of_mut(), stride)?
+        for i in 0..tiles.len() {
+            let p = parts[i]
+            let shift = tiles[i].job.shift.to_u16()
+            for y in 0..32u64 {
+                for x in 0..stride {
+                    let inside = y < p.h && x >= 3 && x < 3 + p.w
+                    let expect = if inside { (sources[i][y * p.row + x - 3] >> shift) << shift } else { 7 }
+                    assert out[i * 32 * stride + y * stride + x] == expect
+                }
+            }
+        }
+    }
+}
+
+test "a damaged tile gives samples or an error, as it does by itself" {
+    let good = encode(Job { w: 40, h: 32, nf: 2 }, walk_samples(2560, 14, 1))
+    let other = encode(Job { w: 40, h: 32, nf: 2, two_tables: true, interval: 8 }, walk_samples(2560, 14, 2))
+    let s: u64 = 77
+    let (well, badly) = (0u64, 0u64)
+    for i in 0..600u64 {
+        let bytes = if i % 2 == 0 { good.clone() } else { other.clone() }
+        for _ in 0..1 + (s >> 63) {
+            s = step(s)
+            bytes[(s >> 16) % (if s >> 61 == 0 { 140 } else { bytes.len() })] = (s >> 48).to_u8()
+        }
+        let parts: Vec<Part> = []
+        for k in 0..12u64 { parts.push(Part { bytes: if k == 5 { bytes.view_of() } else { good.view_of() }, at: k * 2560, row: 80, w: 80, h: 32 }) }
+        let out: Vec<u16> = Vec.filled<u16>(12 * 2560, 0)
+        let got = try decode_parts_into(parts, mut out.view_of_mut(), 80)
+        let alone: Vec<u16> = Vec.filled<u16>(480 * 80, 0)
+        let head = try decode_into(bytes, mut alone.view_of_mut(), 480)
+        if got.is_ok() { well += 1 } else { badly += 1 }
+        // A frame of the same shape has to come out the same.
+        if head is .Ok(h) && h.row() == 80 && h.rows() == 32 {
+            assert got.is_ok()
+            for y in 0..32u64 { assert out[5 * 2560 + y * 80..5 * 2560 + y * 80 + 80] == alone[y * 480..y * 480 + 80] }
+        }
+    }
+    assert well > 30 && badly > 30
+    for part in [
+        Part { bytes: good, at: 0, row: 80, w: 81, h: 32 }, Part { bytes: good, at: 1, row: 80, w: 80, h: 32 },
+        Part { bytes: good, at: 0, row: 81, w: 80, h: 32 }, Part { bytes: good, at: 0, row: 80, w: 0, h: 32 },
+    ] {
+        let out: Vec<u16> = Vec.filled<u16>(2560, 0)
+        assert (try decode_parts_into([part], mut out.view_of_mut(), 80)).err() == .Some(pix.Error.Malformed)
+    }
+}
+
+test "columns of every width and count put their samples where the picture has them" {
+    provide { std.tasks.PoolTasks } {
+        // Pictures and frames of the same number of samples, so that columns may be wider than a row of the frame.
+        for n in [1u64, 2, 3, 4, 6, 8, 12, 24] {
+            for a in 1..n + 1 {
+                if n % a != 0 { continue }
+                let src = walk_samples(n, 14, n + a)
+                let stream = encode(Job { w: a, h: n / a }, src)
+                for c in 1..n + 1 {
+                    if n % c != 0 { continue }
+                    let d = n / c
+                    for count in 0..c + 1 {
+                        for width in 1..c + 1 {
+                            if count * width > c { continue }
+                            let out: Vec<u16> = Vec.filled<u16>(n, 0)
+                            let cut = Columns { count, width }
+                            decode_columns_into(stream, mut out.view_of_mut(), c, d, cut)?
+                            let kept = if count == 0 { 0 } else { std.num.min(count, (c - 1) / width) }
+                            let at: u64 = 0
+                            for s in 0..kept + 1 {
+                                let wide = if s < kept { width } else { c - kept * width }
+                                for y in 0..d {
+                                    for x in 0..wide {
+                                        assert out[y * c + s * width + x] == src[at]
+                                        at += 1
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

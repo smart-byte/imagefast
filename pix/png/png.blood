@@ -1,0 +1,34 @@
+/// PNG decoding: every colour type and depth, transparency, interlacing, orientation and colour profile.
+namespace pix.png
+
+/// Decodes the picture, or the default image of an animated file. Samples of 16 bits are rounded to 8. A palette
+/// or gray with a transparent colour gives the smallest layout that holds it, but a palette of grays stays RGB if the file
+/// names its colours (cICP, cHRM or a profile that is not for gray).
+pub fn decode(bytes: [u8], options: pix.Options) -> pix.Image needs { std.tasks.Tasks } fails { pix.Error } {
+    let parts = read_parts(bytes, true)?
+    let h = parts.header
+    // Nothing is allocated for a picture that the file cannot hold, first by a rough look: a pixel takes at least one bit.
+    // It also keeps the exact number of bytes within 64 bits, whatever the caller admits.
+    if options.admit(h.w, h.h)? / 8 / MOST_RATIO > bytes.len() { fail .Malformed }
+    let len = h.raw_bytes()
+    let joined = Vec.new<u8>()
+    join_data(parts, bytes, mut joined)?
+    let packed = if parts.idat.len() == 1 { body_of(parts.idat[0], bytes) } else { joined.view_of() }
+    if len / MOST_RATIO > packed.len() { fail .Malformed }
+    let plan = plan_of(parts)
+    let k = std.num.min(options.reduction(h.w, h.h).to_u64(), pix.resize.MOST_REDUCTION)
+    let (w, rows) = (h.w.to_u64(), h.h.to_u64())
+    let (out_w, out_h) = ((w + k - 1) / k, (rows + k - 1) / k)
+    let source = open_source(packed, len)?
+    let data = Vec.zeroed_u8(out_w * out_h * plan.layout.channels())
+    let ok = if h.interlaced { render_passes(source, plan, k, mut data) } else { render(source, plan, sheet_of(h, 0, w, rows), k, mut data) }
+    close_source(move source)
+    if !ok { fail .Malformed }
+    pix.Image {
+        pixels: .Packed(pix.Raster { w: out_w.to_u32(), h: out_h.to_u32(), layout: plan.layout, data: move data }),
+        full_w: h.w,
+        full_h: h.h,
+        orientation: orientation_of(parts),
+        icc: profile_of(parts),
+    }
+}

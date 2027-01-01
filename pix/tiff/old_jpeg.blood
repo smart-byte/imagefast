@@ -1,0 +1,92 @@
+/// The JPEG compression of TIFF 6.0, long replaced: a stream somewhere in the file, or tables behind tags of their own and
+/// strips that hold nothing but coded data. Everything becomes one ordinary stream here.
+namespace pix.tiff
+
+pub fn Page.old_jpeg_pixels(p: view Page, dir: pix.ifd.Directory, options: pix.Options) -> pix.Pixels
+    needs { std.tasks.Tasks } fails { pix.Error }
+{
+    // Here the range of video matters, which newer JPEG data never has.
+    let video = p.space == .Ycc && real_of(dir, TAG_REFERENCE_BLACK_WHITE, 0, 0.0) == 16.0 && real_of(dir, TAG_REFERENCE_BLACK_WHITE, 1, 0.0) == 235.0
+    match p.any_old_jpeg(dir, options)? {
+        .Planar(yuv) => .Planar(pix.Yuv { full_range: !video, ..yuv }),
+        .Packed(r) => .Packed(r),
+    }
+}
+
+priv fn Page.any_old_jpeg(p: view Page, dir: pix.ifd.Directory, options: pix.Options) -> pix.Pixels
+    needs { std.tasks.Tasks } fails { pix.Error }
+{
+    let data = dir.tiff.data
+    let k = p.jpeg_reduction(options)
+    let at = number_of(dir, TAG_JPEG_STREAM, 0)?
+    if at > 0 && at < data.len() && pix.jpeg.sniff(data[at..]) {
+        // The length that belongs to it is often wrong.
+        if p.whole_jpeg(data[at..], k) is .Some(pixels) { return pixels }
+    }
+    if pix.jpeg.sniff(p.stored(data, 0)) { return p.jpeg_pixels(data, options)? }
+    p.sound(data, [0])?
+    let count = p.across * p.down
+    let h = if p.tiled { p.block_h * count } else { p.h }
+    let stream = p.rebuilt(dir, h)?
+    let image = pix.jpeg.decode_with_tables(stream, [], p.space == .Rgb, pix.jpeg.MOST_SCANS, k, most_at_once(options))?
+    let canvas = Canvas.new(k)
+    if !canvas.place(p, image, 0, count) { fail .Malformed }
+    canvas.pixels(p, p.space == .Rgb)?
+}
+
+/// All blocks as one stream, one above the other, with headers made from the tags.
+priv fn Page.rebuilt(p: view Page, dir: pix.ifd.Directory, h: u64) -> Vec<u8> fails { pix.Error } {
+    let (data, count) = (dir.tiff.data, p.across * p.down)
+    if h > 65535 || p.block_w > 65535 || p.samples > 3 { fail .Unsupported }
+    let gray = p.samples == 1
+    let (sub_x, sub_y) = if p.space == .Ycc { (p.sub_x, p.sub_y) } else { (1u64, 1u64) }
+    let (unit_w, unit_h) = (sub_x * 8, sub_y * 8)
+    let restart = number_of(dir, TAG_JPEG_RESTART, 0)?
+    if count > 1 {
+        if p.block_h % unit_h != 0 || restart != 0 { fail .Unsupported }
+        restart = (p.block_w + unit_w - 1) / unit_w * (p.block_h / unit_h)
+    }
+    if restart > 65535 { fail .Unsupported }
+    let out: Vec<u8> = [255, 0xd8, 255, 0xdd, 0, 4, (restart >> 8).to_u8(), restart.to_u8()]
+    for i in 0..p.samples {
+        let at = table_at(dir, TAG_JPEG_QUANT, i)?
+        if at + 64 > data.len() { fail .Malformed }
+        out.append_copy([255, 0xdb, 0, 67, i.to_u8()])
+        out.append_copy(data[at..at + 64].to_vec())
+        append_codes(data, table_at(dir, TAG_JPEG_DC, i)?, i.to_u8(), mut out)?
+        append_codes(data, table_at(dir, TAG_JPEG_AC, i)?, 16 | i.to_u8(), mut out)?
+    }
+    let n = p.samples.to_u8()
+    out.append_copy([255, 0xc0, 0, 8 + 3 * n, 8, (h >> 8).to_u8(), h.to_u8(), (p.block_w >> 8).to_u8(), p.block_w.to_u8(), n])
+    for i in 0..n { out.append_copy([i + 1, if i == 0 && !gray { (sub_x << 4 | sub_y).to_u8() } else { 0x11 }, i]) }
+    out.append_copy([255, 0xda, 0, 6 + 2 * n, n])
+    for i in 0..n { out.append_copy([i + 1, i << 4 | i]) }
+    out.append_copy([0, 63, 0])
+    for i in 0..count {
+        if i > 0 { out.append_copy([255, 0xd0 | ((i - 1) & 7).to_u8()]) }
+        let src = p.stored(data, i)
+        if out.len() + src.len() > shared_limit(data) { fail .Malformed }
+        out.append_copy(src.to_vec())
+    }
+    out.append_copy([255, 0xd9])
+    out
+}
+
+priv fn table_at(dir: pix.ifd.Directory, tag: u16, i: u64) -> u64 fails { pix.Error } {
+    let .Some(e) = dir.find(tag) else { fail .Malformed }
+    if e.count == 0 { fail .Malformed }
+    let at = number(dir.tiff, e, std.num.min(i, e.count - 1))?
+    if at >= dir.tiff.data.len() { fail .Malformed }
+    at
+}
+
+/// A Huffman table: how many codes each length has, then their symbols.
+priv fn append_codes(data: [u8], at: u64, slot: u8, mut out: Vec<u8>) fails { pix.Error } {
+    if at + 16 > data.len() { fail .Malformed }
+    let count: u64 = 0
+    for i in 0..16u64 { count += data[at + i].to_u64() }
+    if count > 256 || at + 16 + count > data.len() { fail .Malformed }
+    let len = 19 + count
+    out.append_copy([255, 0xc4, (len >> 8).to_u8(), len.to_u8(), slot])
+    out.append_copy(data[at..at + 16 + count].to_vec())
+}

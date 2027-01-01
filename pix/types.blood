@@ -1,0 +1,143 @@
+/// Pixels, options and errors that every codec shares.
+namespace pix
+
+@derive(Eq, Show, Copy)
+pub enum Error {
+    /// The bytes break the format's rules or end too early.
+    Malformed,
+    /// A valid file that uses something the codec does not implement.
+    Unsupported,
+    /// More pixels than `Options.max_pixels` allows, or a side that is too long for the format to write.
+    TooLarge { w: u32, h: u32 },
+}
+
+/// How to decode. The default returns every pixel.
+@derive(Eq, Show, Copy)
+pub struct Options {
+    /// Shortest acceptable longest edge. The codec takes its cheapest reduction that stays at or
+    /// above it, so the result can be larger. 0 asks for full size.
+    pub long_edge: u32 = 0,
+    /// Lets the JPEG that the camera left in a RAW file stand in for the picture if it is as large as `long_edge` asks for.
+    /// That is faster than developing the sensor, but shows what the camera made of it.
+    pub camera_jpeg: bool = false,
+    /// Larger images fail before anything is allocated for them.
+    pub max_pixels: u64 = 268_435_456,
+}
+
+/// What a header tells without decoding pixels.
+@derive(Eq, Show, Copy)
+pub struct Info {
+    pub w: u32,
+    pub h: u32,
+    pub has_alpha: bool = false,
+    pub orientation: Orientation = Orientation.Up,
+}
+
+/// Width and height of the picture when it is held upright.
+pub fn Info.upright(i: Info) -> (u32, u32) { if i.orientation.swaps_axes() { (i.h, i.w) } else { (i.w, i.h) } }
+
+@derive(Eq, Show, Copy)
+pub enum Layout { Gray, GrayAlpha, Rgb, Rgba }
+
+pub fn Layout.channels(l: Layout) -> u64 {
+    match l {
+        .Gray => 1,
+        .GrayAlpha => 2,
+        .Rgb => 3,
+        .Rgba => 4,
+    }
+}
+
+/// Interleaved 8-bit samples. Rows follow each other without padding; alpha is not premultiplied.
+pub struct Raster {
+    pub w: u32,
+    pub h: u32,
+    pub layout: Layout,
+    pub data: Vec<u8>,
+}
+
+/// Bytes per row.
+pub fn Raster.stride(r: Raster) -> u64 { r.w.to_u64() * r.layout.channels() }
+
+/// Whether there are pixels, and just as many bytes as they take.
+pub fn Raster.is_whole(r: Raster) -> bool {
+    r.w > 0 && r.h > 0 && r.data.len() % r.stride() == 0 && r.data.len() / r.stride() == r.h.to_u64()
+}
+
+/// One 8-bit plane. `stride` may exceed `w`; bytes past `w` in a row mean nothing.
+pub struct Plane {
+    pub w: u32,
+    pub h: u32,
+    pub stride: u64,
+    pub data: Vec<u8>,
+}
+
+/// Whether there are samples, and all that the size promises.
+pub fn Plane.is_whole(p: Plane) -> bool {
+    let (w, h) = (p.w.to_u64(), p.h.to_u64())
+    // Divided, because the product of any stride and height may not fit.
+    w > 0 && h > 0 && p.stride >= w && p.data.len() >= w && (h == 1 || p.stride <= (p.data.len() - w) / (h - 1))
+}
+
+/// Which RGB weights luma was computed with.
+@derive(Eq, Show, Copy)
+pub enum Matrix { Bt601, Bt709, Bt2020, YCgCo, Identity }
+
+/// Luma and chroma as JPEG, WebP, HEIC and AVIF store them. The chroma planes cover the whole
+/// image at their own size, usually half of `w` and `h` rounded up. Gray pictures come as a `Raster`.
+pub struct Yuv {
+    pub w: u32,
+    pub h: u32,
+    pub y: Plane,
+    pub cb: Plane,
+    pub cr: Plane,
+    pub alpha: Option<Plane> = .None,
+    pub matrix: Matrix = Matrix.Bt601,
+    /// 0..=255 for every sample when true; 16..=235 luma and 16..=240 chroma when false.
+    pub full_range: bool = true,
+}
+
+pub enum Pixels { Packed(Raster), Planar(Yuv) }
+
+/// Width and height. Fails unless every sample is there, so that whoever writes a file can rely on what it is given.
+pub fn Pixels.size(p: Pixels) -> (u32, u32) fails { Error } {
+    let (w, h, whole) = match p {
+        .Packed(r) => (r.w, r.h, r.is_whole()),
+        .Planar(yuv) => {
+            let (w, h) = (yuv.w, yuv.h)
+            let alpha = if yuv.alpha is .Some(a) { a.w == w && a.h == h && a.is_whole() } else { true }
+            (w, h, alpha && yuv.y.w == w && yuv.y.h == h && yuv.y.is_whole() && yuv.cb.is_whole() && yuv.cr.is_whole())
+        },
+    }
+    if !whole { fail .Malformed }
+    (w, h)
+}
+
+/// A decoded image, before its orientation is applied.
+pub struct Image {
+    pub pixels: Pixels,
+    /// Size of the stored image. `pixels` is smaller after a reduced decode.
+    pub full_w: u32,
+    pub full_h: u32,
+    pub orientation: Orientation = Orientation.Up,
+    /// Embedded ICC profile; empty means sRGB, except for lossless JPEG XL files in XYB, which come as they are stored.
+    pub icc: Vec<u8> = [],
+}
+
+/// How many rows of `w` pixels make a task that is worth waking a thread for, if a pixel takes a fraction of a nanosecond.
+/// Even, so that rows with the same halved chroma stay together.
+pub fn rows_per_task(w: u64) -> u64 { (32768 / std.num.max(w, 1) + 1) * 2 }
+
+/// Checks a header's size against the caller's limit and returns the pixel count.
+pub fn Options.admit(o: Options, w: u32, h: u32) -> u64 fails { Error } {
+    if w == 0 || h == 0 { fail .Malformed }
+    let count = w.to_u64() * h.to_u64()
+    if count > o.max_pixels { fail .TooLarge { w, h } }
+    count
+}
+
+/// Largest whole-number reduction that keeps the longest edge at or above `long_edge`.
+pub fn Options.reduction(o: Options, w: u32, h: u32) -> u32 {
+    let edge = std.num.max(w, h)
+    if o.long_edge == 0 || edge <= o.long_edge { 1 } else { edge / o.long_edge }
+}

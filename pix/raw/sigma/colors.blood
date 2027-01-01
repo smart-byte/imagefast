@@ -1,0 +1,109 @@
+/// White balance, colours and the brightest value.
+namespace pix.raw.sigma
+
+/// Of the same setting, the names that different cameras use.
+priv const SAME: [[str; 2]; 5] = [
+    ["Sunlight", "Daylight"], ["Shade", "Shadow"], ["Overcast", "Cloudy"], ["Incandescent", "Tungsten"], ["Fluorescent", "Florescent"],
+]
+
+/// The names of the settings that the last cameras only number, from 1 on.
+priv const NUMBERED: [str; 12] = [
+    "Auto", "Sunlight", "Shade", "Overcast", "Incandescent", "Fluorescent", "Flash", "Custom", "Auto", "Auto", "ColorTemp", "AutoLSP",
+]
+
+/// Factors that some cameras keep apart from the white balance.
+priv const FACTORS: [str; 4] = ["SensorAdjustmentGainFact", "TempGainFact", "FNumberGainFact", "DigitalISOGain"]
+
+/// CIE XYZ under D65 to linear sRGB.
+priv const FROM_XYZ: [f64; 9] = [3.2404542, -1.5371385, -0.4985314, -0.969266, 1.8760108, 0.041556, 0.0556434, -0.2040259, 1.0572252]
+
+/// White balance and matrix in the form that a `Sensor` has them.
+@derive(Copy)
+priv struct Colors { pub gains: [f32; 3], pub from_xyz: [f32; 9] }
+
+/// The white balance that was set.
+pub fn Settings.balance(s: Settings, header: str) -> str {
+    let number = s.number("WhiteBalance") ?? { return header.clone() }
+    if number >= 1.0 && number <= 12.0 { NUMBERED[number.to_u64() - 1].clone() } else { "Auto" }
+}
+
+/// What the list `name` has for a white balance.
+pub fn Settings.of_balance(s: Settings, name: str, balance: str) -> Option<Table> {
+    let names: Vec<str> = [balance.clone()]
+    for pair in SAME { if pair[0] == balance || pair[1] == balance { names.push(pair[0].clone()); names.push(pair[1].clone()) } }
+    names.push("Auto")
+    for n in names { if s.entry(name, n) is .Some(v) && s.table(v) is .Some(t) { return .Some(move t) } }
+    .None
+}
+
+priv fn Settings.square(s: Settings, name: str, balance: str) -> Option<[f64; 9]> {
+    let t = s.of_balance(name, balance)?
+    if t.values.len() != 9 { return .None }
+    let out: [f64; 9] = [0.0; 9]
+    for i in 0..9u64 { out[i] = t.values[i] }
+    .Some(out)
+}
+
+priv fn times(a: [f64; 9], b: [f64; 9]) -> [f64; 9] {
+    let out: [f64; 9] = [0.0; 9]
+    for i in 0..9u64 { for k in 0..3u64 { out[i] += a[i / 3 * 3 + k] * b[k * 3 + i % 3] } }
+    out
+}
+
+priv fn inverse(m: [f64; 9]) -> Option<[f64; 9]> {
+    let out: [f64; 9] = [0.0; 9]
+    for i in 0..9u64 {
+        // The cofactor of the element at the mirrored place.
+        let (r1, r2, c1, c2) = ((i % 3 + 1) % 3, (i % 3 + 2) % 3, (i / 3 + 1) % 3, (i / 3 + 2) % 3)
+        out[i] = m[r1 * 3 + c1] * m[r2 * 3 + c2] - m[r1 * 3 + c2] * m[r2 * 3 + c1]
+    }
+    let d = m[0] * out[0] + m[1] * out[3] + m[2] * out[6]
+    if !(d.abs() > 1e-12) { return .None }
+    for i in 0..9u64 { out[i] = out[i] / d }
+    .Some(out)
+}
+
+/// From the layers, black at 0 and full at 1, to linear sRGB in the white balance `balance`.
+priv fn Settings.to_srgb(s: Settings, balance: str) -> Option<[f64; 9]> {
+    let m: [f64; 9] = [0.0; 9]
+    let gains: [f64; 3] = [1.0; 3]
+    let found = false
+    for prefix in ["", "DP1_"] {
+        if found { break }
+        let colors = s.square("${prefix}WhiteBalanceColorCorrections", balance) ?? { continue }
+        let g = s.of_balance("${prefix}WhiteBalanceGains", balance) ?? { continue }
+        if g.values.len() != 3 { continue }
+        m = colors
+        gains = [g.values[0], g.values[1], g.values[2]]
+        found = true
+    }
+    if !found { m = times(FROM_XYZ, times(s.square("WhiteBalanceCorrections", balance)?, s.square("WhiteBalanceIlluminants", balance)?)) }
+    for name in FACTORS { if s.triple(name) is .Some(f) { for i in 0..3u64 { gains[i] *= f[i] } } }
+    for i in 0..9u64 { m[i] *= gains[i % 3] }
+    .Some(m)
+}
+
+/// Splits the way to sRGB into gains, after which grey has three equal values, and the rest.
+pub fn Settings.colors(s: Settings, balance: str) -> Option<Colors> {
+    let back = inverse(s.to_srgb(balance)?)?
+    // What the layers have for white.
+    let white: [f64; 3] = [back[0] + back[1] + back[2], back[3] + back[4] + back[5], back[6] + back[7] + back[8]]
+    let gains: [f32; 3] = [1.0; 3]
+    let from_xyz: [f32; 9] = [0.0; 9]
+    let all = times(back, FROM_XYZ)
+    for i in 0..3u64 {
+        let g = white[1] / white[i]
+        if !(g > 0.01 && g < 100.0 && white[i] > 0.0) { return .None }
+        gains[i] = g.to_f32()
+        for k in 0..3u64 { from_xyz[i * 3 + k] = (all[i * 3 + k] / white[i]).to_f32() }
+    }
+    .Some(Colors { gains, from_xyz })
+}
+
+/// The value of each layer at which it is full.
+pub fn Settings.full(s: Settings) -> Option<[f64; 3]> {
+    if s.number("ImageDepth") is .Some(bits) && bits >= 8.0 && bits <= 16.0 { return .Some([(1u64 << bits.to_u64()).to_f64() - 1.0; 3]) }
+    let predicted = !s.list("WhiteBalanceGains").is_empty() || !s.list("DP1_WhiteBalanceGains").is_empty()
+    if predicted && s.triple("RawSaturationLevel") is .Some(v) { return .Some(v) }
+    s.triple("SaturationLevel")
+}

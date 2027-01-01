@@ -1,0 +1,106 @@
+/// Adler-32, and how to join the sums of pieces: those, and the CRC-32 values that `std.hash.crc32` gives.
+namespace pix.flate
+
+priv const ADLER_MOD: u32 = 65521
+/// Bytes that can be summed before the 32-bit sums need reducing; a multiple of 64.
+priv const ADLER_CHUNK: u64 = 5504
+priv const CRC_POLY: u32 = 0xedb88320
+
+/// Adler-32 of `bytes`, the trailer of every zlib stream.
+pub fn adler32(bytes: [u8]) -> u32 { adler32_from(1, bytes) }
+
+/// Continues an Adler-32 value `seed` over more bytes: `adler32_from(adler32(a), b)` is `adler32(a ++ b)`.
+@overflow(wrap)
+priv fn adler32_from(seed: u32, bytes: [u8]) -> u32 {
+    let a = (seed & 0xffff) % ADLER_MOD
+    let b = (seed >> 16) % ADLER_MOD
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n = std.num.min(bytes.len() - at, ADLER_CHUNK)
+        adler_chunk(bytes[at..at + n], mut a, mut b)
+        a %= ADLER_MOD
+        b %= ADLER_MOD
+        at += n
+    }
+    (b << 16) | a
+}
+
+/// The second sum counts a byte once for each byte that follows it in its chunk, itself included. Within 64 bytes that
+/// is a product with 64 down to 1; the bytes of earlier groups are counted 64 times more per group.
+@inline(never) @overflow(wrap)
+priv fn adler_chunk(chunk: [u8], mut a: u32, mut b: u32) {
+    let whole = chunk.len() & 0xffff_ffff_ffff_ffc0
+    if whole > 0 {
+        let ones = std.simd.u8x16.splat(1)
+        let w0 = std.simd.u8x16.from_array([64, 63, 62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49])
+        let w1 = std.simd.u8x16.from_array([48, 47, 46, 45, 44, 43, 42, 41, 40, 39, 38, 37, 36, 35, 34, 33])
+        let w2 = std.simd.u8x16.from_array([32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17])
+        let w3 = std.simd.u8x16.from_array([16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1])
+        let zero = std.simd.u32x4.splat(0)
+        let (s0, s1, s2, s3) = (zero, zero, zero, zero)
+        let (t0, t1, t2, t3) = (zero, zero, zero, zero)
+        let (p0, p1, p2, p3) = (zero, zero, zero, zero)
+        let at: u64 = 0
+        while at < whole {
+            let group = chunk[at..at + 64]
+            let (x0, x1) = (std.simd.u8x16.load(group, 0), std.simd.u8x16.load(group, 16))
+            let (x2, x3) = (std.simd.u8x16.load(group, 32), std.simd.u8x16.load(group, 48))
+            t0 += s0
+            t1 += s1
+            t2 += s2
+            t3 += s3
+            s0 = std.simd.u8x16.udot(s0, x0, ones)
+            s1 = std.simd.u8x16.udot(s1, x1, ones)
+            s2 = std.simd.u8x16.udot(s2, x2, ones)
+            s3 = std.simd.u8x16.udot(s3, x3, ones)
+            p0 = std.simd.u8x16.udot(p0, x0, w0)
+            p1 = std.simd.u8x16.udot(p1, x1, w1)
+            p2 = std.simd.u8x16.udot(p2, x2, w2)
+            p3 = std.simd.u8x16.udot(p3, x3, w3)
+            at += 64
+        }
+        b += a * whole.to_u32() + (t0 + t1 + t2 + t3).reduce_add() * 64 + (p0 + p1 + p2 + p3).reduce_add()
+        a += (s0 + s1 + s2 + s3).reduce_add()
+    }
+    for x in chunk[whole..chunk.len()] {
+        a += x.to_u32()
+        b += a
+    }
+}
+
+/// The Adler-32 of `a ++ b` from the Adler-32 values of `a` and `b` and the length of `b`.
+pub fn adler32_combine(adler_a: u32, adler_b: u32, len_b: u64) -> u32 {
+    let m = ADLER_MOD.to_u64()
+    let (a1, b1) = ((adler_a & 0xffff).to_u64(), (adler_a >> 16).to_u64())
+    let (a2, b2) = ((adler_b & 0xffff).to_u64(), (adler_b >> 16).to_u64())
+    // `b` was summed from 1 where the joined sum starts from `a1`.
+    let offset = a1 + m - 1
+    let a = (a2 + offset) % m
+    let b = (b1 + b2 + len_b % m * (offset % m)) % m
+    ((b << 16) | a).to_u32()
+}
+
+/// The CRC-32 of `a ++ b` from the CRC-32 values of `a` and `b` and the length of `b`.
+pub fn crc32_combine(crc_a: u32, crc_b: u32, len_b: u64) -> u32 {
+    // Zero bytes behind `a` multiply its sum by a power of x: square and multiply, with bit 31 as x^0.
+    let sum = crc_a
+    let power: u32 = 0x0080_0000
+    let left = len_b
+    while left > 0 {
+        if left & 1 != 0 { sum = multiply(sum, power) }
+        power = multiply(power, power)
+        left >>= 1
+    }
+    sum ^ crc_b
+}
+
+/// The product of two polynomials modulo the CRC's, both with x^0 in the highest bit.
+priv fn multiply(a: u32, b: u32) -> u32 {
+    let product: u32 = 0
+    let x = b
+    for i in 0..32u32 {
+        if (a >> (31 - i)) & 1 != 0 { product ^= x }
+        x = if x & 1 != 0 { (x >> 1) ^ CRC_POLY } else { x >> 1 }
+    }
+    product
+}

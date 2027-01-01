@@ -1,0 +1,85 @@
+namespace pix.jpeg
+
+/// The luma AC table from annex K of the standard.
+pub fn annex_k_luma_ac() -> Codebook { Codebook.of(pix.jpeg.tables.standard()[1]) }
+
+test "a table with too many codes of one length is refused" {
+    let book = annex_k_luma_ac()
+    assert (try Symbols.build(book)) is .Ok(_)
+    book.counts[1] = 3
+    assert (try Symbols.build(book)) is .Err(.Malformed)
+}
+
+test "every code of the standard table reads back" {
+    let book = annex_k_luma_ac()
+    let symbols = Symbols.build(book)?
+    let t = symbols.entries.view()
+    let code: u64 = 0
+    let next: u64 = 0
+    for len in 1..=16u64 {
+        code <<= 1
+        for _ in 0..book.counts[len].to_u64() {
+            for tail in [0u64, std.u64.MAX] {
+                let bits = code << (64 - len) | (tail >> len)
+                assert symbol_at(t, bits) == len << 8 | book.symbols[next].to_u64()
+            }
+            next += 1
+            code += 1
+        }
+    }
+    assert symbol_at(t, std.u64.MAX) == 17 << 8
+}
+
+test "values are sign-extended from their leading bit" {
+    assert value_at(0, 0) == 0
+    assert value_at(0, 1) == -1
+    assert value_at(1 << 63, 1) == 1
+    assert value_at(0, 5) == -31
+    assert value_at(0b10110 << 59, 5) == 22
+    assert value_at(std.u64.MAX, 15) == 32767
+}
+
+test "an entry of the step tables does what its symbols say one after the other" {
+    let (ac_symbols, dc_symbols) = (Symbols.build(annex_k_luma_ac())?, Symbols.build(plain_dc())?)
+    let (ac, dc) = (ac_symbols.entries.view(), dc_symbols.entries.view())
+    let rare: u64 = 0
+    for w in 0..2048u64 {
+        // Every bit behind the window counts as well.
+        for tail in [0u64, 0x15_5555, std.u64.MAX >> 11] {
+            for at_dc in [true, false] {
+                let bits = w << 53 | tail
+                let e = if at_dc { decoding_entry(.Some(dc), ac, w, false) } else { decoding_entry(.None, ac, w, false) }
+                if e >> 56 == RARE {
+                    rare += 1
+                    continue
+                }
+                let got = [0i64; 256]
+                got[(e >> 18) & 255] = ((bits << ((e >> 6) & 63)) >> ((e >> 12) & 63)).to_i64() - ((e >> 34) & 2047).to_i64()
+                got[(e >> 26) & 255] = (e << 8).to_i64() >> 53
+                let want = [0i64; 256]
+                let (used, k) = (0u64, 0u64)
+                let first = at_dc
+                while used < e & 63 {
+                    let s = if first { symbol_at(dc, bits << used) } else { symbol_at(ac, bits << used) }
+                    let (run, size) = ((s >> 4) & 15, s & 15)
+                    used += s >> 8
+                    if first {
+                        want[0] = value_at(bits << used, size)
+                        first = false
+                    } else if size == 0 {
+                        k += if run == 15 { 16 } else { DONE }
+                    } else {
+                        k += run + 1
+                        want[k] = value_at(bits << used, size)
+                    }
+                    used += size
+                }
+                assert used == e & 63
+                assert k == e >> 56
+                for i in 0..256u64 { assert got[i] == want[i] }
+            }
+        }
+    }
+    // Most lookups have to go the fast way.
+    assert rare < 2048
+}

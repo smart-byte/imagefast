@@ -1,0 +1,237 @@
+/// The sequence and frame header of a still picture (AV1 sections 5.5 and 5.9), as the decoder's structures and as bits.
+namespace pix.av1.encode
+
+/// Largest picture of a level, its longest sides, its most tiles and tile columns, then the number of the level.
+priv const LEVELS: [[u64; 6]; 7] = [
+    [147456, 2048, 1152, 8, 4, 0], [278784, 2816, 1584, 8, 4, 1], [665856, 4352, 2448, 16, 6, 4], [1065024, 5504, 3096, 16, 6, 5],
+    [2359296, 6144, 3456, 32, 8, 8], [8912896, 8192, 4352, 64, 8, 12], [35651584, 16384, 8704, 128, 16, 16],
+]
+
+/// seq_level_idx: the lowest level that holds the picture. 31 stands for no limits.
+priv fn level_of(h: pix.av1.FrameHeader) -> u64 {
+    for l in LEVELS {
+        let fits = h.width * h.height <= l[0] && h.width <= l[1] && h.height <= l[2]
+        if fits && h.tiles.cols * h.tiles.rows <= l[3] && h.tiles.cols <= l[4] { return l[5] }
+    }
+    31
+}
+
+priv fn sequence_of(w: u64, h: u64, color: pix.av1.Color) -> pix.av1.Sequence {
+    pix.av1.Sequence {
+        still_picture: true,
+        reduced_still_picture_header: true,
+        frame_width_bits: 16,
+        frame_height_bits: 16,
+        max_width: w,
+        max_height: h,
+        enable_intra_edge_filter: true,
+        enable_cdef: true,
+        color,
+    }
+}
+
+priv fn write_sequence(s: pix.av1.Sequence, level: u64) -> Vec<u8> {
+    let b = BitWriter {}
+    b.f(3, 0)
+    // still_picture, reduced_still_picture_header
+    b.f(2, 3)
+    b.f(5, level)
+    b.f(4, s.frame_width_bits - 1)
+    b.f(4, s.frame_height_bits - 1)
+    b.f(s.frame_width_bits, s.max_width - 1)
+    b.f(s.frame_height_bits, s.max_height - 1)
+    // 64x64 superblocks, no filter intra, the edge filter and CDEF on, no superres or restoration.
+    b.f(6, 0b001010)
+    // 8 bits per sample
+    b.flag(false)
+    let c = s.color
+    b.flag(c.mono)
+    b.flag(true)
+    b.f(8, c.primaries.to_u64())
+    b.f(8, c.transfer.to_u64())
+    b.f(8, c.matrix.to_u64())
+    b.flag(c.full_range)
+    // Chroma lies between the pixels as in JPEG, for which there is no code; no separate steps for V.
+    if !c.mono { b.f(3, 0) }
+    // No film grain, then the one bit that ends the payload.
+    b.f(2, 1)
+    b.bytes
+}
+
+/// The longest side of a tile in superblocks. Tiles are what threads share, so they depend on nothing but the size of the picture.
+/// The levels end at 16384 pixels and 16 columns, the format at 64 columns and rows; 23 keeps every tile below its largest area.
+priv fn tile_side(across: u64, down: u64) -> u64 {
+    let most: u64 = if across > 256 { 64 } else { 16 }
+    let side: u64 = 10
+    while side < 23 {
+        let (cols, rows) = (tile_count(across, side), tile_count(down, side))
+        if cols <= most && rows <= 64 && cols * rows <= 128 { break }
+        side += 1
+    }
+    side
+}
+
+/// Tiles along `n` superblocks.
+priv fn tile_count(n: u64, side: u64) -> u64 { (n + side - 1) / side }
+
+priv fn even_starts(n: u64, count: u64) -> Vec<u64> { [i * n / count for i in 0..count + 1] }
+
+priv fn log2_up(n: u64) -> u64 { 64 - (n - 1).leading_zeros() }
+
+priv fn tiles_of(w: u64, h: u64) -> pix.av1.Tiles {
+    let (across, down) = ((w + 63) / 64, (h + 63) / 64)
+    let side = tile_side(across, down)
+    let (cols, rows) = (tile_count(across, side), tile_count(down, side))
+    pix.av1.Tiles {
+        cols,
+        rows,
+        cols_log2: log2_up(cols),
+        rows_log2: log2_up(rows),
+        col_starts: even_starts(across, cols),
+        row_starts: even_starts(down, rows),
+        size_bytes: if cols * rows > 1 { 1 } else { 0 },
+        context_tile: 0,
+    }
+}
+
+/// Strengths of the filters after reconstruction, from the quantiser step alone. The formulas are the ones that libaom uses
+/// for key frames when it does not search, but the level of the edge filter is 0.7 times as high. Fine quantisers leave the
+/// edges of the picture sharp.
+priv fn deblocking(step: i64, qidx: u64, mono: bool) -> pix.av1.LoopFilter {
+    let level = std.num.clamp((step * 12294 - 164030) >> 18, 0, 63).to_u64()
+    let chroma = if mono { 0 } else { level }
+    let sharpness: u64 = if qidx <= 112 { 7 } else if qidx <= 160 { 1 } else { 0 }
+    pix.av1.LoopFilter { level: [level, level, chroma, chroma], sharpness, delta_enabled: false }
+}
+
+/// Quantiser matrix for a quantiser index: the finer the steps, the flatter it is. After libaom's one for pictures.
+priv fn matrix_level(qidx: u64) -> u64 {
+    if qidx <= 40 { 10 } else if qidx <= 100 { 9 } else if qidx <= 160 { 8 } else if qidx <= 200 { 7 } else if qidx <= 220 { 6 }
+        else if qidx <= 240 { 5 } else { 4 }
+}
+
+/// Luma only: chroma loses more to this filter than it gains.
+priv fn cdef(step: i64, qidx: u64) -> pix.av1.Cdef {
+    let q = step.to_f64()
+    let first = std.num.clamp((q * q * 0.0000033731974 + q * 0.008070594 + 0.0187634).round(), 0.0, 15.0).to_u64()
+    let second = std.num.clamp((q * q * 0.0000029167343 + q * 0.0027798624 + 0.0079405).round(), 0.0, 3.0).to_u64()
+    pix.av1.Cdef { enabled: true, damping: 3 + (qidx >> 6), y: [first * 4 + second, 0, 0, 0, 0, 0, 0, 0] }
+}
+
+priv fn frame_header(w: u64, h: u64, qidx: u64, mono: bool) -> pix.av1.FrameHeader {
+    // Chroma has a quarter of the samples and shows its errors as smears, so its steps are finer.
+    let chroma = std.num.min((qidx / 2).saturating_sub(14), 16)
+    let level = matrix_level(qidx)
+    let chroma_level = matrix_level(qidx - chroma)
+    let c = -chroma.to_i64()
+    let step = pix.av1.DQ[qidx * 2 + 1].to_i64()
+    pix.av1.FrameHeader {
+        frame_type: .Key,
+        show_frame: true,
+        showable_frame: false,
+        refresh_frame_flags: 0xff,
+        order_hint: 0,
+        inter: .None,
+        disable_cdf_update: false,
+        keep_cdfs: false,
+        allow_screen_content_tools: false,
+        allow_intrabc: false,
+        width: w,
+        height: h,
+        upscaled_width: w,
+        superres_denom: 8,
+        render_width: w,
+        render_height: h,
+        tiles: tiles_of(w, h),
+        quant: pix.av1.Quant { base: qidx, delta: if mono { [0; 5] } else { [0, c, c, c, c] }, matrix: [level, chroma_level, chroma_level] },
+        seg: pix.av1.Segmentation { qidx: [qidx; 8] },
+        delta: pix.av1.Deltas { q: true, q_shift: if qidx >= 160 { 3 } else if qidx >= 120 { 2 } else if qidx >= 80 { 1 } else { 0 } },
+        all_lossless: false,
+        lf: deblocking(step, qidx, mono),
+        cdef: cdef(step, qidx),
+        lr: pix.av1.Restoration {},
+        tx_mode_select: true,
+        reduced_tx_set: false,
+        grain: .None,
+    }
+}
+
+priv fn write_frame_header(h: pix.av1.FrameHeader, mono: bool) -> Vec<u8> {
+    let b = BitWriter {}
+    // Probabilities adapt; no tools for screen content; the picture is shown at its size.
+    b.f(3, 0)
+    write_tiles(mut b, h)
+    b.f(8, h.quant.base)
+    b.flag(false)
+    if !mono {
+        for d in h.quant.delta[1..3] {
+            b.flag(d != 0)
+            if d != 0 { b.f(7, (d & 127).to_u64()) }
+        }
+    }
+    b.flag(true)
+    b.f(4, h.quant.matrix[0])
+    b.f(4, h.quant.matrix[1])
+    // No segments, but steps of their own for superblocks; their filter levels stay the same.
+    b.f(2, 1)
+    b.f(2, h.delta.q_shift)
+    b.flag(false)
+    b.f(6, h.lf.level[0])
+    b.f(6, h.lf.level[1])
+    if !mono && h.lf.level[0] + h.lf.level[1] > 0 {
+        b.f(6, h.lf.level[2])
+        b.f(6, h.lf.level[3])
+    }
+    b.f(3, h.lf.sharpness)
+    b.flag(h.lf.delta_enabled)
+    b.f(2, h.cdef.damping - 3)
+    b.f(2, h.cdef.bits)
+    b.f(6, h.cdef.y[0])
+    if !mono { b.f(6, h.cdef.uv[0]) }
+    b.flag(h.tx_mode_select)
+    b.flag(h.reduced_tx_set)
+    b.byte_align()
+    b.bytes
+}
+
+/// tile_info() with explicit sizes.
+priv fn write_tiles(mut b: BitWriter, h: pix.av1.FrameHeader) {
+    let t = h.tiles
+    let (across, down) = (t.col_starts[t.cols], t.row_starts[t.rows])
+    b.flag(false)
+    let widest: u64 = 0
+    for i in 0..t.cols {
+        let size = t.col_starts[i + 1] - t.col_starts[i]
+        b.ns(std.num.min(across - t.col_starts[i], 64), size - 1)
+        widest = std.num.max(widest, size)
+    }
+    let least_log2 = std.num.max(log2_up((across + 63) / 64), log2_up((across * down + 2303) / 2304))
+    let area = if least_log2 > 0 { across * down >> (least_log2 + 1) } else { across * down }
+    let limit = std.num.max(area / widest, 1)
+    for i in 0..t.rows { b.ns(std.num.min(down - t.row_starts[i], limit), t.row_starts[i + 1] - t.row_starts[i] - 1) }
+    if t.cols * t.rows > 1 {
+        b.f(t.cols_log2 + t.rows_log2, t.context_tile)
+        b.f(2, t.size_bytes - 1)
+    }
+}
+
+/// The whole stream: a sequence header and a frame with all its tiles.
+priv fn write_stream(f: pix.av1.Frame, tiles: [Vec<u8>]) -> (Vec<u8>, u64) {
+    let h = f.header
+    let largest: u64 = 0
+    for t in tiles[..tiles.len() - 1] { largest = std.num.max(largest, t.len() - 1) }
+    if tiles.len() > 1 { h.tiles.size_bytes = std.num.max(1, (71 - largest.leading_zeros()) / 8) }
+    let level = level_of(h)
+    let mono = f.seq.color.mono
+    let payload = write_frame_header(h, mono)
+    // All tiles are in one group.
+    if tiles.len() > 1 { payload.push(0) }
+    for i in 0..tiles.len() {
+        if i + 1 < tiles.len() { for k in 0..h.tiles.size_bytes { payload.push(((tiles[i].len() - 1) >> (8 * k) & 255).to_u8()) } }
+        payload.push_bytes(tiles[i])
+    }
+    let out: Vec<u8> = []
+    push_unit(mut out, 1, write_sequence(f.seq, level))
+    push_unit(mut out, 6, payload)
+    (out, level)
+}

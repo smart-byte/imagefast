@@ -1,0 +1,317 @@
+namespace imagefast
+
+test "a picture fits inside or fills the box and is never enlarged" {
+    assert Box { width: 512 }.scale(4032, 3024) == (512, 384)
+    assert Box { width: 512, height: 100 }.scale(4032, 3024) == (133, 100)
+    assert Box { width: 256, height: 256, fit: .Cover }.scale(4032, 3024) == (341, 256)
+    assert Box { width: 256, fit: .Cover }.scale(3024, 4032) == (256, 341)
+    assert Box { width: 5000, height: 5000 }.scale(640, 480) == (640, 480)
+    assert Box { width: 10 }.scale(4000, 1) == (10, 1)
+}
+
+test "every encoder writes what the library reads again, from gray, colour and planes" {
+    let (w, h) = (37u32, 21u32)
+    provide { std.tasks.PoolTasks } {
+        for layout in [pix.Layout.Gray, pix.Layout.GrayAlpha, pix.Layout.Rgb, pix.Layout.Rgba] {
+            let data: Vec<u8> = [(i / 3 * 5 % 251).to_u8() for i in 0..(w * h).to_u64() * layout.channels()]
+            let source: pix.Pixels = .Packed(pix.Raster { w, h, layout, data })
+            let rgba = pix.color.into_rgba(source.clone())
+            for e in [
+                Encoding.Jpeg { quality: 90 }, Encoding.Webp { quality: 90 }, Encoding.Avif { quality: 90 }, Encoding.Jxl { quality: 90 },
+                Encoding.WebpLossless, Encoding.JxlLossless, Encoding.Png { level: 1 }, Encoding.Gif, Encoding.Bmp, Encoding.Qoi, Encoding.Pnm, Encoding.Tga,
+            ] {
+                let file = encode(source, e)?
+                let read = decode(file, pix.Options {})?
+                let back = pix.color.into_rgba(move read.pixels)
+                assert (back.w, back.h) == (w, h)
+                if e is .WebpLossless | .JxlLossless | .Png | .Bmp | .Qoi | .Pnm | .Tga { assert back.data == rgba.data }
+            }
+        }
+    }
+}
+
+/// A picture in which every pixel tells where it is.
+priv fn map(w: u32, h: u32) -> pix.Pixels {
+    let data = Vec.with_capacity<u8>((w * h * 4).to_u64())
+    for i in 0..w * h { data.push_bytes([(i % w).to_u8(), (i / w).to_u8(), 7, 255]) }
+    .Packed(pix.Raster { w, h, layout: .Rgba, data: move data })
+}
+
+/// The icon file around a PNG file, with a size of its own in the directory.
+priv fn icon(png: [u8], w: u8, h: u8) -> Vec<u8> {
+    let out: Vec<u8> = [0, 0, 1, 0, 1, 0, w, h, 0, 0, 1, 0, 32, 0]
+    for v in [png.len().to_u32(), 22] { for k in 0..4u32 { out.push((v >> (8 * k) & 255).to_u8()) } }
+    out.push_bytes(png)
+    out
+}
+
+test "an icon has the size of the PNG file in it, whatever its directory says" {
+    provide { std.tasks.PoolTasks } {
+        let file = icon(encode(map(200, 50), .Png { level: 1 })?, 16, 128)
+        assert detect(file) == .Some(.Ico)
+        let i = probe(file)?
+        assert (i.w, i.h) == (200, 50)
+        let p = thumbnail(file, Box { width: 100, packed: true })?
+        assert (p.w, p.h, p.source_w, p.source_h) == (100, 25, 200, 50)
+    }
+}
+
+test "gray as well as colours with a tone curve of their own become sRGB" {
+    provide { std.tasks.PoolTasks } {
+        for layout in [pix.Layout.Gray, .Rgb] {
+            let png = encode(.Packed(pix.Raster { w: 2, h: 2, layout, data: Vec.filled<u8>(4 * layout.channels(), 128) }), .Png { level: 1 })?
+            // Behind the header, a gAMA chunk that says that the samples are light itself.
+            let file = png[..33].to_vec()
+            file.push_bytes(b"\0\0\0\x04gAMA\0\x01\x86\xa0")
+            file.push_u32_be(std.hash.crc32(file[37..45]))
+            file.push_bytes(png[33..])
+            let p = thumbnail(file, Box {})?
+            assert pix.color.into_rgba(move p.pixels).data[..4] == [188, 188, 188, 255]
+        }
+    }
+}
+
+test "cover cuts the same from both sides, and a small buffer still learns the size" {
+    provide { std.tasks.PoolTasks } {
+        let file = encode(map(200, 50), .Png { level: 1 })?
+        let b = Box { width: 20, height: 60, fit: .Cover }
+        let info: [u32; 6] = [0; 6]
+        let rgba = Vec.zeroed_u8(20 * 50 * 4)
+        assert abi.thumbnail(try thumbnail(file, b), .Png, mut rgba[..3999], mut info) == abi.BUFFER_TOO_SMALL
+        assert info == [20, 50, 200, 50, 1, 1]
+        assert abi.thumbnail(try thumbnail(file, b), .Png, mut rgba, mut info) == abi.DONE
+        assert rgba[..4] == [90, 0, 7, 255]
+        assert rgba[3996..] == [109, 49, 7, 255]
+    }
+}
+
+test "colours stay in place when planes of an odd size are turned" {
+    provide { std.tasks.PoolTasks } {
+        // Stripes of red and blue, 8 pixels wide.
+        let stripes: Vec<u8> = []
+        for i in 0..33 * 33u32 { stripes.push_bytes(if (i % 33 + i / 33) / 8 % 2 == 0 { [200, 30, 40] } else { [40, 60, 210] }) }
+        let file = encode(.Packed(pix.Raster { w: 33, h: 33, layout: .Rgb, data: move stripes }), .Jpeg { quality: 95 })?
+        for orientation in [pix.Orientation.Up, .FlipX, .Rotate180, .FlipY, .Transpose, .Rotate90, .Transverse, .Rotate270] {
+            let turned = pix.jpeg.with_orientation(file, orientation)?
+            let (planes, exact) = (thumbnail(turned, Box {})?, thumbnail(turned, Box { packed: true })?)
+            let (a, b) = (pix.color.into_rgba(move planes.pixels), pix.color.into_rgba(move exact.pixels))
+            let off: u32 = 0
+            for i in 0..a.data.len() { off += (a.data[i].to_i32() - b.data[i].to_i32()).abs().to_u32() }
+            assert off * 4 < a.data.len().to_u32()
+        }
+    }
+}
+
+test "thumbnails take the camera's JPEG unless the caller asks for the sensor, decoders only if asked to" {
+    provide { std.tasks.PoolTasks } {
+        assert !(pix.Options {}).camera_jpeg
+        for (b, fit, allowed) in [
+            (Box {}, Fit.Contain, true), (abi.box_of(10, 0, 0), .Contain, true), (abi.box_of(10, 0, 1), .Cover, true),
+            (abi.box_of(10, 0, 2), .Contain, false), (abi.box_of(10, 0, 3), .Cover, false),
+        ] {
+            assert b.fit == fit
+            let seen = false
+            let made = try thumbnail_with([], b, pix.Info { w: 20, h: 20 }) { _, options =>
+                seen = options.camera_jpeg
+                .Err(.Unsupported)
+            }
+            assert made is .Err(.Unsupported) && seen == allowed
+        }
+    }
+}
+
+test "HEIC files are recognised and measured, and left to `imagefast.heic`" {
+    let file = provide { std.sys.SystemFs } { std.sys.Fs.read("pix/heic/fixtures/turned.heic")? }
+    assert detect(file) == .Some(.Heic)
+    assert probe(file)? == (pix.Info { w: 88, h: 120, orientation: .Rotate270 })
+    provide { std.tasks.PoolTasks } {
+        assert (try decode(file, pix.Options {})) is .Err(.Unsupported)
+        assert (try thumbnail(file, Box {})) is .Err(.Unsupported)
+    }
+}
+
+test "the HEVC decoder is in no other package than PATENTS.md says" {
+    let found: Vec<str> = [
+        "imagefast.cabi", "imagefast.cli", "imagefast.web.avif", "imagefast.web.jxl", "imagefast.web.psd", "imagefast.web.raw", "imagefast.web.tiff",
+    ]
+    provide { std.sys.SystemFs } {
+        let i: u64 = 0
+        while i < found.len() {
+            assert found[i] != "pix.hevc"
+            let manifest = std.sys.Fs.read_text("${std.text.replace(found[i], ".", "/")}/package.blood")?
+            for dependency in std.text.split(manifest, "Dep { name: \"")[1..] {
+                let name = std.text.split(dependency, "\"")[0]
+                if !found.contains(name) { found.push(name.clone()) }
+            }
+            i += 1
+        }
+    }
+    assert found.contains("imagefast") && found.contains("pix.heif")
+}
+
+// Blood complains about this only in projects that fetch the package.
+test "a package that runs on several threads says so in its manifest" {
+    provide { std.sys.SystemFs } {
+        for root in ["imagefast", "pix"] {
+            let files = std.fs_ops.walk_dir(root)?
+            for file in files {
+                if !std.text.ends_with(file.path, "/package.blood") { continue }
+                let caps = std.text.split(std.text.split(std.sys.Fs.read_text(file.path)?, "\n    caps: [")[1], "]")[0]
+                let folder = std.text.split(file.path, "package.blood")[0]
+                for other in files {
+                    if other.depth != file.depth || !std.text.starts_with(other.path, folder) { continue }
+                    if !std.text.ends_with(other.path, ".blood") || std.text.ends_with(other.path, "_tests.blood") { continue }
+                    assert std.text.contains(caps, ".Scheduler") || !std.text.contains(std.sys.Fs.read_text(other.path)?, "std.tasks.Tasks")
+                }
+            }
+        }
+    }
+}
+
+/// The PNG file with an orientation chunk after its header, as cameras and editors write them.
+priv fn turned(png: [u8]) -> Vec<u8> {
+    let exif: Vec<u8> = [77, 77, 0, 42, 0, 0, 0, 8, 0, 1, 1, 18, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0]
+    let out: Vec<u8> = []
+    out.push_bytes(png[0..33])
+    out.push_u32_be(exif.len().to_u32())
+    let from = out.len()
+    out.push_bytes(b"eXIf")
+    out.push_bytes(exif)
+    out.push_u32_be(std.hash.crc32(out[from..out.len()]))
+    out.push_bytes(png[33..png.len()])
+    out
+}
+
+test "an icon with a turned PNG inside is probed as that PNG is decoded" {
+    provide { std.tasks.PoolTasks } {
+        let file = icon(turned(encode(map(200, 100), .Png { level: 1 })?), 16, 16)
+        let i = probe(file)?
+        assert (i.w, i.h, i.orientation) == (200, 100, .Rotate90)
+        let p = thumbnail(file, Box { width: 50, packed: true })?
+        assert (p.w, p.h, p.source_w, p.source_h) == (50, 100, 100, 200)
+    }
+}
+
+test "a thumbnail is scaled from the size and orientation that the decoder found" {
+    provide { std.tasks.PoolTasks } {
+        // The header says 200 by 100 and upright, but the picture is stored 200 by 100 and turned.
+        let info = pix.Info { w: 200, h: 100, orientation: .Up }
+        let p = thumbnail_with([0u8], Box { width: 60, packed: true }, info) { _data, _options => .Ok(pix.Image { pixels: .Packed(pix.Raster { w: 200, h: 100, layout: .Rgba, data: Vec.filled<u8>(80000, 128) }), full_w: 200, full_h: 100, orientation: .Rotate90 }) }?
+        assert (p.w, p.h, p.source_w, p.source_h) == (60, 120, 100, 200)
+    }
+}
+
+test "a preview smaller than its picture is not enlarged" {
+    provide { std.tasks.PoolTasks } {
+        let info = pix.Info { w: 400, h: 359, orientation: .Up }
+        let p = thumbnail_with([0u8], Box { width: 300, packed: true }, info) { _data, _options => .Ok(pix.Image { pixels: .Packed(pix.Raster { w: 160, h: 144, layout: .Rgba, data: Vec.filled<u8>(92160, 128) }), full_w: 400, full_h: 359, orientation: .Up }) }?
+        assert (p.w, p.h, p.source_w, p.source_h) == (160, 144, 400, 359)
+    }
+}
+
+/// A gray picture in 4:1:1 whose last chroma sample, the one for a single pixel, is blue.
+priv fn quarter_chroma(o: pix.Orientation) -> pix.Raster needs { std.tasks.Tasks } fails { pix.Error } {
+    let info = pix.Info { w: 17, h: 8, orientation: o }
+    let p = thumbnail_with([0u8], Box { width: 17 }, info) { _data, _options =>
+        let blue: Vec<u8> = [if i % 5 == 4 { 255 } else { 128 } for i in 0..40]
+        let planes = pix.Yuv {
+            w: 17, h: 8,
+            y: pix.Plane { w: 17, h: 8, stride: 17, data: Vec.filled<u8>(136, 128) },
+            cb: pix.Plane { w: 5, h: 8, stride: 5, data: blue },
+            cr: pix.Plane { w: 5, h: 8, stride: 5, data: Vec.filled<u8>(40, 128) },
+            alpha: .None, matrix: pix.Matrix.Bt601, full_range: true,
+        }
+        .Ok(pix.Image { pixels: .Planar(planes), full_w: 17, full_h: 8, orientation: o })
+    }?
+    pix.color.into_rgba(p.pixels)
+}
+
+test "a flip keeps the colours of a 4:1:1 picture on their pixels" {
+    provide { std.tasks.PoolTasks } {
+        let (up, flipped) = (quarter_chroma(.Up)?, quarter_chroma(.FlipX)?)
+        for y in 0..8 {
+            for x in 0..17 { assert up.data[(y * 17 + x) * 4 + 2] == flipped.data[(y * 17 + 16 - x) * 4 + 2] }
+        }
+    }
+}
+
+test "a gray picture with a profile for colours gets the colour of a neutral pixel" {
+    provide { std.tasks.PoolTasks } {
+        let icc = pix.icc.Primaries.from_code(12).profile(.Gamma(2.0))
+        let info = pix.Info { w: 1, h: 1, orientation: .Up }
+        let gray = thumbnail_with([0u8], Box { width: 1, packed: true }, info) { _data, _options => .Ok(pix.Image { pixels: .Packed(pix.Raster { w: 1, h: 1, layout: .Gray, data: [128u8] }), full_w: 1, full_h: 1, icc: icc.clone() }) }?
+        let rgb = thumbnail_with([0u8], Box { width: 1, packed: true }, info) { _data, _options => .Ok(pix.Image { pixels: .Packed(pix.Raster { w: 1, h: 1, layout: .Rgb, data: [128u8, 128, 128] }), full_w: 1, full_h: 1, icc: icc.clone() }) }?
+        let .Packed(a) = gray.pixels else { assert false; return }
+        let .Packed(b) = rgb.pixels else { assert false; return }
+        assert a.data[0..3] == b.data[0..3]
+    }
+}
+
+test "the beginning of an icon of PNG files tells the size of its largest one" {
+    provide { std.tasks.PoolTasks } {
+        let pngs = [encode(map(16, 16), .Png { level: 1 })?, encode(map(200, 100), .Png { level: 1 })?]
+        let file: Vec<u8> = [0, 0, 1, 0, 2, 0]
+        let at: u32 = 38
+        for i in 0..2u64 {
+            let side: u8 = if i == 0 { 16 } else { 200 }
+            file.push_bytes([side, side, 0, 0, 1, 0, 32, 0])
+            for v in [pngs[i].len().to_u32(), at] { file.push_bytes([(v & 255).to_u8(), (v >> 8).to_u8(), 0, 0]) }
+            at += pngs[i].len().to_u32()
+        }
+        for png in pngs { file.push_bytes(png) }
+        for end in [file.len(), 38 + pngs[0].len() + 60] {
+            let i = probe(file[..end])?
+            assert (i.w, i.h) == (200, 100)
+        }
+    }
+}
+
+test "a preview whose shape is a little off still fills the box" {
+    provide { std.tasks.PoolTasks } {
+        // As in CRW files of the Canon D60: a sensor of 3072 by 2048 with a JPEG of 2048 by 1360, at half its size.
+        let info = pix.Info { w: 3072, h: 2048 }
+        let p = thumbnail_with([], Box { width: 682, height: 682, fit: .Cover }, info) { _data, _options =>
+            .Ok(pix.Image {
+                pixels: .Packed(pix.Raster { w: 1024, h: 680, layout: .Gray, data: Vec.filled(1024 * 680, 128) }),
+                full_w: 3072, full_h: 2048,
+            })
+        }?
+        assert (p.w, p.h) == (682, 682)
+    }
+}
+
+test "planes whose two chroma planes differ in size are written in every format" {
+    provide { std.tasks.PoolTasks } {
+        // As a JPEG with the sampling factors 2x1, 1x1 and 2x1 decodes.
+        let whole = pix.Plane { w: 16, h: 16, stride: 16, data: Vec.filled(256, 128) }
+        let half = pix.Plane { w: 8, h: 16, stride: 8, data: Vec.filled(128, 128) }
+        let planes = pix.Yuv { w: 16, h: 16, y: whole.clone(), cb: half, cr: whole, matrix: .Bt601, full_range: true }
+        for e in [Encoding.Jpeg { quality: 80 }, .Webp { quality: 80 }, .Avif { quality: 60 }, .Jxl { quality: 80 }, .Png { level: 1 }] {
+            let i = probe(encode(.Planar(planes.clone()), e)?)?
+            assert (i.w, i.h) == (16, 16)
+        }
+    }
+}
+
+/// A gray picture of 18 by 8 pixels, whose blue chroma has half the width and whose red chroma a quarter of it. The last red
+/// sample of a row, which stands for two pixels, is red.
+priv fn quarter_red(o: pix.Orientation) -> pix.Raster needs { std.tasks.Tasks } fails { pix.Error } {
+    let p = thumbnail_with([], Box { width: 18 }, pix.Info { w: 18, h: 8, orientation: o }) { _data, _options =>
+        let red: Vec<u8> = [if i % 5 == 4 { 255 } else { 128 } for i in 0..40]
+        let planes = pix.Yuv {
+            w: 18, h: 8, matrix: .Bt601, full_range: true,
+            y: pix.Plane { w: 18, h: 8, stride: 18, data: Vec.filled(144, 128) },
+            cb: pix.Plane { w: 9, h: 8, stride: 9, data: Vec.filled(72, 128) },
+            cr: pix.Plane { w: 5, h: 8, stride: 5, data: red },
+        }
+        .Ok(pix.Image { pixels: .Planar(planes), full_w: 18, full_h: 8, orientation: o })
+    }?
+    pix.color.into_rgba(p.pixels)
+}
+
+test "a flip keeps the colours on their pixels where only the red chroma has a quarter of the width" {
+    provide { std.tasks.PoolTasks } {
+        let (up, flipped) = (quarter_red(.Up)?, quarter_red(.FlipX)?)
+        for i in 0..144u64 { assert up.data[4 * i] == flipped.data[4 * (i / 18 * 18 + 17 - i % 18)] }
+    }
+}

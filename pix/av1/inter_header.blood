@@ -1,0 +1,167 @@
+/// The part of the frame header that only inter frames have: references, motion precision, global motion (AV1 section 5.9).
+namespace pix.av1
+
+@derive(Eq, Show, Copy)
+pub enum WarpKind { Identity, Translation, RotZoom, Affine }
+
+/// Motion of the whole picture relative to a reference: `x' = m[2] * x + m[3] * y + m[0]`, `y' = m[4] * x + m[5] * y + m[1]`
+/// in units of 1/65536.
+@derive(Eq, Show, Copy)
+pub struct Warp {
+    pub kind: WarpKind = .Identity,
+    pub m: [i64; 6] = [0, 0, 65536, 0, 0, 65536],
+}
+
+@derive(Eq, Show)
+pub struct InterHeader {
+    /// Reference slot of LAST, LAST2, LAST3, GOLDEN, BWDREF, ALTREF2 and ALTREF, and the display order of each.
+    pub slots: [u64; 7] = [0; 7],
+    pub hints: [u64; 7] = [0; 7],
+    /// References whose size differs from this frame's.
+    pub scaled: [bool; 7] = [false; 7],
+    /// Slot that hands on probabilities, segments and filter settings; 8 without one.
+    pub primary: u64 = 8,
+    /// Motion in whole pixels, or in eighths instead of quarters.
+    pub integer_mv: bool = false,
+    pub high_precision: bool = false,
+    /// Interpolation filter; 4 lets each block choose.
+    pub filter: u64 = 0,
+    pub switchable_motion: bool = false,
+    pub use_ref_mvs: bool = false,
+    /// Blocks may use two references.
+    pub compound: bool = false,
+    /// Blocks may use `skip_refs` without any further syntax.
+    pub skip_mode: bool = false,
+    pub skip_refs: [u8; 2] = [0; 2],
+    pub warped_motion: bool = false,
+    pub global: [Warp; 7] = [Warp {}; 7],
+}
+
+/// get_relative_dist(): how much later `a` is shown than `b`, with wrap-around.
+priv fn distance(bits: u64, a: u64, b: u64) -> i64 {
+    if bits == 0 { return 0 }
+    let half = (1u64 << (bits - 1)).to_i64()
+    let d = a.to_i64() - b.to_i64()
+    (d & (half - 1)) - (d & half)
+}
+
+/// The references, up to and excluding the frame size.
+pub fn InterHeader.parse_slots(mut b: Bits, seq: Sequence, hint: u64, slots: Slots<FrameHeader>) -> InterHeader fails { pix.Error } {
+    let h = InterHeader {}
+    let short = seq.order_hint_bits > 0 && b.flag()?
+    if short {
+        let last = b.f(3)?
+        let gold = b.f(3)?
+        h.slots = implied_slots(seq, hint, slots, last, gold)?
+    }
+    for i in 0..7 {
+        if !short { h.slots[i] = b.f(3)? }
+        if seq.frame_id_numbers { b.f(seq.delta_frame_id_length)? }
+        h.hints[i] = slots.held[slots.find(h.slots[i])?].order_hint
+    }
+    h
+}
+
+/// set_frame_refs(): works out the other references from two of them and the display order.
+priv fn implied_slots(seq: Sequence, hint: u64, slots: Slots<FrameHeader>, last: u64, gold: u64) -> [u64; 7] fails { pix.Error } {
+    let far: i64 = 1 << 20
+    let out: [u64; 7] = [8, 8, 8, 8, 8, 8, 8]
+    out[0] = last
+    out[3] = gold
+    let ahead: [i64; 8] = [0; 8]
+    let earliest: u64 = 0
+    for i in 0..8 {
+        ahead[i] = distance(seq.order_hint_bits, slots.held[slots.find(i)?].order_hint, hint)
+        if ahead[i] < ahead[earliest] { earliest = i }
+    }
+    ahead[last] = -far
+    ahead[gold] = -far
+    // ALTREF is the last one shown after this frame.
+    let found: u64 = 8
+    for i in 0..8 { if ahead[i] >= 0 && (found == 8 || ahead[i] >= ahead[found]) { found = i } }
+    if found < 8 { ahead[found] = -far }
+    out[6] = found
+    // BWDREF and ALTREF2 are the next ones shown after it.
+    for i in 4..6 {
+        found = 8
+        for j in 0..8 { if ahead[j] >= 0 && (found == 8 || ahead[j] < ahead[found]) { found = j } }
+        if found < 8 { ahead[found] = -far }
+        out[i] = found
+    }
+    // The rest goes backwards from this frame.
+    for i in 1..7 {
+        if out[i] < 8 { continue }
+        found = 8
+        for j in 0..8 { if ahead[j] < 0 && ahead[j] > -far && (found == 8 || ahead[j] >= ahead[found]) { found = j } }
+        if found < 8 { ahead[found] = -far }
+        out[i] = if found < 8 { found } else { earliest }
+    }
+    out
+}
+
+/// Notes which references have another size than `width * height`, which must be within limits.
+pub fn InterHeader.compare_sizes(mut h: InterHeader, width: u64, height: u64, slots: Slots<FrameHeader>) fails { pix.Error } {
+    for i in 0..7 {
+        let at = slots.find(h.slots[i])?
+        let (w, high) = (slots.held[at].upscaled_width, slots.held[at].height)
+        if width * 2 < w || height * 2 < high || width > w * 16 || height > high * 16 { fail .Malformed }
+        h.scaled[i] = width != w || height != high
+    }
+}
+
+/// skip_mode_params(): the closest references before and after this frame, or the two closest before it.
+pub fn InterHeader.parse_skip_mode(mut h: InterHeader, mut b: Bits, seq: Sequence, hint: u64) fails { pix.Error } {
+    if !h.compound || seq.order_hint_bits == 0 { return }
+    let bits = seq.order_hint_bits
+    let (before, after, second) = (8u64, 8u64, 8u64)
+    for i in 0..7 {
+        let d = distance(bits, h.hints[i], hint)
+        if d > 0 && (after == 8 || distance(bits, h.hints[after], h.hints[i]) > 0) { after = i }
+        if d < 0 && (before == 8 || distance(bits, h.hints[i], h.hints[before]) > 0) { before = i }
+    }
+    if before == 8 { return }
+    if after == 8 {
+        for i in 0..7 {
+            if distance(bits, h.hints[i], h.hints[before]) >= 0 { continue }
+            if second == 8 || distance(bits, h.hints[i], h.hints[second]) > 0 { second = i }
+        }
+        if second == 8 { return }
+        after = second
+    }
+    h.skip_refs = [std.num.min(before, after).to_u8(), std.num.max(before, after).to_u8()]
+    h.skip_mode = b.flag()?
+}
+
+/// global_motion_params(), relative to those of the primary reference.
+pub fn InterHeader.parse_global(mut h: InterHeader, mut b: Bits, slots: Slots<FrameHeader>) fails { pix.Error } {
+    let before: [Warp; 7] = [Warp {}; 7]
+    if h.primary < 8 && slots.held[slots.find(h.primary)?].inter is .Some(r) { before = r.global }
+    for i in 0..7 {
+        if !b.flag()? { continue }
+        let kind: WarpKind = if b.flag()? { .RotZoom } else if b.flag()? { .Translation } else { .Affine }
+        let w = Warp { kind }
+        let from = before[i].m
+        let (bits, shift) = (9u64, 13u64)
+        if kind == .Translation {
+            if !h.high_precision {
+                bits = 8
+                shift = 14
+            }
+        } else {
+            bits = 12
+            shift = 10
+            w.m[2] = 65536 + 2 * b.subexp((from[2] - 65536) >> 1, 12)?
+            w.m[3] = 2 * b.subexp(from[3] >> 1, 12)?
+            if kind == .Affine {
+                w.m[4] = 2 * b.subexp(from[4] >> 1, 12)?
+                w.m[5] = 65536 + 2 * b.subexp((from[5] - 65536) >> 1, 12)?
+            } else {
+                w.m[4] = -w.m[3]
+                w.m[5] = w.m[2]
+            }
+        }
+        w.m[0] = b.subexp(from[0] >> shift.to_i64(), bits)? * (1u64 << shift).to_i64()
+        w.m[1] = b.subexp(from[1] >> shift.to_i64(), bits)? * (1u64 << shift).to_i64()
+        h.global[i] = w
+    }
+}

@@ -1,0 +1,163 @@
+/// Local warped motion: an affine model from the motion of neighbouring blocks (AV1 sections 7.10.4 and 7.11.3.8).
+namespace pix.av1
+
+/// A neighbour with the same reference: the centre of its area relative to the block, and where that moves, as x and y in eighths
+/// of a pixel.
+@derive(Copy)
+priv struct Sample {
+    from: [i64; 2],
+    to: [i64; 2],
+}
+
+/// `dx`, `dy` lead to a corner of `m`, from which it extends to the side given by the signs.
+priv fn sample(m: Moved, dx: i64, dy: i64, sign_x: i64, sign_y: i64) -> Sample {
+    let d = m.size.to_u64() * 4
+    let x = 16 * (2 * dx + sign_x * BLOCK_DIM[d].to_i64()) - 8
+    let y = 16 * (2 * dy + sign_y * BLOCK_DIM[d + 1].to_i64()) - 8
+    Sample { from: [x, y], to: [x + mv_x(m.mv[0]), y + mv_y(m.mv[0])] }
+}
+
+/// find_warp_samples(): up to eight neighbours that are predicted from `reference` alone, counted from 1.
+pub fn Tile.warp_samples(t: Tile, edges: u8, w: u64, h: u64, in_w: u64, in_h: u64, reference: i8) -> Vec<Sample> {
+    let m = t.out.motion
+    let (x, y) = (t.x - t.out.x0, t.y - t.out.y0)
+    let out: Vec<Sample> = []
+    let wanted: [i8; 2] = [reference, -1]
+    let has_corner = x > 0 && y > 0
+    let has_right = std.num.max(w, h) < 32 && y > 0 && t.x + w < t.out.x1 && edges & 1 != 0
+    if y > 0 {
+        let b = m.at[(y - 1) * m.cols + x]
+        let bw = BLOCK_DIM[b.size.to_u64() * 4].to_u64()
+        // Where the block starts that reaches over this one.
+        let off = if bw >= w { x & (bw - 1) } else { 0 }
+        if off > 0 { has_corner = false }
+        if bw >= w && bw - off > w { has_right = false }
+        if b.refs == wanted { out.push(sample(b, -off.to_i64(), 0, 1, -1)) }
+        let i = bw
+        while bw < w && i < in_w {
+            b = m.at[(y - 1) * m.cols + x + i]
+            if b.refs == wanted { out.push(sample(b, i.to_i64(), 0, 1, -1)) }
+            i += BLOCK_DIM[b.size.to_u64() * 4].to_u64()
+        }
+    }
+    if x > 0 {
+        let b = m.at[y * m.cols + x - 1]
+        let bh = BLOCK_DIM[b.size.to_u64() * 4 + 1].to_u64()
+        let off = if bh >= h { y & (bh - 1) } else { 0 }
+        if off > 0 { has_corner = false }
+        if b.refs == wanted { out.push(sample(b, 0, -off.to_i64(), -1, 1)) }
+        let i = bh
+        while bh < h && i < in_h {
+            b = m.at[(y + i) * m.cols + x - 1]
+            if b.refs == wanted { out.push(sample(b, 0, i.to_i64(), -1, 1)) }
+            i += BLOCK_DIM[b.size.to_u64() * 4 + 1].to_u64()
+        }
+    }
+    if has_corner {
+        let b = m.at[(y - 1) * m.cols + x - 1]
+        if b.refs == wanted { out.push(sample(b, 0, 0, -1, -1)) }
+    }
+    if has_right {
+        let b = m.at[(y - 1) * m.cols + x + w]
+        if b.refs == wanted { out.push(sample(b, w.to_i64(), 0, 1, -1)) }
+    }
+    out.truncate(8)
+    out
+}
+
+/// The model of a block of `w * h` units at `x`, `y` that moves by `mv`, or zeros if the samples allow none.
+@overflow(wrap)
+priv fn local_warp(samples: [Sample], x: u64, y: u64, w: u64, h: u64, mv: u32) -> [i32; 6] {
+    let (vx, vy) = (mv_x(mv), mv_y(mv))
+    // Samples that move otherwise than the block are out, unless all do.
+    let limit = 4 * std.num.clamp(std.num.max(w, h), 4, 28).to_i64()
+    let used: Vec<Sample> = []
+    for s in samples { if size_of(s.to[0] - s.from[0] - vx) + size_of(s.to[1] - s.from[1] - vy) <= limit { used.push(s) } }
+    if used.len() == 0 { used.push(samples[0]) }
+
+    // Normal equations of the least squares fit.
+    let (cx, cy) = ((2 * w).to_i64() - 1, (2 * h).to_i64() - 1)
+    let (a00, a01, a11) = (0i64, 0i64, 0i64)
+    let (bx0, bx1, by0, by1) = (0i64, 0i64, 0i64, 0i64)
+    for s in used {
+        let dx = s.to[0] - (cx * 8 + vx)
+        let dy = s.to[1] - (cy * 8 + vy)
+        let sx = s.from[0] - cx * 8
+        let sy = s.from[1] - cy * 8
+        if size_of(sx - dx) >= 256 || size_of(sy - dy) >= 256 { continue }
+        a00 += ((sx * sx) >> 2) + sx * 2 + 8
+        a01 += ((sx * sy) >> 2) + sx + sy + 4
+        a11 += ((sy * sy) >> 2) + sy * 2 + 8
+        bx0 += ((sx * dx) >> 2) + sx + dx + 8
+        bx1 += ((sy * dx) >> 2) + sy + dx + 4
+        by0 += ((sx * dy) >> 2) + sx + dy + 4
+        by1 += ((sy * dy) >> 2) + sy + dy + 8
+    }
+    let det = a00 * a11 - a01 * a01
+    if det == 0 { return [0; 6] }
+    let (factor, bits) = reciprocal(size_of(det).to_u64())
+    if det < 0 { factor = -factor }
+    if bits < 16 {
+        factor = factor * (1u64 << (16 - bits)).to_i64()
+        bits = 16
+    }
+    let shift = bits - 16
+    let g = Warp { kind: .Affine }
+    g.m[2] = std.num.clamp(divided((a11 * bx0 - a01 * bx1) * factor, shift), 0xe001, 0x11fff)
+    g.m[3] = std.num.clamp(divided((a00 * bx1 - a01 * bx0) * factor, shift), -0x1fff, 0x1fff)
+    g.m[4] = std.num.clamp(divided((a11 * by0 - a01 * by1) * factor, shift), -0x1fff, 0x1fff)
+    g.m[5] = std.num.clamp(divided((a00 * by1 - a01 * by0) * factor, shift), 0xe001, 0x11fff)
+    let (mid_x, mid_y) = ((x * 4).to_i64() + cx, (y * 4).to_i64() + cy)
+    g.m[0] = std.num.clamp(vx * 8192 - (mid_x * (g.m[2] - 65536) + mid_y * g.m[3]), -0x800000, 0x7fffff)
+    g.m[1] = std.num.clamp(vy * 8192 - (mid_x * g.m[4] + mid_y * (g.m[5] - 65536)), -0x800000, 0x7fffff)
+    if !g.can_filter() { return [0; 6] }
+    let out: [i32; 6] = [0; 6]
+    for i in 0..6 { out[i] = g.m[i].to_i32() }
+    out
+}
+
+priv fn size_of(v: i64) -> i64 { if v < 0 { -v } else { v } }
+
+/// `v / 2^shift`, rounded away from zero at one half.
+@overflow(wrap)
+priv fn divided(v: i64, shift: u64) -> i64 {
+    let half = (1u64 << shift).to_i64() >> 1
+    let a = (size_of(v) + half) >> shift.to_i64()
+    if v < 0 { -a } else { a }
+}
+
+/// `factor`, `bits` with `1 / d` about `factor / 2^bits`.
+@overflow(wrap)
+priv fn reciprocal(d: u64) -> (i64, u64) {
+    let log2 = 63 - d.leading_zeros()
+    let rest = d - (1u64 << log2)
+    let i = if log2 > 8 { (rest + (1u64 << (log2 - 9))) >> (log2 - 8) } else { rest << (8 - log2) }
+    // The table of the specification.
+    let factor = ((1u64 << 22) + (256 + i) / 2) / (256 + i)
+    (factor.to_i64(), log2 + 14)
+}
+
+/// warpValid of setup_shear(): whether the warp filter can follow the model.
+@overflow(wrap)
+pub fn Warp.can_filter(g: Warp) -> bool {
+    if g.m[2] <= 0 { return false }
+    let s = g.shears()
+    4 * size_of(s[0]) + 7 * size_of(s[1]) < 65536 && 4 * size_of(s[2]) + 4 * size_of(s[3]) < 65536
+}
+
+/// The model as two shears: how the filter position moves per column and per row, first across, then down. `m[2]` is positive.
+@overflow(wrap)
+pub fn Warp.shears(g: Warp) -> [i64; 4] {
+    let (factor, bits) = reciprocal(g.m[2].to_u64())
+    let alpha = shear(g.m[2] - 65536)
+    let beta = shear(g.m[3])
+    let gamma = shear(divided(g.m[4] * 65536 * factor, bits))
+    let delta = shear(g.m[5] - divided(g.m[3] * g.m[4] * factor, bits) - 65536)
+    [alpha, beta, gamma, delta]
+}
+
+priv fn shear(v: i64) -> i64 {
+    let c = std.num.clamp(v, -32768, 32767)
+    let a = ((size_of(c) + 32) >> 6) << 6
+    if c < 0 { -a } else { a }
+}

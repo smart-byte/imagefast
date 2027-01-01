@@ -1,0 +1,169 @@
+/// Decision trees of modular mode: they choose context, predictor, offset and multiplier for a sample
+/// from its neighbourhood. Follows libjxl's dec_ma.cc (BSD-3).
+namespace pix.jxl
+
+/// A tree as it is coded.
+pub struct Tree { pub all: Reach, pub codes: Codes }
+
+/// For a decision, `value` is what the property is compared with and `at` the first of two children: the one for larger
+/// values, then the other. For a leaf, `at` is its index.
+@derive(Copy)
+priv struct Node { pub value: i32, pub property: u32, pub at: u32 }
+
+@derive(Copy)
+priv struct Leaf { pub cluster: u32, pub predictor: u32, pub offset: i32, pub scale: i32 }
+
+priv const LEAF: u32 = 0xFFFF
+priv const TREE_CONTEXTS: u64 = 6
+priv const PREDICTORS: u32 = 14
+priv const MAX_TREE_HEIGHT: u32 = 2048
+/// How many decisions a sample may take on average: as many as files of level 5 may have in a row. libjxl writes trees of over
+/// 100 levels, but few samples go all the way down. What such a tree asks about the row `decode_slowly` answers once for
+/// each row.
+priv const USUAL_DEPTH: u64 = 64
+
+/// The same for a frame with so many samples. It may be more if they are few and there is something left to spend.
+priv fn depth_for(samples: u64, budget: Budget) -> u64 {
+    USUAL_DEPTH + 4 * std.num.min(budget.left, MAX_SPENT) / std.num.max(samples, 1)
+}
+
+priv const PROPERTY_CHANNEL: u32 = 0
+priv const PROPERTY_STREAM: u32 = 1
+priv const PROPERTY_ROW: u32 = 2
+/// The sizes of the samples above and to the west.
+priv const PROPERTY_NORTH: u32 = 4
+priv const PROPERTY_WEST: u32 = 5
+/// The samples themselves.
+priv const PROPERTY_ABOVE: u32 = 6
+priv const PROPERTY_BESIDE: u32 = 7
+/// West plus north minus north-west.
+priv const PROPERTY_GRADIENT: u32 = 9
+priv const PROPERTY_WEIGHTED: u32 = 15
+/// Properties from this one on look at earlier channels.
+priv const PROPERTY_EARLIER: u32 = 16
+
+priv const PREDICT_ZERO: u32 = 0
+priv const PREDICT_WEST: u32 = 1
+priv const PREDICT_GRADIENT: u32 = 5
+priv const PREDICT_WEIGHTED: u32 = 6
+
+/// Reads a tree of at most `limit` nodes and the codes of its leaves.
+priv fn read_tree(mut r: Bits, limit: u64) -> Tree fails { pix.Error } {
+    let codes = read_codes(mut r, TREE_CONTEXTS)?
+    if constant_of(codes, codes.map[1].to_u64()) is .Some(v) { if v > 0 { fail .Malformed } }
+    let s = Source.open(codes, r, 0)?
+    let nodes: Vec<Node> = []
+    let leaves: Vec<Leaf> = []
+    let open: u64 = 1
+    while open > 0 {
+        if s.bits.overrun() || nodes.len() > limit { fail .Malformed }
+        open -= 1
+        let property = s.next(codes, 1)
+        if property > 256 { fail .Malformed }
+        if property > 0 {
+            let value = unpack_signed(s.next(codes, 0))
+            nodes.push(Node { value, property: property - 1, at: (nodes.len() + open + 1).to_u32() })
+            open += 2
+            continue
+        }
+        let predictor = s.next(codes, 2)
+        let offset = unpack_signed(s.next(codes, 3))
+        let shift = s.next(codes, 4)
+        let factor = s.next(codes, 5)
+        if predictor >= PREDICTORS || shift >= 31 || factor >= (1u32 << (31 - shift)) - 1 { fail .Malformed }
+        nodes.push(Node { value: 0, property: LEAF, at: leaves.len().to_u32() })
+        leaves.push(Leaf { cluster: 0, predictor, offset, scale: ((factor + 1) << shift).to_i32() })
+    }
+    s.close()?
+    r.skip(s.bits.at() - r.at())?
+    check_tree(nodes.view_of())?
+    let own = read_codes(mut r, (nodes.len() + 1) / 2)?
+    let all = Reach { nodes: move nodes, leaves: move leaves }
+    for i in 0..all.leaves.len() { all.leaves[i].cluster = own.map[i].to_u32() }
+    for n in all.nodes { if n.property != LEAF { all.note(n.property) } }
+    for l in all.leaves { all.weighted = all.weighted || l.predictor == PREDICT_WEIGHTED }
+    Tree { all, codes: own }
+}
+
+/// One step of the walk in `check_tree`: a node to visit, or the range of a property to put back.
+@derive(Copy)
+priv struct Visit { node: u32, height: u32, property: u32, low: i32, high: i32 }
+
+/// Fails if a decision can only go one way given those above it, or the tree is too high.
+priv fn check_tree(nodes: [Node]) fails { pix.Error } {
+    let ranges: Vec<(i32, i32)> = Vec.filled(256, (-2147483648, 2147483647))
+    let stack: Vec<Visit> = [Visit { node: 0, height: 1, property: LEAF, low: 0, high: 0 }]
+    while (try stack.pop()).ok() is .Some(v) {
+        if v.property != LEAF { ranges[v.property.to_u64()] = (v.low, v.high) }
+        if v.node == LEAF_VISITED { continue }
+        let n = nodes[v.node.to_u64()]
+        if n.property == LEAF { continue }
+        if v.height >= MAX_TREE_HEIGHT { fail .Malformed }
+        let (low, high) = ranges[n.property.to_u64()]
+        if low > n.value || high <= n.value { fail .Malformed }
+        let height = v.height + 1
+        stack.push(Visit { node: LEAF_VISITED, height: 0, property: n.property, low, high })
+        stack.push(Visit { node: n.at + 1, height, property: n.property, low, high: n.value })
+        stack.push(Visit { node: n.at, height, property: n.property, low: n.value + 1, high })
+    }
+}
+
+priv const LEAF_VISITED: u32 = 0xFFFFFFFF
+
+/// A tree, or the part of it that one channel can reach, with what its decisions and leaves need.
+priv struct Reach {
+    pub nodes: Vec<Node> = [],
+    pub leaves: Vec<Leaf> = [],
+    /// The only property the decisions look at, if there is just one.
+    pub only: Option<u32> = .None,
+    /// One past the largest property.
+    pub properties: u32 = 0,
+    pub weighted: bool = false,
+}
+
+/// Takes note of a property that a decision looks at.
+priv fn Reach.note(mut r: Reach, property: u32) {
+    r.properties = std.num.max(r.properties, property + 1)
+    r.weighted = r.weighted || property == PROPERTY_WEIGHTED
+}
+
+/// Whether a channel of so few samples is decoded before its part of the tree is even copied.
+pub fn Tree.dwarfs(t: Tree, samples: u64) -> bool { t.all.nodes.len() > 16 * samples }
+
+/// Resolves the decisions on the channel and stream numbers.
+pub fn Tree.reach(t: Tree, channel: u32, stream: u32) -> Reach {
+    let out = Reach {}
+    // Pairs of a node to copy and the place to copy it to.
+    let queue: Vec<(u32, u32)> = [(0, 0)]
+    out.nodes.push(Node { value: 0, property: LEAF, at: 0 })
+    let seen: Option<u32> = .None
+    let several = false
+    let at: u64 = 0
+    while at < queue.len() {
+        let (from, to) = queue[at]
+        at += 1
+        let n = t.all.nodes[from.to_u64()]
+        while n.property <= PROPERTY_STREAM {
+            let v = if n.property == PROPERTY_CHANNEL { channel } else { stream }
+            n = t.all.nodes[(n.at + (if v.to_i32() > n.value { 0 } else { 1 })).to_u64()]
+        }
+        if n.property == LEAF {
+            let leaf = t.all.leaves[n.at.to_u64()]
+            out.weighted = out.weighted || leaf.predictor == PREDICT_WEIGHTED
+            out.nodes[to.to_u64()] = Node { value: 0, property: LEAF, at: out.leaves.len().to_u32() }
+            out.leaves.push(leaf)
+            continue
+        }
+        if seen is .Some(p) { several = several || p != n.property }
+        seen = .Some(n.property)
+        out.note(n.property)
+        let child = out.nodes.len().to_u32()
+        out.nodes[to.to_u64()] = Node { value: n.value, property: n.property, at: child }
+        for k in 0..2u32 {
+            out.nodes.push(Node { value: 0, property: LEAF, at: 0 })
+            queue.push((n.at + k, child + k))
+        }
+    }
+    if !several { out.only = seen }
+    out
+}

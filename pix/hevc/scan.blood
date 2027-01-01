@@ -1,0 +1,126 @@
+/// Coefficient scans (H.265 section 6.5) and the contexts of significance flags along them, as tables.
+namespace pix.hevc
+
+/// The scans a block can use, as numbers for table lookups.
+priv const SCAN_DIAGONAL: u64 = 0
+priv const SCAN_ACROSS: u64 = 1
+priv const SCAN_DOWN: u64 = 2
+
+/// Position of scan step `n` in a square of `edge`, as (column, row).
+priv fn scan_step(scan: u64, edge: u64, n: u64) -> (u64, u64) {
+    if scan == SCAN_ACROSS { return (n % edge, n / edge) }
+    if scan == SCAN_DOWN { return (n / edge, n % edge) }
+    let left = n
+    for sum in 0..2 * edge {
+        for x in 0..edge {
+            if x <= sum && sum - x < edge {
+                if left == 0 { return (x, sum - x) }
+                left -= 1
+            }
+        }
+    }
+    (0, 0)
+}
+
+/// `RANK_4X4[scan * 16 + row * 4 + column]` is the step at which a scan reaches that place in a 4x4 group.
+priv const RANK_4X4: [u8; 64] = rank_4x4()
+
+priv fn rank_4x4() -> [u8; 64] {
+    let t: [u8; 64] = [0; 64]
+    for i in 0..48u64 {
+        let (x, y) = scan_step(i / 16, 4, i % 16)
+        t[i / 16 * 16 + y * 4 + x] = (i % 16).to_u8()
+    }
+    t
+}
+
+/// `SCAN_PLACES[(scan * 4 + log2 - 2) * 16 + n]` is the distance of step `n` from the start of its group in a block of
+/// `1 << log2` coefficients per row.
+priv const SCAN_PLACES: [u8; 192] = scan_places()
+
+priv fn scan_places() -> [u8; 192] {
+    let t: [u8; 192] = [0; 192]
+    for i in 0..192u64 {
+        let (x, y) = scan_step(i / 64, 4, i % 16)
+        t[i] = ((y << (i / 16 % 4 + 2)) + x).to_u8()
+    }
+    t
+}
+
+/// The numbers of the bits that are set in each byte, from the highest one down, a byte for each.
+priv const BIT_LISTS: [u64; 256] = bit_lists()
+
+priv fn bit_lists() -> [u64; 256] {
+    let t: [u64; 256] = [0; 256]
+    for v in 0..256u64 {
+        let n: u64 = 0
+        for i in 0..8u64 {
+            if (v >> (7 - i)) & 1 == 1 {
+                t[v] |= (7 - i) << n
+                n += 8
+            }
+        }
+    }
+    t
+}
+
+/// Where the group scan of a block starts in the two tables below. Blocks above 8x8 only use the diagonal scan.
+@inline(always) @overflow(wrap)
+priv fn groups_at(scan: u64, log2: u64) -> u64 {
+    if log2 == 3 { 4 + scan * 4 } else { ((0x40_20_00_00u64 >> ((log2 - 2) * 8)) & 0xff) }
+}
+
+/// Steps between 4x4 groups: row * 8 + column.
+priv const SCAN_GROUPS: [u8; 128] = scan_groups()
+/// The inverse, indexed by row * (groups per row) + column.
+priv const RANK_GROUPS: [u8; 128] = rank_groups()
+
+priv fn scan_groups() -> [u8; 128] {
+    let t: [u8; 128] = [0; 128]
+    for log2 in 2..6u64 {
+        let edge = 1u64 << (log2 - 2)
+        for scan in 0..if log2 == 3 { 3u64 } else { 1 } {
+            for n in 0..edge * edge {
+                let (x, y) = scan_step(scan, edge, n)
+                t[groups_at(scan, log2) + n] = (y * 8 + x).to_u8()
+            }
+        }
+    }
+    t
+}
+
+priv fn rank_groups() -> [u8; 128] {
+    let t: [u8; 128] = [0; 128]
+    for log2 in 2..6u64 {
+        let edge = 1u64 << (log2 - 2)
+        for scan in 0..if log2 == 3 { 3u64 } else { 1 } {
+            for n in 0..edge * edge {
+                let (x, y) = scan_step(scan, edge, n)
+                t[groups_at(scan, log2) + y * edge + x] = n.to_u8()
+            }
+        }
+    }
+    t
+}
+
+/// Context steps of significance flags: `[kind * 48 + scan * 16 + n]`. Kinds 0 to 3 say which of the groups to the
+/// right (1) and below (2) hold coefficients; kind 4 is a 4x4 block.
+priv const SIGNIFICANT_STEP: [u8; 256] = significant_steps()
+/// Where the table holds 16 zeros.
+priv const SIGNIFICANT_NO_STEP: u64 = 240
+
+priv fn significant_steps() -> [u8; 256] {
+    let small: [u8; 16] = [0, 1, 4, 5, 2, 3, 4, 5, 6, 6, 8, 8, 7, 7, 8, 8]
+    let t: [u8; 256] = [0; 256]
+    for scan in 0..3u64 {
+        for n in 0..16u64 {
+            let (x, y) = scan_step(scan, 4, n)
+            t[scan * 16 + n] = if x + y == 0 { 2 } else if x + y < 3 { 1 } else { 0 }
+            t[48 + scan * 16 + n] = if y == 0 { 2 } else if y == 1 { 1 } else { 0 }
+            t[96 + scan * 16 + n] = if x == 0 { 2 } else if x == 1 { 1 } else { 0 }
+            t[144 + scan * 16 + n] = 2
+            t[192 + scan * 16 + n] = small[y * 4 + x]
+        }
+    }
+    t
+}

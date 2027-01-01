@@ -1,0 +1,502 @@
+/// Reads the coefficients of one transform block (H.265 section 7.3.8.11) and dequantises them on the way.
+namespace pix.hevc
+
+/// How a block without a transform sums its residuals: not at all, along its rows, or down its columns.
+@derive(Copy, Eq, Show)
+priv enum Run { None, Across, Down }
+
+/// What the parser has to know about a block.
+@derive(Copy)
+priv struct Block {
+    log2: u64,
+    chroma: bool,
+    scan: u64,
+    /// Whether the sign of a group's last coefficient may be hidden in the parity of its levels.
+    hide_signs: bool,
+    /// Whether the block may be coded without a transform.
+    may_skip: bool,
+    lossless: bool,
+    /// How the block sums its residuals if it has no transform, or that the stream says so itself.
+    run: Run,
+    run_coded: bool,
+    /// Blocks without a transform use one context for all significance flags.
+    flat_contexts: bool,
+    /// Remainders of levels start with a parameter learned from earlier blocks.
+    rice_adapts: bool,
+    /// The arithmetic decoder's range is set to 256 before signs and remainders.
+    aligned: bool,
+    depth: u64,
+    /// Quantiser step: the level scale of the QP's remainder, shifted by the quotient.
+    step: i64,
+    /// First weight of the block's scaling list, `.None` when all weights are 16.
+    weights: Option<u64>,
+}
+
+/// Where coefficients were found.
+@derive(Copy, Eq, Show)
+priv struct Found {
+    /// The block was coded without a transform.
+    skipped: bool,
+    run: Run,
+    /// Columns and rows that can hold coefficients, multiples of 4.
+    cols: u64,
+    rows: u64,
+    /// How many there are.
+    count: u64,
+}
+
+/// Reads the block. `out` receives its coefficients: the value in the upper half of a word, the position in the lower one.
+@overflow(wrap)
+priv fn read_block(mut cabac: Cabac, data: [u8], mut ctx: Contexts, mut out: [i32], b: Block, weights: [u8]) -> Found {
+    let c = cabac
+    let log2 = b.log2 & 7
+    let kind: u64 = if b.chroma { 1 } else { 0 }
+    let skipped = b.may_skip && c.bin(data, mut ctx, CTX_NO_TRANSFORM + kind) == 1
+    let bare = skipped || b.lossless
+    let run = if !bare {
+        Run.None
+    } else if !b.run_coded {
+        b.run
+    } else if c.bin(data, mut ctx, CTX_RDPCM + kind) == 0 {
+        Run.None
+    } else if c.bin(data, mut ctx, CTX_RDPCM_DOWN + kind) == 0 {
+        Run.Across
+    } else {
+        Run.Down
+    }
+    let hides = b.hide_signs && run == Run.None
+    let rice_slot = kind * 2 + if bare { 1 } else { 0 }
+    let (last_x, last_y) = last_position(mut c, data, mut ctx, log2, b.chroma, b.scan)
+
+    let listed = b.weights.is_some() && !(skipped && log2 > 2)
+    let shift = if b.lossless { 0 } else { (b.depth + log2 - 5).to_i64() }
+    let quant = Quant {
+        scale: if b.lossless { 1 } else if listed { b.step } else { b.step * 16 },
+        half: (1i64 << shift) >> 1,
+        shift,
+        list: if listed { b.weights ?? 0 } else { NO_LIST },
+    }
+
+    let scan_at = b.scan * 16
+    let groups = groups_at(b.scan, log2)
+    let last_group = ((last_y >> 2) << (log2 - 2)) + (last_x >> 2)
+    let i = RANK_GROUPS[(groups + last_group) & 127].to_u64()
+    let first_group = i
+    let n = RANK_4X4[(scan_at + (last_y & 3) * 4 + (last_x & 3)) & 63].to_u64()
+    let total: u64 = 0
+
+    let one_context = bare && b.flat_contexts
+    let significant = if one_context { CTX_SIGNIFICANT_FLAT + kind } else { CTX_SIGNIFICANT + kind * 28 }
+    let coded: u64 = 0
+    let cols: u64 = 0
+    let rows: u64 = 0
+    let was_above_one: u64 = 0
+    loop {
+        let g = SCAN_GROUPS[(groups + i) & 127].to_u64()
+        let gx = g & 7
+        let gy = g >> 3
+        let row = coded >> (gy * 8)
+        let around = ((row >> (gx + 1)) & 1) | (((row >> 8 >> gx) & 1) << 1)
+        let present = true
+        if i != first_group && i != 0 {
+            let near: u64 = if around != 0 { 1 } else { 0 }
+            present = c.bin(data, mut ctx, CTX_CODED_GROUP + kind * 2 + near) == 1
+        }
+        if present {
+            coded |= 1 << g
+            cols = std.num.max(cols, gx)
+            rows = std.num.max(rows, gy)
+            // Contexts of the flags: a base for the block size and place, plus a step for the position.
+            let base = significant + if log2 == 2 || one_context {
+                0
+            } else if b.chroma {
+                if log2 == 3 { 9 } else { 12 }
+            } else {
+                (if log2 == 3 { if b.scan == 0 { 9 } else { 15 } } else { 21u64 }) + if i > 0 { 3 } else { 0 }
+            }
+            // Bit k says that the coefficient at step k of the scan is not zero.
+            let found: u64 = 1
+            let from: u64 = 16
+            if i == first_group { from = n } else { found = 0 }
+            let table = scan_at + if log2 == 2 { 192 } else { around * 48 }
+            if from == 16 && log2 > 2 && b.scan == SCAN_DIAGONAL && !one_context {
+                found = square_flags(mut c, data, mut ctx, base, around)
+            } else if from > 1 {
+                found = some_flags(mut c, data, mut ctx, base, if one_context { SIGNIFICANT_NO_STEP } else { table }, found, from)
+            }
+            if from > 0 {
+                let bin: u64 = 1
+                if i == 0 || found != 0 {
+                    let last = if i == 0 { significant } else { base + if one_context { 0 } else { SIGNIFICANT_STEP[table & 255].to_u64() } }
+                    bin = c.bin(data, mut ctx, last)
+                }
+                found = (found << 1) | bin
+            }
+            if found != 0 {
+                let set: u64 = (if i == 0 || b.chroma { 0 } else { 2 }) + was_above_one
+                let count = found.popcount()
+                c.refill(data)
+                let above = above_one(mut c, mut ctx, CTX_ABOVE_ONE + kind * 16 + set * 4, std.num.min(count, 8))
+                // In these masks bit 15 stands for the first coefficient, bit 14 for the second one, and so on.
+                let first = above & (0x8000 >> (above.leading_zeros() & 15))
+                let twice: u64 = 0
+                was_above_one = 0
+                if above != 0 {
+                    was_above_one = 1
+                    if c.bin(data, mut ctx, CTX_ABOVE_TWO + kind * 4 + set) == 1 { twice = first }
+                }
+                let escapes = (above ^ first) | twice | (0xff & ~(0xffff >> count))
+                if escapes != 0 && b.aligned { c.range = 256 << 55 }
+
+                c.refill(data)
+                let bits = Bypass { window: c.peek(), used: 0 }
+                let hidden: u64 = if hides && 63 - found.leading_zeros() - found.trailing_zeros() > 3 { 1 } else { 0 }
+                let signs = bits.take(count - hidden) << (16 - count + hidden)
+                let sum = count + above.popcount() + if twice != 0 { 1 } else { 0 }
+                let end = 16 - count
+                let l = Levels { out: total, corner: (gy << (log2 + 2)) + gx * 4, above, twice, signs, end, last: 1 + ((above >> end) & 1) + ((twice >> end) & 1) }
+                let spots = spots_of(found, (b.scan * 4 + log2 - 2) * 16)
+                l.flagged(mut out, quant, spots, count, weights)
+                if escapes != 0 {
+                    sum += read_escapes(mut c, data, mut bits, mut out, mut l, quant, spots, escapes, weights, b.rice_adapts, mut ctx.rice[rice_slot & 3])
+                }
+                bits.finish(mut c)
+                if c.spare < 6 { c.refill(data) }
+                // A hidden sign is the parity of all levels.
+                if hidden == 1 { l.put(mut out, quant, spots, count - 1, l.last, sum & 1, weights) }
+                total += count
+            }
+        }
+        if i == 0 { break }
+        i -= 1
+    }
+    cabac = c
+    Found { skipped, run, cols: cols * 4 + 4, rows: rows * 4 + 4, count: total }
+}
+
+/// What turns levels into coefficients: they are multiplied by `scale` and the weight at their place, then `half` is added,
+/// and the sum shifted by `shift`.
+@derive(Copy)
+priv struct Quant {
+    scale: i64,
+    half: i64,
+    shift: i64,
+    /// First weight of the block, or `NO_LIST` if they are part of the scale.
+    list: u64,
+}
+
+priv const NO_LIST: u64 = 0xffff_ffff
+
+/// The levels of a group. In the masks bit 15 stands for the first one.
+@derive(Copy)
+priv struct Levels {
+    /// Where they go, and what is added to their places in the group.
+    out: u64,
+    corner: u64,
+    above: u64,
+    twice: u64,
+    signs: u64,
+    /// The bit of the last one, and its size.
+    end: u64,
+    last: u64,
+}
+
+/// The places of a group's coefficients, from the first to the last. Bit k of `found` says that there is one at step k.
+@inline(always) @overflow(wrap)
+priv fn spots_of(found: u64, table: u64) -> simd<u8, 16> {
+    let high = BIT_LISTS[(found >> 8) & 255] + 0x0808_0808_0808_0808
+    let low = BIT_LISTS[found & 255]
+    let n = (found >> 8).popcount() * 8
+    let m = 64 - n
+    // The shifts come in two steps because each of them can be 64 bits in all.
+    let first = (high & ~(0xffff_ffff_ffff_ffff << (n >> 1) << (n - (n >> 1)))) | (low << (n >> 1) << (n - (n >> 1)))
+    let second = low >> (m >> 1) >> (m - (m >> 1))
+    let steps: [u8; 16] = [0; 16]
+    std.bytes.store_u64_le_slice(mut steps, 0, first)
+    std.bytes.store_u64_le_slice(mut steps, 8, second)
+    std.simd.u8x16.swizzle(std.simd.u8x16.load(SCAN_PLACES, table), std.simd.u8x16.load(steps, 0))
+}
+
+/// Writes one coefficient of the given size.
+@inline(always) @overflow(wrap)
+priv fn Levels.put(l: Levels, mut out: [i32], q: Quant, spots: simd<u8, 16>, j: u64, size: u64, negative: u64, weights: [u8]) {
+    let place = l.corner + spots.to_array()[j & 15].to_u64()
+    let sign = -negative.to_i64()
+    let level = (size.to_i64() ^ sign) - sign
+    let weight = if q.list == NO_LIST { 1 } else { weights[q.list + place].to_i64() }
+    let value = std.num.max(std.num.min((level * q.scale * weight + q.half) >> q.shift, 32767), -32768)
+    out[(l.out + j) & 1023] = (value << 16).to_i32() | place.to_i32()
+}
+
+/// Writes the levels as far as their flags tell, eight at a time. `out` has room for 16.
+@inline(always) @overflow(wrap)
+priv fn Levels.flagged(l: Levels, mut out: [i32], q: Quant, spots: simd<u8, 16>, count: u64, weights: [u8]) {
+    let (first, second) = pix.simd.split(std.simd.i16x16.widen_u8(spots))
+    l.eight(mut out, q, 0, first, weights)
+    if count > 8 { l.eight(mut out, q, 8, second, weights) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn Levels.eight(l: Levels, mut out: [i32], q: Quant, j: u64, spots: simd<i16, 8>, weights: [u8]) {
+    let up = 8 - j
+    let above = lanes_of(l.above >> up)
+    let twice = lanes_of(l.twice >> up)
+    let sign = lanes_of(l.signs >> up)
+    let place = pix.simd.widen_i16(spots) + std.simd.i32x8.splat(l.corner.to_i32())
+    let scale = std.simd.i32x8.splat(q.scale.to_i32())
+    if q.list != NO_LIST { scale = scale * weights_at(weights[q.list..], place.to_array()) }
+    // No step is so large that three times it needs more than 32 bits, even with the largest weight.
+    let level = ((std.simd.i32x8.splat(1) - above - twice) ^ sign) - sign
+    let value = (level * scale + std.simd.i32x8.splat(q.half.to_i32())) >> std.simd.i32x8.splat(q.shift.to_i32())
+    let safe = std.simd.i32x8.min(std.simd.i32x8.max(value, std.simd.i32x8.splat(-32768)), std.simd.i32x8.splat(32767))
+    std.simd.i32x8.store_slice((safe << std.simd.i32x8.splat(16)) | place, mut out, l.out + j)
+}
+
+/// -1 in the lanes whose bit is set, the first lane being bit 7, and 0 in the others.
+@inline(always) @overflow(wrap)
+priv fn lanes_of(mask: u64) -> simd<i32, 8> {
+    let bits = std.simd.i32x8.from_array([128, 64, 32, 16, 8, 4, 2, 1])
+    let zero = std.simd.i32x8.splat(0)
+    std.simd.i32x8.select((std.simd.i32x8.splat(mask.to_i32()) & bits) == zero, zero, std.simd.i32x8.splat(-1))
+}
+
+/// The weights of eight places.
+@inline(always) @overflow(wrap)
+priv fn weights_at(weights: [u8], places: [i32; 8]) -> simd<i32, 8> {
+    let v: [i32; 8] = [0; 8]
+    let w = weights[0..1024]
+    for i in 0..8u64 { v[i] = w[(places[i] & 1023).to_u64()].to_i32() }
+    std.simd.i32x8.from_array(v)
+}
+
+/// Significance flags of the steps `from - 1` to 1, below those in `found`.
+@inline(always) @overflow(wrap)
+priv fn some_flags(mut c: Cabac, data: [u8], mut ctx: Contexts, base: u64, table: u64, found: u64, from: u64) -> u64 {
+    let mask = found
+    let k = from
+    c.refill(data)
+    while k > 1 {
+        k -= 1
+        let at = (base + SIGNIFICANT_STEP[(table + k) & 255].to_u64()) & 255
+        let (next, bin) = c.step(ROWS[ctx.state[at].to_u64() & 127])
+        ctx.state[at] = (next & 127).to_u8()
+        mask = (mask << 1) | bin
+        if k == 8 { c.refill(data) }
+    }
+    if c.spare < 6 { c.refill(data) }
+    mask
+}
+
+/// Reads `n` bins with the same context, whose row is `row`, and adds them to `mask`.
+@inline(always) @overflow(wrap)
+priv fn bins(mut c: Cabac, mut row: u64, mut mask: u64, n: u64) {
+    for _ in 0..n {
+        let (next, bin) = c.step(row)
+        row = next
+        mask = (mask << 1) | bin
+    }
+}
+
+/// Significance flags of the steps 15 to 1 in the diagonal scan of a group inside a larger block. `around` tells which
+/// neighbours are coded, and with them the order in which the three contexts take turns: those for positions far from,
+/// near to and at the coded neighbours.
+@inline(always) @overflow(wrap)
+priv fn square_flags(mut c: Cabac, data: [u8], mut ctx: Contexts, base: u64, around: u64) -> u64 {
+    let far = ROWS[ctx.state[base & 255].to_u64() & 127]
+    let near = ROWS[ctx.state[(base + 1) & 255].to_u64() & 127]
+    let at = ROWS[ctx.state[(base + 2) & 255].to_u64() & 127]
+    let mask: u64 = 0
+    c.refill(data)
+    match around & 3 {
+        0 => {
+            bins(mut c, mut far, mut mask, 8)
+            c.refill(data)
+            bins(mut c, mut far, mut mask, 2)
+            bins(mut c, mut near, mut mask, 5)
+        },
+        1 => {
+            bins(mut c, mut far, mut mask, 3)
+            bins(mut c, mut near, mut mask, 1)
+            bins(mut c, mut far, mut mask, 2)
+            bins(mut c, mut at, mut mask, 1)
+            bins(mut c, mut near, mut mask, 1)
+            c.refill(data)
+            bins(mut c, mut far, mut mask, 2)
+            bins(mut c, mut at, mut mask, 1)
+            bins(mut c, mut near, mut mask, 1)
+            bins(mut c, mut far, mut mask, 1)
+            bins(mut c, mut at, mut mask, 1)
+            bins(mut c, mut near, mut mask, 1)
+        },
+        2 => {
+            bins(mut c, mut far, mut mask, 5)
+            bins(mut c, mut near, mut mask, 1)
+            bins(mut c, mut far, mut mask, 2)
+            c.refill(data)
+            bins(mut c, mut near, mut mask, 1)
+            bins(mut c, mut at, mut mask, 1)
+            bins(mut c, mut far, mut mask, 1)
+            bins(mut c, mut near, mut mask, 1)
+            bins(mut c, mut at, mut mask, 1)
+            bins(mut c, mut near, mut mask, 1)
+            bins(mut c, mut at, mut mask, 1)
+        },
+        _ => {
+            bins(mut c, mut at, mut mask, 8)
+            c.refill(data)
+            bins(mut c, mut at, mut mask, 7)
+        },
+    }
+    ctx.state[base & 255] = (far & 127).to_u8()
+    ctx.state[(base + 1) & 255] = (near & 127).to_u8()
+    ctx.state[(base + 2) & 255] = (at & 127).to_u8()
+    if c.spare < 6 { c.refill(data) }
+    mask
+}
+
+/// Which of the first `n` levels are above one, the first in bit 15. Until one is, the contexts count the levels seen;
+/// from then on it is the first context's turn.
+@inline(always) @overflow(wrap)
+priv fn above_one(mut c: Cabac, mut ctx: Contexts, contexts: u64, n: u64) -> u64 {
+    let at = contexts & 255
+    let after = ROWS[ctx.state[at].to_u64() & 127]
+    let (row, mask) = c.step(ROWS[ctx.state[(at + 1) & 255].to_u64() & 127])
+    ctx.state[(at + 1) & 255] = (row & 127).to_u8()
+    if n > 1 {
+        let second = ROWS[ctx.state[(at + 2) & 255].to_u64() & 127]
+        let third = ROWS[ctx.state[(at + 3) & 255].to_u64() & 127]
+        let (row, bin) = c.step(if mask != 0 { after } else { second })
+        if mask != 0 { after = row } else { second = row }
+        mask = (mask << 1) | bin
+        for _ in 2..n {
+            let (row, bin) = c.step(if mask != 0 { after } else { third })
+            if mask != 0 { after = row } else { third = row }
+            mask = (mask << 1) | bin
+        }
+        ctx.state[at] = (after & 127).to_u8()
+        ctx.state[(at + 2) & 255] = (second & 127).to_u8()
+        ctx.state[(at + 3) & 255] = (third & 127).to_u8()
+    }
+    mask << (16 - n)
+}
+
+/// Column and row of the last coefficient in scan order.
+@inline(always) @overflow(wrap)
+priv fn last_position(mut c: Cabac, data: [u8], mut ctx: Contexts, log2: u64, chroma: bool, scan: u64) -> (u64, u64) {
+    let (at, shift) = if chroma { (15u64, log2 - 2) } else { (3 * (log2 - 2) + ((log2 - 1) >> 2), (log2 + 1) >> 2) }
+    let most = 2 * log2 - 1
+    let x: u64 = 0
+    while x < most && c.bin(data, mut ctx, CTX_LAST_X + at + (x >> shift)) == 1 { x += 1 }
+    let y: u64 = 0
+    while y < most && c.bin(data, mut ctx, CTX_LAST_Y + at + (y >> shift)) == 1 { y += 1 }
+    if x > 3 {
+        let bits = (x >> 1) - 1
+        x = ((2 + (x & 1)) << bits) + c.bypass(data, bits)
+    }
+    if y > 3 {
+        let bits = (y >> 1) - 1
+        y = ((2 + (y & 1)) << bits) + c.bypass(data, bits)
+    }
+    if scan == SCAN_DOWN { (y, x) } else { (x, y) }
+}
+
+/// Equally likely bins that one division gave, the first one in bit 54.
+@derive(Copy)
+priv struct Bypass {
+    window: u64,
+    used: u64,
+}
+
+/// The next `n` bins. No more than 55 may be used in all.
+@inline(always) @overflow(wrap)
+priv fn Bypass.take(mut b: Bypass, n: u64) -> u64 {
+    b.used += n
+    (b.window >> (55 - b.used)) & ((1 << n) - 1)
+}
+
+/// Moves the arithmetic decoder past the bins that were used.
+@inline(always) @overflow(wrap)
+priv fn Bypass.finish(b: Bypass, mut c: Cabac) { c.drop(b.window >> (55 - b.used), b.used) }
+
+/// Reads the coded remainder of every level in `escapes`, which reached the limit of its flags, and writes those levels
+/// again. Returns the sum of the remainders. With `adapts`, `learned` counts four times the parameter that the first
+/// remainder of a group starts with, and follows its size.
+@inline(always) @overflow(wrap)
+priv fn read_escapes(
+    mut c: Cabac, data: [u8], mut bits: Bypass, mut out: [i32], mut l: Levels, q: Quant, spots: simd<u8, 16>, escapes: u64, weights: [u8],
+    adapts: bool, mut learned: u8,
+) -> u64 {
+    let rice = (learned >> 2).to_u64()
+    // No level that fits 16 bits brings the adaptive parameter above 14.
+    let most_rice: u64 = if adapts { 14 } else { 4 }
+    let learns = adapts
+    let sum: u64 = 0
+    let left = escapes
+    while left != 0 {
+        let j = left.leading_zeros() - 48
+        left &= 0x7fff >> j
+        let size = read_remainder(mut c, data, mut bits, rice)
+        if learns {
+            learns = false
+            if size >= 3 << rice {
+                if learned < 56 { learned += 1 }
+            } else if 2 * size < 1 << rice && learned > 0 {
+                learned -= 1
+            }
+        }
+        sum += size
+        let down = 15 - j
+        let level = 1 + ((l.above >> down) & 1) + ((l.twice >> down) & 1) + size
+        l.put(mut out, q, spots, j, level, (l.signs >> down) & 1, weights)
+        if down == l.end { l.last = level }
+        if level > 3 << rice { rice = std.num.min(rice + 1, most_rice) }
+    }
+    sum
+}
+
+/// `coeff_abs_level_remaining`: up to three ones and a zero, then `rice` bits; or a longer prefix and as many more bits.
+/// Values beyond any legal level come back as some large number.
+@inline(always) @overflow(wrap)
+priv fn read_remainder(mut c: Cabac, data: [u8], mut bits: Bypass, rice: u64) -> u64 {
+    let ones = (~(bits.window << (9 + bits.used))).leading_zeros()
+    let long = ones > 3
+    let extra = if long { ones - 3 } else { 0 }
+    let n = ones + 1 + extra + rice
+    if bits.used + n > 55 {
+        // The bins reach past those of the last division.
+        bits.finish(mut c)
+        let here = c
+        let l = read_long(here, data, rice)
+        c = l.cabac
+        bits = l.bits
+        return l.size
+    }
+    let base = if long { (1 << extra) + 2 } else { ones }
+    (base << rice) + (bits.take(n) & ((1 << (extra + rice)) - 1))
+}
+
+@derive(Copy)
+priv struct Long {
+    cabac: Cabac,
+    bits: Bypass,
+    size: u64,
+}
+
+/// `read_remainder` after a new division. It gets a copy of the state and gives one back, because the caller's would have to
+/// stay in memory if this function could see it.
+@inline(never) @overflow(wrap)
+priv fn read_long(before: Cabac, data: [u8], rice: u64) -> Long {
+    let c = before
+    c.refill(data)
+    let bits = Bypass { window: c.peek(), used: 0 }
+    let ones = (~(bits.window << 9)).leading_zeros()
+    if ones > 20 {
+        bits.take(std.num.min(ones + 1, 32))
+        return Long { cabac: c, bits, size: 1 << 20 }
+    }
+    let extra = if ones > 3 { ones - 3 } else { 0 }
+    let base = if ones > 3 { (1 << extra) + 2 } else { ones }
+    bits.take(ones + 1)
+    let size = (base << rice) + bits.take(extra + rice)
+    Long { cabac: c, bits, size }
+}

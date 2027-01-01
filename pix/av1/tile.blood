@@ -1,0 +1,271 @@
+/// State while parsing one tile, and the syntax above the block level (AV1 sections 5.11.1 to 5.11.4 and 5.11.55 to 5.11.58).
+namespace pix.av1
+
+/// What blocks remember for their neighbours. Each kind has 1024 entries for the row above, by column from the tile's
+/// left edge, then 32 for the column to the left inside the superblock row; both in units of four pixels.
+pub const CTX_MODE: u64 = 0
+pub const CTX_SKIP: u64 = 2048
+/// In units of eight pixels.
+pub const CTX_PARTITION: u64 = 4096
+/// Levels of luma, U and V coefficients: a clipped sum, and the sign of the first one in the top two bits.
+pub const CTX_COEF: u64 = 6144
+/// Logarithm of the transform's width or height, as blocks predicted by motion split it.
+pub const CTX_TX: u64 = 12288
+/// The same as intra blocks choose it, plus one.
+pub const CTX_TX_INTRA: u64 = 14336
+pub const CTX_PALETTE: u64 = 16384
+pub const CTX_PALETTE_UV: u64 = 18432
+/// Inter frames: the references, then skip mode in bit 6 and temporal prediction of the segment in bit 7.
+pub const CTX_REFS: u64 = 20480
+pub const CTX_JOIN: u64 = 22528
+/// Whether the predictor was a smooth one; for chroma in units of four of its samples.
+pub const CTX_SMOOTH: u64 = 24576
+pub const CTX_SMOOTH_UV: u64 = 26624
+pub const CTX_LEFT: u64 = 1024
+
+/// Lives in a `Box`, because the threads of a host program may have little stack. It has no gaps between its fields: only
+/// then do its zeros go straight to the heap, without a copy on the stack.
+pub struct Tile {
+    m: Msac,
+    pub cdf: Cdfs,
+    /// Position of the current block.
+    pub x: u64 = 0,
+    pub y: u64 = 0,
+    /// Quantiser index and filter level changes of the current superblock.
+    qidx: u64,
+    delta_lf: [i64; 4] = [0; 4],
+    steps: [u32; 64],
+    /// The padding allows for masked indices with wide stores.
+    ctx: [u8; 32832],
+    levels: [u8; 2176],
+    tokens: [u32; 1024],
+    values: [i32; 1024],
+    /// Luma transform types of a block predicted by motion, by position in the superblock.
+    kinds: [u8; 1024],
+    /// Last filter of each plane: the next one is coded relative to it.
+    lr_ref: Vec<RestorationUnit>,
+    above_colors: Vec<u16>,
+    left_colors: [u16; 1024],
+    /// Segments of the primary reference in the area of the tile, if there are any.
+    old_segments: Vec<u8>,
+    /// Motion of other frames where it crosses this tile, by area of 8x8 pixels.
+    carried: Vec<Carried>,
+    later: [bool; 8],
+    spans: [i64; 8],
+    /// The first row that is not parsed yet.
+    next_y: u64,
+    pub out: TileData,
+}
+
+/// Parses tile number `i` of the frame in raster order from its bytes. Fails unless every bit of `data` is accounted for.
+/// `start` comes from `History.inputs`.
+pub fn Tile.parse(f: Frame, start: Inputs, data: [u8], i: u64) -> TileData fails { pix.Error } {
+    let made = Tile.new(f, start, data, i)?
+    let t = made.view_of_mut()
+    while t[0].next_y < t[0].out.y1 { t[0].row(f, data)? }
+    t[0].finish(f, data, i)?
+    std.mem.replace(mut t[0].out, TileData {})
+}
+
+pub fn Tile.zero() -> Box<Tile> {
+    Box.new(Tile {
+        m: Msac { range: 0, count: 0, adapt: 0 },
+        cdf: Cdfs { p: [0; 16416] },
+        qidx: 0,
+        steps: [0; 64],
+        ctx: [0; 32832],
+        levels: [0; 2176],
+        tokens: [0; 1024],
+        values: [0; 1024],
+        kinds: [0; 1024],
+        lr_ref: [],
+        above_colors: [],
+        left_colors: [0; 1024],
+        old_segments: [],
+        carried: [],
+        later: [false; 8],
+        spans: [0; 8],
+        next_y: 0,
+        out: TileData {},
+    })
+}
+
+/// Gets ready to parse a tile row by row.
+pub fn Tile.new(f: Frame, start: Inputs, data: [u8], i: u64) -> Box<Tile> fails { pix.Error } {
+    if data.len() == 0 { fail .Malformed }
+    let log2: u64 = if f.seq.use_128x128_superblock { 5 } else { 4 }
+    let tiles = f.header.tiles
+    let (row, col) = (i / tiles.cols, i % tiles.cols)
+    let x0 = tiles.col_starts[col] << log2
+    let y0 = tiles.row_starts[row] << log2
+    let x1 = std.num.min(tiles.col_starts[col + 1] << log2, f.cols)
+    let y1 = std.num.min(tiles.row_starts[row + 1] << log2, f.rows)
+    let unit = RestorationUnit { plane: 0, col: 0, row: 0, kind: .Off, wiener: [3, -7, 15, 3, -7, 15], weights: [-32, 31] }
+    // Whole superblocks, so that blocks may reach over the picture's edge.
+    let cols = (tiles.col_starts[col + 1] - tiles.col_starts[col]) << log2
+    let rows = (tiles.row_starts[row + 1] - tiles.row_starts[row]) << log2
+    let cdef_cols = (cols + 15) / 16
+    let made = Tile.zero()
+    let t = made.view_of_mut()
+    t[0].m = Msac.new(data, !f.header.disable_cdf_update)
+    std.slice.copy_bytes(mut t[0].cdf.p[..], start.cdfs)
+    t[0].qidx = f.header.quant.base
+    t[0].steps = f.steps(f.header.quant.base)
+    t[0].lr_ref = [unit, unit, unit]
+    if f.header.allow_screen_content_tools { t[0].above_colors = Vec.filled(cols * 24, 0) }
+    if start.segments.len() > 0 {
+        for y in y0..y1 { t[0].old_segments.push_bytes(start.segments[y * f.cols + x0..y * f.cols + x1]) }
+    }
+    t[0].later = start.later
+    t[0].spans = start.spans
+    t[0].next_y = y0
+    t[0].out = TileData {
+        x0,
+        y0,
+        x1,
+        y1,
+        cdef: Vec.filled(cdef_cols * ((rows + 15) / 16), -1),
+        cdef_cols,
+        cdef_top: y0 / 16,
+        segments: if f.header.seg.enabled { Vec.filled(cols * rows, 0) } else { [] },
+        motion: Motion.new(if f.header.allow_intrabc || f.has_refs { cols } else { 0 }, rows),
+    }
+    t[0].carry(f, start.paths)
+    t[0].reset(0, CTX_LEFT)
+    made
+}
+
+/// Parses the next row of superblocks.
+pub fn Tile.row(mut t: Tile, f: Frame, data: [u8]) fails { pix.Error } {
+    let step: u64 = if f.seq.use_128x128_superblock { 32 } else { 16 }
+    t.reset(CTX_LEFT, 32)
+    let y = t.next_y
+    let x = t.out.x0
+    while x < t.out.x1 {
+        t.x = x
+        t.y = y
+        t.superblock(f, data)?
+        x += step
+    }
+    if t.m.overread() { fail .Malformed }
+    t.next_y = y + step
+}
+
+/// Checks that tile number `i` ends where its data ends, and leaves what later frames start with.
+pub fn Tile.finish(mut t: Tile, f: Frame, data: [u8], i: u64) fails { pix.Error } {
+    if !t.m.ends_cleanly(data) { fail .Malformed }
+    let h = f.header
+    if h.keep_cdfs && h.refresh_frame_flags != 0 && i == h.tiles.context_tile { t.out.cdfs.push_bytes(t.cdf.p[..]) }
+}
+
+/// Forgets the neighbours in `n` entries from `at` on.
+pub fn Tile.reset(mut t: Tile, at: u64, n: u64) {
+    for kind in [CTX_MODE, CTX_SKIP, CTX_PARTITION, CTX_TX_INTRA, CTX_PALETTE, CTX_PALETTE_UV, CTX_REFS, CTX_JOIN, CTX_SMOOTH, CTX_SMOOTH_UV] {
+        std.slice.fill(mut t.ctx[kind + at..kind + at + n], 0)
+    }
+    for plane in 0..3 { std.slice.fill(mut t.ctx[CTX_COEF + plane * 2048 + at..CTX_COEF + plane * 2048 + at + n], 0x40) }
+    std.slice.fill(mut t.ctx[CTX_TX + at..CTX_TX + at + n], 4)
+}
+
+priv fn Tile.superblock(mut t: Tile, f: Frame, data: [u8]) fails { pix.Error } {
+    let o = t.out
+    let start = SuperblockStart {
+        block: o.blocks.len().to_u32(),
+        transform: o.transforms.len().to_u32(),
+        coef: o.coefs.len().to_u32(),
+        palette: o.palettes.len().to_u32(),
+        index: o.indices.len().to_u32(),
+        prediction: o.predictions.len().to_u32(),
+    }
+    t.out.superblocks.push(start)
+    let planes: u64 = if f.layout == 0 { 1 } else { 3 }
+    for p in 0..planes { if f.header.lr.kind[p] != .Off { t.restoration_units(f, data, p) } }
+    t.partition(f, data, if f.seq.use_128x128_superblock { 0 } else { 1 }, EDGE_TOP_RIGHT)?
+}
+
+/// Reads the filters of the restoration units whose top left corner lies in this superblock.
+priv fn Tile.restoration_units(mut t: Tile, f: Frame, data: [u8], plane: u64) {
+    let h = f.header
+    let ss_x: u64 = if plane == 0 { 0 } else { f.ss_x }
+    let ss_y: u64 = if plane == 0 { 0 } else { f.ss_y }
+    let log2 = h.lr.unit_log2[plane]
+    let size = 1u64 << log2
+    let step: u64 = if f.seq.use_128x128_superblock { 32 } else { 16 }
+    let y = (t.y * 4) >> ss_y
+    // The last unit takes in a rest of less than half a unit.
+    if y & (size - 1) != 0 || y > 0 && y + size / 2 > (h.height + ss_y) >> ss_y { return }
+    let units = std.num.max(1, (((h.upscaled_width + ss_x) >> ss_x) + size / 2) >> log2)
+    let scale = h.superres_denom
+    let from = (((t.x * 4 * scale) >> ss_x) + size * 8 - 1) >> (log2 + 3)
+    let to = ((((t.x + step) * 4 * scale) >> ss_x) + size * 8 - 1) >> (log2 + 3)
+    for col in from..std.num.min(to, units) { t.restoration_unit(f, data, plane, col, y >> log2) }
+}
+
+priv fn Tile.restoration_unit(mut t: Tile, f: Frame, data: [u8], plane: u64, col: u64, row: u64) {
+    let kind = f.header.lr.kind[plane]
+    let found: RestorationType = match kind {
+        .Switchable => match t.m.symbol(data, mut t.cdf, AT_RESTORE_SWITCHABLE, 2) {
+            0 => .Off,
+            1 => .Wiener,
+            _ => .SelfGuided,
+        },
+        .Wiener => if t.m.flag(data, mut t.cdf, AT_RESTORE_WIENER) { .Wiener } else { .Off },
+        _ => if t.m.flag(data, mut t.cdf, AT_RESTORE_SGRPROJ) { .SelfGuided } else { .Off },
+    }
+    if found == .Off { return }
+    let u = t.lr_ref[plane]
+    u.plane = plane.to_u8()
+    u.col = col.to_u16()
+    u.row = row.to_u16()
+    u.kind = found
+    if found == .Wiener {
+        for pass in 0..2u64 {
+            let w = pass * 3
+            u.wiener[w] = if plane == 0 { t.near(data, u.wiener[w], 5, 16, 1) } else { 0 }
+            u.wiener[w + 1] = t.near(data, u.wiener[w + 1], 23, 32, 2)
+            u.wiener[w + 2] = t.near(data, u.wiener[w + 2], 17, 64, 3)
+        }
+    } else {
+        let set = t.m.bits(data, 4)
+        u.set = set.to_u8()
+        u.weights[0] = if SGR_PARAMS[set * 2] > 0 { t.near(data, u.weights[0], 96, 128, 4) } else { 0 }
+        u.weights[1] = if SGR_PARAMS[set * 2 + 1] > 0 { t.near(data, u.weights[1], 32, 128, 4) } else { 95 }
+    }
+    t.lr_ref[plane] = u
+    t.out.units.push(u)
+}
+
+/// A filter parameter in `-low..n - low`, coded relative to `near`.
+priv fn Tile.near(mut t: Tile, data: [u8], near: i8, low: i64, n: u64, k: u64) -> i8 {
+    let v = t.m.subexp(data, (near.to_i64() + low).to_u64(), n, k)
+    (v.to_i64() - low).to_i8()
+}
+
+/// Index of the current block's column in the row above, and of its row in the left column.
+@inline(always) @overflow(wrap)
+pub fn Tile.above(t: Tile) -> u64 { t.x - t.out.x0 }
+
+@inline(always)
+pub fn Tile.left(t: Tile) -> u64 { CTX_LEFT + (t.y & 31) }
+
+/// Sets `1 << log2` entries.
+@inline(always) @overflow(wrap)
+pub fn Tile.mark(mut t: Tile, at: u64, log2: u64, v: u8) {
+    let i = at & 32767
+    let wide = v.to_u64() * 0x0101010101010101
+    match log2 {
+        0 => { t.ctx[i] = v }
+        1 => std.bytes.store_u16_le_slice(mut t.ctx, i, wide.to_u16()),
+        2 => std.bytes.store_u32_le_slice(mut t.ctx, i, wide.to_u32()),
+        3 => std.bytes.store_u64_le_slice(mut t.ctx, i, wide),
+        4 => std.simd.u8x16.store(std.simd.u8x16.splat(v), mut t.ctx, i),
+        _ => std.simd.u8x32.store(std.simd.u8x32.splat(v), mut t.ctx, i),
+    }
+}
+
+/// Sets the entries of one kind that the current block covers, above and to the left.
+@inline(always)
+pub fn Tile.mark_both(mut t: Tile, kind: u64, log2_w: u64, log2_h: u64, v: u8) {
+    t.mark(kind + t.above(), log2_w, v)
+    t.mark(kind + t.left(), log2_h, v)
+}

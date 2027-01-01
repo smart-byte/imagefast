@@ -1,0 +1,154 @@
+/// JPEG encoder: `encode` turns pixels into a baseline, optimised or progressive JPEG file.
+namespace pix.jpeg.encode
+
+/// Chroma layout. `Gray` keeps luma only; colour input is converted to luma and gray input stays one component.
+@derive(Eq, Show, Copy)
+pub enum Sampling { Y444, Y422, Y420, Gray }
+
+/// How to encode. Every field has a default; quality follows libjpeg's scale and is clamped to 1..=100.
+pub struct Options {
+    pub quality: u32 = 85,
+    pub sampling: Sampling = Sampling.Y420,
+    /// Symbol counts of the whole picture choose the Huffman tables, for a smaller file.
+    pub optimize_huffman: bool = false,
+    /// Several scans, coarse to fine, each with its own optimal tables. Smaller still, and slower to decode.
+    pub progressive: bool = false,
+    /// MCUs per restart interval, at most 65535; 0 writes no restart markers. Progressive files cannot have them.
+    pub restart_interval: u32 = 0,
+    /// Written as the EXIF orientation tag; the pixels are not rotated.
+    pub orientation: pix.Orientation = pix.Orientation.Up,
+    /// ICC profile to embed; empty for none.
+    pub icc: Vec<u8> = [],
+}
+
+/// Encodes `pixels` as a JPEG file. Pixels that are not opaque are laid over white.
+pub fn encode(pixels: pix.Pixels, options: Options) -> Vec<u8> needs { std.tasks.Tasks } fails { pix.Error } {
+    if options.restart_interval > 65535 || options.icc.len() > 255 * ICC_CHUNK { fail .Unsupported }
+    if options.progressive && options.restart_interval > 0 { fail .Unsupported }
+    let (w, h) = pixels.size()?
+    if w > 65535 || h > 65535 { fail .TooLarge { w, h } }
+    match pixels {
+        .Packed(r) => {
+            let gray = options.sampling is .Gray || r.layout is .Gray || r.layout is .GrayAlpha
+            encode_whole(pixels, Layout.new(w, h, if gray { Sampling.Gray } else { options.sampling }), options)
+        }
+        .Planar(p) => {
+            if !(p.matrix is .Bt601) || !p.full_range || p.alpha is .Some(_) { return encode(.Packed(pix.color.yuv_to_rgba(p)), options)? }
+            let l = Layout.new(w, h, options.sampling)
+            if fits(p, l) { encode_whole(pixels, l, options) } else { encode_whole(.Planar(resampled(p, l)), l, options) }
+        }
+    }
+}
+
+/// Encodes pixels whose planes, if they have any, have the sizes of the layout.
+priv fn encode_whole(pixels: pix.Pixels, l: Layout, options: Options) -> Vec<u8> needs { std.tasks.Tasks } {
+    let quality = std.num.clamp(options.quality, 1, 100)
+    let tables = [scaled_quant(LUMA_QUANT, quality), scaled_quant(CHROMA_QUANT, quality)]
+    let quant = [Quantizer.new(tables[0]), Quantizer.new(tables[1])]
+    let out = Vec.with_capacity<u8>(1024 + options.icc.len())
+    write_start(mut out, l, tables, options)
+    let parts: Vec<Vec<u8>> = [move out]
+    if options.progressive {
+        write_progressive(pixels, l, quant, mut parts)
+    } else {
+        write_sequential(pixels, l, quant, options, mut parts)
+    }
+    parts.push([0xFF, 0xD9])
+    concat(parts)
+}
+
+/// Pixels in one band, about: enough that a task is worth starting, few enough that all cores get some.
+priv const BAND_PIXELS: u64 = 65536
+
+/// The MCU rows of every band. They do not depend on the number of threads.
+priv fn band_rows(l: Layout) -> Vec<(u64, u64)> {
+    let rows = std.num.max(1, BAND_PIXELS / (l.mcux * l.hs * 8 * l.vs * 8))
+    let out = Vec.with_capacity<(u64, u64)>(l.mcuy / rows + 1)
+    let from: u64 = 0
+    while from < l.mcuy {
+        let to = std.num.min(from + rows, l.mcuy)
+        out.push((from, to))
+        from = to
+    }
+    out
+}
+
+/// One scan, its bands coded side by side, with the standard Huffman tables or optimal ones.
+priv fn write_sequential(pixels: pix.Pixels, l: Layout, quant: [Quantizer; 2], options: Options, mut parts: Vec<Vec<u8>>) needs { std.tasks.Tasks } {
+    let restart = options.restart_interval.to_u64()
+    let rows = band_rows(l)
+    let (tables, bands) = if options.optimize_huffman {
+        let tokens = std.tasks.par_map_dynamic(rows.view_of(), 1) { r => token_band(pixels, l, quant, restart, r.0, r.1) }
+        let tables = optimal_tables(tokens)
+        let places = Vec.from_fn(tokens.len()) { i => i }
+        let bands = std.tasks.par_map_dynamic(places.view_of(), 1) { i => tokens[i].coded(tables, i + 1 == tokens.len()) }
+        (tables, bands)
+    } else {
+        let tables = standard_tables()
+        let bands = std.tasks.par_map_dynamic(rows.view_of(), 1) { r => bit_band(pixels, l, quant, restart, r.0, r.1) }
+        (tables, bands)
+    }
+    let head = Vec.with_capacity<u8>(512)
+    write_tables(mut head, if l.colour { tables[..4] } else { tables[..2] })
+    if restart > 0 { write_restart(mut head, restart) }
+    write_scan(mut head, l.components(), 0, 63, 0, 0)
+    parts.push(move head)
+    for part in move join_bits(bands) { parts.push(move part) }
+}
+
+/// MCUs from `at` on that belong to the same strip and to the same restart interval.
+priv fn run_end(l: Layout, restart: u64, row: u64, at: u64) -> u64 {
+    let end = std.num.min((at / l.strip_mcus() + 1) * l.strip_mcus(), l.mcux)
+    if restart == 0 { end } else { std.num.min(end, at + restart - (row * l.mcux + at) % restart) }
+}
+
+priv fn starts_interval(l: Layout, restart: u64, row: u64, at: u64) -> bool {
+    restart > 0 && row + at > 0 && (row * l.mcux + at) % restart == 0
+}
+
+/// Codes the MCU rows `from..to` with fixed tables.
+priv fn bit_band(pixels: pix.Pixels, l: Layout, quant: [Quantizer; 2], restart: u64, from: u64, to: u64) -> Bits {
+    let strip = Strip.new()
+    let w = BlockWriter.new(strip.last_dc(pixels, l, quant, restart, from))
+    let room = (to - from) * l.mcux * l.blocks() * 16
+    let out = Bits { bytes: Vec.with_capacity<u8>(room), len: 0, cuts: [], ends: to == l.mcuy }
+    for row in from..to {
+        let at: u64 = 0
+        while at < l.mcux {
+            let end = run_end(l, restart, row, at)
+            if starts_interval(l, restart, row, at) {
+                out.cuts.push(out.len)
+                w.last = [0, 0, 0]
+            }
+            let blocks = (end - at) * l.blocks()
+            strip.fill(pixels, l, quant, row, at, end)
+            w.blocks(strip.coefs[..blocks * 64], strip.masks[..blocks], l, STANDARD_CODES)
+            w.flush_to(mut out)
+            at = end
+        }
+    }
+    w.finish(mut out)
+    out
+}
+
+/// The same MCU rows as tokens, for tables that are not known yet.
+priv fn token_band(pixels: pix.Pixels, l: Layout, quant: [Quantizer; 2], restart: u64, from: u64, to: u64) -> Tokens {
+    let strip = Strip.new()
+    let last = strip.last_dc(pixels, l, quant, restart, from)
+    let out = Tokens.new((to - from) * l.mcux * l.blocks() * 16)
+    for row in from..to {
+        let at: u64 = 0
+        while at < l.mcux {
+            let end = run_end(l, restart, row, at)
+            if starts_interval(l, restart, row, at) {
+                out.cuts.push(out.list.len())
+                last = [0, 0, 0]
+            }
+            let blocks = (end - at) * l.blocks()
+            strip.fill(pixels, l, quant, row, at, end)
+            out.blocks(strip.coefs[..blocks * 64], strip.masks[..blocks], l, mut last)
+            at = end
+        }
+    }
+    out
+}

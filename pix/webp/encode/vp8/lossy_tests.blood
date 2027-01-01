@@ -1,0 +1,300 @@
+namespace pix.webp.encode
+
+/// Numbers that look random, from a seed.
+priv fn scramble(seed: u64) -> u64 {
+    let x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    let y = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    y ^ (y >> 27)
+}
+
+/// Slopes, edges and noise in one picture, with alpha as the caller wants it.
+priv fn sample_picture(w: u32, h: u32, alpha: u64 -> u8 from {}) -> pix.Raster {
+    let data: Vec<u8> = []
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            let noise = scramble(y * 70001 + x)
+            let edge: u64 = if (x / 9 + y / 7) % 3 == 0 { 90 } else { 0 }
+            data.push(((x * 2 + edge + noise % 8) % 256).to_u8())
+            data.push(((y * 3 + edge) % 256).to_u8())
+            data.push(((if x % 64 < 20 { noise >> 8 } else { x + y }) % 256).to_u8())
+            data.push(alpha(y * w.to_u64() + x))
+        }
+    }
+    pix.Raster { w, h, layout: .Rgba, data }
+}
+
+/// Whether libwebp's rules, as `pix.webp` implements them, lead to the encoder's own reconstruction.
+priv fn decodes_to(bytes: [u8], own: Planes) -> bool needs { std.tasks.Tasks } fails { pix.Error } {
+    let image = pix.webp.decode(bytes, pix.Options {})?
+    match image.pixels {
+        .Packed(_) => false,
+        .Planar(yuv) => {
+            let across = own.across
+            same_plane(yuv.y, own, 0, 16 * across, 16) && same_plane(yuv.cb, own, 256 * across, 8 * across, 8)
+                && same_plane(yuv.cr, own, 320 * across, 8 * across, 8)
+        },
+    }
+}
+
+priv fn same_plane(p: pix.Plane, own: Planes, start: u64, stride: u64, rows: u64) -> bool {
+    for y in 0..p.h.to_u64() {
+        for x in 0..p.w.to_u64() {
+            if p.data[y * p.stride + x] != own.bands[y / rows][start + y % rows * stride + x] { return false }
+        }
+    }
+    true
+}
+
+test "a decoder rebuilds what the encoder predicted from, at every effort" {
+    provide { std.tasks.PoolTasks } {
+        for (w, h) in [(1u32, 1u32), (17, 33), (16, 16), (150, 131)] {
+            for effort in 0..7u32 {
+                for quality in [0u32, 60, 100] {
+                    let options = Options { effort, quality, filter_strength: 0 }
+                    let (bytes, own) = encode_lossy(.Packed(sample_picture(w, h) { _ => 255 }), options, true)?
+                    assert decodes_to(bytes, own.get()?)?
+                }
+            }
+        }
+    }
+}
+
+test "a frame header that overflows is written again with fewer modes" {
+    provide { std.tasks.PoolTasks } {
+        let options = Options { filter_strength: 0, quality: 95 }
+        let sizes: Vec<u64> = []
+        // Room for everything, for some 4x4 modes, and for hardly more than nothing.
+        let pixels = pix.Pixels.Packed(sample_picture(512, 512) { _ => 255 })
+        for limit in [MAX_MODES, 3000, 1500] {
+            let frame = encode_frame(Source.of(pixels), 95, options, true, limit)?
+            let first = frame.pieces[1].len()
+            assert first < limit
+            let file = riff("VP8 ", frame.pieces, [], 512, 512, false, options)
+            assert decodes_to(file, frame.planes.get()?)?
+            sizes.push(first)
+        }
+        assert sizes[0] > 3000
+        assert (try encode_frame(Source.of(pixels), 95, options, true, 100)).err() is .Some(_)
+    }
+}
+
+test "alpha comes back exactly and is left out when opaque" {
+    provide { std.tasks.PoolTasks } {
+        let kinds = [
+            sample_picture(61, 47) { i => scramble(i).to_u8() },
+            sample_picture(61, 47) { i => (i / 61 * 5 + i % 61).to_u8() },
+            sample_picture(61, 47) { i => if i % 61 > 20 { 255 } else { 0 } },
+        ]
+        for raster in kinds {
+            let image = pix.webp.decode(encode(.Packed(raster.clone()), Options {})?, pix.Options {})?
+            let back = pix.color.into_rgba(image.pixels.clone())
+            for i in 0..raster.data.len() / 4 { assert back.data[4 * i + 3] == raster.data[4 * i + 3] }
+        }
+        let opaque_one = encode(.Packed(sample_picture(61, 47) { _ => 255 }), Options {})?
+        assert is_tag(opaque_one, 12, "VP8 ")
+    }
+}
+
+test "reduced decodes keep the colour of visible pixels" {
+    provide { std.tasks.PoolTasks } {
+        let data: Vec<u8> = []
+        for _ in 0..32 {
+            for x in 0..32 {
+                let visible = (x / 4) % 2 == 0
+                data.push(if visible { 255 } else { 0 })
+                data.push(if visible { 255 } else { 0 })
+                data.push(if visible { 255 } else { 0 })
+                data.push(if visible { 255 } else { 0 })
+            }
+        }
+        let bytes = encode(.Packed(pix.Raster { w: 32, h: 32, layout: .Rgba, data: data.clone() }), Options {})?
+        let image = pix.webp.decode(bytes, pix.Options { long_edge: 8 })?
+        let back = pix.color.into_rgba(image.pixels.clone())
+        assert back.w == 32
+        for i in 0..32 * 32 {
+            if data[4 * i + 3] == 255 { assert back.data[4 * i] >= 240 && back.data[4 * i + 1] >= 240 && back.data[4 * i + 2] >= 240 }
+        }
+    }
+}
+
+test "the alpha plane of planar input is kept" {
+    provide { std.tasks.PoolTasks } {
+        let raster = sample_picture(61, 47) { i => (i % 251).to_u8() }
+        for full_range in [true, false] {
+            let planes = pix.color.rgba_to_yuv(raster, .S420, .Bt601, full_range)
+            let image = pix.webp.decode(encode(.Planar(planes), Options {})?, pix.Options {})?
+            let back = pix.color.into_rgba(image.pixels.clone())
+            for i in 0..raster.data.len() / 4 { assert back.data[4 * i + 3] == raster.data[4 * i + 3] }
+        }
+    }
+}
+
+test "the widest picture works and a wider one fails" {
+    provide { std.tasks.PoolTasks } {
+        let bytes = encode(.Packed(sample_picture(16383, 3) { _ => 255 }), Options {})?
+        let info = pix.webp.probe(bytes)?
+        assert info.w == 16383 && info.h == 3
+        let image = pix.webp.decode(bytes, pix.Options {})?
+        assert image.full_w == 16383
+        let tall = encode(.Packed(sample_picture(2, 16383) { _ => 255 }), Options { effort: 0 })?
+        assert pix.webp.probe(tall)?.h == 16383
+        let wide = pix.Raster { w: 16384, h: 1, layout: .Gray, data: Vec.filled<u8>(16384, 0) }
+        assert (try encode(.Packed(wide), Options {})).err() == .Some(pix.Error.TooLarge { w: 16384, h: 1 })
+        let empty = pix.Raster { w: 0, h: 4, layout: .Gray, data: [] }
+        assert (try encode(.Packed(empty), Options {})).err() == .Some(pix.Error.Malformed)
+    }
+}
+
+test "profile and orientation survive" {
+    provide { std.tasks.PoolTasks } {
+        let icc: Vec<u8> = [i.to_u8() for i in 0..131u64]
+        let options = Options { icc: icc.clone(), orientation: .Rotate90 }
+        let image = pix.webp.decode(encode(.Packed(sample_picture(20, 10) { _ => 255 }), options)?, pix.Options {})?
+        assert image.icc == icc
+        assert image.orientation == pix.Orientation.Rotate90
+    }
+}
+
+/// All bands of a picture one after the other.
+priv fn bands_of(pixels: pix.Pixels) -> Vec<u8> {
+    let source = Source.of(pixels)
+    let out: Vec<u8> = []
+    let spare: Vec<u8> = []
+    for y in 0..source.down {
+        let band = Vec.filled<u8>(source.band_size(), 0)
+        source.load(y, mut band, mut spare)
+        out.append_copy(band)
+    }
+    out
+}
+
+test "planes in either range give the same picture" {
+    provide { std.tasks.PoolTasks } {
+        let raster = sample_picture(96, 64) { _ => 255 }
+        let a = bands_of(.Planar(pix.color.rgba_to_yuv(raster, .S420, .Bt601, true)))
+        let b = bands_of(.Planar(pix.color.rgba_to_yuv(raster, .S420, .Bt601, false)))
+        let c = bands_of(.Packed(move raster))
+        for i in 0..a.len() {
+            let (p, q, r) = (a[i].to_i32(), b[i].to_i32(), c[i].to_i32())
+            assert (p - q).abs() <= 1 && (r - q).abs() <= 1
+        }
+    }
+}
+
+/// Opaque red at every even pixel of both axes; the other pixels are transparent and carry `hidden`.
+priv fn spotted(w: u32, h: u32, hidden: [u8; 3]) -> pix.Raster {
+    let data: Vec<u8> = []
+    for y in 0..h {
+        for x in 0..w {
+            if x % 2 == 0 && y % 2 == 0 {
+                data.push(255)
+                data.push(0)
+                data.push(0)
+                data.push(255)
+            } else {
+                data.push(hidden[0])
+                data.push(hidden[1])
+                data.push(hidden[2])
+                data.push(0)
+            }
+        }
+    }
+    pix.Raster { w, h, layout: .Rgba, data }
+}
+
+test "hidden colours do not change the chroma of visible pixels" {
+    provide { std.tasks.PoolTasks } {
+        let hidden_red = bands_of(.Packed(spotted(32, 32, [255, 0, 0])))
+        let hidden_teal = bands_of(.Packed(spotted(32, 32, [0, 255, 255])))
+        let all_red: Vec<u8> = []
+        for _ in 0..32 * 32 {
+            all_red.push(255)
+            all_red.push(0)
+            all_red.push(0)
+            all_red.push(255)
+        }
+        let red = bands_of(.Packed(pix.Raster { w: 32, h: 32, layout: .Rgba, data: all_red }))
+        for band in 0..hidden_red.len() / 768 {
+            for k in 512..768 {
+                let i = band * 768 + k
+                assert hidden_red[i] == hidden_teal[i]
+                assert (hidden_red[i].to_i32() - red[i].to_i32()).abs() <= 1
+            }
+        }
+    }
+}
+
+test "higher quality costs more and errs less" {
+    provide { std.tasks.PoolTasks } {
+        let pixels = pix.Pixels.Packed(sample_picture(200, 160) { _ => 255 })
+        let source = bands_of(pixels)
+        let (size, error): (u64, u64) = (0, std.u64.MAX)
+        for quality in [10u32, 50, 80, 95] {
+            let (bytes, own) = encode_lossy(pixels, Options { quality }, true)?
+            let planes = own.get()?
+            let sum: u64 = 0
+            for i in 0..source.len() {
+                let d = source[i].to_i64() - planes.bands[i / (384 * planes.across)][i % (384 * planes.across)].to_i64()
+                sum += (d * d).to_u64()
+            }
+            assert bytes.len() > size && sum < error
+            size = bytes.len()
+            error = sum
+        }
+    }
+}
+
+test "tokens and single bits give the same bytes" {
+    let probs: [u8; 200] = [0; 200]
+    for i in 0..200 { probs[i] = (scramble(i) | 1).to_u8() }
+    let steps = Steps.of(probs)
+    let (one, two, three): (Coder, Coder, Coder) = (Coder.new(0), Coder.new(0), Coder.new(0))
+    let (a, b): (Vec<i16>, Vec<i16>) = ([], [])
+    for i in 0..20000u64 {
+        let (at, bit) = (scramble(i + 7) % 200, scramble(i + 9) % 5 < i / 5000)
+        let token = 2 * probs[at].to_i16() + if bit { 1 } else { 0 }
+        a.push(token)
+        if i < 15000 { b.push(token) }
+        one.put(bit, probs[at].to_u32())
+    }
+    write_both(mut two, mut three, a, b, steps)
+    write_tokens(mut three, a[15000..], steps)
+    let bytes = one.finish()
+    assert two.finish() == bytes
+    assert three.finish() == bytes
+}
+
+test "a stream that is written in pieces gives the bytes of one coder" {
+    let probs: [u8; 200] = [0; 200]
+    for i in 0..200 { probs[i] = (scramble(i) | 1).to_u8() }
+    let steps = Steps.of(probs)
+    // Seed, tokens, and how many of 256 bits are 1 whatever their probability says, which makes long carries.
+    for (seed, length, skew) in [(1u64, 9000u64, 0u64), (2, 30000, 256), (3, 700, 100), (4, 0, 0), (5, 50000, 200)] {
+        let (whole, cut) = (Coder.new(0), Coder.new(0))
+        whole.put_bits(5, 3)
+        cut.put_bits(5, 3)
+        let all: Vec<i16> = []
+        let pieces: Vec<Tape> = []
+        for _ in 0..8 { pieces.push(Tape.new()) }
+        for i in 0..length {
+            let p = probs[scramble(i + seed) % 200]
+            let bit = if scramble(i * 3 + seed) % 256 < skew { true } else { scramble(i * 5 + seed) % 256 >= p.to_u64() }
+            let token = 2 * p.to_i16() + if bit { 1 } else { 0 }
+            all.push(token)
+            let k = i * 8 / length
+            pieces[k].room(1)
+            pieces[k].buffer[pieces[k].len] = token
+            pieces[k].len += 1
+        }
+        write_tokens(mut whole, all, steps)
+        provide { std.tasks.PoolTasks } { write_apart(mut cut, pieces, steps) }
+        assert whole.finish() == cut.finish()
+    }
+}
+
+test "the result does not depend on the number of threads" {
+    let raster = sample_picture(330, 250) { i => (i / 700).to_u8() }
+    let alone = provide { std.tasks.Tasks.Deterministic } { encode(.Packed(raster.clone()), Options {})? }
+    let together = provide { std.tasks.PoolTasks } { encode(.Packed(raster.clone()), Options {})? }
+    assert alone == together
+}

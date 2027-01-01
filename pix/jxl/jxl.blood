@@ -1,0 +1,64 @@
+/// JPEG XL. `probe` reads the image header from a bare codestream or a box container, `decode` the pixels, and `samples` the
+/// numbers behind them.
+namespace pix.jxl
+
+pub fn sniff(bytes: [u8]) -> bool { is_bare(bytes) || is_container(bytes) }
+
+pub fn probe(bytes: [u8]) -> pix.Info fails { pix.Error } {
+    if whole_stream(bytes)? is .Some(stream) { return info_of(Header.basics(stream)?) }
+    let stream = join_parts(bytes)?
+    info_of(Header.basics(stream.view_of())?)
+}
+
+priv fn info_of(h: Header) -> pix.Info {
+    pix.Info {
+        w: h.w,
+        h: h.h,
+        has_alpha: h.has_alpha(),
+        orientation: pix.Orientation.from_exif(h.orientation),
+    }
+}
+
+/// The first frame that is meant to be seen, with all that it builds on. A CMYK picture comes as sRGB.
+pub fn decode(bytes: [u8], options: pix.Options) -> pix.Image needs { std.tasks.Tasks } fails { pix.Error } {
+    if whole_stream(bytes)? is .Some(stream) { return decode_stream(stream, options)? }
+    let stream = join_parts(bytes)?
+    decode_stream(stream.view_of(), options)?
+}
+
+priv fn decode_stream(stream: [u8], options: pix.Options) -> pix.Image needs { std.tasks.Tasks } fails { pix.Error } {
+    // The size is checked before the rest of the header, which may hold a large profile.
+    let size = Header.basics(stream)?
+    options.admit(size.w, size.h)?
+    let r = Bits { data: stream }
+    let h = Header.read(mut r)?
+    let raster = decode_picture(mut r, h, options)?
+    pix.Image {
+        pixels: .Packed(move raster),
+        full_w: h.w,
+        full_h: h.h,
+        orientation: pix.Orientation.from_exif(h.orientation),
+        icc: if h.inks() { [] } else if h.color.profile && !h.xyb { h.icc.clone() } else { h.output().to_profile() },
+    }
+}
+
+/// The samples of a picture as the file has them, row by row without padding: not turned, in the file's own colours, without
+/// channels other than those.
+pub struct Samples {
+    pub w: u32,
+    pub h: u32,
+    /// Samples of a pixel: 1 for gray pictures, otherwise 3.
+    pub channels: u64,
+    pub data: Vec<u16>,
+}
+
+/// The first frame that is meant to be seen, for files that keep measurements in JPEG XL. Whole numbers of up to 16 bits come
+/// as they are stored, those of 10 bits from 0 to 1023; if they are not stored exactly, they are rounded. Floating point
+/// numbers are multiplied by `scale`, rounded and held within 0 to 65535. Fails with `Unsupported` for longer whole numbers,
+/// and for lossy files whose colours are XYB, gray with another white than that of sRGB, or described by a profile alone.
+/// If the file holds more than one such picture, `parts` is their number: it keeps many small ones from adding up to hours.
+pub fn samples(bytes: [u8], scale: f32, options: pix.Options, parts: u64 = 1) -> Samples needs { std.tasks.Tasks } fails { pix.Error } {
+    if whole_stream(bytes)? is .Some(stream) { return samples_of(stream, scale, options, parts)? }
+    let stream = join_parts(bytes)?
+    samples_of(stream.view_of(), scale, options, parts)?
+}

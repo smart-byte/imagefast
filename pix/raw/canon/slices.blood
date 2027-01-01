@@ -1,0 +1,35 @@
+/// CR2: puts the lossless JPEG's samples back where the camera took them from. The camera cuts the
+/// sensor into vertical slices and feeds them to the encoder one after another, so rows of the JPEG
+/// have nothing to do with rows of the picture.
+namespace pix.raw.canon
+
+/// Files with rows of this many samples start with two that belong to no photosite.
+priv const LEADING_WIDTH: u64 = 3984
+
+priv fn slices_of(dir: pix.ifd.Directory) -> pix.ljpeg.Columns {
+    let count = dir.number(TAG_SLICES) ?? 0
+    if count == 0 { return pix.ljpeg.Columns { count: 0, width: 0 } }
+    pix.ljpeg.Columns { count, width: dir.number_at(TAG_SLICES, 1) ?? 0 }
+}
+
+/// The samples of a strip as a picture of `h` rows of `w`.
+priv fn decode_strip(strip: [u8], cut: pix.ljpeg.Columns, w: u64, h: u64) -> Vec<u16> needs { std.tasks.Tasks } fails { pix.Error } {
+    let out: Vec<u16> = Vec.filled<u16>(w * h, 0)
+    pix.ljpeg.decode_columns_into(strip, mut out.view_of_mut(), w, h, cut)?
+    out
+}
+
+/// The samples of a full-size file.
+priv fn read_full(strip: [u8], head: pix.ljpeg.Header, cut: pix.ljpeg.Columns, w: u64, h: u64) -> Vec<u16>
+    needs { std.tasks.Tasks } fails { pix.Error }
+{
+    // Every sample takes at least a bit, so a small file cannot ask for a large buffer. Nor can a small picture.
+    if head.row() * head.rows() / 8 > strip.len() || head.row() * head.rows() / 2 > w * h { fail .Malformed }
+    let samples = decode_strip(strip, cut, w, h)?
+    if w == LEADING_WIDTH {
+        std.slice.copy_within(mut samples.view_of_mut(), 0, 2, w * h - 2)
+        samples[w * h - 2] = 0
+        samples[w * h - 1] = 0
+    }
+    samples
+}

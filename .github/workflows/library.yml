@@ -1,0 +1,51 @@
+name: Library
+
+# Tests the library on every system that it is released for, and builds and tries the files of a release there.
+# The npm package in js/ has ci.yml.
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['js/**', 'site/**', '**.md']
+  pull_request:
+    paths-ignore: ['js/**', 'site/**', '**.md']
+  workflow_call: # by release-library.yml, which publishes the files
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-26]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/blood
+      - run: blood check
+      - run: blood lint
+      - run: blood test --engine native --release
+      - run: .github/release.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.runner }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: js/.nvmrc
+      - uses: ./.github/actions/blood
+      - run: .github/release.sh web
+      - uses: actions/upload-artifact@v7
+        with:
+          name: web
+          path: dist/*.tar.gz
+          if-no-files-found: error

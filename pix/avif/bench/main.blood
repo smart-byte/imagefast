@@ -1,0 +1,91 @@
+/// Runs the AVIF decoder:
+///
+/// - `avif LIB decode FILE --want N` measures the time, `--dump OUT` keeps the RGBA pixels.
+/// - `avif LIB info FILE..` prints what `probe` and `decode` say about each file.
+/// - `avif LIB planes FILE OUT` writes the planes of the picture one after the other, alpha last.
+/// - `avif LIB upright FILE OUT` writes the picture as RGBA after `pix.resize.orient`, converted to sRGB.
+/// - `avif LIB fuzz FILE COUNT FIRST` and `avif LIB cut FILE` decode damaged copies and every shorter length, which must
+///   end in a picture or an error. The slowest one is reported.
+namespace pix.avif.bench
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("${line}\n")? }
+
+priv fn info(path: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let file = std.sys.Fs.read(path)?
+    let probed = match try pix.avif.probe(file) {
+        .Err(e) => "probe=${e}",
+        .Ok(i) => "probe=${i.w}x${i.h} alpha=${i.has_alpha} ${i.orientation}",
+    }
+    match try pix.avif.decode(file, pix.Options {}) {
+        .Err(e) => say("${path} ${probed} decode=${e}")?,
+        .Ok(image) => {
+            let kind = match image.pixels {
+                .Packed(r) => "${r.layout} ${r.w}x${r.h}",
+                .Planar(y) => "Yuv ${y.w}x${y.h}/${y.cb.w}x${y.cb.h} ${y.matrix} full=${y.full_range} alpha=${y.alpha.is_some()}",
+            }
+            say("${path} ${probed} decode=${kind} icc=${image.icc.len()} exif=${(pix.avif.exif(file) ?? []).len()}")?
+        },
+    }
+}
+
+/// Decodes `count` variants of a file and says how many gave a picture and how long the slowest took.
+priv fn trial(path: str, count: u64, make: u64 -> Vec<u8> from {}) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let good: u64 = 0
+    let probed: u64 = 0
+    let slowest: u64 = 0
+    let worst: u64 = 0
+    for n in 0..count {
+        let bad = make(n)
+        let start = std.perf.now_ns()
+        if (try pix.avif.probe(bad)) is .Ok(_) { probed += 1 }
+        if (try pix.avif.decode(bad, pix.Options { max_pixels: 20_000_000 })) is .Ok(_) { good += 1 }
+        let took = std.perf.now_ns() - start
+        if took > slowest {
+            slowest = took
+            worst = n
+        }
+    }
+    say("${path}: ${count} damaged files, ${probed} probed, ${good} gave a picture, none a trap; slowest ${slowest / 1000000} ms (number ${worst})")?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, pix.harness.Error, pix.Error }
+{
+    provide { std.tasks.PoolTasks } {
+        let job = pix.harness.Job.parse(std.os.args())?
+        if job.args[0] == "info" {
+            for path in job.args[1..] { info(path)? }
+            return 0
+        }
+        let file = std.sys.Fs.read(job.args[1])?
+        match job.args[0] {
+            "planes" => {
+                let image = pix.avif.decode(file, pix.Options { long_edge: job.want })?
+                let out: Vec<u8> = []
+                match image.pixels {
+                    .Packed(r) => out.push_bytes(r.data),
+                    .Planar(y) => {
+                        for p in [y.y.data, y.cb.data, y.cr.data] { out.push_bytes(p) }
+                        if y.alpha is .Some(a) { out.push_bytes(a.data) }
+                    },
+                }
+                std.sys.Fs.write(job.args[2], out)?
+                say("${image.full_w}x${image.full_h} ${image.orientation}")?
+            },
+            "upright" => {
+                let image = pix.avif.decode(file, pix.Options { long_edge: job.want })?
+                let r = pix.resize.orient(pix.color.into_rgba(move image.pixels), image.orientation)
+                if image.icc.len() > 0 { pix.icc.to_srgb(mut r, image.icc)? }
+                std.sys.Fs.write(job.args[2], r.data)?
+                say("${r.w}x${r.h}")?
+            },
+            "fuzz" => {
+                let first = job.number(3)?
+                trial(job.args[1], job.number(2)?.to_u64()) { n => pix.harness.damaged(file, first + n.to_u32()) }?
+            },
+            "cut" => trial(job.args[1], file.len()) { n => file[0..n].to_vec() }?,
+            _ => pix.harness.decode(job, "pix.avif") { bytes, options => try pix.avif.decode(bytes, options) }?,
+        }
+        0
+    }
+}

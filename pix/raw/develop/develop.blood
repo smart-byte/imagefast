@@ -1,0 +1,177 @@
+/// Turns a sensor into 8-bit sRGB: checks the sensor, picks the size and runs the bands.
+namespace pix.raw.develop
+
+/// The picture in the samples and how to read it, shared by every band. Rows and columns count
+/// from the crop's corner.
+pub struct Job {
+    x: u64,
+    y: u64,
+    w: u64,
+    h: u64,
+    /// Samples per stored row.
+    stride: u64,
+    /// Black level at each position of a 2x2 tile that starts at the crop's corner.
+    black: [u16; 4],
+    /// Counts above black to balanced linear light, for red, green and blue.
+    scale: [f32; 3],
+    /// Colours of a repeating tile that starts at the crop's corner; `period` is its side.
+    period: u64,
+    tile: [u8; 36],
+}
+
+/// Colour of the photosite in row `y` and column `x`.
+@inline
+pub fn Job.color(j: Job, y: u64, x: u64) -> u64 { j.tile[(y % j.period) * j.period + x % j.period].to_u64() }
+
+@inline
+pub fn Job.black_at(j: Job, y: u64, x: u64) -> u16 { j.black[(y & 1) * 2 + (x & 1)] }
+
+/// The count at which the photosite in row `y` and column `x` has balanced light of 1, as a full green one. Red and blue go on
+/// beyond it, and nothing in green matches that. A block or an edge that lies half in an overexposed sky would turn pink,
+/// so samples stop there before they are mixed.
+pub fn Job.ceiling(j: Job, y: u64, x: u64) -> u16 { ceiling_of(j.black_at(y, x).to_f32(), j.scale[j.color(y, x)]) }
+
+/// Black level of rows and blocks that hold all four positions.
+pub fn Job.mean_black(j: Job) -> f32 { (j.black[0].to_f32() + j.black[1].to_f32() + j.black[2].to_f32() + j.black[3].to_f32()) * 0.25 }
+
+/// The job for `w` by `h` photosites inside of this one's, from row `y` and column `x` on.
+pub fn Job.within(j: Job, x: u64, y: u64, w: u64, h: u64) -> Job {
+    let out = Job { x: j.x + x, y: j.y + y, w, h, ..j }
+    for k in 0..4u64 { out.black[k] = j.black_at(y + k / 2, x + k % 2) }
+    for k in 0..j.period * j.period { out.tile[k] = j.color(y + k / j.period, x + k % j.period).to_u8() }
+    out
+}
+
+/// Balanced means of counts above black, from sums and weights by colour. A colour without weight takes the value of green,
+/// or of what there is.
+pub fn Job.balanced(j: Job, sum: [f32; 3], weight: [f32; 3]) -> [f32; 3] {
+    let any = if weight[1] > 0.0 { 1u64 } else if weight[0] > 0.0 { 0u64 } else { 2u64 }
+    let out: [f32; 3] = [0.0; 3]
+    for k in 0..3u64 {
+        let from = if weight[k] > 0.0 { k } else { any }
+        out[k] = sum[from] / weight[from] * j.scale[from]
+    }
+    out
+}
+
+priv fn ceiling_of(black: f32, scale: f32) -> u16 { (black + 1.0 / scale + 0.5).to_u16() }
+
+/// Sensor rows that a task develops.
+priv const BAND: u64 = 128
+
+/// The job for an area of the samples. Checks that the arrays match the sizes and that the levels make sense.
+pub fn Job.of(s: pix.raw.sensor.Sensor, c: pix.raw.sensor.Area) -> Job fails { pix.Error } {
+    if c.w == 0 || c.h == 0 { fail .Malformed }
+    if c.x.to_u64() + c.w.to_u64() > s.w.to_u64() || c.y.to_u64() + c.h.to_u64() > s.h.to_u64() { fail .Malformed }
+    let planes: u64 = if s.mosaic is .Full { 3 } else { 1 }
+    if s.samples.len() != s.w.to_u64() * s.h.to_u64() * planes { fail .Malformed }
+    let j = Job {
+        x: c.x.to_u64(), y: c.y.to_u64(), w: c.w.to_u64(), h: c.h.to_u64(), stride: s.w.to_u64() * planes,
+        black: [0; 4], scale: [0.0; 3], period: 1, tile: [1; 36],
+    }
+    for k in 0..4u64 { j.black[k] = s.black[((j.y + k / 2) & 1) * 2 + ((j.x + k) & 1)] }
+    let range = s.white.to_f32() - j.mean_black()
+    if !(range >= 1.0) { fail .Malformed }
+    for i in 0..3u64 {
+        if !(s.gains[i] > 1e-3 && s.gains[i] < 1e3) { fail .Malformed }
+        j.scale[i] = s.gains[i] / range
+    }
+    match s.mosaic {
+        .Bayer(p) => {
+            j.period = 2
+            for k in 0..4u64 { j.tile[k] = p[((j.y + k / 2) & 1) * 2 + ((j.x + k) & 1)] }
+        },
+        .XTrans(p) => {
+            j.period = 6
+            for k in 0..36u64 { j.tile[k] = p[(j.y + k / 6) % 6 * 6 + (j.x + k) % 6] }
+        },
+        .Full | .Mono => {},
+    }
+    for t in j.tile { if t > 2 { fail .Malformed } }
+    j
+}
+
+/// Develops a sensor to 8-bit sRGB in the look of the cameras' own previews, cropped and unrotated.
+pub fn develop(sensor: pix.raw.sensor.Sensor, options: pix.Options) -> pix.Raster needs { std.tasks.Tasks } fails { pix.Error } {
+    develop_as(sensor, options, Look {})?
+}
+
+/// Develops a sensor in the given look.
+pub fn develop_as(sensor: pix.raw.sensor.Sensor, options: pix.Options, look: Look) -> pix.Raster needs { std.tasks.Tasks } fails { pix.Error } {
+    options.admit(sensor.crop.w, sensor.crop.h)?
+    let job = Job.of(sensor, sensor.crop)?
+    let lit = lit_by(sensor, job)?
+    let m = camera_to_srgb(sensor.from_xyz) ?? camera_to_srgb(pix.raw.matrix.typical().from_xyz) ?? { fail .Malformed }
+    let baseline = if look.exposure == look.exposure { std.num.clamp(look.exposure, -8.0, 8.0) } else { 0.0 }
+    // What a tone map adds is part of its light.
+    if sensor.tones is .Some(t) { baseline -= t.exposure }
+    let fixed = look.metering is .Fixed || (look.curve is .Camera && sensor.has_own_curve())
+    let exposure = if fixed { baseline } else { metered(sensor, job, lit, m, look, baseline)? }
+    let method = Method.of(job, sensor.mosaic)
+    let n = method.reduction(job, options)
+    let (x, y): (u64, u64) = if method is .XTrans(c) && n > 1 { (c.x, c.y) } else { (0, 0) }
+    let (w, h) = ((job.w - x) / n, (job.h - y) / n)
+    let tones = Tones.of(sensor, m, (job.x + x, job.y + y), (n.to_f64(), n.to_f64()))?
+    let finish = Finish.of(m, sensor.gains, look.curve, exposure, tones)
+    let data = Vec.zeroed_u8(w * h * 3)
+    if sensor.bend is .Some(b) {
+        straighten(sensor, b, lit, method, finish, n, (job.x + x, job.y + y), w, mut data)
+    } else {
+        let rows = std.num.max(BAND / n, 1)
+        std.tasks.par_for_chunks_mut<u8>(mut data.view_of_mut(), w * 3 * rows) { band, mut chunk =>
+            write_band<u8>(sensor, job, method, finish, n, band * rows, mut chunk)
+        }
+    }
+    pix.Raster { w: w.to_u32(), h: h.to_u32(), layout: .Rgb, data }
+}
+
+/// Stops to add so that the picture gets the brightness that the look asks for; `m` is `camera_to_srgb`.
+priv fn metered(s: pix.raw.sensor.Sensor, j: Job, lit: Job, m: [f32; 9], look: Look, baseline: f32) -> f32 fails { pix.Error } {
+    let tones = Tones.of(s, m, (j.x, j.y), Meter.cell_size(j))?
+    match look.metering {
+        .Preview(luma) if luma > DARKEST && luma < BRIGHTEST => Meter.read(s, j, lit, tones, m, 0.0).matching(look.curve, luma, baseline),
+        _ => Meter.read(s, j, lit, tones, m, baseline).scene(baseline),
+    }
+}
+
+/// Develops the rows from `at` on that fill `out`, `n` photosites per side of a pixel.
+priv fn write_band<T: Output>(s: pix.raw.sensor.Sensor, j: Job, method: Method, f: Finish, n: u64, at: u64, mut out: [T]) {
+    match method {
+        .Sampled => sampled_band<T>(s, j, f, n, at, mut out),
+        .Plain => plain_band<T>(s, j, f, n, at, mut out),
+        .Bayer => if n == 1 { bayer_band<T>(s.samples, j, f, at, mut out) } else { bayer_reduced<T>(s, j, f, n, at, mut out) },
+        .XTrans(c) => if n == 1 { xtrans_band<T>(s, j, f, at, mut out) } else { xtrans_reduced<T>(s, j, c, f, n, at, mut out) },
+    }
+}
+
+/// How the photosites become pixels.
+@derive(Copy)
+pub enum Method { Sampled, Plain, Bayer, XTrans(Cells) }
+
+/// Side of the smallest picture that the fast methods take: their reflections must stay inside.
+priv const SMALL: u64 = 2 * PAD
+
+pub fn Method.of(j: Job, m: pix.raw.sensor.Mosaic) -> Method {
+    if m is .Full | .Mono { return .Sampled }
+    if j.w < SMALL || j.h < SMALL { return .Plain }
+    let t = j.tile
+    if j.period == 2 {
+        // Green on one diagonal, red and blue on the other.
+        let regular = (t[0] == 1 && t[3] == 1 && t[1] + t[2] == 2 && t[1] != 1) || (t[1] == 1 && t[2] == 1 && t[0] + t[3] == 2 && t[0] != 1)
+        return if regular { .Bayer } else { .Plain }
+    }
+    if cell_shift(j) is .Some(c) { .XTrans(c) } else { .Plain }
+}
+
+/// Photosites per side of an output pixel: the largest that the method offers and the caller's longest edge allows, if whole
+/// blocks of that size leave out at most a 32nd of either side.
+pub fn Method.reduction(m: Method, j: Job, o: pix.Options) -> u64 {
+    let (x, y, step) = match m { .Sampled | .Plain => (0u64, 0u64, 1u64), .Bayer => (0u64, 0u64, 2u64), .XTrans(c) => (c.x, c.y, 3u64) }
+    let n = std.num.min(o.reduction(j.w.to_u32(), j.h.to_u32()).to_u64(), std.num.min(j.w, j.h)) / step * step
+    while n > 1 {
+        let (w, h) = ((j.w - x) / n, (j.h - y) / n)
+        if std.num.max(w, h) >= o.long_edge.to_u64() && (j.w - w * n) * 32 <= j.w && (j.h - h * n) * 32 <= j.h { return n }
+        n -= step
+    }
+    1
+}

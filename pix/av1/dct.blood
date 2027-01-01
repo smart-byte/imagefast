@@ -1,0 +1,208 @@
+/// One-dimensional inverse cosine transforms (AV1 section 7.13.2.3) on eight columns at once.
+///
+/// Each size runs the next smaller one on its even inputs and adds a part of its own from the odd ones. Every sum is
+/// clipped, as the standard asks for, so results are exact for all streams.
+namespace pix.av1
+
+/// Turns the entries `i` and `j`, stored in the order `(j, i)`.
+@inline(always)
+priv fn spin<V: Lanes + std.Copy>(mut t: [V; 32], i: u64, j: u64, c: i32, s: i32) {
+    let (a, b) = t[j & 31].turn(t[i & 31], c, s)
+    t[i & 31] = a
+    t[j & 31] = b
+}
+
+/// The same with the sign of entry `i` changed.
+@inline(always) @overflow(wrap)
+priv fn spin_back<V: Lanes + std.Copy>(mut t: [V; 32], i: u64, j: u64, c: i32, s: i32) {
+    let (a, b) = Lanes.zero<V>().less(t[i & 31]).turn(t[j & 31], c, s)
+    t[i & 31] = a
+    t[j & 31] = b
+}
+
+/// Entry `i` becomes the clipped sum and entry `j` the clipped difference.
+@inline(always) @overflow(wrap)
+priv fn cross<V: Lanes + std.Copy>(mut t: [V; 32], l: Limits, i: u64, j: u64) {
+    let (a, b) = (t[i & 31], t[j & 31])
+    t[i & 31] = a.sum(b, l)
+    t[j & 31] = a.difference(b, l)
+}
+
+@inline(always)
+priv fn halve<V: Lanes + std.Copy>(mut t: [V; 32], i: u64, j: u64) {
+    let (a, b) = eighth_turn(t[j & 31], t[i & 31])
+    t[i & 31] = a
+    t[j & 31] = b
+}
+
+@inline(always)
+priv fn set2<V: Lanes + std.Copy>(mut t: [V; 32], i: u64, j: u64, v: (V, V)) {
+    t[i & 31] = v.0
+    t[j & 31] = v.1
+}
+
+@inline(always) @overflow(wrap)
+priv fn dct4<V: Lanes + std.Copy>(a: V, b: V, c: V, d: V, l: Limits) -> [V; 4] {
+    let (t1, t0) = eighth_turn(a, c)
+    let (t2, t3) = b.turn(d, 1567, 3784)
+    [t0.sum(t3, l), t1.sum(t2, l), t1.difference(t2, l), t0.difference(t3, l)]
+}
+
+@inline(always) @overflow(wrap)
+priv fn dct8<V: Lanes + std.Copy>(v: [V; 8], l: Limits) -> [V; 8] {
+    let e = dct4(v[0], v[2], v[4], v[6], l)
+    let (a4, a7) = v[1].turn(v[7], 799, 4017)
+    let (a5, a6) = v[5].turn(v[3], 3406, 2276)
+    let (b5, b6) = (a4.difference(a5, l), a7.difference(a6, l))
+    let (t4, t7) = (a4.sum(a5, l), a7.sum(a6, l))
+    let (t5, t6) = eighth_turn(b6, b5)
+    [
+        e[0].sum(t7, l), e[1].sum(t6, l), e[2].sum(t5, l), e[3].sum(t4, l),
+        e[3].difference(t4, l), e[2].difference(t5, l), e[1].difference(t6, l), e[0].difference(t7, l),
+    ]
+}
+
+@inline(always) @overflow(wrap)
+priv fn dct16<V: Lanes + std.Copy>(v: [V; 16], l: Limits) -> [V; 16] {
+    let e = dct8([v[0], v[2], v[4], v[6], v[8], v[10], v[12], v[14]], l)
+    let t = [Lanes.zero<V>(); 32]
+    set2(mut t, 0, 7, v[1].turn(v[15], 401, 4076))
+    set2(mut t, 1, 6, v[9].turn(v[7], 3166, 2598))
+    set2(mut t, 2, 5, v[5].turn(v[11], 1931, 3612))
+    set2(mut t, 3, 4, v[13].turn(v[3], 3920, 1189))
+    cross(mut t, l, 0, 1)
+    cross(mut t, l, 3, 2)
+    cross(mut t, l, 4, 5)
+    cross(mut t, l, 7, 6)
+    spin(mut t, 1, 6, 1567, 3784)
+    spin_back(mut t, 2, 5, 1567, 3784)
+    cross(mut t, l, 0, 3)
+    cross(mut t, l, 1, 2)
+    cross(mut t, l, 7, 4)
+    cross(mut t, l, 6, 5)
+    halve(mut t, 2, 5)
+    halve(mut t, 3, 4)
+    let out = [Lanes.zero<V>(); 16]
+    for i in 0..8 {
+        out[i] = e[i].sum(t[7 - i], l)
+        out[15 - i] = e[i].difference(t[7 - i], l)
+    }
+    out
+}
+
+@inline(always) @overflow(wrap)
+priv fn dct32<V: Lanes + std.Copy>(v: [V; 32], l: Limits) -> [V; 32] {
+    let e = dct16([
+        v[0], v[2], v[4], v[6], v[8], v[10], v[12], v[14], v[16], v[18], v[20], v[22], v[24], v[26], v[28], v[30],
+    ], l)
+    let t = [Lanes.zero<V>(); 32]
+    set2(mut t, 0, 15, v[1].turn(v[31], 201, 4091))
+    set2(mut t, 1, 14, v[17].turn(v[15], 3035, 2751))
+    set2(mut t, 2, 13, v[9].turn(v[23], 1751, 3703))
+    set2(mut t, 3, 12, v[25].turn(v[7], 3857, 1380))
+    set2(mut t, 4, 11, v[5].turn(v[27], 995, 3973))
+    set2(mut t, 5, 10, v[21].turn(v[11], 3513, 2106))
+    set2(mut t, 6, 9, v[13].turn(v[19], 2440, 3290))
+    set2(mut t, 7, 8, v[29].turn(v[3], 4052, 601))
+    for i in [0u64, 4, 8, 12] {
+        cross(mut t, l, i, i + 1)
+        cross(mut t, l, i + 3, i + 2)
+    }
+    spin(mut t, 1, 14, 799, 4017)
+    spin_back(mut t, 2, 13, 799, 4017)
+    spin(mut t, 5, 10, 3406, 2276)
+    spin_back(mut t, 6, 9, 3406, 2276)
+    for i in [0u64, 8] {
+        cross(mut t, l, i, i + 3)
+        cross(mut t, l, i + 1, i + 2)
+        cross(mut t, l, i + 7, i + 4)
+        cross(mut t, l, i + 6, i + 5)
+    }
+    spin(mut t, 2, 13, 1567, 3784)
+    spin(mut t, 3, 12, 1567, 3784)
+    spin_back(mut t, 4, 11, 1567, 3784)
+    spin_back(mut t, 5, 10, 1567, 3784)
+    for i in 0..4 {
+        cross(mut t, l, i, 7 - i)
+        cross(mut t, l, 15 - i, 8 + i)
+    }
+    for i in 4..8 { halve(mut t, i, 15 - i) }
+    let out = [Lanes.zero<V>(); 32]
+    for i in 0..16 {
+        out[i] = e[i].sum(t[15 - i], l)
+        out[31 - i] = e[i].difference(t[15 - i], l)
+    }
+    out
+}
+
+/// Only the first 32 inputs of the 64-point transform can be other than zero.
+@inline(always) @overflow(wrap)
+priv fn dct64<V: Lanes + std.Copy>(v: [V; 32], l: Limits) -> [V; 64] {
+    let zero = Lanes.zero<V>()
+    let e = dct32([
+        v[0], v[2], v[4], v[6], v[8], v[10], v[12], v[14], v[16], v[18], v[20], v[22], v[24], v[26], v[28], v[30],
+        zero, zero, zero, zero, zero, zero, zero, zero, zero, zero, zero, zero, zero, zero, zero, zero,
+    ], l)
+    let t = [zero; 32]
+    set2(mut t, 0, 31, v[1].turn(zero, 101, 4095))
+    set2(mut t, 1, 30, zero.turn(v[31], 2967, 2824))
+    set2(mut t, 2, 29, v[17].turn(zero, 1660, 3745))
+    set2(mut t, 3, 28, zero.turn(v[15], 3822, 1474))
+    set2(mut t, 4, 27, v[9].turn(zero, 897, 3996))
+    set2(mut t, 5, 26, zero.turn(v[23], 3461, 2191))
+    set2(mut t, 6, 25, v[25].turn(zero, 2359, 3349))
+    set2(mut t, 7, 24, zero.turn(v[7], 4036, 700))
+    set2(mut t, 8, 23, v[5].turn(zero, 501, 4065))
+    set2(mut t, 9, 22, zero.turn(v[27], 3229, 2520))
+    set2(mut t, 10, 21, v[21].turn(zero, 2019, 3564))
+    set2(mut t, 11, 20, zero.turn(v[11], 3948, 1092))
+    set2(mut t, 12, 19, v[13].turn(zero, 1285, 3889))
+    set2(mut t, 13, 18, zero.turn(v[19], 3659, 1842))
+    set2(mut t, 14, 17, v[29].turn(zero, 2675, 3102))
+    set2(mut t, 15, 16, zero.turn(v[3], 4085, 301))
+    for i in [0u64, 4, 8, 12, 16, 20, 24, 28] {
+        cross(mut t, l, i, i + 1)
+        cross(mut t, l, i + 3, i + 2)
+    }
+    spin(mut t, 1, 30, 401, 4076)
+    spin_back(mut t, 2, 29, 401, 4076)
+    spin(mut t, 5, 26, 3166, 2598)
+    spin_back(mut t, 6, 25, 3166, 2598)
+    spin(mut t, 9, 22, 1931, 3612)
+    spin_back(mut t, 10, 21, 1931, 3612)
+    spin(mut t, 13, 18, 3920, 1189)
+    spin_back(mut t, 14, 17, 3920, 1189)
+    for i in [0u64, 8, 16, 24] {
+        cross(mut t, l, i, i + 3)
+        cross(mut t, l, i + 1, i + 2)
+        cross(mut t, l, i + 7, i + 4)
+        cross(mut t, l, i + 6, i + 5)
+    }
+    for i in 2..4 {
+        spin(mut t, i, 31 - i, 799, 4017)
+        spin_back(mut t, i + 2, 29 - i, 799, 4017)
+        spin(mut t, i + 8, 23 - i, 3406, 2276)
+        spin_back(mut t, i + 10, 21 - i, 3406, 2276)
+    }
+    for i in 0..4 {
+        cross(mut t, l, i, 7 - i)
+        cross(mut t, l, 15 - i, 8 + i)
+        cross(mut t, l, 16 + i, 23 - i)
+        cross(mut t, l, 31 - i, 24 + i)
+    }
+    for i in 4..8 {
+        spin(mut t, i, 31 - i, 1567, 3784)
+        spin_back(mut t, i + 4, 27 - i, 1567, 3784)
+    }
+    for i in 0..8 {
+        cross(mut t, l, i, 15 - i)
+        cross(mut t, l, 31 - i, 16 + i)
+    }
+    for i in 8..16 { halve(mut t, i, 31 - i) }
+    let out = [zero; 64]
+    for i in 0..32 {
+        out[i] = e[i].sum(t[31 - i], l)
+        out[63 - i] = e[i].difference(t[31 - i], l)
+    }
+    out
+}

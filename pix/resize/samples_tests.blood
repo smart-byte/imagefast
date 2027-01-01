@@ -1,0 +1,40 @@
+namespace pix.resize
+
+/// Samples of `8 + extra` bits. The last one is the largest, which must not wrap.
+priv fn deep_noise(n: u64, extra: u64) -> Vec<i16> {
+    let top = (256u64 << extra) - 1
+    let out: Vec<i16> = [((i * 2654435761 >> 7) & top).to_i16() for i in 0..n]
+    out[n - 1] = top.to_i16()
+    out
+}
+
+test "rounding to 8 bits equals the plain form at every length" {
+    for extra in [0u64, 2, 4] {
+        for n in 1..50u64 {
+            let src = deep_noise(n, extra)
+            let out = Vec.filled<u8>(n, 0)
+            round_samples(src, extra, mut out)
+            for i in 0..n { assert out[i].to_u64() == std.num.min((src[i].to_u64() + (1 << extra) / 2) >> extra, 255) }
+        }
+    }
+}
+
+test "averages of deep samples are what adding up gives" {
+    for (w, across, rows, extra) in [(70u64, 1u64, 2u64, 0u64), (131, 2, 4, 2), (64, 3, 8, 4), (131, 3, 5, 4), (9, 0, 2, 2), (40, 1, 1, 0), (1, 3, 8, 4)] {
+        let (stride, k) = (w + 5, 1u64 << across)
+        let src = deep_noise(stride * rows, extra)
+        let sums = Vec.filled<i16>(w, 0)
+        let out = Vec.filled<u8>(shrunk(w, across), 0)
+        average_samples(src, stride, rows, across, extra, mut sums, mut out)
+        for x in 0..out.len() {
+            let (sum, n) = (0u64, 0u64)
+            for r in 0..rows {
+                for c in x * k..std.num.min(w, (x + 1) * k) {
+                    sum += src[r * stride + c].to_u64()
+                    n += 1 << extra
+                }
+            }
+            assert out[x].to_u64() == std.num.min((sum + n / 2) / n, 255)
+        }
+    }
+}

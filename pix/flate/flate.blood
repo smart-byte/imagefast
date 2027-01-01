@@ -1,0 +1,36 @@
+/// zlib streams (RFC 1950), one at a time.
+namespace pix.flate
+
+/// Inflates a zlib stream into `out` and returns how many bytes it wrote. The header and the Adler-32 trailer are
+/// checked, bytes after the trailer are ignored. A stream that holds more than `out` is malformed; one that holds
+/// less is not, so that callers decide about short images.
+pub fn unzlib_into(input: [u8], mut out: [u8]) -> u64 fails { pix.Error } {
+    let body = zlib_body(input)?
+    let (written, used) = inflate_blocks(body, mut out)?
+    if trailer(body, used)? != adler32(out[0..written]) { fail .Malformed }
+    written
+}
+
+/// Inflates as much of a zlib stream as is sound and fits into `out`, for callers that make do with a part, and returns how
+/// many bytes that gave. The checksum is not compared.
+pub fn unzlib_part_into(input: [u8], mut out: [u8]) -> u64 {
+    let .Ok(body) = try zlib_body(input) else { return 0 }
+    let t = new_tables()
+    let s = State { at: 0, buf: 0, left: 0, pos: 0 }
+    while (try inflate_block(body, mut out, mut s, mut t)) is .Ok(false) {}
+    s.pos
+}
+
+/// The bytes after the two-byte header.
+priv fn zlib_body(input: [u8]) -> [u8] fails { pix.Error } {
+    if input.len() < 6 { fail .Malformed }
+    let head = input[0].to_u32() * 256 + input[1].to_u32()
+    if head & 0x0f00 != 0x0800 || head >> 12 > 7 || head % 31 != 0 || head & 0x20 != 0 { fail .Malformed }
+    input[2..input.len()]
+}
+
+/// The checksum behind the `used` bytes of the deflate stream.
+priv fn trailer(body: [u8], used: u64) -> u32 fails { pix.Error } {
+    if used + 4 > body.len() { fail .Malformed }
+    std.bytes.load_u32_be(body, used)
+}

@@ -1,0 +1,75 @@
+/// How far each macroblock row has come, for workers that need the results of the row above.
+namespace pix.webp
+
+/// One counter for each row, and a flag for every 16 steps so that waiting threads can sleep.
+priv struct Vp8Track {
+    counts: Vec<std.sync.Atomic<u64>>,
+    flags: Vec<std.sync.WaitFlag>,
+    flags_per_row: u64,
+    /// The count of a finished row.
+    total: u64,
+    /// Threads that sleep or are about to. While there are none, nobody needs to be woken.
+    sleepers: std.sync.Atomic<u64>,
+}
+
+priv const VP8_TRACK_STEP: u64 = 16
+/// How often a thread looks before it goes to sleep: about ten microseconds.
+priv const VP8_SPINS: u64 = 4_000
+/// Distance between counters, so that each has a cache line of its own.
+priv const VP8_TRACK_APART: u64 = 16
+
+priv fn vp8_track(rows: u64, total: u64) -> Vp8Track {
+    let per_row = (total + VP8_TRACK_STEP - 1) / VP8_TRACK_STEP
+    let flags: Vec<std.sync.WaitFlag> = Vec.with_capacity(rows * per_row)
+    for _ in 0..rows * per_row { flags.push(std.sync.WaitFlag.new()) }
+    Vp8Track { counts: Vec.zeroed_atomic_u64(rows * VP8_TRACK_APART), flags: move flags, flags_per_row: per_row, total, sleepers: std.sync.Atomic.new<u64>(0) }
+}
+
+@inline
+priv fn vp8_publish(t: Vp8Track, row: u64, count: u64) {
+    let counts = t.counts.view_of()
+    counts[row * VP8_TRACK_APART].store(count, .SeqCst)
+    if (count % VP8_TRACK_STEP == 0 || count == t.total) && t.sleepers.load(.SeqCst) > 0 {
+        let flags = t.flags.view_of()
+        flags[row * t.flags_per_row + (count - 1) / VP8_TRACK_STEP].notify_all()
+    }
+}
+
+@inline
+priv fn vp8_reached(t: Vp8Track, row: u64) -> u64 {
+    let counts = t.counts.view_of()
+    counts[row * VP8_TRACK_APART].load(.SeqCst)
+}
+
+/// Waits until `row` has come to `need` and returns its count. Spins when that is close, sleeps before.
+@inline(never)
+priv fn vp8_wait(t: Vp8Track, row: u64, need: u64) -> u64 {
+    if need > VP8_TRACK_STEP { vp8_sleep(t, row, need - VP8_TRACK_STEP) }
+    for _ in 0..VP8_SPINS {
+        let count = vp8_reached(t, row)
+        if count >= need { return count }
+    }
+    vp8_sleep(t, row, need)
+    vp8_reached(t, row)
+}
+
+/// Sleeps a millisecond, or until `row` is finished.
+priv fn vp8_doze(t: Vp8Track, row: u64) {
+    let flags = t.flags.view_of()
+    let _ = t.sleepers.fetch_add(1, .SeqCst)
+    if vp8_reached(t, row) < t.total { flags[(row + 1) * t.flags_per_row - 1].wait_timeout(1_000_000) }
+    let _ = t.sleepers.fetch_sub(1, .SeqCst)
+}
+
+priv fn vp8_sleep(t: Vp8Track, row: u64, need: u64) {
+    let flag = row * t.flags_per_row + (need - 1) / VP8_TRACK_STEP
+    let flags = t.flags.view_of()
+    let _ = t.sleepers.fetch_add(1, .SeqCst)
+    while vp8_reached(t, row) < need { flags[flag].wait_timeout(10_000_000) }
+    let _ = t.sleepers.fetch_sub(1, .SeqCst)
+}
+
+priv fn vp8_untrack(move t: Vp8Track) {
+    let Vp8Track { counts: _, flags, flags_per_row: _, total: _, sleepers: _ } = move t
+    for flag in move flags { flag.close() }
+}

@@ -1,0 +1,158 @@
+/// The demosaics again, one pixel at a time and straight from the formulas, to hold the kernels against.
+namespace pix.raw.develop
+
+/// A picture as square roots of balanced light, with a value for every place around it.
+priv struct Field { w: i64, h: i64, period: i64, tile: [u8; 36], roots: Vec<f32> }
+
+/// Mirrored about the outermost photosites for Bayer; whole tiles further in for X-Trans.
+priv fn Field.place(f: Field, at: i64, n: i64) -> i64 {
+    let v = at
+    if f.period == 2 { return if v < 0 { -v } else if v >= n { 2 * (n - 1) - v } else { v } }
+    while v < 0 { v += 6 }
+    while v >= n { v -= 6 }
+    v
+}
+
+priv fn Field.x(f: Field, y: i64, x: i64) -> f32 { f.roots[(f.place(y, f.h) * f.w + f.place(x, f.w)).to_u64()] }
+
+priv fn Field.color(f: Field, y: i64, x: i64) -> u64 {
+    f.tile[((y + 12) % f.period * f.period + (x + 12) % f.period).to_u64()].to_u64()
+}
+
+/// Value at `k` steps along the row, or along the column if `down`.
+priv fn Field.along(f: Field, y: i64, x: i64, k: i64, down: bool) -> f32 { if down { f.x(y + k, x) } else { f.x(y, x + k) } }
+
+/// Bayer: green minus the other colour of the row or column.
+priv fn Field.difference(f: Field, y: i64, x: i64, down: bool) -> f32 {
+    let d = 0.25 * (f.along(y, x, -2, down) + f.along(y, x, 2, down)) - 0.5 * (f.along(y, x, -1, down) + f.along(y, x, 1, down)) + 0.5 * f.x(y, x)
+    if f.color(y, x) == 1 { d } else { -d }
+}
+
+priv fn Field.shift(f: Field, y: i64, x: i64, down: bool) -> f32 {
+    if down { (f.difference(y - 1, x, true) - f.difference(y + 1, x, true)).abs() } else { (f.difference(y, x - 1, false) - f.difference(y, x + 1, false)).abs() }
+}
+
+priv fn mixed(along: f32, down: f32, eh: f32, ev: f32) -> f32 {
+    (along * (ev * ev + 1e-4) + down * (eh * eh + 1e-4)) / (eh * eh + ev * ev + 2e-4)
+}
+
+/// Bayer: green minus chroma at a red or blue photosite.
+priv fn Field.over(f: Field, y: i64, x: i64) -> f32 {
+    let (eh, ev): (f32, f32) = (0.0, 0.0)
+    for a in -1..2i64 {
+        for b in -2..3i64 {
+            eh += f.shift(y + a, x + b, false)
+            ev += f.shift(y + b, x + a, true)
+        }
+    }
+    let h = 0.5 * f.difference(y, x, false) + 0.25 * (f.difference(y, x - 1, false) + f.difference(y, x + 1, false))
+    let v = 0.5 * f.difference(y, x, true) + 0.25 * (f.difference(y - 1, x, true) + f.difference(y + 1, x, true))
+    mixed(h, v, eh, ev)
+}
+
+priv fn Field.bayer(f: Field, y: i64, x: i64) -> [f32; 3] {
+    let out: [f32; 3] = [f.x(y, x); 3]
+    let own = f.color(y, x)
+    if own == 1 {
+        let beside = f.color(y, x + 1)
+        out[beside] = out[1] - 0.5 * (f.over(y, x - 1) + f.over(y, x + 1))
+        out[2 - beside] = out[1] - 0.5 * (f.over(y - 1, x) + f.over(y + 1, x))
+    } else {
+        out[1] = out[own] + f.over(y, x)
+        out[2 - own] = out[1] - 0.25 * (f.over(y - 1, x - 1) + f.over(y - 1, x + 1) + f.over(y + 1, x - 1) + f.over(y + 1, x + 1))
+    }
+    out
+}
+
+/// X-Trans: green from the photosites of the row or column.
+priv fn Field.green(f: Field, y: i64, x: i64, down: bool) -> f32 {
+    let x0 = f.x(y, x)
+    if f.color(y, x) == 1 { return x0 }
+    let before = if down { f.color(y - 1, x) } else { f.color(y, x - 1) } == 1
+    let after = if down { f.color(y + 1, x) } else { f.color(y, x + 1) } == 1
+    let g: f32 = 0.0
+    if before && after {
+        let near = 0.5 * (f.along(y, x, -1, down) + f.along(y, x, 1, down))
+        g = near + 0.375 * (near - 0.5 * (f.along(y, x, -2, down) + f.along(y, x, 2, down)))
+    } else {
+        let s: i64 = if before { -1 } else { 1 }
+        g = 0.875 * f.along(y, x, s, down) + 0.125 * f.along(y, x, -2 * s, down) + 0.375 * (x0 - f.along(y, x, 2 * s, down))
+    }
+    std.num.clamp(g, 0.0, 2.0)
+}
+
+priv fn Field.mixed_green(f: Field, y: i64, x: i64) -> f32 {
+    let (eh, ev): (f32, f32) = (0.0, 0.0)
+    for a in -1..2i64 {
+        for b in -1..2i64 {
+            let (r, c) = (y + a, x + b)
+            eh += (2.0 * f.green(r, c, false) - f.green(r, c - 1, false) - f.green(r, c + 1, false)).abs()
+            ev += (2.0 * f.green(r, c, true) - f.green(r - 1, c, true) - f.green(r + 1, c, true)).abs()
+        }
+    }
+    mixed(f.green(y, x, false), f.green(y, x, true), eh, ev)
+}
+
+priv fn Field.xtrans(f: Field, y: i64, x: i64) -> [f32; 3] {
+    let (sum, weight): ([f32; 3], [f32; 3]) = ([0.0; 3], [0.0; 3])
+    for a in -2..3i64 {
+        for b in -2..3i64 {
+            let c = f.color(y + a, x + b)
+            let k = ((3 - a.abs()) * (3 - b.abs())).to_f32()
+            sum[c] += k * (f.mixed_green(y + a, x + b) - f.x(y + a, x + b))
+            weight[c] += k
+        }
+    }
+    let g = f.mixed_green(y, x)
+    let out: [f32; 3] = [g - sum[0] / weight[0], g, g - sum[2] / weight[2]]
+    out[f.color(y, x)] = f.x(y, x)
+    out
+}
+
+/// Develops a crop of a noisy pattern with the kernels and compares every pixel with the formulas.
+priv fn agree(mosaic: pix.raw.sensor.Mosaic, w: u32, h: u32, shift: u32) -> i32 needs { std.tasks.Tasks } fails { pix.Error } {
+    let seed: u64 = 11 + shift.to_u64()
+    let s = flat(w + shift, h + shift, mosaic, [0; 3])
+    let across = (w + shift).to_u64()
+    for i in 0..s.samples.len() {
+        let (y, x) = (i / across, i % across)
+        let wave = 1500 + (y * 37 + x * 91) % 1200 + (if (x + y) / 9 % 2 == 0 { 700 } else { 0 })
+        s.samples[i] = (wave + next(mut seed) % 300).to_u16()
+    }
+    s.crop = pix.raw.sensor.Area { x: shift, y: shift, w, h }
+    let job = Job.of(s, s.crop)?
+    let f = Field { w: w.to_i64(), h: h.to_i64(), period: job.period.to_i64(), tile: job.tile, roots: [] }
+    for y in 0..job.h {
+        for x in 0..job.w { f.roots.push((job.row(s.samples.view_of(), y)[x].to_f32() * job.scale[job.color(y, x)]).sqrt()) }
+    }
+    let got = develop_as(s, pix.Options {}, PLAIN)?
+    let worst: i32 = 0
+    for y in 0..f.h {
+        for x in 0..f.w {
+            let roots = if f.period == 2 { f.bayer(y, x) } else { f.xtrans(y, x) }
+            for c in 0..3u64 {
+                let v = std.num.max(roots[c], 0.0).to_f64()
+                let want = (Curve.Srgb.at(v * v, 1.0) * 255.0).round().to_i32()
+                worst = std.num.max(worst, (got.data[((y * f.w + x) * 3).to_u64() + c].to_i32() - want).abs())
+            }
+        }
+    }
+    worst
+}
+
+test "the Bayer kernels agree with the plain formulas" {
+    provide { std.tasks.PoolTasks } {
+        for shift in 0..2u32 {
+            for tile in [[0u8, 1, 1, 2], [1u8, 2, 0, 1]] { assert agree(.Bayer(tile), 37, 23, shift)? <= 2 }
+        }
+        // Rows on both sides of a seam between bands.
+        assert agree(.Bayer(RGGB), 16, 135, 0)? <= 2
+    }
+}
+
+test "the X-Trans kernels agree with the plain formulas" {
+    provide { std.tasks.PoolTasks } {
+        for shift in 0..6u32 { assert agree(.XTrans(XTRANS), 31 + shift, 19, shift)? <= 2 }
+        assert agree(.XTrans(XTRANS), 16, 135, 0)? <= 2
+    }
+}

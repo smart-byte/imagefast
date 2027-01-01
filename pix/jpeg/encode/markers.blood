@@ -1,0 +1,102 @@
+/// The header of a JPEG file: JFIF, EXIF orientation, ICC profile, tables, frame and scan headers.
+namespace pix.jpeg.encode
+
+priv fn push_u16(mut out: Vec<u8>, v: u64) {
+    out.push((v >> 8).to_u8())
+    out.push((v & 0xFF).to_u8())
+}
+
+/// Writes a segment: marker, big-endian length that counts itself, then the payload.
+priv fn segment(mut out: Vec<u8>, code: u8, payload: [u8]) {
+    out.push(0xFF)
+    out.push(code)
+    push_u16(mut out, payload.len() + 2)
+    out.push_bytes(payload)
+}
+
+/// An APP1 segment holding a little-endian TIFF block with one Orientation entry.
+priv fn exif_segment(mut out: Vec<u8>, o: pix.Orientation) {
+    let body = Vec.with_capacity<u8>(32)
+    body.push_bytes(b"Exif\x00\x00II\x2a\x00\x08\x00\x00\x00\x01\x00")
+    body.push_bytes([0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00])
+    body.push_bytes([o.to_exif(), 0, 0, 0, 0, 0, 0, 0])
+    segment(mut out, 0xE1, body)
+}
+
+/// Payload bytes of one ICC APP2 segment: the largest that a 16-bit segment length holds beside its 14-byte header.
+priv const ICC_CHUNK: u64 = 65519
+
+/// ICC profile in APP2 segments of at most `ICC_CHUNK` bytes each, numbered from 1; at most 255 of them fit.
+priv fn icc_segments(mut out: Vec<u8>, icc: [u8]) {
+    let count = (icc.len() + ICC_CHUNK - 1) / ICC_CHUNK
+    for i in 0..count {
+        let from = i * ICC_CHUNK
+        let to = std.num.min(from + ICC_CHUNK, icc.len())
+        let body = Vec.with_capacity<u8>(14 + to - from)
+        body.push_bytes(b"ICC_PROFILE\x00")
+        body.push((i + 1).to_u8())
+        body.push(count.to_u8())
+        body.push_bytes(icc[from..to])
+        segment(mut out, 0xE2, body)
+    }
+}
+
+/// Everything before the first Huffman table. `quant` holds the tables in natural order.
+priv fn write_start(mut out: Vec<u8>, l: Layout, quant: [[u32; 64]; 2], options: Options) {
+    out.push_bytes(b"\xff\xd8")
+    segment(mut out, 0xE0, b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00")
+    if !(options.orientation is .Up) { exif_segment(mut out, options.orientation) }
+    if options.icc.len() > 0 { icc_segments(mut out, options.icc) }
+    let tables: u64 = if l.colour { 2 } else { 1 }
+    for t in 0..tables {
+        let body = Vec.with_capacity<u8>(65)
+        body.push(t.to_u8())
+        for k in 0..64 { body.push(quant[t][ZIGZAG[k]].to_u8()) }
+        segment(mut out, 0xDB, body)
+    }
+    let components: u64 = if l.colour { 3 } else { 1 }
+    let sof = Vec.with_capacity<u8>(18)
+    sof.push(8)
+    push_u16(mut sof, l.h)
+    push_u16(mut sof, l.w)
+    sof.push(components.to_u8())
+    for c in 0..components {
+        sof.push(c.to_u8() + 1)
+        sof.push(if c == 0 { ((l.hs << 4) | l.vs).to_u8() } else { 0x11 })
+        sof.push(if c == 0 { 0 } else { 1 })
+    }
+    segment(mut out, if options.progressive { 0xC2 } else { 0xC0 }, sof)
+}
+
+/// A Huffman table with its class and slot.
+priv fn write_table(mut out: Vec<u8>, class: u8, slot: u8, table: Huffman) {
+    let body = Vec.with_capacity<u8>(180)
+    body.push((class << 4) | slot)
+    body.push_bytes(table.counts[1..17])
+    body.push_bytes(table.symbols)
+    segment(mut out, 0xC4, body)
+}
+
+/// DC and AC tables for luma, then for chroma. Empty ones are left out.
+priv fn write_tables(mut out: Vec<u8>, tables: [Huffman]) {
+    for i in 0..tables.len() {
+        if tables[i].symbols.len() > 0 { write_table(mut out, (i % 2).to_u8(), (i / 2).to_u8(), tables[i]) }
+    }
+}
+
+priv fn write_restart(mut out: Vec<u8>, interval: u64) {
+    segment(mut out, 0xDD, [(interval >> 8).to_u8(), (interval & 0xFF).to_u8()])
+}
+
+/// The header of a scan of `components` with the coefficients `from..=to` and the bit positions `high` and `low`.
+priv fn write_scan(mut out: Vec<u8>, components: [u64], from: u8, to: u8, high: u8, low: u8) {
+    let body = Vec.with_capacity<u8>(10)
+    body.push(components.len().to_u8())
+    for c in components {
+        let slot: u8 = if c == 0 { 0 } else { 1 }
+        body.push(c.to_u8() + 1)
+        body.push((if from == 0 { slot << 4 } else { 0 }) | (if to > 0 { slot } else { 0 }))
+    }
+    body.push_bytes([from, to, (high << 4) | low])
+    segment(mut out, 0xDA, body)
+}

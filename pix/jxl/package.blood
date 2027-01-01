@@ -1,0 +1,11 @@
+/// JPEG XL: bare codestreams and ISO box containers, their image headers and the pixels they hold.
+Package {
+    name: "pix.jxl"
+    caps: [.Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.icc", caps: [.Scheduler] }
+        Dep { name: "pix.resize", caps: [.Scheduler] }
+        Dep { name: "pix.simd" }
+    ]
+}

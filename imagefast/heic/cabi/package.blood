@@ -1,0 +1,10 @@
+/// The C interface and the exports of the full WebAssembly module, with HEIC files.
+Package {
+    name: "imagefast.heic.cabi"
+    caps: [.Scheduler]
+    deps: [
+        Dep { name: "imagefast", caps: [.Scheduler] }
+        Dep { name: "imagefast.heic", caps: [.Scheduler] }
+    ]
+    ffi: Ffi { symbols: ["imagefast_*"] }
+}

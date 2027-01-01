@@ -1,0 +1,11 @@
+/// Times and checks AV1 streams.
+Package {
+    name: "pix.av1.bench"
+    entry: "pix.av1.bench.main"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.av1", caps: [.Scheduler] }
+        Dep { name: "pix.harness", caps: [.Fs, .Stdio, .Scheduler] }
+    ]
+}

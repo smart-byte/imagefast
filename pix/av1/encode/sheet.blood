@@ -1,0 +1,119 @@
+/// A tile while several threads work on its rows of superblocks, each two superblocks behind the one above.
+namespace pix.av1.encode
+
+/// Words that a superblock leaves for the row below: its lowest samples of all planes, eight in one, then the modes of its lowest
+/// blocks: four bits each for luma, in units of four samples, and one bit each for chroma, set for smooth ones.
+priv const LINE: u64 = 18
+
+pub struct Sheet {
+    /// Number of the picture that the tile belongs to
+    job: u64,
+    /// The tile in units of four samples
+    x0: u64,
+    y0: u64,
+    x1: u64,
+    y1: u64,
+    /// Superblocks along and down the tile
+    across: u64,
+    down: u64,
+    /// A row overwrites an entry only after it has read the next one.
+    line: Vec<std.sync.Atomic<u64>>,
+    done: pix.track.Track,
+    desk: std.sync.Mutex<Desk>,
+}
+
+/// Tile `i` of picture `job`.
+pub fn Sheet.new(jobs: [Job], job: u64, i: u64) -> Sheet {
+    let j = jobs[job]
+    let tiles = j.f.header.tiles
+    let (col, row) = (i % tiles.cols, i / tiles.cols)
+    let (x0, y0) = (tiles.col_starts[col] * 16, tiles.row_starts[row] * 16)
+    let (across, down) = (tiles.col_starts[col + 1] - tiles.col_starts[col], tiles.row_starts[row + 1] - tiles.row_starts[row])
+    let (x1, y1) = (std.num.min(x0 + across * 16, j.f.cols), std.num.min(y0 + down * 16, j.f.rows))
+    let rows: Vec<Option<Script>> = []
+    for _ in 0..down { rows.push(.None) }
+    Sheet {
+        job, x0, y0, x1, y1, across, down,
+        line: Vec.zeroed_atomic_u64((across + 1) * LINE),
+        done: pix.track.Track.of(down),
+        desk: std.sync.Mutex.new(Desk { rows, next: 0, stream: .Some(Stream.new(j, pix.av1.TileData { x0, y0, x1, y1 })) }),
+    }
+}
+
+/// The modes around the blocks of a superblock that are not coded yet: luma in units of four samples, and whether chroma is
+/// smooth, in units of four of its samples.
+@derive(Copy)
+pub struct Around { above: [u8; 16] = [0; 16], left: [u8; 16] = [0; 16], uv_above: [bool; 8] = [false; 8], uv_left: [bool; 8] = [false; 8] }
+
+@inline(always)
+priv fn is_smooth(mode: u8) -> bool { mode >= pix.av1.SMOOTH_PRED && mode < pix.av1.PAETH_PRED }
+
+/// `Block.near_smooth`
+pub fn Around.near_smooth(o: Around, b: pix.av1.Block) -> u8 {
+    let (x, y) = ((b.x & 15).to_u64(), (b.y & 15).to_u64())
+    let luma: u8 = if is_smooth(o.above[x]) || is_smooth(o.left[y]) { 1 } else { 0 }
+    if o.uv_above[x / 2] || o.uv_left[y / 2] { luma + 2 } else { luma }
+}
+
+/// Row of the luma mode, as `pix.av1.Tile.y_mode_row` finds it.
+pub fn Around.mode_row(o: Around, b: pix.av1.Block) -> u64 {
+    let above = pix.av1.MODE_CTX[(o.above[(b.x & 15).to_u64()] & 15).to_u64()].to_u64()
+    let left = pix.av1.MODE_CTX[(o.left[(b.y & 15).to_u64()] & 15).to_u64()].to_u64()
+    pix.av1.AT_Y_MODE + (above * 5 + left) * 16
+}
+
+pub fn Around.remember(mut o: Around, b: pix.av1.Block) {
+    let (x, y) = ((b.x & 15).to_u64(), (b.y & 15).to_u64())
+    let units = pix.av1.BLOCK_DIM[b.size.to_u64() * 4].to_u64()
+    for i in 0..units {
+        o.above[(x + i) & 15] = b.y_mode
+        o.left[(y + i) & 15] = b.y_mode
+        o.uv_above[(x + i) / 2 & 7] = is_smooth(b.uv_mode)
+        o.uv_left[(y + i) / 2 & 7] = is_smooth(b.uv_mode)
+    }
+}
+
+/// Loads what lies above superblock `x` of a row, once the one above to the right is done.
+pub fn Worker.look_up(mut w: Worker, t: Sheet, x: u64, y: u64, failed: std.sync.Atomic<u64>, never: std.sync.WaitFlag) {
+    let ready = std.num.min(x + 2, t.across)
+    if t.done.reached(y - 1) < ready { let _ = t.done.wait(y - 1, ready, failed, never) }
+    let line = t.line.view_of()
+    // Only the first superblock takes its own samples: the others got them with the one to the left.
+    for k in (if x == 0 { 0u64 } else { 1 })..ready - x {
+        let word = (x + k) * LINE
+        for p in 0..w.rebuilt.len() {
+            let ss: u64 = if p == 0 { 0 } else { 1 }
+            let from = word + (if p == 0 { 0 } else { 4 + 4 * p })
+            let at = w.rebuilt[p].at((x + k) * 64 >> ss, (y * 64 >> ss)) - w.rebuilt[p].stride
+            for i in 0..8u64 >> ss {
+                let v = line[from + i].load(.Relaxed)
+                for b in 0..8u64 { w.rebuilt[p].data[at + i * 8 + b] = (v >> (8 * b) & 255).to_i16() }
+            }
+        }
+    }
+    let (modes, smooth) = (line[x * LINE + 16].load(.Relaxed), line[x * LINE + 17].load(.Relaxed))
+    for i in 0..16u64 { w.around.above[i] = (modes >> (4 * i) & 15).to_u8() }
+    for i in 0..8u64 { w.around.uv_above[i] = smooth >> i & 1 == 1 }
+}
+
+/// Leaves the lowest samples and modes of superblock `x` for the next row.
+pub fn Worker.hand_down(w: Worker, t: Sheet, x: u64, y: u64) {
+    let line = t.line.view_of()
+    let word = x * LINE
+    for p in 0..w.rebuilt.len() {
+        let ss: u64 = if p == 0 { 0 } else { 1 }
+        let to = word + (if p == 0 { 0 } else { 4 + 4 * p })
+        let at = w.rebuilt[p].at(x * 64 >> ss, ((y + 1) * 64 >> ss) - 1)
+        for i in 0..8u64 >> ss {
+            let v: u64 = 0
+            for b in 0..8u64 { v |= w.rebuilt[p].data[at + i * 8 + b].to_u64() << (8 * b) }
+            line[to + i].store(v, .Relaxed)
+        }
+    }
+    let (modes, smooth) = (0u64, 0u64)
+    for i in 0..16u64 { modes |= w.around.above[i].to_u64() << (4 * i) }
+    for i in 0..8u64 { if w.around.uv_above[i] { smooth |= 1u64 << i } }
+    line[word + 16].store(modes, .Relaxed)
+    line[word + 17].store(smooth, .Relaxed)
+    t.done.publish(y, x + 1)
+}

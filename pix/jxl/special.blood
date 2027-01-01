@@ -1,0 +1,150 @@
+/// The transforms of 8x8 blocks other than the plain cosine transform: smaller ones side by side, pyramids of
+/// 2x2 sums, differences to a neighbour (Hornuss) and blocks with a cut-off corner (AFV). Follows libjxl's
+/// dec_transforms-inl.h (BSD-3).
+namespace pix.jxl
+
+/// Transforms the coefficients `x` of an 8x8 block to samples in rows `stride` apart. `corner` tells for AFV which
+/// corner is cut off.
+priv fn special_block(method: Method, corner: u64, x: [f32], mut out: [f32], stride: u64) requires x.len == 64 {
+    match method {
+        .Dct => idct_8x8(x, mut out, stride),
+        .Hornuss => hornuss(x, mut out, stride),
+        .Dct2 => pyramid(x, mut out, stride),
+        .Dct4 => {
+            let means = halves(x)
+            for i in 0..4 {
+                let (y, side) = (i / 2, i % 2)
+                let part = pick(x, y * 8 + side, 16, 2, 4, means[i])
+                put_4x4(part, mut out, y * 4 * stride + side * 4, stride)
+            }
+        }
+        .Dct4x8 => {
+            for y in 0..2 {
+                let mean = if y == 0 { x[0] + x[8] } else { x[0] - x[8] }
+                put_4x8(pick(x, y * 8, 16, 1, 8, mean), mut out, y * 4 * stride, stride)
+            }
+        }
+        .Dct8x4 => {
+            for side in 0..2 {
+                let mean = if side == 0 { x[0] + x[8] } else { x[0] - x[8] }
+                put_8x4(pick(x, side * 8, 16, 1, 8, mean), mut out, side * 4, stride)
+            }
+        }
+        .Afv => cut_corner(x, corner, mut out, stride),
+    }
+}
+
+/// Four rows of `n` coefficients, `down` and `across` apart, with another first one.
+@inline(always) @overflow(wrap)
+priv fn pick(x: [f32], from: u64, down: u64, across: u64, n: u64, first: f32) -> [[f32; 8]; 4] {
+    let out: [[f32; 8]; 4] = [[0.0; 8]; 4]
+    for y in 0..4 { for i in 0..n { out[y][i] = x[(from + y * down + i * across) & 63] } }
+    out[0][0] = first
+    out
+}
+
+/// The means of the four quarters of a block.
+priv fn halves(x: [f32]) -> [f32; 4] {
+    let (a, b, c, d) = (x[0], x[1], x[8], x[9])
+    [a + b + c + d, a + b - c - d, a - b + c - d, a - b - c + d]
+}
+
+@inline(always)
+priv fn vectors4(p: [[f32; 8]; 4]) -> [simd<f32, 8>; 4] {
+    [std.simd.f32x8.from_array(p[0]), std.simd.f32x8.from_array(p[1]), std.simd.f32x8.from_array(p[2]), std.simd.f32x8.from_array(p[3])]
+}
+
+@inline(always)
+priv fn padded8(v: [simd<f32, 8>; 4]) -> [simd<f32, 8>; 8] {
+    let zero = std.simd.f32x8.splat(0.0)
+    [v[0], v[1], v[2], v[3], zero, zero, zero, zero]
+}
+
+@overflow(wrap)
+priv fn put_4x4(p: [[f32; 8]; 4], mut out: [f32], at: u64, stride: u64) {
+    let t = pix.simd.turn8(padded8(idct4(vectors4(p))))
+    let v = idct4([t[0], t[1], t[2], t[3]])
+    for y in 0..4 { put_half(v[y], mut out, at + y * stride) }
+}
+
+@inline(always)
+priv fn put_half(v: simd<f32, 8>, mut out: [f32], at: u64) {
+    let a = v.to_array()
+    std.simd.f32x4.store_slice(std.simd.f32x4.from_array([a[0], a[1], a[2], a[3]]), mut out, at)
+}
+
+/// Four rows of eight samples.
+@overflow(wrap)
+priv fn put_4x8(p: [[f32; 8]; 4], mut out: [f32], at: u64, stride: u64) {
+    let t = pix.simd.turn8(idct8(pix.simd.turn8(padded8(vectors4(p)))))
+    let v = idct4([t[0], t[1], t[2], t[3]])
+    for y in 0..4 { std.simd.f32x8.store_slice(v[y], mut out, at + y * stride) }
+}
+
+/// Eight rows of four samples, whose coefficients lie turned.
+@overflow(wrap)
+priv fn put_8x4(p: [[f32; 8]; 4], mut out: [f32], at: u64, stride: u64) {
+    let v = idct8(pix.simd.turn8(padded8(idct4(vectors4(p)))))
+    for y in 0..8 { put_half(v[y], mut out, at + y * stride) }
+}
+
+/// Each quarter holds differences to the sample near its middle, whose own value follows from the mean.
+@overflow(wrap)
+priv fn hornuss(x: [f32], mut out: [f32], stride: u64) {
+    let means = halves(x)
+    for q in 0..4 {
+        let (y, side) = (q / 2, q % 2)
+        let part = pick(x, y * 8 + side, 16, 2, 4, 0.0)
+        let sum: f32 = 0.0
+        for row in part { for i in 0..4 { sum += row[i] } }
+        let middle = means[q] - sum * 0.0625
+        let at = 4 * y * stride + 4 * side
+        for iy in 0..4 { for ix in 0..4 { out[at + iy * stride + ix] = part[iy][ix] + middle } }
+        // The first place holds the mean, so its difference stands in the place of the middle.
+        out[at] = part[1][1] + middle
+        out[at + stride + 1] = middle
+    }
+}
+
+/// Doubles the size of the image in the corner three times.
+@overflow(wrap)
+priv fn pyramid(x: [f32], mut out: [f32], stride: u64) {
+    let now: [f32; 64] = [0.0; 64]
+    for i in 0..64 { now[i] = x[i] }
+    for level in 0..3 {
+        let half = 1u64 << level
+        let next = now
+        for y in 0..half {
+            for i in 0..half {
+                let (a, b) = (now[y * 8 + i], now[y * 8 + half + i])
+                let (c, d) = (now[(y + half) * 8 + i], now[(y + half) * 8 + half + i])
+                next[2 * y * 8 + 2 * i] = a + b + c + d
+                next[2 * y * 8 + 2 * i + 1] = a + b - c - d
+                next[(2 * y + 1) * 8 + 2 * i] = a - b + c - d
+                next[(2 * y + 1) * 8 + 2 * i + 1] = a - b - c + d
+            }
+        }
+        now = next
+    }
+    for y in 0..8 { std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(now, 8 * y), mut out, y * stride) }
+}
+
+/// One quarter with a transform that suits a cut-off corner, one 4x4 beside it, and 4x8 for the other half.
+@overflow(wrap)
+priv fn cut_corner(x: [f32], corner: u64, mut out: [f32], stride: u64) {
+    let (right, low) = (corner & 1, corner >> 1)
+    let (a, b, c) = (x[0], x[1], x[8])
+    let own = pick(x, 0, 16, 2, 4, (a + c + b) * 4.0)
+    let sums: [simd<f32, 8>; 2] = [std.simd.f32x8.splat(0.0); 2]
+    for i in 0..16 {
+        let v = std.simd.f32x8.splat(own[i / 4][i % 4])
+        for half in 0..2 { sums[half] = pix.simd.mla(v, std.simd.f32x8.load_slice(AFV_PATTERNS[i], 8 * half), sums[half]) }
+    }
+    for y in 0..4 {
+        let from = if low == 1 { 3 - y } else { y }
+        let row = sums[from / 2].to_array()
+        for i in 0..4 { out[(y + 4 * low) * stride + 4 * right + i] = row[from % 2 * 4 + (if right == 1 { 3 - i } else { i })] }
+    }
+    put_4x4(pick(x, 1, 16, 2, 4, a + c - b), mut out, 4 * low * stride + 4 - 4 * right, stride)
+    put_4x8(pick(x, 8, 16, 1, 8, a - c), mut out, (4 - 4 * low) * stride, stride)
+}

@@ -1,0 +1,40 @@
+/// The VP8L chunk: its 5-byte header (WebP lossless specification, section 3) and the picture behind it.
+namespace pix.webp
+
+/// The header fields of a VP8L chunk.
+@derive(Copy)
+priv struct Vp8lHeader {
+    w: u64,
+    h: u64,
+    alpha: bool,
+}
+
+priv fn vp8l_header(data: [u8]) -> Vp8lHeader fails { pix.Error } {
+    if data.len() < 5 || data[0] != 0x2f { fail .Malformed }
+    let bits = le32(data, 1)
+    if bits >> 29 != 0 { fail .Malformed }
+    Vp8lHeader {
+        w: ((bits & 0x3fff) + 1).to_u64(),
+        h: (((bits >> 14) & 0x3fff) + 1).to_u64(),
+        alpha: (bits >> 28) & 1 == 1,
+    }
+}
+
+/// Decodes a VP8L chunk to RGBA. With one worker everything happens on this thread.
+priv fn vp8l_rgba(data: [u8], workers: u64) -> pix.Raster needs { std.tasks.Tasks } fails { pix.Error } {
+    let hd = vp8l_header(data)?
+    let r = lbits(data[5..])
+    let plan = lossless_plan(mut r, hd.w, hd.h)?
+    let out = Vec.zeroed_u8(hd.w * hd.h * 4)
+    lossless_render(plan, r, .Rgba, workers, mut out.view_of_mut())?
+    pix.Raster { w: hd.w.to_u32(), h: hd.h.to_u32(), layout: .Rgba, data: out }
+}
+
+/// Decodes the headerless stream of an alpha plane, which is in the green channel.
+priv fn vp8l_plane(data: [u8], w: u64, h: u64, workers: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { pix.Error } {
+    let r = lbits(data)
+    let plan = lossless_plan(mut r, w, h)?
+    let out = Vec.zeroed_u8(w * h)
+    lossless_render(plan, r, .Green, workers, mut out.view_of_mut())?
+    out
+}

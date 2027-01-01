@@ -1,0 +1,206 @@
+/// Turns the opcodes of a QOI file into pixels: one after another, or from many places at once.
+namespace pix.basic.qoi
+
+/// Everything the next opcode depends on. `run` pixels of the last colour are still to come. Colours have 16 bits per
+/// channel, so that adding to all of them at once cannot carry over.
+@derive(Eq)
+pub struct State { at: u64, run: u64, color: u64, seen: [u64; 64] }
+
+/// The state at the start of a file.
+pub fn State.first() -> State { State { at: 14, run: 0, color: spread(pix.basic.OPAQUE), seen: [0; 64] } }
+
+priv const EACH: u64 = 0x00ff_00ff_00ff_00ff
+
+@inline(always) @overflow(wrap)
+priv fn spread(color: u32) -> u64 {
+    let pairs = (color.to_u64() | (color.to_u64() << 16)) & 0x0000_ffff_0000_ffff
+    (pairs | (pairs << 8)) & EACH
+}
+
+@inline(always) @overflow(wrap)
+priv fn narrow(color: u64) -> u32 {
+    let pairs = (color | (color >> 8)) & 0x0000_ffff_0000_ffff
+    (pairs | (pairs >> 16)).to_u32()
+}
+
+/// The place of a colour in the index: 3 red + 5 green + 7 blue + 11 alpha, in the upper six bits of the product.
+@inline(always) @overflow(wrap)
+priv fn slot(color: u64) -> u64 { (color * 0x0c00_1400_1c00_2c00) >> 58 }
+
+/// What an opcode of one or two bytes adds to a colour, by its first byte, and by the second one.
+priv struct Deltas { first: [u64; 256], second: [u64; 256] }
+
+@overflow(wrap)
+priv fn deltas() -> Deltas {
+    let d = Deltas { first: [0; 256], second: [0; 256] }
+    for i in 0..64u64 {
+        let v = i.to_u32()
+        d.first[i + 64] = spread(pack((v >> 4) - 2, ((v >> 2) & 3) - 2, (v & 3) - 2))
+        d.first[i + 128] = spread(pack(v - 40, v - 32, v - 40))
+    }
+    for i in 0..256u64 { d.second[i] = (i >> 4) | ((i & 15) << 32) }
+    d
+}
+
+@overflow(wrap)
+priv fn pack(r: u32, g: u32, b: u32) -> u32 { (r & 255) | ((g & 255) << 8) | ((b & 255) << 16) }
+
+/// Fills `out` with the next pixels. `fixed` holds the alpha of pictures without any.
+@inline(never) @overflow(wrap)
+pub fn State.pixels(mut s: State, src: [u8], fixed: u32, mut out: [u8]) {
+    let d = deltas()
+    let seen = s.seen
+    let (at, color, run) = (s.at, s.color, s.run)
+    let n = out.len() / 4
+    let end = src.len() - 8
+    let i = std.num.min(run, n)
+    pix.basic.repeat(mut out, 0, i, narrow(color) | fixed)
+    run -= i
+    while i < n && at < end {
+        let w = std.bytes.load_u64_le(src, at)
+        let op = w & 255
+        if op >= 0x80 && op < 0xc0 {
+            color = (color + (d.first[op] + d.second[(w >> 8) & 255])) & EACH
+            at += 2
+        } else if op < 0x40 {
+            color = seen[op]
+            at += 1
+        } else if op < 0x80 {
+            color = (color + d.first[op]) & EACH
+            at += 1
+        } else if op >= 0xfe {
+            let literal = spread((w >> 8).to_u32())
+            color = if op == 0xfe { (literal & (EACH >> 16)) | (color & (EACH << 48)) } else { literal }
+            at += op - 0xfa
+        } else {
+            let some = std.num.min(op - 0xbf, n - i)
+            pix.basic.repeat(mut out, i, some, narrow(color) | fixed)
+            i += some
+            run = op - 0xbf - some
+            at += 1
+            seen[slot(color)] = color
+            continue
+        }
+        seen[slot(color)] = color
+        std.bytes.store_u32_le_slice(mut out, i * 4, narrow(color) | fixed)
+        i += 1
+    }
+    pix.basic.repeat(mut out, i, n - i, narrow(color) | fixed)
+    s.seen = seen
+    s.at = at
+    s.color = color
+    s.run = run
+}
+
+/// Files of fewer bytes are decoded in one go, and so are those of long runs, which leave the index as it was.
+priv const PARALLEL: u64 = 524_288
+/// Bytes per task when opcodes are counted.
+priv const SPAN: u64 = 65_536
+/// Bytes to read ahead of a guessed place, after which opcodes are found where they really start.
+priv const SETTLE: u64 = 512
+/// Opcodes from one known place to the next.
+priv const STRIDE: u64 = 1024
+/// Pixels to decode ahead of a band, after which colour and index are most likely right.
+priv const WARM: u64 = 8192
+/// Pixels per band, at least.
+priv const BAND: u64 = 131_072
+
+/// The start of an opcode, and how many pixels come before it.
+@derive(Copy)
+priv struct Mark { at: u64, pixel: u64 }
+
+/// The opcodes from `start` up to `stop`, with places counted from the first pixel of the part.
+priv struct Part { start: u64, stop: u64, pixels: u64, marks: Vec<Mark> }
+
+/// Bytes of an opcode, and its pixels times 256.
+@overflow(wrap)
+priv fn sizes() -> [u64; 256] {
+    let t: [u64; 256] = [257; 256]
+    for i in 0x80..0xc0u64 { t[i] = 258 }
+    for i in 0xc0..0xfeu64 { t[i] = (i - 0xbf) * 256 + 1 }
+    t[0xfe] = 260
+    t[0xff] = 261
+    t
+}
+
+@inline(never) @overflow(wrap)
+priv fn count(src: [u8], sizes: [u64; 256], index: u64) -> Part {
+    let end = src.len() - 8
+    let from = 14 + index * SPAN
+    let at = if index == 0 { from } else { from - SETTLE }
+    while at < from { at += sizes[src[at].to_u64()] & 255 }
+    let part = Part { start: at, stop: 0, pixels: 0, marks: [] }
+    let to = std.num.min(from + SPAN, end)
+    let pixels: u64 = 0
+    while at < to {
+        part.marks.push(Mark { at, pixel: pixels })
+        for _ in 0..STRIDE {
+            if at >= to { break }
+            let size = sizes[src[at].to_u64()]
+            at += size & 255
+            pixels += size >> 8
+        }
+    }
+    part.stop = at
+    part.pixels = pixels
+    part
+}
+
+/// Known places all over the file, unless the parts do not meet or hold fewer than `want` pixels. Behind the last mark
+/// of such a short file, every band would have to fill all pixels from there to its own start.
+priv fn marks(src: [u8], want: u64) -> Option<Vec<Mark>> needs { std.tasks.Tasks } {
+    let sizes = sizes()
+    let parts = std.tasks.par_map_dynamic<u64, Part>([i for i in 0..(src.len() - 22 + SPAN - 1) / SPAN], 1) { index => count(src, sizes, index) }
+    let all: Vec<Mark> = []
+    let (at, pixel) = (14u64, 0u64)
+    for part in parts {
+        if part.start != at { return .None }
+        for m in part.marks { all.push(Mark { at: m.at, pixel: pixel + m.pixel }) }
+        at = part.stop
+        pixel += part.pixels
+    }
+    if pixel < want { return .None }
+    .Some(all)
+}
+
+/// Decodes bands side by side. Each one starts some pixels early with an index that is yet to fill. That it was right
+/// in the end shows when every band starts as the one before it ended.
+priv struct Bands { src: [u8], fixed: u32, marks: Vec<Mark>, ends: std.sync.Mutex<Vec<(State, State)>> }
+
+impl pix.basic.Painter for Bands {
+    fn paint(d: Bands, p: pix.basic.Plan, first: u64, mut rows: [u8]) {
+        let start = first * p.w
+        let (low, high) = (0u64, d.marks.len())
+        while high - low > 1 {
+            let mid = (low + high) / 2
+            if d.marks[mid].pixel + WARM <= start { low = mid } else { high = mid }
+        }
+        let mark = d.marks[low]
+        let s = State.first()
+        if low > 0 {
+            // Alpha rarely changes, and a wrong one would last.
+            s.at = mark.at
+            s.seen = [s.color; 64]
+        }
+        let before = Vec.filled<u8>((start - mark.pixel) * 4, 0)
+        s.pixels(d.src, d.fixed, mut before.view_of_mut())
+        let from = s.clone()
+        s.pixels(d.src, d.fixed, mut rows)
+        d.ends.with { mut all => all[first / p.rows] = (move from, move s) }
+    }
+}
+
+/// Decodes on all cores, if the file allows it.
+priv fn side_by_side(src: [u8], plan: pix.basic.Plan, fixed: u32) -> Option<pix.Image> needs { std.tasks.Tasks } {
+    let .Some(marks) = marks(src, plan.w * plan.h) else { return .None }
+    let p = plan
+    p.rows = (BAND / p.w / p.step + 1) * p.step
+    let ends: Vec<(State, State)> = []
+    for _ in 0..(p.h + p.rows - 1) / p.rows { ends.push((State.first(), State.first())) }
+    let bands = Bands { src, fixed, marks: move marks, ends: std.sync.Mutex.new(move ends) }
+    let image = pix.basic.picture(bands, p, .Rgba)
+    let Bands { ends, .. } = move bands
+    let ends = std.sync.Mutex.into_inner(move ends)
+    for i in 1..ends.len() { if ends[i].0 != ends[i - 1].1 { return .None } }
+    .Some(move image)
+}

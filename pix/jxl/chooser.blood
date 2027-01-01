@@ -1,0 +1,169 @@
+/// Finding the leaf of a decision tree without branches. The tree is cut into blocks with up to 64 ways out.
+/// For every property there is a mask of the ways out that its value leaves open; the first way that is open
+/// for all properties is the one that the tree takes.
+namespace pix.jxl
+
+/// Properties that every chooser looks at, whether its tree does or not: gradient, the three differences and
+/// the error of the weighted predictor.
+priv const USUAL: [u32; 5] = [9, 10, 11, 12, 15]
+/// The others, which it looks at only if its tree has one of them: position, north and its size, north minus
+/// the one above; west and its size, west minus the last gradient, west minus the one before it.
+priv const OTHERS: [u32; 9] = [2, 3, 4, 6, 13, 5, 7, 8, 14]
+
+pub struct Chooser {
+    /// Whether it looks at `OTHERS`, too.
+    pub wide: bool,
+    /// Values are clamped to `-range..range`; there are `2 * range` ranks for each property.
+    pub range: i64,
+    /// For each value, which mask in a block to use if a property has it. Properties are in the order of
+    /// `USUAL` and `OTHERS`.
+    pub ranks: Vec<[u16; 16]>,
+    pub masks: Vec<u64>,
+    /// For each way out of each block, where the masks of the next one begin, and from bit 32 on, its ways
+    /// out. A leaf leads to itself.
+    pub exits: Vec<u64>,
+    pub start: u64,
+    /// Blocks to go through before the leaf is certain.
+    pub depth: u64,
+    /// The first of the leaves in `exits`.
+    pub first_leaf: u64,
+}
+
+priv const MAX_WAYS: u64 = 64
+priv const MAX_BLOCKS: u64 = 2000
+priv const MAX_MASKS: u64 = 1 << 21
+/// Trees that need more masks than this for each sample take longer to prepare than the channel to decode.
+priv const MASKS_PER_SAMPLE: u64 = 16
+priv const LARGEST_RANGE: i64 = 16384
+
+/// Prepares a tree, unless it asks for values beyond the range or is very large. With `wide` it looks at
+/// `OTHERS` in any case.
+pub fn Chooser.new(r: Reach, wide: bool, samples: u64) -> Option<Chooser> {
+    let most = std.num.min(MAX_MASKS, MASKS_PER_SAMPLE * samples)
+    let largest: i64 = 255
+    let thresholds: Vec<Vec<i32>> = []
+    let all = wide
+    for n in r.nodes {
+        if n.property == LEAF { continue }
+        largest = std.num.max(largest, n.value.to_i64().abs())
+        if (USUAL[0..].find_index { p => p == n.property }).is_none() { all = true }
+    }
+    if largest + 1 >= LARGEST_RANGE || r.leaves.len() > 32 * MAX_BLOCKS { return .None }
+    let sections: Vec<u32> = USUAL.to_vec()
+    if all { for p in OTHERS { sections.push(p) } }
+    let range = 1i64 << bit_width(largest.to_u64() + 1).to_i64()
+    for p in sections {
+        let t: Vec<i32> = []
+        for n in r.nodes { if n.property == p { t.push(n.value) } }
+        t.sort()
+        t.dedup()
+        thresholds.push(move t)
+    }
+    let c = Chooser { wide: all, range, ranks: Vec.filled((2 * range).to_u64(), [0u16; 16]), masks: [], exits: [], start: 0, depth: 0, first_leaf: 0 }
+    // Where the masks of each property lie within a block, one more than it has thresholds.
+    let starts: Vec<u64> = []
+    let stride: u64 = 0
+    for s in 0..thresholds.len() {
+        let t = thresholds[s]
+        starts.push(stride)
+        let rank: u64 = 0
+        for v in -range..range {
+            while rank < t.len() && t[rank].to_i64() < v { rank += 1 }
+            c.ranks[(v + range).to_u64()][s] = (stride + rank).to_u16()
+        }
+        stride += t.len() + 1
+    }
+    if stride > 60000 { return .None }
+    // The masks of leaves leave everything open.
+    for _i in 0..stride { c.masks.push(0xFFFFFFFFFFFFFFFF) }
+    c.build(r, sections, thresholds, starts, stride, most)
+}
+
+priv fn Chooser.build(move c: Chooser, r: Reach, sections: Vec<u32>, thresholds: Vec<Vec<i32>>, starts: Vec<u64>, stride: u64, most: u64) -> Option<Chooser> {
+    // Blocks in the order they are found: the node at the top, and how many blocks lead there.
+    let tops: Vec<(u32, u64)> = [(0, 1)]
+    let ways: Vec<Vec<u32>> = []
+    let at: u64 = 0
+    while at < tops.len() {
+        if tops.len() > MAX_BLOCKS || c.masks.len() > most { return .None }
+        let (top, depth) = tops[at]
+        c.depth = std.num.max(c.depth, depth)
+        let out = c.add_block(r, top, sections, thresholds, starts, stride)
+        for node in out { if r.nodes[node.to_u64()].property != LEAF { tops.push((node, depth + 1)) } }
+        ways.push(move out)
+        at += 1
+    }
+    // Block `i` has its masks after those of the leaves and its ways out at `i * MAX_WAYS`.
+    c.first_leaf = ways.len() * MAX_WAYS
+    let next: u64 = 1
+    for list in ways {
+        for i in 0..MAX_WAYS {
+            if i >= list.len() {
+                c.exits.push(0)
+                continue
+            }
+            let n = r.nodes[list[i].to_u64()]
+            if n.property == LEAF {
+                c.exits.push((c.first_leaf + n.at.to_u64()) << 32)
+            } else {
+                c.exits.push(((next * MAX_WAYS) << 32) | ((next + 1) * stride))
+                next += 1
+            }
+        }
+    }
+    for i in 0..r.leaves.len() { c.exits.push((c.first_leaf + i) << 32) }
+    // A leaf reached early finds itself again, whatever way out is asked for first.
+    c.start = stride
+    .Some(c)
+}
+
+/// Adds the masks of the block that begins at node `top` and returns the nodes its ways lead to.
+priv fn Chooser.add_block(mut c: Chooser, r: Reach, top: u32, sections: Vec<u32>, thresholds: Vec<Vec<i32>>, starts: Vec<u64>, stride: u64) -> Vec<u32> {
+    // Splits nodes level by level while there is room.
+    let inside: Vec<u32> = []
+    let queue: Vec<u32> = [top]
+    let at: u64 = 0
+    let count: u64 = 1
+    while at < queue.len() && count < MAX_WAYS {
+        let n = r.nodes[queue[at].to_u64()]
+        if n.property != LEAF {
+            inside.push(queue[at])
+            queue.push(n.at)
+            queue.push(n.at + 1)
+            count += 1
+        }
+        at += 1
+    }
+    let first = c.masks.len()
+    for _i in 0..stride { c.masks.push(0xFFFFFFFFFFFFFFFF) }
+    let out: Vec<u32> = []
+    c.number_ways(r, top, inside, sections, thresholds, starts, first, mut out)
+    // Smaller values are below more thresholds.
+    for s in 0..sections.len() {
+        for i in 0..thresholds[s].len() {
+            let at = first + starts[s] + thresholds[s].len() - 1 - i
+            c.masks[at] = c.masks[at] & c.masks[at + 1]
+        }
+    }
+    out
+}
+
+/// Numbers the ways out from left to right and closes, for each decision, those that small values cannot take.
+priv fn Chooser.number_ways(
+    mut c: Chooser, r: Reach, node: u32, inside: Vec<u32>, sections: Vec<u32>, thresholds: Vec<Vec<i32>>, starts: Vec<u64>, first: u64,
+    mut out: Vec<u32>,
+) {
+    if (inside.find_index { i => i == node }).is_none() {
+        out.push(node)
+        return
+    }
+    let n = r.nodes[node.to_u64()]
+    let from = out.len()
+    c.number_ways(r, n.at, inside, sections, thresholds, starts, first, mut out)
+    let closed = ((1u64 << (out.len() - from)) - 1) << from
+    let s = (sections.find_index { p => p == n.property }) ?? 0
+    let t = thresholds[s].view_of().partition_point { v => v < n.value }
+    let at = first + starts[s] + t
+    c.masks[at] = c.masks[at] & (0xFFFFFFFFFFFFFFFF ^ closed)
+    c.number_ways(r, n.at + 1, inside, sections, thresholds, starts, first, mut out)
+}

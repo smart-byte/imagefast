@@ -1,0 +1,79 @@
+namespace pix.raw.crw
+
+test "samples come back from files of all kinds" {
+    // The largest is shared out to threads, and the others are read by one lane or by some.
+    for (w, h, kind, deep) in [(64u64, 16u64, 0u64, true), (512, 63, 1, false), (640, 300, 2, true), (1024, 1000, 0, true), (2672, 40, 1, true), (128, 9, 2, true)] {
+        let samples = picture(w, h, if deep { 4095 } else { 1023 }, w + h)
+        let file = crw(samples, w, kind, deep, "Canon EOS 10D", [])
+        let want = samples.clone()
+        if w == LIFTED_WIDTH { for v in mut want { if v < 512 { v += 2 } } }
+        assert sniff(file)
+        let one = provide { std.tasks.Tasks.Deterministic } { read(file)? }
+        let many = provide { std.tasks.PoolTasks } { read(file)? }
+        assert one.samples == want
+        assert many.samples == want
+        assert one.white == if deep { 4000 } else { 1023 }
+        assert one.mosaic == .Bayer([0, 1, 1, 2]) && one.from_xyz != pix.raw.matrix.typical().from_xyz
+        let f = probe(file)?
+        assert f == pix.raw.sensor.Frame { w, h, crop: pix.raw.sensor.Area { x: 4, y: 2, w: (w - 8).to_u32(), h: (h - 4).to_u32() }, orientation: .Rotate90 }
+        assert one.w.to_u64() == f.w && one.h.to_u64() == f.h && one.crop == f.crop && one.orientation == f.orientation
+    }
+}
+
+test "a dark part needs more blocks than its bytes tell" {
+    let (w, h) = (1024u64, 1536u64)
+    let d = Dice { state: 3 }
+    let noise: Vec<u16> = [roll(mut d, 4096).to_u16() for _ in 0..w * h / 8]
+    // The dark blocks take more memory than their bytes promise, at the start of the stream or at its end.
+    for from in [w * h - noise.len(), 0] {
+        let samples = Vec.filled<u16>(w * h, 0)
+        for i in 0..noise.len() { samples[from + i] = noise[i] }
+        let file = crw(samples, w, 1, true, "Canon EOS 10D", [])
+        let one = provide { std.tasks.Tasks.Deterministic } { read(file)? }
+        let many = provide { std.tasks.PoolTasks } { read(file)? }
+        assert one.samples == samples
+        assert many.samples == samples
+    }
+}
+
+test "maker, model and pictures are found" {
+    let jpeg: Vec<u8> = [0xff, 0xd8, 0xff, 0xd9, 1, 2]
+    let blank: Vec<u8> = [0, 0, 0, 0, 0, 0]
+    let file = crw(picture(64, 8, 1023, 1), 64, 0, false, "Canon PowerShot G5", [item(JPEG, jpeg), item(THUMBNAIL, jpeg), item(JPEG, blank)])
+    assert camera(file) == ("Canon", "Canon PowerShot G5")
+    let found = previews(file)
+    assert found.len() == 2
+    for (from, to) in found { assert file[from..to] == jpeg }
+    assert camera([]) == ("", "") && previews(HEADER).is_empty()
+}
+
+test "files that are something else are turned down" {
+    assert !sniff([]) && !sniff(b"II\x2a\x00\x10\x00\x00\x00CR\x02\x00")
+    // Cut files are recognised, but not read.
+    let file = crw(picture(64, 8, 1023, 1), 64, 0, false, "Canon EOS D30", [])
+    assert sniff(file) && sniff(file[..100])
+    assert (try probe(file[..100])) is .Err(.Malformed)
+    // The PowerShot 600 has neither the size of its sensor nor a code.
+    let other = file_of([shorts(PICTURE, 14, [(0, 854), (2, 613)])])
+    assert !sniff(other)
+    assert (try probe(other)) is .Err(.Unsupported)
+    assert size_error(64, 8, 63) is .None
+    assert size_error(60, 16, 59) is .Some(.Unsupported)
+    assert size_error(65528, 65528, 59) is .Some(.Unsupported)
+    assert size_error(64, 8, 64) is .Some(.Malformed)
+    assert size_error(0, 8, 0) is .Some(.Malformed)
+}
+
+/// What is wrong with a sensor of this size with a picture as far as column `right`.
+priv fn size_error(w: u64, h: u64, right: u64) -> Option<pix.Error> {
+    (try probe(file_of([shorts(SENSOR, 17, [(1, w), (2, h), (7, right), (8, 7)]), shorts(CODING, 4, [])]))).err()
+}
+
+test "black is the mean of the dark borders" {
+    let (w, h) = (2672u64, 1968u64)
+    let samples = Vec.filled<u16>(w * h, 3000)
+    let border: [u16; 4] = [100, 110, 120, 130]
+    for y in 6..1966u64 { for x in [(2u64, 10u64), (2630, 2672)] { for i in x.0..x.1 { samples[y * w + i] = border[(y & 1) * 2 + (i & 1)] } } }
+    assert black_of(samples, w, h) == border
+    assert black_of(samples, w, h - 1) == [0; 4]
+}

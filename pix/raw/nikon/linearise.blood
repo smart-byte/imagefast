@@ -1,0 +1,78 @@
+/// The maker note that goes with compressed data: which codes it uses, what the first samples are predicted from and
+/// how decoded values become samples.
+namespace pix.raw.nikon
+
+priv struct Linearisation {
+    /// Each code and the row that its use ends before.
+    codes: Vec<(u64, Code)>,
+    start: [[u16; 4]; 2],
+    /// The sample for every value modulo 65536. Empty if values only have to be limited to 0..0x3fff.
+    curve: Vec<u16>,
+}
+
+/// The field that tells the code, or `.None`: tag 0x96, or 0x8c in older files.
+priv fn code_field(d: pix.ifd.Directory) -> Option<pix.ifd.Entry> {
+    let e = if d.find(0x96) is .Some(e) { e } else { d.find(0x8c)? }
+    let b = d.tiff.bytes(e)
+    // Alone in the older tag, this version belongs to reduced-size files and to High Efficiency compression.
+    if b.len() < 2 || (e.tag == 0x8c && b[0] == 0x49) { .None } else { .Some(e) }
+}
+
+/// Reads that field. The layout is the one dcraw reads.
+priv fn linearisation(d: pix.ifd.Directory, bits: u64) -> Linearisation fails { pix.Error } {
+    let e = code_field(d) ?? { fail .Unsupported }
+    let t = d.tiff
+    let (v0, v1) = (t.data[e.at], t.data[e.at + 1])
+    let at = e.at + 2 + (if v0 == 0x49 || v1 == 0x58 { 2110 } else { 0 })
+    let start: [[u16; 4]; 2] = [
+        [short(t, at)?, short(t, at + 2)?, 0, 0],
+        [short(t, at + 4)?, short(t, at + 6)?, 0, 0],
+    ]
+    let deep = bits == 14
+    if v0 == 0x46 {
+        return Linearisation { codes: [(std.u64.MAX, if deep { .Lossless14 } else { .Lossless12 })], start, curve: [] }
+    }
+    let (code, late): (Code, Code) = if deep { (.Lossy14, .LossySplit14) } else { (.Lossy12, .LossySplit12) }
+    let count = short(t, at + 8)?.to_u64()
+    let values = at + 10
+    let split: u64 = 0
+    let filled: u64 = 0
+    let curve = [i.to_u16() for i in 0..0x8001u64]
+    let step = if count > 1 { (1 << bits) / (count - 1) } else { 0 }
+    // Newer cameras code only a quarter of the range.
+    if v1 == 0x40 { step /= 4 }
+    if v0 == 0x44 && (v1 == 0x20 || v1 == 0x40) && step > 0 {
+        for i in 0..count { curve[i * step] = short(t, values + i * 2)? }
+        let last = (count - 1) * step
+        for i in 0..last {
+            let (from, part) = (i - i % step, i % step)
+            curve[i] = ((curve[from].to_u64() * (step - part) + curve[from + step].to_u64() * part) / step).to_u16()
+        }
+        filled = last + 1
+        split = short(t, e.at + 562)?.to_u64()
+    } else if count <= 0x4001 {
+        for i in 0..count { curve[i] = short(t, values + i * 2)? }
+        filled = count
+    }
+    // Values past the last written entry keep its sample.
+    if filled > 0 {
+        let top = curve[filled - 1]
+        for i in filled..0x8000u64 { curve[i] = top }
+    }
+    let codes: Vec<(u64, Code)> = if split == 0 { [(std.u64.MAX, code)] } else { [(split, code), (std.u64.MAX, late)] }
+    Linearisation { codes, start, curve: widen(curve) }
+}
+
+priv fn short(t: pix.ifd.Tiff, at: u64) -> u16 fails { pix.Error } {
+    let .Some(v) = t.u16_at(at) else { fail .Malformed }
+    v
+}
+
+/// The curve for every value modulo 65536: negative ones read as 0, those above 0x3fff as 0x3fff.
+priv fn widen(curve: Vec<u16>) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(65536)
+    for i in 0..0x4000u64 { out.push(curve[i]) }
+    for _ in 0x4000..0x8000u64 { out.push(curve[0x3fff]) }
+    for _ in 0x8000..0x10000u64 { out.push(curve[0]) }
+    out
+}

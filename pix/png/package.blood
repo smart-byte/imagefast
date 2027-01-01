@@ -1,0 +1,12 @@
+/// PNG decoding: every colour type and bit depth, tRNS, palettes, Adam7, eXIf, iCCP and the default image of APNG files.
+Package {
+    name: "pix.png"
+    caps: [.Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.flate", caps: [.Scheduler] }
+        Dep { name: "pix.icc", caps: [.Scheduler] }
+        Dep { name: "pix.resize", caps: [.Scheduler] }
+        Dep { name: "pix.simd" }
+    ]
+}

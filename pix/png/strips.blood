@@ -1,0 +1,262 @@
+/// Decoding a picture, or one pass of an interlaced one, in strips of rows on all cores.
+///
+/// A strip gets its filtered rows, undoes the filters and turns the rows into pixels of the output. The filters need the
+/// row above, so they are undone strip by strip, by whichever thread finds that the next strip is ready: nobody else has to
+/// wait for a thread that the system has put aside. The same goes for a stream that cannot be inflated in pieces.
+namespace pix.png
+
+/// Filtered bytes that a strip has at least.
+priv const STRIP_BYTES: u64 = 131072
+/// Rows above this many bytes are held only as often as the picture has them, others in whole groups.
+priv const WIDE_ROW: u64 = 65536
+
+/// Rows in the stream that are filtered together: where the first one begins, its pixels (or bytes, if a byte holds more
+/// than one), and how many bytes a filter reaches back.
+@derive(Copy)
+priv struct Sheet { start: u64, w: u64, units: u64, rows: u64, row_bytes: u64, step: u64 }
+
+/// Buffers for one strip.
+priv struct Scratch { raw: Vec<u8>, plain: Vec<u8>, indices: Vec<u8>, lines: Vec<u8>, undone: bool }
+
+/// The next strip whose filters are to be undone, and the row above it.
+priv struct Chain { next: u64, above: Vec<u8> }
+
+/// How far a strip has come.
+priv const FILTERED: u64 = 1
+priv const PLAIN: u64 = 2
+/// Distance between the marks of two strips, so that each has a cache line of its own.
+priv const APART: u64 = 16
+/// How often a thread looks before it sleeps: some microseconds.
+priv const SPINS: u64 = 4_000
+priv const NAP_NS: u64 = 2_000_000
+
+/// What the threads share.
+priv struct Job {
+    sheet: Sheet,
+    /// Rows in a strip, a multiple of `ROWS`.
+    strip_rows: u64,
+    strips: u64,
+    /// How many strips are fetched before someone asks for them.
+    ahead: u64,
+    marks: Vec<std.sync.Atomic<u64>>,
+    /// Two for each strip: set when it has its filtered rows and when these are plain, or when all is lost.
+    flags: Vec<std.sync.WaitFlag>,
+    slots: Vec<std.sync.Mutex<Vec<Scratch>>>,
+    /// How many strips threads have begun with, and how many have been fetched.
+    begun: std.sync.Atomic<u64>,
+    fetched: std.sync.Atomic<u64>,
+    failed: std.sync.Atomic<u64>,
+    /// Always one, but for the time that somebody works on it.
+    chain: std.sync.Mutex<Vec<Chain>>,
+    spare: std.sync.Mutex<Vec<Scratch>>,
+}
+
+/// Decodes the rows of `sheet`, each `k` by `k` pixels averaged. False if the data is damaged.
+priv fn render(source: Source, plan: Plan, sheet: Sheet, k: u64, mut out: [u8]) -> bool needs { std.tasks.Tasks } {
+    // Whole groups of rows as well as whole rows of the output.
+    let least = ROWS / std.num.min(1u64 << k.trailing_zeros(), ROWS)
+    let bytes = least * k * (sheet.row_bytes + 1)
+    let each = least * ((STRIP_BYTES + bytes - 1) / bytes)
+    let job = new_job(sheet, each * k)
+    let stride = (sheet.w + k - 1) / k * plan.layout.channels()
+    std.tasks.par_for_chunks_mut(mut out, each * stride) { i, mut chunk =>
+        let done = job.plain_strip(source, i)
+        if done is .Some(s) {
+            finish_rows(plan, sheet, k, job.rows_of(i), s.plain, mut s.indices, mut s.lines, mut chunk)
+            put_back(job.spare, move s)
+        }
+    }
+    close_job(move job)
+}
+
+priv fn new_job(sheet: Sheet, strip_rows: u64) -> Job needs { std.tasks.Tasks } {
+    let strips = (sheet.rows + strip_rows - 1) / strip_rows
+    let width = std.tasks.Tasks.width()
+    let flags = Vec.with_capacity<std.sync.WaitFlag>(2 * strips)
+    let slots = Vec.with_capacity<std.sync.Mutex<Vec<Scratch>>>(strips)
+    for _ in 0..strips {
+        flags.push(std.sync.WaitFlag.new())
+        flags.push(std.sync.WaitFlag.new())
+        slots.push(std.sync.Mutex.new(Vec.new<Scratch>()))
+    }
+    let chain = Vec.new<Chain>()
+    chain.push(Chain { next: 0, above: Vec.zeroed_u8(stride_of(sheet)) })
+    Job {
+        sheet, strip_rows, strips,
+        ahead: if width > 1 { width } else { 0 },
+        marks: Vec.zeroed_atomic_u64(strips * APART),
+        flags: move flags,
+        slots: move slots,
+        begun: std.sync.Atomic.new<u64>(0),
+        fetched: std.sync.Atomic.new<u64>(0),
+        failed: std.sync.Atomic.new<u64>(0),
+        chain: std.sync.Mutex.new(move chain),
+        spare: std.sync.Mutex.new(Vec.new<Scratch>()),
+    }
+}
+
+/// Frees everything. True if all strips are done.
+priv fn close_job(move job: Job) -> bool {
+    let Job { sheet: _, strip_rows: _, strips: _, ahead: _, marks: _, flags, slots, begun: _, fetched: _, failed, chain, spare } = move job
+    for f in move flags { f.close() }
+    for m in move slots { let _ = std.sync.Mutex.into_inner(move m) }
+    let _ = std.sync.Mutex.into_inner(move chain)
+    let _ = std.sync.Mutex.into_inner(move spare)
+    std.sync.Atomic.into_inner(move failed) == 0
+}
+
+/// Bytes from one plain row to the next.
+@inline
+priv fn stride_of(s: Sheet) -> u64 { (s.row_bytes + AROUND_ROW + 15) / 16 * 16 }
+
+priv fn grow(mut v: Vec<u8>, len: u64) { if v.len() < len { v = Vec.zeroed_u8(len) } }
+
+priv fn put_back(m: std.sync.Mutex<Vec<Scratch>>, move s: Scratch) { m.with { mut v => v.push(move s) } }
+
+/// Buffers that a finished strip has left, or new ones.
+priv fn Job.scratch(job: Job) -> Scratch {
+    let s = job.spare.with { mut v => v.pop() catch { std.NotFound => Scratch { raw: [], plain: [], indices: [], lines: [], undone: false } } }
+    // A picture may have far fewer rows than a strip can take.
+    let held = if job.sheet.row_bytes > WIDE_ROW { job.sheet.rows } else { (job.sheet.rows + ROWS - 1) / ROWS * ROWS }
+    let rows = std.num.min(job.strip_rows, held)
+    grow(mut s.raw, LEAD + rows * (job.sheet.row_bytes + 1) + pix.flate.ROOM)
+    grow(mut s.plain, (rows + 1) * stride_of(job.sheet))
+    s
+}
+
+priv fn Job.rows_of(job: Job, i: u64) -> u64 { std.num.min(job.strip_rows, job.sheet.rows - i * job.strip_rows) }
+
+@inline
+priv fn Job.mark_of(job: Job, i: u64) -> u64 {
+    let marks = job.marks.view_of()
+    marks[i * APART].load(.Acquire)
+}
+
+/// Leaves strip `i` for whoever needs it next.
+priv fn Job.hand_over(job: Job, i: u64, mark: u64, move s: Scratch) {
+    let slots = job.slots.view_of()
+    put_back(slots[i], move s)
+    let marks = job.marks.view_of()
+    marks[i * APART].store(mark, .Release)
+    let flags = job.flags.view_of()
+    flags[2 * i + mark - FILTERED].notify_all()
+}
+
+priv fn Job.take(job: Job, i: u64) -> Option<Scratch> {
+    let slots = job.slots.view_of()
+    slots[i].with { mut v => v.try_pop() }
+}
+
+priv fn Job.give_up(job: Job) {
+    job.failed.store(1, .Release)
+    let flags = job.flags.view_of()
+    for i in 0..flags.len() { flags[i].notify_all() }
+}
+
+/// Strip `i` with its filters undone, or nothing if the data is damaged. Until it is there the thread works on whatever
+/// is left to do for this strip and others.
+priv fn Job.plain_strip(job: Job, source: Source, i: u64) -> Option<Scratch> {
+    let _before = job.begun.fetch_add(1, .AcqRel)
+    let flags = job.flags.view_of()
+    loop {
+        job.go_on()
+        let mark = job.mark_of(i)
+        if mark == PLAIN { return job.take(i) }
+        if job.failed.load(.Acquire) != 0 { return .None }
+        if job.fetch_ahead(source) { continue }
+        let n: u64 = 0
+        while n < SPINS && job.mark_of(i) == mark { n += 1 }
+        // Not without an end: somebody may have stopped just before there was more to do.
+        if n == SPINS { let _set = flags[2 * i + mark].wait_timeout(NAP_NS) }
+    }
+}
+
+/// Gets filtered rows for strips that nobody has fetched, up to `ahead` more than are asked for. False if there are none.
+priv fn Job.fetch_ahead(job: Job, source: Source) -> bool {
+    if in_order(source) { return job.inflate_ahead(source) }
+    if job.fetched.load(.Acquire) >= std.num.min(job.strips, job.begun.load(.Acquire) + job.ahead) { return false }
+    let i = job.fetched.fetch_add(1, .AcqRel)
+    if i >= job.strips { return false }
+    let s = job.scratch()
+    read_pieces(source, job.offset_of(i), job.offset_of(i + 1), mut s.raw)
+    job.receive(i, move s)
+    true
+}
+
+/// The same for a stream that only one thread can read.
+priv fn Job.inflate_ahead(job: Job, source: Source) -> bool {
+    let .Some(f) = take_flow(source) else { return false }
+    let first = job.fetched.load(.Acquire)
+    let i = first
+    while i < job.strips && i < job.begun.load(.Acquire) + job.ahead {
+        let s = job.scratch()
+        if (try read_flow(source, mut f, job.offset_of(i + 1) - job.offset_of(i), mut s.raw)).is_err() {
+            job.give_up()
+            break
+        }
+        job.receive(i, move s)
+        i += 1
+        job.fetched.store(i, .Release)
+    }
+    give_flow(source, move f)
+    i > first
+}
+
+/// Where the filtered rows of strip `i` begin in the stream.
+priv fn Job.offset_of(job: Job, i: u64) -> u64 {
+    job.sheet.start + std.num.min(i * job.strip_rows, job.sheet.rows) * (job.sheet.row_bytes + 1)
+}
+
+/// Takes the filtered rows of a strip. If the first one does not refer to the row above, the strip is undone right away.
+priv fn Job.receive(job: Job, i: u64, move s: Scratch) {
+    s.undone = s.raw[LEAD] < 2
+    if s.undone && !job.undo(i, mut s) {
+        job.give_up()
+        return
+    }
+    job.hand_over(i, FILTERED, move s)
+}
+
+/// Undoes the filters of the strips that are ready, unless somebody else is at it, who then goes on with these.
+priv fn Job.go_on(job: Job) {
+    loop {
+        let .Some(c) = job.chain.with { mut v => v.try_pop() } else { return }
+        while c.next < job.strips && job.mark_of(c.next) == FILTERED {
+            let .Some(s) = job.take(c.next) else { break }
+            if !s.undone {
+                std.slice.copy_bytes(mut s.plain, c.above)
+                if !job.undo(c.next, mut s) {
+                    job.give_up()
+                    break
+                }
+            }
+            let stride = stride_of(job.sheet)
+            let last = job.rows_of(c.next) * stride
+            std.slice.copy_bytes(mut c.above, s.plain[last..last + stride])
+            job.hand_over(c.next, PLAIN, move s)
+            c.next += 1
+        }
+        let next = c.next
+        job.chain.with { mut v => v.push(move c) }
+        if next == job.strips || job.mark_of(next) != FILTERED || job.failed.load(.Acquire) != 0 { return }
+    }
+}
+
+/// Fills `s.plain` with the rows of strip `i`; the row above them is its first line. False if there is a filter that does
+/// not exist.
+priv fn Job.undo(job: Job, i: u64, mut s: Scratch) -> bool {
+    let (sheet, rows) = (job.sheet, job.rows_of(i))
+    let (line, stride) = (sheet.row_bytes + 1, stride_of(sheet))
+    let y: u64 = 0
+    while y < rows {
+        let place = Place { src: LEAD + 1 + y * line, src_stride: line, dst: BEFORE_ROW + (1 + y) * stride, dst_stride: stride }
+        let done = if sheet.row_bytes > WIDE_ROW && rows - y < ROWS {
+            undo_rest(s.raw, mut s.plain, place, rows - y, sheet.step, sheet.row_bytes)
+        } else {
+            undo_group(s.raw, mut s.plain, place, rows - y, sheet.step, sheet.units)
+        }
+        if !done { return false }
+        y += ROWS
+    }
+    true
+}

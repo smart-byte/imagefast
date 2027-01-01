@@ -1,0 +1,337 @@
+/// The two Samsung compressions that code blocks of 16 samples: a header with four lengths, then 16 differences.
+///
+/// A row can be read without the others, but its predictions need the rows above. So the differences of all rows are
+/// read at once, and the predictions added row by row.
+namespace pix.raw.misc
+
+/// Rows that one task takes.
+priv const BAND: u64 = 16
+
+/// Two numbers of `len` bits with a sign from the top of `first` and two from the top of `second`, to every second place
+/// of `out`.
+@inline(always) @overflow(wrap)
+priv fn four_signed(first: u64, second: u64, len: u64, mut out: [u16], at: u64) requires at + 6 < out.len && len <= 16 {
+    if len == 0 {
+        for i in 0..4u64 { out[at + i * 2] = 0 }
+        return
+    }
+    let down = 64 - len
+    out[at] = (first.to_i64() >> down.to_i64()).to_u16()
+    out[at + 2] = ((first << len).to_i64() >> down.to_i64()).to_u16()
+    out[at + 4] = (second.to_i64() >> down.to_i64()).to_u16()
+    out[at + 6] = ((second << len).to_i64() >> down.to_i64()).to_u16()
+}
+
+/// Reads a row of the first compression, 17 numbers for each block: the differences of all blocks, then for each a 1
+/// if it continues the rows above. The first of these becomes `BROKEN` if a length is out of range or the row goes on
+/// past the end of the file.
+@inline(never) @overflow(wrap)
+priv fn srw1_row(data: [u8], top: bool, mut out: [u16]) {
+    let blocks = out.len() / 17
+    let first: i64 = if top { 7 } else { 4 }
+    let len = [first, first, first, first]
+    let pos: u64 = 0
+    for b in 0..blocks {
+        let bits = pix.raw.stream.word_bits(data, pos)
+        out[blocks * 16 + b] = (bits >> 63).to_u16()
+        let ops = bits >> 55 & 255
+        pos += 9
+        for c in 0..4u64 {
+            let op = ops >> (6 - c * 2) & 3
+            if op == 3 {
+                len[c] = (pix.raw.stream.word_bits(data, pos) >> 60).to_i64()
+                pos += 4
+            } else {
+                len[c] += (op & 1).to_i64() - (op >> 1).to_i64()
+            }
+        }
+        if len[0] | len[1] | len[2] | len[3] < 0 || std.num.max(std.num.max(len[0], len[1]), std.num.max(len[2], len[3])) > 16 {
+            pos = std.u64.MAX
+            break
+        }
+        for c in 0..4u64 {
+            // Even columns first, each half of the block with a length of its own.
+            let n = len[c].to_u64()
+            four_signed(pix.raw.stream.word_bits(data, pos), pix.raw.stream.word_bits(data, pos + n * 2), n, mut out, b * 16 + (c >> 1) + (c & 1) * 8)
+            pos += n * 4
+        }
+    }
+    if pos > data.len() * 8 { out[blocks * 16] = BROKEN }
+}
+
+priv const BROKEN: u16 = 2
+/// What the first block of a row continues.
+priv const SRW1_START: u16 = 128
+
+/// The rows of the first compression. The table at `table` in the file has their places in `data`.
+priv fn srw1_unpack(all: [u8], table: u64, data: [u8], w: u64, h: u64) -> Vec<u16> needs { std.tasks.Tasks } fails { pix.Error } {
+    if table > all.len() || all.len() - table < h * 4 { fail .Malformed }
+    let blocks = (w + 15) / 16
+    // A block takes 9 bits or more.
+    if blocks * h > all.len() * 8 / 9 { fail .Malformed }
+    let stride = blocks * 17
+    let grid = Vec.filled<u16>(stride * h, 0)
+    std.tasks.par_for_chunks_mut<u16>(mut grid.view_of_mut(), stride * BAND) { band, mut chunk =>
+        for i in 0..chunk.len() / stride {
+            let y = band * BAND + i
+            let from = std.num.min(std.bytes.load_u32_le(all, table + y * 4).to_u64(), data.len())
+            srw1_row(data[from..], y < 2, mut chunk[i * stride..(i + 1) * stride])
+        }
+    }
+    for y in 0..h {
+        if !srw1_predict(mut grid.view_of_mut(), stride, y) { fail .Malformed }
+    }
+    let out = Vec.filled<u16>(w * h, 0)
+    std.tasks.par_for_chunks_mut<u16>(mut out.view_of_mut(), w * BAND) { band, mut chunk =>
+        for i in 0..chunk.len() / w {
+            let y = band * BAND + i
+            let from = grid.view_of()[y * stride..(y + 1) * stride]
+            let partner = if y ^ 1 < h { y ^ 1 } else { y }
+            let other = grid.view_of()[partner * stride..(partner + 1) * stride]
+            untwist(from, other, if partner == y { 2 } else { y & 1 }, mut chunk[i * w..(i + 1) * w])
+        }
+    }
+    out
+}
+
+/// Adds the predictions to the differences of row `y`. False if the row is damaged.
+@inline(never) @overflow(wrap)
+priv fn srw1_predict(mut grid: [u16], stride: u64, y: u64) -> bool {
+    let blocks = stride / 17
+    for b in 0..blocks {
+        let above = grid[y * stride + blocks * 16 + b]
+        if above == BROKEN || (above != 0 && y < 2) { return false }
+        srw1_block(mut grid, stride, y * stride + b * 16, above != 0, b == 0)
+    }
+    true
+}
+
+/// Adds the predictions to the block at `at`.
+@inline(always) @overflow(wrap)
+priv fn srw1_block(mut grid: [u16], stride: u64, at: u64, above: bool, first: bool) {
+    if above {
+        for i in 0..8u64 {
+            grid[at + i * 2] += grid[at + i * 2 - stride]
+            grid[at + i * 2 + 1] += grid[at + i * 2 + 1 - stride * 2]
+        }
+    } else {
+        let (even, odd) = if first { (SRW1_START, SRW1_START) } else { (grid[at - 2], grid[at - 1]) }
+        for i in 0..8u64 {
+            grid[at + i * 2] += even
+            grid[at + i * 2 + 1] += odd
+        }
+    }
+}
+
+/// In each tile of two by two samples the top right one and the bottom left one are stored in each other's place.
+/// `odd` tells an odd row from an even one, and is 2 for a last row that has no partner.
+@inline(never) @overflow(wrap)
+priv fn untwist(from: [u16], other: [u16], odd: u64, mut out: [u16]) requires from.len >= out.len && other.len == from.len {
+    for x in 0..out.len() { out[x] = from[x] }
+    if odd > 1 { return }
+    let x = 1 - odd
+    while x + odd * 2 - 1 < out.len() && x < out.len() {
+        // The partner lies one column to the left in the row below, or one to the right in the row above.
+        out[x] = other[x + odd * 2 - 1]
+        x += 2
+    }
+}
+
+/// Reverses the bytes of each 32-bit word. Those of a last incomplete word become 0.
+@inline(never) @overflow(wrap)
+priv fn swap_words(data: [u8], mut out: [u8]) requires out.len == data.len {
+    for i in 0..data.len() / 4 {
+        std.bytes.store_u32_be_slice(mut out, i * 4, std.bytes.load_u32_le(data, i * 4))
+    }
+}
+
+/// State of the coder within a row of the third compression.
+@derive(Copy)
+priv struct Srw3 {
+    pos: u64,
+    /// Differences are coded in steps of twice this and one.
+    coarse: i32,
+    /// Which neighbours a block continues.
+    mode: u64,
+    /// Bits of a difference for each quarter of the block.
+    len: [u32; 4],
+    /// The last two lengths, the older one first, for red or blue, for green, and for the other colour.
+    before: [[u32; 2]; 3],
+}
+
+/// Set in the options of a file: the steps never change, there are two modes, every block has its own lengths.
+priv const SRW3_FINE: u64 = 4
+priv const SRW3_TWO_MODES: u64 = 2
+priv const SRW3_LENGTHS: u64 = 1
+
+/// The mode that continues the samples to the left.
+priv const SRW3_LEFT: u64 = 7
+
+priv fn srw3_start(y: u64) -> Srw3 {
+    let n: u32 = if y < 2 { 7 } else { 4 }
+    Srw3 { pos: 0, coarse: 0, mode: SRW3_LEFT, len: [0; 4], before: [[n, n], [n, n], [n, n]] }
+}
+
+/// Reads the header of block `b`, at most 43 bits. False if a length is out of range.
+@inline(always) @overflow(wrap)
+priv fn srw3_header(data: [u8], options: u64, y: u64, b: u64, mut s: Srw3) -> bool {
+    let bits = pix.raw.stream.bits_at(data, s.pos)
+    let used: u64 = 0
+    if options & SRW3_FINE == 0 && b & 3 == 0 {
+        match bits >> 62 {
+            0 => {},
+            1 => s.coarse -= 2,
+            2 => s.coarse += 2,
+            _ => {
+                s.coarse = (bits << 2 >> 52).to_i32()
+                used = 12
+            },
+        }
+        used += 2
+    }
+    let mode = bits << used
+    if options & SRW3_TWO_MODES != 0 {
+        s.mode = SRW3_LEFT - 4 * (mode >> 63)
+        used += 1
+    } else if mode >> 63 == 0 {
+        s.mode = mode << 1 >> 61
+        used += 4
+    } else {
+        used += 1
+    }
+    if options & SRW3_LENGTHS == 0 {
+        used += 1
+        if bits << (used - 1) >> 63 != 0 {
+            s.pos += used
+            return true
+        }
+    }
+    let codes = bits << used >> 56
+    used += 8
+    let most: u32 = 0
+    for c in 0..4u64 {
+        let i = if y & 1 == 0 { c & 1 } else { (c & 1) * 2 ^ 2 }
+        let code = codes >> (6 - c * 2) & 3
+        let n = s.before[i][0] + (code & 1).to_u32() - (code >> 1).to_u32()
+        if code == 3 {
+            n = (bits << used >> 60).to_u32()
+            used += 4
+        }
+        most = std.num.max(most, n)
+        s.len[c] = n
+        s.before[i] = [s.before[i][1], n]
+    }
+    s.pos += used
+    most <= 16
+}
+
+/// Notes the modes of a row's blocks and returns the bits it takes, or 0 if it is damaged.
+@inline(never) @overflow(wrap)
+priv fn srw3_skim(data: [u8], options: u64, y: u64, mut modes: [u8]) -> u64 {
+    let s = srw3_start(y)
+    for b in 0..modes.len() {
+        if !srw3_header(data, options, y, b, mut s) { return 0 }
+        modes[b] = if y < 2 { SRW3_LEFT.to_u8() } else { s.mode.to_u8() }
+        s.pos += (s.len[0] + s.len[1] + s.len[2] + s.len[3]).to_u64() * 4
+    }
+    if s.pos > data.len() * 8 { 0 } else { s.pos }
+}
+
+/// Reads the differences of a row that `srw3_skim` found to be sound.
+@inline(never) @overflow(wrap)
+priv fn srw3_row(data: [u8], options: u64, y: u64, mut out: [u16]) {
+    let s = srw3_start(y)
+    for b in 0..out.len() / 16 {
+        if !srw3_header(data, options, y, b, mut s) { return }
+        for c in 0..4u64 {
+            // Each half of the block starts with the columns of the row's own parity.
+            let n = s.len[c].to_u64()
+            four_signed(pix.raw.stream.bits_at(data, s.pos), pix.raw.stream.bits_at(data, s.pos + n * 2), n, mut out, b * 16 + ((c >> 1) ^ (y & 1)) + (c & 1) * 8)
+            s.pos += n * 4
+        }
+        if s.coarse != 0 {
+            let (scale, add) = ((s.coarse * 2 + 1).to_u16(), s.coarse.to_u16())
+            for i in 0..16u64 { out[b * 16 + i] = out[b * 16 + i] * scale + add }
+        }
+    }
+}
+
+/// What the two sides of a mode are away from the place above, in columns.
+priv const SRW3_SIDES: [(i64, i64); 7] = [(-4, -4), (-2, -2), (-2, 0), (0, 0), (0, 2), (2, 2), (4, 4)]
+
+/// Lanes of the columns that have the parity of the row, by that parity.
+priv const SAME_PARITY: [[u16; 16]; 2] = [
+    [0xffff, 0, 0xffff, 0, 0xffff, 0, 0xffff, 0, 0xffff, 0, 0xffff, 0, 0xffff, 0, 0xffff, 0],
+    [0, 0xffff, 0, 0xffff, 0, 0xffff, 0, 0xffff, 0, 0xffff, 0, 0xffff, 0, 0xffff, 0, 0xffff],
+]
+
+/// Kernel: adds the predictions to the differences of row `y` and limits the sums. The rows above are complete.
+/// Reference: `srw3_expected`.
+/// Test: "blocks of the third Samsung compression continue the right neighbours".
+@inline(never) @overflow(wrap)
+priv fn srw3_predict(mut frame: [u16], w: u64, y: u64, modes: [u8], start: u16, top: u16) requires frame.len >= (y + 1) * w && modes.len * 16 <= w && w >= 16 {
+    let mask = std.simd.u16x16.from_array(SAME_PARITY[y & 1])
+    let one = std.simd.u16x16.splat(1)
+    let (half, most) = (std.simd.u16x16.splat(0x8000), std.simd.u16x16.splat(top))
+    let row = y * w
+    // Green lies in the row above, one column to the right or to the left.
+    let green = row - w + 1 - (y & 1) * 2
+    for b in 0..modes.len() {
+        let at = row + b * 16
+        let mode = modes[b].to_u64()
+        let p = if mode >= SRW3_LEFT {
+            let (even, odd) = if b == 0 { (start, start) } else { (frame[at - 2], frame[at - 1]) }
+            std.simd.u16x16.from_array([even, odd, even, odd, even, odd, even, odd, even, odd, even, odd, even, odd, even, odd])
+        } else {
+            let (left, right) = SRW3_SIDES[mode]
+            let near = (green + b * 16).to_i64()
+            let far = (row - w * 2 + b * 16).to_i64()
+            let l = (std.simd.u16x16.load_slice(frame, (near + left).to_u64()) & mask) | (std.simd.u16x16.load_slice(frame, (far + left).to_u64()) & ~mask)
+            let r = (std.simd.u16x16.load_slice(frame, (near + right).to_u64()) & mask) | (std.simd.u16x16.load_slice(frame, (far + right).to_u64()) & ~mask)
+            (l | r) - ((l ^ r) >> one)
+        }
+        // Limits the sums, as signed numbers, to 0..top.
+        let up = std.simd.u16x16.sat_sub(std.simd.u16x16.load_slice(frame, at) + p + half, half)
+        std.simd.u16x16.store_slice(up - std.simd.u16x16.sat_sub(up, most), mut frame, at)
+    }
+}
+
+/// Bytes of the head: the options are in byte 9, what the first block of a row continues in the last two of 14.
+priv const SRW3_HEAD: u64 = 14
+/// Every row starts at a multiple of this.
+priv const SRW3_ALIGN: u64 = 16
+
+/// The third compression. `w` is a multiple of 16.
+priv fn srw3_unpack(data: [u8], claimed: u64, w: u64, h: u64, top: u16) -> Vec<u16> needs { std.tasks.Tasks } fails { pix.Error } {
+    if data.len() < SRW3_HEAD { fail .Malformed }
+    let options = data[9].to_u64()
+    let start = data[12].to_u16() | data[13].to_u16() << 8
+    let blocks = w / 16
+    if h > data.len() / SRW3_ALIGN { fail .Malformed }
+    let modes = Vec.filled<u8>(blocks * h, 0)
+    let rows: Vec<u64> = Vec.with_capacity(h)
+    // As one stream of bits, first bit on top.
+    let stream = Vec.filled<u8>(std.num.min(claimed, data.len()), 0)
+    std.tasks.par_for_chunks_mut<u8>(mut stream.view_of_mut(), MIRROR_CHUNK) { c, mut chunk =>
+        swap_words(data[c * MIRROR_CHUNK..c * MIRROR_CHUNK + chunk.len()], mut chunk)
+    }
+    let at = SRW3_ALIGN
+    for y in 0..h {
+        if at >= stream.len() { fail .Malformed }
+        let used = srw3_skim(stream.view_of()[at..], options, y, mut modes[y * blocks..(y + 1) * blocks])
+        if used == 0 { fail .Malformed }
+        rows.push(at)
+        at += (used + SRW3_ALIGN * 8 - 1) / (SRW3_ALIGN * 8) * SRW3_ALIGN
+    }
+    // Modes that look to the left have nothing there at the start of the third row.
+    if h > 2 && modes[blocks * 2] < 3 { fail .Malformed }
+    let out = Vec.filled<u16>(w * h, 0)
+    std.tasks.par_for_chunks_mut<u16>(mut out.view_of_mut(), w * BAND) { band, mut chunk =>
+        for i in 0..chunk.len() / w {
+            let y = band * BAND + i
+            srw3_row(stream.view_of()[rows[y]..], options, y, mut chunk[i * w..(i + 1) * w])
+        }
+    }
+    for y in 0..h { srw3_predict(mut out.view_of_mut(), w, y, modes.view_of()[y * blocks..(y + 1) * blocks], start, top) }
+    out
+}

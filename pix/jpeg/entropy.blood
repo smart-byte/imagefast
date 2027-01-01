@@ -1,0 +1,322 @@
+/// Huffman-coded coefficients of sequential scans.
+namespace pix.jpeg
+
+/// Position of each coefficient in a block, from the order in the file to row by row.
+priv const ZIGZAG: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+]
+
+/// Where the decoder stores each coefficient when a block keeps only its lowest `side` x `side` frequencies.
+///
+/// Dropped ones all go to the block's last slot. An entry without a second value writes a zero behind its first
+/// one, which after coefficient 63 is the start of the next block.
+@overflow(wrap)
+priv fn slots(side: u64) -> [u8; 256] {
+    let out: [u8; 256] = [(room(side) - 1).to_u8(); 256]
+    for k in 0..64u64 {
+        let at = ZIGZAG[k].to_u64()
+        let (u, v) = (at % 8, at / 8)
+        if u < side && v < side { out[k] = (v * side + u).to_u8() }
+    }
+    if side == 8 { out[64] = 64 }
+    out
+}
+
+/// Slots per block: its coefficients, and at least one for those that are dropped.
+priv fn room(side: u64) -> u64 { if side == 8 { 64 } else { side * side * 2 } }
+
+/// What one block of an MCU needs: its component, and which of the coder's tables.
+@derive(Copy)
+priv struct Turn { pub comp: u64 = 0, pub dc: u64 = 0, pub ac: u64 = 0 }
+
+/// Everything that stays fixed during a scan.
+pub struct Coder {
+    pub turns: [Turn; 16],
+    /// Blocks per MCU.
+    pub count: u64,
+    pub dc: Vec<Symbols>,
+    pub ac: Vec<Symbols>,
+    pub decoding: Machine,
+    pub skipping: Machine,
+    /// Whether skipping notes the DC value of each block, which is all that 1/8 of the size needs. `Lane.sum` then
+    /// adds up the values of all components together.
+    pub noting: bool,
+}
+
+/// One of the places in the data that are decoded at the same time.
+@derive(Copy)
+pub struct Lane {
+    /// The next refill begins at this byte.
+    pub at: u64 = 0,
+    /// The bits from there on, without those that are used. As many zeros as used bits follow the lowest one.
+    pub bits: u64 = 1,
+    /// The last coefficient's position in the block.
+    pub k: u64 = 0,
+    pub state: u64 = IDLE_STATE,
+    /// The machine's `after` for the state's turn.
+    pub after: u64 = IDLE_AFTER,
+    /// Where the block's coefficients go.
+    pub out: u64 = 0,
+    /// When skipping, the blocks begun and their DC values since the last look. See [[Tally]].
+    pub sum: i64 = 0,
+}
+
+/// How many blocks a lane has begun, and the sums of their DC values.
+///
+/// While the lane runs, the block count is in the lowest 8 bits of `Lane.sum` and each component's sum in the 13 bits
+/// after that. This is enough because lanes stop often, and because DC values of 8-bit pictures have 11 bits. Broken data
+/// can exceed it, which [[fixes]] finds out.
+@derive(Copy)
+pub struct Tally { pub blocks: u64 = 0, pub dc: [i16; 4] = [0; 4] }
+
+@overflow(wrap)
+pub fn Tally.take(mut t: Tally, mut l: Lane) {
+    t.blocks += (l.sum & 255).to_u64()
+    let left = l.sum >> 8
+    for c in 0..3u64 {
+        let v = left << 51 >> 51
+        t.dc[c] += v.to_i16()
+        left = (left - v) >> 13
+    }
+    t.dc[3] += left.to_i16()
+    l.sum = 0
+}
+
+/// A copy for calls that are not inlined: a lane whose address is taken would stay in memory.
+@inline(always)
+pub fn Lane.apart(l: Lane) -> Lane { Lane { at: l.at, bits: l.bits, k: l.k, state: l.state, after: l.after, out: l.out, sum: l.sum } }
+
+/// A lane that starts in `state` with the bit after the first `used` ones of byte `at`.
+@overflow(wrap)
+pub fn Machine.lane(m: view Machine, at: u64, used: u64, k: u64, state: u64) -> Lane {
+    Lane { at, bits: 1 << used, k, state, after: m.after[(state >> 9) & 15] }
+}
+
+/// Moves on to position `k`, or to the next block if that is the end of this one.
+@inline(always) @overflow(wrap)
+priv fn Lane.goes_to(mut l: Lane, m: view Machine, k: u64) {
+    l.k = if k >= 63 { 0 } else { k }
+    l.state = if k >= 63 { l.after >> 32 } else { l.after }
+    l.after = m.after[(l.state >> 9) & 15]
+}
+
+/// Position in bits.
+@inline(always) @overflow(wrap)
+pub fn Lane.position(l: Lane) -> u64 { l.at * 8 + l.bits.trailing_zeros() }
+
+@inline(always) @overflow(wrap)
+pub fn Lane.refill(mut l: Lane, src: [u8]) {
+    let gone = l.bits.trailing_zeros()
+    l.at += gone >> 3
+    l.bits = (std.bytes.load_u64_be(src, l.at) | 1) << (gone & 7)
+}
+
+@inline(always) @overflow(wrap)
+priv fn Lane.look(l: Lane, steps: [u64]) -> u64 { steps[((l.state & 7) << 11) | (l.bits >> 53)] }
+
+/// Bytes that must follow the current one of a lane, more than the twelve steps between two checks can use.
+priv const AHEAD: u64 = 96
+
+priv const COEFS: u64 = 16384
+
+/// Decodes in all lanes until one of them reaches its `stop` or the end of `src`. Blocks keep `side` x `side` values, which
+/// are 8, 4 or 2: 1/8 of the size takes its DC values from skipping.
+pub fn Coder.decode(c: view Coder, src: [u8], stop: [u64; 4], mut lanes: [Lane; 4], mut coef: [i16], side: u64)
+    requires coef.len == COEFS && src.len > AHEAD
+{
+    match side {
+        8 => decode_8(c, c.decoding.steps, slots(8), src, stop, mut lanes, mut coef),
+        4 => decode_4(c, c.decoding.steps, slots(4), src, stop, mut lanes, mut coef),
+        _ => decode_2(c, c.decoding.steps, slots(2), src, stop, mut lanes, mut coef),
+    }
+}
+
+@inline(never)
+priv fn decode_8(c: view Coder, steps: [u64], slots: [u8; 256], src: [u8], stop: [u64; 4], mut lanes: [Lane; 4], mut coef: [i16])
+    requires steps.len == STEPS && coef.len == COEFS && src.len > AHEAD
+{ decode_lanes(c, steps, slots, src, stop, mut lanes, mut coef, 64) }
+
+@inline(never)
+priv fn decode_4(c: view Coder, steps: [u64], slots: [u8; 256], src: [u8], stop: [u64; 4], mut lanes: [Lane; 4], mut coef: [i16])
+    requires steps.len == STEPS && coef.len == COEFS && src.len > AHEAD
+{ decode_lanes(c, steps, slots, src, stop, mut lanes, mut coef, 32) }
+
+@inline(never)
+priv fn decode_2(c: view Coder, steps: [u64], slots: [u8; 256], src: [u8], stop: [u64; 4], mut lanes: [Lane; 4], mut coef: [i16])
+    requires steps.len == STEPS && coef.len == COEFS && src.len > AHEAD
+{ decode_lanes(c, steps, slots, src, stop, mut lanes, mut coef, 8) }
+
+@inline(always) @overflow(wrap)
+priv fn decode_lanes(c: view Coder, steps: [u64], slots: [u8; 256], src: [u8], stop: [u64; 4], mut lanes: [Lane; 4], mut coef: [i16], size: u64)
+    requires steps.len == STEPS && coef.len == COEFS && src.len > AHEAD
+{
+    let (p, q, r, s) = (lanes[0], lanes[1], lanes[2], lanes[3])
+    let last = src.len() - AHEAD
+    loop {
+        if p.out >= stop[0] || q.out >= stop[1] || r.out >= stop[2] || s.out >= stop[3] { break }
+        if p.at > last || q.at > last || r.at > last || s.at > last { break }
+        for _ in 0..4 {
+            p.refill(src)
+            q.refill(src)
+            r.refill(src)
+            s.refill(src)
+            for _ in 0..3 {
+                let (ep, eq, er, es) = (p.look(steps), q.look(steps), r.look(steps), s.look(steps))
+                let (kp, kq, kr, ks) = (p.k + (ep >> 56), q.k + (eq >> 56), r.k + (er >> 56), s.k + (es >> 56))
+                if ((kp | kq | kr | ks) & RARE) == 0 {
+                    p.step(c, slots, ep, kp, mut coef, size)
+                    q.step(c, slots, eq, kq, mut coef, size)
+                    r.step(c, slots, er, kr, mut coef, size)
+                    s.step(c, slots, es, ks, mut coef, size)
+                } else {
+                    if (kp & RARE) != 0 { p = c.slow_step(slots, src, p.apart(), mut coef, size) } else { p.step(c, slots, ep, kp, mut coef, size) }
+                    if (kq & RARE) != 0 { q = c.slow_step(slots, src, q.apart(), mut coef, size) } else { q.step(c, slots, eq, kq, mut coef, size) }
+                    if (kr & RARE) != 0 { r = c.slow_step(slots, src, r.apart(), mut coef, size) } else { r.step(c, slots, er, kr, mut coef, size) }
+                    if (ks & RARE) != 0 { s = c.slow_step(slots, src, s.apart(), mut coef, size) } else { s.step(c, slots, es, ks, mut coef, size) }
+                }
+            }
+        }
+    }
+    lanes = [p, q, r, s]
+}
+
+/// Does what entry `e` says; `k` is the position it leads to.
+@inline(always) @overflow(wrap)
+pub fn Lane.step(mut l: Lane, c: view Coder, slots: [u8; 256], e: u64, k: u64, mut coef: [i16], size: u64) requires coef.len == COEFS {
+    let value = ((l.bits << ((e >> 6) & 63)) >> ((e >> 12) & 63)) - ((e >> 34) & 2047)
+    coef[(l.out + slots[(l.k + (e >> 18)) & 255].to_u64()) & (COEFS - 1)] = value.to_i16()
+    coef[(l.out + slots[(l.k + (e >> 26)) & 255].to_u64()) & (COEFS - 1)] = ((e << 8).to_i64() >> 53).to_i16()
+    l.bits <<= e & 63
+    if k >= 63 { l.out += size }
+    l.goes_to(c.decoding, k)
+}
+
+/// One symbol of any length.
+@inline(never) @overflow(wrap)
+priv fn Coder.slow_step(c: view Coder, slots: [u8; 256], src: [u8], from: Lane, mut coef: [i16], size: u64) -> Lane requires coef.len == COEFS {
+    let l = from
+    let (place, value) = c.symbol(src, mut l)
+    // As in libjpeg, a run that leaves the block ends at its last coefficient.
+    coef[(l.out + slots[std.num.min(place, 63)].to_u64()) & (COEFS - 1)] = value.to_i16()
+    if l.k >= 63 { l.out += size }
+    l.goes_to(c.decoding, l.k)
+    l
+}
+
+/// Reads one symbol and returns the place and size of its value. Leaves `l.k` at 63 or above at the end of the block.
+@inline(always) @overflow(wrap)
+pub fn Coder.symbol(c: view Coder, src: [u8], mut l: Lane) -> (u64, i64) {
+    l.refill(src)
+    let turn = c.turns[(l.state >> 9) & 15]
+    let dc = (l.state & AT_DC) != 0
+    let s = symbol_at(if dc { c.dc[turn.dc].entries.view() } else { c.ac[turn.ac].entries.view() }, l.bits)
+    let (run, size) = ((s >> 4) & 15, s & 15)
+    l.bits <<= (s >> 8) & 63
+    let value = value_at(l.bits, size)
+    l.bits <<= size
+    l.refill(src)
+    if dc { return (0, value) }
+    if size == 0 {
+        // The next place is still empty.
+        let place = l.k + 1
+        l.k += if run == 15 { 16 } else { DONE }
+        return (place, 0)
+    }
+    l.k += run + 1
+    (l.k, value)
+}
+
+/// Notes that a lane can take between two looks at them.
+priv const NOTES: u64 = 256
+
+/// Runs ahead in all lanes, `rounds` times three steps.
+pub fn Coder.skip(c: view Coder, src: [u8], rounds: u64, mut lanes: [Lane; 4], mut notes: [i16]) requires notes.len == NOTES * 4 {
+    if c.noting { skip_and_note(c, c.skipping.steps, src, rounds, mut lanes, mut notes) } else { skip_only(c, c.skipping.steps, src, rounds, mut lanes, mut notes) }
+}
+
+@inline(never)
+priv fn skip_only(c: view Coder, steps: [u64], src: [u8], rounds: u64, mut lanes: [Lane; 4], mut notes: [i16]) requires steps.len == STEPS && notes.len == NOTES * 4 {
+    skip_lanes(c, steps, src, rounds, mut lanes, false, mut notes)
+}
+
+@inline(never)
+priv fn skip_and_note(c: view Coder, steps: [u64], src: [u8], rounds: u64, mut lanes: [Lane; 4], mut notes: [i16]) requires steps.len == STEPS && notes.len == NOTES * 4 {
+    skip_lanes(c, steps, src, rounds, mut lanes, true, mut notes)
+}
+
+/// Writes down the sum of the DC values so far behind those of the blocks before. A step without a new block repeats the last one.
+@inline(always) @overflow(wrap)
+pub fn Lane.note(l: Lane, lane: u64, mut notes: [i16]) requires notes.len == NOTES * 4 {
+    notes[(lane * NOTES + (l.sum & 255).to_u64()) & (NOTES * 4 - 1)] = (l.sum >> 8).to_i16()
+}
+
+@inline(always) @overflow(wrap)
+priv fn skip_lanes(c: view Coder, steps: [u64], src: [u8], rounds: u64, mut lanes: [Lane; 4], noting: bool, mut notes: [i16])
+    requires steps.len == STEPS && notes.len == NOTES * 4
+{
+    let (p, q, r, s) = (lanes[0], lanes[1], lanes[2], lanes[3])
+    for _ in 0..rounds {
+        p.refill(src)
+        q.refill(src)
+        r.refill(src)
+        s.refill(src)
+        for _ in 0..3 {
+            let (ep, eq, er, es) = (p.look(steps), q.look(steps), r.look(steps), s.look(steps))
+            let (kp, kq, kr, ks) = (p.k + moves(ep), q.k + moves(eq), r.k + moves(er), s.k + moves(es))
+            if ((kp | kq | kr | ks) & RARE) == 0 {
+                p.skip(c, ep, kp)
+                q.skip(c, eq, kq)
+                r.skip(c, er, kr)
+                s.skip(c, es, ks)
+            } else {
+                if (kp & RARE) != 0 { p = c.slow_skip(src, p.apart()) } else { p.skip(c, ep, kp) }
+                if (kq & RARE) != 0 { q = c.slow_skip(src, q.apart()) } else { q.skip(c, eq, kq) }
+                if (kr & RARE) != 0 { r = c.slow_skip(src, r.apart()) } else { r.skip(c, er, kr) }
+                if (ks & RARE) != 0 { s = c.slow_skip(src, s.apart()) } else { s.skip(c, es, ks) }
+            }
+            if noting {
+                p.note(0, mut notes)
+                q.note(1, mut notes)
+                r.note(2, mut notes)
+                s.note(3, mut notes)
+            }
+        }
+    }
+    lanes = [p, q, r, s]
+}
+
+@inline(always) @overflow(wrap)
+priv fn moves(e: u64) -> u64 { (e >> 8) & 255 }
+
+@inline(always) @overflow(wrap)
+pub fn Lane.skip(mut l: Lane, c: view Coder, e: u64, k: u64) {
+    l.bits <<= e & 63
+    l.sum += e.to_i64() >> 16
+    l.goes_to(c.skipping, k)
+}
+
+@inline(never) @overflow(wrap)
+priv fn Coder.slow_skip(c: view Coder, src: [u8], from: Lane) -> Lane {
+    let l = from
+    let comp = if c.noting { 0 } else { c.turns[(l.state >> 9) & 15].comp }
+    let at_dc = (l.state & AT_DC) != 0
+    let (_, value) = c.symbol(src, mut l)
+    if at_dc { l.sum += 1 + (value << (8 + 13 * comp.to_i64())) }
+    l.goes_to(c.skipping, l.k)
+    l
+}
+
+/// Goes on to the first block that starts at bit `limit` or later. When noting, `values` gets the DC values.
+@overflow(wrap)
+pub fn Coder.walk(c: view Coder, src: [u8], mut l: Lane, limit: u64, mut values: Vec<i16>) {
+    while l.at + AHEAD <= src.len() {
+        let at_dc = (l.state & AT_DC) != 0
+        if at_dc && l.position() >= limit { break }
+        l = c.slow_skip(src, l)
+        if c.noting && at_dc {
+            values.push((l.sum >> 8).to_i16())
+            l.sum = 0
+        }
+    }
+}

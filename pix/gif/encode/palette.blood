@@ -1,0 +1,83 @@
+/// Chooses the colours of a frame: all of them if they fit, otherwise the best for a histogram.
+namespace pix.gif.encode
+
+/// The palette. Transparent pixels, if there are any, take the index behind the colours. An `exact` palette holds every
+/// colour; otherwise `cubes` counts the samples in each cube of 8 levels per channel, and `error` is the squared error
+/// of all of them.
+priv struct Inks { colors: Vec<u32>, hole: bool, exact: bool, cubes: Vec<u32>, error: f64 }
+
+/// Pixels that one task looks at.
+priv const SCAN: u64 = 262_144
+
+priv const FIB: u32 = 0x9e37_79b1
+
+/// Up to 256 different colours, and whether there were more.
+priv struct Seen { slots: [u32; 1024], list: Vec<u32>, hole: bool, many: bool }
+
+priv fn Seen.new() -> Seen { Seen { slots: [0; 1024], list: Vec.with_capacity<u32>(256), hole: false, many: false } }
+
+@inline @overflow(wrap)
+priv fn Seen.add(mut s: Seen, color: u32) {
+    if color == 0 { s.hole = true; return }
+    let at = (color * FIB) >> 22
+    loop {
+        let there = s.slots[at.to_u64() & 1023]
+        if there == color { return }
+        if there == 0 { break }
+        at += 1
+    }
+    if s.list.len() == 256 { s.many = true; return }
+    s.slots[at.to_u64() & 1023] = color
+    s.list.push(color)
+}
+
+/// The colours of the area, or nothing if they and a hole need more than `most` entries.
+priv fn all_colors(s: Source, most: u64) -> Option<Inks> needs { std.tasks.Tasks } {
+    let band = std.num.max(1, SCAN / s.area.w)
+    let bands: Vec<u64> = [b for b in 0..(s.area.h + band - 1) / band]
+    let found = std.tasks.par_map_dynamic(bands, 1) { b => band_colors(s, b * band, std.num.min(s.area.h, (b + 1) * band)) }
+    let all = Seen.new()
+    for part in found {
+        if part.many { return .None }
+        if part.hole { all.hole = true }
+        for c in part.list { all.add(c) }
+    }
+    if all.many || all.list.len() + (if all.hole { 1u64 } else { 0u64 }) > most { return .None }
+    let Seen { list, hole, .. } = move all
+    list.sort()
+    .Some(Inks { colors: move list, hole, exact: true, cubes: [], error: 0.0 })
+}
+
+priv fn band_colors(s: Source, from: u64, to: u64) -> Seen {
+    let seen = Seen.new()
+    let row = Vec.filled<u32>(2 * s.area.w, 0)
+    let last: u32 = 1
+    for y in from..to {
+        s.row(y, mut row.view_of_mut())
+        for c in row.view_of()[0..s.area.w] {
+            if c == last { continue }
+            seen.add(c)
+            last = c
+        }
+        if seen.many { break }
+    }
+    seen
+}
+
+/// The palette of the area with at most `most` entries. A frame that is cleared after it gets a transparent index in
+/// any case, if there is room: some decoders paint the background colour otherwise.
+priv fn inks_of(s: Source, most: u64, clear: bool) -> Inks needs { std.tasks.Tasks } {
+    let found = all_colors(s, most)
+    match move found {
+        .Some(inks) => {
+            if clear && inks.colors.len() < most { inks.hole = true }
+            return inks
+        },
+        .None => {},
+    }
+    let Histogram { bins, cubes, hole, .. } = histogram_of(s, most)
+    let hole = hole || clear
+    let boxes = split(mut bins, if hole { most - 1 } else { most })
+    let Fit { colors, error } = refine(bins, boxes)
+    Inks { colors: move colors, hole, exact: false, cubes: move cubes, error }
+}

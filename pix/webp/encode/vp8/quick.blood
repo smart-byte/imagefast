@@ -1,0 +1,263 @@
+/// The 4x4 search without trying modes: each block takes the mode that predicts it best. Two blocks at a time, in
+/// vectors of one row (or column) of the first block and the same of the second.
+namespace pix.webp.encode
+
+// Shuffles go through 32 bytes of memory with another lane type at each level, or LLVM moves single lanes.
+
+/// Lanes 0, 2, 4, 6 of two vectors taken in turns, then lanes 1, 3, 5, 7.
+@inline(always)
+priv fn turns16(a: simd<i16, 8>, b: simd<i16, 8>) -> [u8; 32] {
+    let z = pix.simd.join(a, b).to_array()
+    let t: [u8; 32] = [0; 32]
+    std.simd.i16x16.store(std.simd.i16x16.from_array([
+        z[0], z[8], z[2], z[10], z[4], z[12], z[6], z[14], z[1], z[9], z[3], z[11], z[5], z[13], z[7], z[15],
+    ]), mut t, 0)
+    t
+}
+
+/// The same with 32-bit lanes of the halves at `at`.
+@inline(always)
+priv fn turns32(a: [u8; 32], b: [u8; 32], at: u64) -> (simd<i16, 8>, simd<i16, 8>) {
+    let t: [u8; 32] = [0; 32]
+    std.simd.u8x16.store(std.simd.u8x16.load(a, at), mut t, 0)
+    std.simd.u8x16.store(std.simd.u8x16.load(b, at), mut t, 16)
+    let z = std.simd.i32x8.load(t, 0).to_array()
+    std.simd.i32x8.store(std.simd.i32x8.from_array([z[0], z[4], z[2], z[6], z[1], z[5], z[3], z[7]]), mut t, 0)
+    (std.simd.i16x8.load(t, 0), std.simd.i16x8.load(t, 16))
+}
+
+/// Turns the rows of both blocks into columns or back.
+@inline(always)
+priv fn flip(v: [simd<i16, 8>; 4]) -> [simd<i16, 8>; 4] {
+    let (a, b) = (turns16(v[0], v[1]), turns16(v[2], v[3]))
+    let (c0, c2) = turns32(a, b, 0)
+    let (c1, c3) = turns32(a, b, 16)
+    [c0, c1, c2, c3]
+}
+
+/// Two blocks in raster order as columns of 16-bit samples.
+@inline(always) @overflow(wrap)
+priv fn columns_of(a: simd<u8, 16>, b: simd<u8, 16>) -> [simd<i16, 8>; 4] {
+    let t: [u8; 32] = [0; 32]
+    std.simd.u8x16.store(a, mut t, 0)
+    std.simd.u8x16.store(b, mut t, 16)
+    let z = std.simd.i16x16.load(t, 0).to_array()
+    std.simd.i16x16.store(std.simd.i16x16.from_array([
+        z[0], z[2], z[4], z[6], z[8], z[10], z[12], z[14], z[1], z[3], z[5], z[7], z[9], z[11], z[13], z[15],
+    ]), mut t, 0)
+    let (left, right) = (std.simd.i16x8.load(t, 0), std.simd.i16x8.load(t, 16))
+    let (low, eight) = (splat16(255), splat16(8))
+    [left & low, (left >> eight) & low, right & low, (right >> eight) & low]
+}
+
+/// Columns of samples, clamped to bytes, as two blocks in raster order.
+@inline(always) @overflow(wrap)
+priv fn rows_of(c: [simd<i16, 8>; 4]) -> [simd<u8, 16>; 2] {
+    let eight = splat16(8)
+    let left = clamp_sample(c[0]) | (clamp_sample(c[1]) << eight)
+    let right = clamp_sample(c[2]) | (clamp_sample(c[3]) << eight)
+    let z = pix.simd.join(left, right).to_array()
+    let t: [u8; 32] = [0; 32]
+    std.simd.i16x16.store(std.simd.i16x16.from_array([
+        z[0], z[8], z[1], z[9], z[2], z[10], z[3], z[11], z[4], z[12], z[5], z[13], z[6], z[14], z[7], z[15],
+    ]), mut t, 0)
+    [std.simd.u8x16.load(t, 0), std.simd.u8x16.load(t, 16)]
+}
+
+/// `forward_dct` for a pair: takes columns, gives rows.
+@inline(always) @overflow(wrap)
+priv fn forward_pair(d: [simd<i16, 8>; 4]) -> [simd<i16, 8>; 4] {
+    let (a0, a1, a2, a3) = (d[0] + d[3], d[1] + d[2], d[1] - d[2], d[0] - d[3])
+    let three = splat16(3)
+    let t = flip([(a0 + a1) << three, rotate(a2, 2217, a3, 5352, 1812, 9), (a0 - a1) << three, rotate(a3, 2217, a2, -5352, 937, 9)])
+    let (b0, b1, b2, b3) = (t[0] + t[3], t[1] + t[2], t[1] - t[2], t[0] - t[3])
+    let (seven, four) = (splat16(7), splat16(4))
+    let one = std.simd.i16x8.select(b3 == splat16(0), splat16(0), splat16(1))
+    [
+        (b0 + b1 + seven) >> four, rotate(b2, 2217, b3, 5352, 12000, 16) + one, (b0 - b1 + seven) >> four,
+        rotate(b3, 2217, b2, -5352, 51000, 16),
+    ]
+}
+
+/// One pass of `inverse_dct`.
+@inline(always) @overflow(wrap)
+priv fn inverse_pass(c: [simd<i16, 8>; 4], round: simd<i16, 8>) -> [simd<i16, 8>; 4] {
+    let c0 = c[0] + round
+    let (a, b) = (c0 + c[2], c0 - c[2])
+    let (s, d) = (mul_sin(c[1]) - mul_cos(c[3]), mul_cos(c[1]) + mul_sin(c[3]))
+    [a + d, b + s, b - s, a - d]
+}
+
+/// The quantiser of a segment, spread out over the rows of a pair.
+priv struct Rounding {
+    step: [simd<i16, 8>; 2],
+    inverse: [simd<i16, 8>; 2],
+    bias: [simd<i32, 8>; 2],
+    sharpen: [simd<i16, 8>; 4],
+}
+
+@inline(always)
+priv fn Rounding.of(m: Matrix) -> Rounding {
+    let (s, i, b) = (m.step, m.inverse, m.bias)
+    let out = Rounding {
+        step: [std.simd.i16x8.from_array([s[0], s[1], s[1], s[1], s[0], s[1], s[1], s[1]]), splat16(s[1])],
+        inverse: [std.simd.i16x8.from_array([i[0], i[1], i[1], i[1], i[0], i[1], i[1], i[1]]), splat16(i[1])],
+        bias: [std.simd.i32x8.from_array([b[0], b[1], b[1], b[1], b[0], b[1], b[1], b[1]]), std.simd.i32x8.splat(b[1])],
+        sharpen: [splat16(0); 4],
+    }
+    for y in 0..4 {
+        let (p, q, r, t) = (m.sharpen[4 * y], m.sharpen[4 * y + 1], m.sharpen[4 * y + 2], m.sharpen[4 * y + 3])
+        out.sharpen[y] = std.simd.i16x8.from_array([p, q, r, t, p, q, r, t])
+    }
+    out
+}
+
+/// Both blocks out of the rows of a pair, in writing order.
+@inline(always)
+priv fn in_order(v: [simd<i16, 8>; 4]) -> [simd<i16, 16>; 2] {
+    let (upper, lower) = (halves_of(v[0], v[1]), halves_of(v[2], v[3]))
+    [zigzag(upper, lower, 0), zigzag(upper, lower, 16)]
+}
+
+/// The first halves of two vectors, then the second ones.
+@inline(always)
+priv fn halves_of(a: simd<i16, 8>, b: simd<i16, 8>) -> [u8; 32] {
+    let t: [u8; 32] = [0; 32]
+    std.simd.i16x8.store(a, mut t, 0)
+    std.simd.i16x8.store(b, mut t, 16)
+    let z = std.simd.f64x4.load(t, 0).to_array()
+    std.simd.f64x4.store(std.simd.f64x4.from_array([z[0], z[2], z[1], z[3]]), mut t, 0)
+    t
+}
+
+@inline(always)
+priv fn zigzag(upper: [u8; 32], lower: [u8; 32], at: u64) -> simd<i16, 16> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.u8x16.store(std.simd.u8x16.load(upper, at), mut t, 0)
+    std.simd.u8x16.store(std.simd.u8x16.load(lower, at), mut t, 16)
+    let p = std.simd.i16x16.load(t, 0).to_array()
+    std.simd.i16x16.from_array([p[0], p[1], p[4], p[8], p[5], p[2], p[3], p[6], p[9], p[12], p[13], p[10], p[7], p[11], p[14], p[15]])
+}
+
+/// By last position with a level: keeps the positions up to it, and marks it as the last one.
+priv const KEEP: [[i16; 16]; 16] = up_to_last(-1, 0)
+priv const LAST: [[i16; 16]; 16] = up_to_last(0, 4096)
+
+priv fn up_to_last(before: i16, at: i16) -> [[i16; 16]; 16] {
+    let out: [[i16; 16]; 16] = [[0; 16]; 16]
+    for last in 0..16 {
+        for n in 0..last { out[last][n] = before }
+        out[last][last] = before | at
+    }
+    out
+}
+
+/// 256 times the position, plus 64 for the context's place.
+priv const PLACE: [i16; 16] = [64, 320, 576, 832, 1088, 1344, 1600, 1856, 2112, 2368, 2624, 2880, 3136, 3392, 3648, 3904]
+
+/// Cost of the levels of a 4x4 block (kind `LUMA_4X4`), in writing order, and a bit for each that is not zero.
+@inline(always) @overflow(wrap)
+priv fn rate_block(r: Rates, table: [u16], levels: simd<i16, 16>, ctx: u64) -> (u32, u32) requires table.len == 8192 {
+    let zero = std.simd.i16x16.splat(0)
+    let mask = std.simd.boolx16.bitmask(levels != zero)
+    if mask == 0 { return (r.empty[LUMA_4X4 * 3 + ctx], 0) }
+    let size = std.simd.i16x16.max(levels, zero - levels)
+    let v = std.simd.i16x16.min(size, std.simd.i16x16.splat(COMMON_LEVEL.to_i16()))
+    let s = std.simd.i16x16.min(v, std.simd.i16x16.splat(2)).to_array()
+    let before = std.simd.i16x16.from_array([
+        ctx.to_i16(), s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14],
+    ])
+    let last = (31 - std.u32.leading_zeros(mask)).to_u64()
+    let raw = v + (before << std.simd.i16x16.splat(6)) + std.simd.i16x16.load_slice(PLACE, 0)
+    let at: [i16; 16] = [0; 16]
+    let index = (raw & std.simd.i16x16.load_slice(KEEP[last & 15], 0)) | std.simd.i16x16.load_slice(LAST[last & 15], 0)
+    std.simd.i16x16.store_slice(index, mut at, 0)
+    let sum = r.start[LUMA_4X4 * 3 + ctx]
+    for n in 0..16 { sum += table[at[n].to_u64() & 8191].to_u32() }
+    if std.simd.boolx16.any(size > std.simd.i16x16.splat(COMMON_LEVEL.to_i16())) {
+        let (all, c) = (levels.to_array(), ctx)
+        for n in 0..16 {
+            let x = all[n].to_i32().abs()
+            if x > COMMON_LEVEL { sum += excess(r, LUMA_4X4, n, c, x.to_u32()) }
+            c = std.num.min(x, 2).to_u64()
+        }
+    }
+    (sum, mask)
+}
+
+/// The mode with the least prediction error, mode costs included.
+@inline(always)
+priv fn closest4(goal: simd<u8, 16>, guess: [simd<u8, 16>; 10], costs: [u16], lambda: simd<u32, 4>) -> u8 {
+    let s = mode_scores(goal, guess, costs, lambda)
+    (std.simd.u32x4.reduce_min(std.simd.u32x4.min(std.simd.u32x4.min(s[0], s[1]), s[2])) & 15).to_u8()
+}
+
+/// What `search4` does with one candidate per block.
+@inline(never) @overflow(wrap)
+priv fn search4_quick(
+    source: [u8; 256], b: Borders, edge: ModeEdge, seg: Segment, tables: Tables, coded: Coded, plan: Plan, limit: i64,
+    mut out: Luma4,
+) -> bool {
+    out.filled = 0
+    let line = border_line(b)
+    let table = tables.rates.level[LUMA_4X4 * KIND_SIZE..(LUMA_4X4 + 1) * KIND_SIZE]
+    let q = Rounding.of(seg.y1)
+    // Quantisation removes most of the prediction error, but not the cost of the mode: 32 gives the smallest files.
+    let lambda = std.simd.u32x4.splat(32 * seg.lambda4.to_u32())
+    let total = SPLIT_COST.to_i64() * seg.lambda_mode
+    let mode_bits: u32 = 0
+    for step in 0..10 {
+        let pair: [u8; 2] = PAIRS[step]
+        let seats: u64 = if pair[1] < 16 { 2 } else { 1 }
+        let (goal, guess) = ([std.simd.u8x16.splat(0); 2], [std.simd.u8x16.splat(0); 2])
+        let (rate, modes): ([u32; 2], [u8; 2]) = ([0; 2], [0; 2])
+        for s in 0..seats {
+            let k = pair[s].to_u64() & 15
+            let (x, y) = (k & 3, k >> 2)
+            let above = if y == 0 { edge.top[x] } else { out.modes[(k - 4) & 15] }
+            let before = if x == 0 { edge.left[y] } else { out.modes[(k - 1) & 15] }
+            let row = above.to_u64() * 160 + before.to_u64() * 16
+            let guesses = predict4(edge_of(line, k))
+            goal[s] = std.simd.u8x16.load(source, 16 * k)
+            let costs = tables.mode4[row..row + 16]
+            let mode = closest4(goal[s], guesses, costs, lambda)
+            modes[s] = mode
+            guess[s] = guesses[std.num.min(mode, 9).to_u64()]
+            rate[s] = costs[mode.to_u64() & 15].to_u32()
+        }
+        let (from, near) = (columns_of(goal[0], goal[1]), columns_of(guess[0], guess[1]))
+        let c = forward_pair([from[0] - near[0], from[1] - near[1], from[2] - near[2], from[3] - near[3]])
+        let levels = c
+        for y in 0..4 {
+            let i: u64 = if y == 0 { 0 } else { 1 }
+            let sign = c[y] >> splat16(15)
+            let scaled = pix.simd.sum_of_products(magnitude(c[y]) + q.sharpen[y], q.inverse[i], splat16(0), splat16(0)) + q.bias[i]
+            levels[y] = ((pix.simd.narrow_i16(scaled >> std.simd.i32x8.splat(16)) >> splat16(1)) ^ sign) - sign
+            c[y] = levels[y] * q.step[i]
+        }
+        let r = inverse_pass(flip(inverse_pass(c, splat16(0))), splat16(4))
+        let three = splat16(3)
+        let result = rows_of([
+            near[0] + (r[0] >> three), near[1] + (r[1] >> three), near[2] + (r[2] >> three), near[3] + (r[3] >> three),
+        ])
+        let ordered = in_order(levels)
+        for s in 0..seats {
+            let k = pair[s].to_u64() & 15
+            let (cost, mask) = rate_block(tables.rates, table, ordered[s], block_context(out.filled, coded, k))
+            mode_bits += rate[s]
+            let sum = (rate[s] + cost).to_i64()
+            if modes[s] > 0 && std.u32.popcount(mask & 0xfffe) <= FLAT_BLOCK.to_u32() { sum += FLAT_PENALTY }
+            let d = pix.simd.distance(goal[s], result[s])
+            let error = std.simd.u32x4.reduce_add(std.simd.u8x16.udot(std.simd.u32x4.splat(0), d, d))
+            total += sum * seg.lambda_mode + 256 * error.to_i64()
+            out.modes[k] = modes[s]
+            std.simd.i16x16.store_slice(ordered[s], mut out.levels[k], 0)
+            if mask != 0 { out.filled |= 1 << k.to_u32() }
+            put_block(mut out.pixels, k, result[s])
+            advance_line(mut line, k, result[s])
+        }
+        if total >= limit || mode_bits > plan.mode_budget { return false }
+    }
+    true
+}
+

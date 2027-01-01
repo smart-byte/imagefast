@@ -1,0 +1,90 @@
+/// Reads and writes that the formats of this package share.
+namespace pix.basic
+
+/// Fails `Malformed` unless `n` bytes start at `at`.
+pub fn need(b: [u8], at: u64, n: u64) fails { pix.Error } {
+    if at > b.len() || n > b.len() - at { fail .Malformed }
+}
+
+pub fn le16(b: [u8], at: u64) -> u32 { std.bytes.load_u16_le(b, at).to_u32() }
+
+pub fn le32(b: [u8], at: u64) -> u32 { std.bytes.load_u32_le(b, at) }
+
+pub fn put_le16(mut out: Vec<u8>, x: u32) { out.push_bytes([(x & 255).to_u8(), ((x >> 8) & 255).to_u8()]) }
+
+pub fn put_le32(mut out: Vec<u8>, x: u32) {
+    put_le16(mut out, x & 0xffff)
+    put_le16(mut out, x >> 16)
+}
+
+/// Writes all rows of a picture as blue, green, red and, with `channels` 4, alpha, or with `channels` 1 a gray one as it
+/// is. Each row starts at a multiple of `size`.
+pub fn store_bgr(r: pix.Raster, channels: u64, top_down: bool, size: u64, mut out: [u8]) needs { std.tasks.Tasks } {
+    let count = std.num.max(1, BAND_BYTES / size)
+    let h = r.h.to_u64()
+    std.tasks.par_for_chunks_mut<u8>(mut out, if out.len() < 2 * BAND_BYTES { out.len() } else { count * size }) { band, mut part =>
+        for i in 0..part.len() / size {
+            let y = band * count + i
+            bgr_row(r, if top_down { y } else { h - 1 - y }, channels, mut part[i * size..(i + 1) * size])
+        }
+    }
+}
+
+/// One row as `store_bgr` writes it.
+@overflow(wrap)
+pub fn bgr_row(r: pix.Raster, y: u64, channels: u64, mut out: [u8]) {
+    let n = r.w.to_u64()
+    let src = r.data.view_of()[y * r.stride()..(y + 1) * r.stride()]
+    if r.layout is .Rgba && channels == 4 { return four(src, 0, mut out) }
+    if r.layout is .Gray && channels == 1 {
+        std.slice.copy_bytes(mut out, src)
+        return
+    }
+    if r.layout is .Rgb && channels == 3 { return swap_three(src, mut out[0..n * 3]) }
+    for i in 0..n {
+        let color = match r.layout {
+            .Rgba => std.bytes.load_u32_le(src, i * 4),
+            .Rgb => std.bytes.load_u24_le(src, i * 3) | OPAQUE,
+            .Gray => (src[i].to_u32() * 0x01_0101) | OPAQUE,
+            .GrayAlpha => (src[i * 2].to_u32() * 0x01_0101) | (src[i * 2 + 1].to_u32() << 24),
+        }
+        out[i * channels] = ((color >> 16) & 255).to_u8()
+        out[i * channels + 1] = ((color >> 8) & 255).to_u8()
+        out[i * channels + 2] = (color & 255).to_u8()
+        if channels == 4 { out[i * 4 + 3] = (color >> 24).to_u8() }
+    }
+}
+
+@inline(never) @overflow(wrap)
+priv fn swap_three(src: [u8], mut out: [u8]) {
+    let n = std.num.min(src.len(), out.len())
+    let places = std.simd.u8x16.from_array([2, 1, 0, 5, 4, 3, 8, 7, 6, 11, 10, 9, 14, 13, 12, 255])
+    let at: u64 = 0
+    while at + 16 <= n {
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(src, at), places), mut out, at)
+        at += 15
+    }
+    while at + 3 <= n {
+        out[at] = src[at + 2]
+        out[at + 1] = src[at + 1]
+        out[at + 2] = src[at]
+        at += 3
+    }
+}
+
+/// Appends what `packer` makes of the units 0 to `count`, in parts of `each` units side by side. It gets the first unit of
+/// a part and the one behind its last, so the result does not depend on the number of threads.
+pub fn append_parts<P: Packer + std.Shareable>(packer: P, count: u64, each: u64, mut out: Vec<u8>) needs { std.tasks.Tasks } {
+    let parts = std.tasks.par_map_dynamic<u64, Vec<u8>>([i for i in 0..(count + each - 1) / each], 1) { i =>
+        packer.pack(i * each, std.num.min(count, (i + 1) * each))
+    }
+    let size: u64 = 0
+    for part in parts { size += part.len() }
+    out.reserve(size + 8)
+    for part in parts { out.push_bytes(part) }
+}
+
+/// Something that can encode any range of units, such as rows, without the ones before.
+pub trait Packer {
+    fn pack(d: Self, first: u64, end: u64) -> Vec<u8>;
+}

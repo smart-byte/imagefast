@@ -1,0 +1,241 @@
+/// The VP8 key frame around the macroblocks: what is decided for the whole picture, headers, and the partitions.
+namespace pix.webp.encode
+
+/// The first partition must stay below this; its size has 19 bits.
+priv const MAX_MODES: u64 = 1 << 19
+/// Sizes of the other partitions have 24 bits.
+priv const MAX_LEVELS: u64 = 1 << 24
+
+/// An encoded frame in pieces, and what it decodes to before the loop filter, if asked for.
+priv struct Frame { pub pieces: Vec<Vec<u8>>, pub opaque: bool, pub planes: Option<Planes> }
+
+/// A picture in bands: one row of macroblocks each, 16 rows of luma, 8 of Cb, 8 of Cr.
+pub struct Planes { pub across: u64, pub bands: Vec<Vec<u8>> }
+
+/// How sparing to be with modes, tried in turn until they fit the first partition.
+@derive(Copy, Eq)
+priv enum Thrift { Free, Limited, Least }
+
+/// Rows and macroblocks that are enough to find the segments, and macroblocks to learn token probabilities from.
+priv const SAMPLE_ROWS: u64 = 12
+priv const SAMPLE_BLOCKS: u64 = 800
+priv const LEARN_BLOCKS: u64 = 500
+
+/// Tokens of the first partition that are written as one task.
+priv const MODES_PER_TASK: u64 = 40_000
+
+/// `want` of `n` things, evenly spread.
+priv fn spread_out(n: u64, want: u64) -> Vec<u64> {
+    let count = std.num.clamp(want, 1, n)
+    [(2 * i + 1) * n / (2 * count) for i in 0..count]
+}
+
+/// Encodes with a first partition of less than `limit` bytes, which is `MAX_MODES` but for tests.
+priv fn encode_frame(source: Source, quality: u32, options: Options, keep_pixels: bool, limit: u64) -> Frame needs { std.tasks.Tasks } fails { pix.Error } {
+    let (across, down) = (source.across, source.down)
+    let effort = std.num.min(options.effort, 6)
+    let ease_step: u64 = if across * down <= 600 || effort >= 5 { 1 } else { 2 }
+    let samples = std.tasks.par_map<u64, Sample>(spread_out(down, std.num.max(SAMPLE_ROWS, SAMPLE_BLOCKS * ease_step / across))) { y =>
+        let s = Sample { y, edge: Vec.filled<u8>(across * 32, 0), band: Vec.filled<u8>(source.band_size(), 0), ease: Vec.filled<u8>(across, 0), uv_ease: 0, seen: 0 }
+        let spare: Vec<u8> = []
+        source.load(y, mut s.band, mut spare)
+        source.load_edge(y, mut s.edge, mut spare)
+        let (sum, seen) = ease_row(s.edge, s.band, y, ease_step, mut s.ease)
+        s.uv_ease = sum
+        s.seen = seen
+        s
+    }
+    let found = group(samples)
+    let chroma = chroma_delta(found.uv_ease)
+    let (segments, map) = segments_of(found.traits, quality, chroma, options)
+    let rates = Rates.of(default_probs())
+    let estimates = Estimates.of(rates)
+    let job = Job {
+        source,
+        segments: move segments,
+        groups: found.of,
+        ease_step,
+        plan: plan_of(effort),
+        lists: Lists.of(default_probs()),
+        tables: Tables { rates: move rates, estimates, mode4: mode4_costs() },
+        chroma,
+        diffuse: quality <= 98,
+        keep_pixels,
+    }
+    for v in 0..256 { job.groups[v] = map[found.of[v].to_u64()] }
+
+    let learned = spread_out(samples.len(), (if effort < 2 { LEARN_BLOCKS / 2 } else { LEARN_BLOCKS }) / across + 1)
+    let log_parts = log_partitions(down)
+    let partitions = 1u64 << log_parts.to_u64()
+    for thrift in [Thrift.Free, Thrift.Limited, Thrift.Least] {
+        match thrift {
+            .Free => {},
+            // Enough for the other parts of a macroblock's header, so that all modes together fit.
+            .Limited => { job.plan.mode_budget = (std.num.clamp(limit * 8 * 256 / (across * down), 12 * 256, 65536) - 12 * 256).to_u32() },
+            .Least => {
+                job.plan.mode_budget = 0
+                job.plan.only_dc = true
+                job.segments.truncate(1)
+                job.groups = [0; 256]
+            },
+        }
+        // The levels hardly depend on how hard the search for modes is.
+        let plan = job.plan
+        if thrift == Thrift.Free && effort < 5 { job.plan = plan_of(0) }
+        job.keep_pixels = false
+        let probs = fit_probs(learn(job, samples, learned), std.num.max(down / learned.len(), 1))
+        job.keep_pixels = keep_pixels
+        job.plan = plan
+        let steps = Steps.of(probs)
+        job.lists = Lists.of(probs)
+        job.tables.rates = Rates.of(probs.clone())
+        job.tables.estimates = Estimates.of(job.tables.rates)
+        let (shares, levels) = code_rows(job, steps, partitions)
+        let first = first_partition(mut job, shares, probs, mut steps, log_parts, options)
+        if first.len() >= limit { continue }
+        let fits = true
+        for p in levels { fits = fits && p.len() < MAX_LEVELS }
+        if !fits { continue }
+        let opaque = true
+        for s in shares { opaque = opaque && s.opaque }
+        let planes: Option<Planes> = if keep_pixels { .Some(gather(across, down, shares)) } else { .None }
+        return Frame { pieces: with_header(source, move first, move levels), opaque, planes }
+    }
+    fail .TooLarge { w: source.w, h: source.h }
+}
+
+/// The frame tag, the partitions' sizes, and the partitions.
+priv fn with_header(source: Source, move first: Vec<u8>, move levels: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let tag: Vec<u8> = []
+    push_le(mut tag, (1 << 4) | (first.len() << 5), 3)
+    push_le(mut tag, 0x2a_01_9d, 3)
+    push_le(mut tag, source.w.to_u64(), 2)
+    push_le(mut tag, source.h.to_u64(), 2)
+    let sizes: Vec<u8> = []
+    for i in 0..levels.len() - 1 { push_le(mut sizes, levels[i].len(), 3) }
+    let out: Vec<Vec<u8>> = [tag, first, sizes]
+    for p in move levels { out.push(move p) }
+    out
+}
+
+priv fn plan_of(effort: u32) -> Plan {
+    Plan {
+        candidates: if effort < 2 { 1 } else if effort < 5 { 4 } else { 8 },
+        easy: if effort < 2 { 16 } else if effort < 5 { 4 } else { -1 },
+        whole_modes: if effort < 2 { 1 } else if effort < 5 { 2 } else { 4 },
+        texture: effort >= 3,
+        trellis: effort >= 5,
+        trellis_search: effort >= 6,
+        mode_budget: 256 * 256,
+        only_dc: false,
+    }
+}
+
+priv fn default_probs() -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(1056)
+    for p in DEFAULT_COEFF_PROBS { out.push(p) }
+    out
+}
+
+/// 255 times the share of `a` in both, rounded: the probability of a 0 that occurs `a` times against `b` ones.
+priv fn share_prob(a: u64, b: u64) -> u8 {
+    if a + b == 0 { 255 } else { ((255 * a + (a + b) / 2) / (a + b)).to_u8() }
+}
+
+/// The first partition: headers and modes.
+priv fn first_partition(mut job: Job, shares: [Share], probs: [u8], mut steps: Steps, log_parts: u32, options: Options) -> Vec<u8> needs { std.tasks.Tasks } {
+    let (across, down) = (job.source.across, job.source.down)
+    if options.filter_strength > 0 { hide_blocks(mut job, shares, options.filter_sharpness) }
+    let (empty, sizes): (u64, [u64; 4]) = (0, [0; 4])
+    for s in shares {
+        empty += s.empty
+        for i in 0..4 { sizes[i] += s.segments[i] }
+    }
+    let blocks = across * down
+    let skip_prob = std.num.clamp((blocks - empty) * 255 / blocks, 1, 255).to_u8()
+    let tree = [share_prob(sizes[0] + sizes[1], sizes[2] + sizes[3]), share_prob(sizes[0], sizes[1]), share_prob(sizes[2], sizes[3])]
+    steps.add_modes(tree, skip_prob)
+
+    let tokens: u64 = 0
+    for s in shares { for r in s.rows { tokens += r.modes.len() } }
+    let c = Coder.new(tokens / 6 + 1200)
+    c.put_bits(0, 2)
+
+    let many = job.segments.len() > 1
+    c.put(many, 128)
+    if many {
+        // A map, and new absolute values for quantisers and filters.
+        c.put_bits(7, 3)
+        for i in 0..4 { c.put_signed(segment_or_first(job, i).index.to_i32(), 7) }
+        for i in 0..4 { c.put_signed(segment_or_first(job, i).filter.to_i32(), 6) }
+        for p in tree {
+            c.put(p != 255, 128)
+            if p != 255 { c.put_bits(p.to_u32(), 8) }
+        }
+    }
+
+    let level: u32 = 0
+    for s in job.segments { level = std.num.max(level, s.filter) }
+    c.put_bits(0, 1)
+    c.put_bits(level, 6)
+    c.put_bits(std.num.min(options.filter_sharpness, 7), 3)
+    c.put_bits(0, 1)
+    c.put_bits(log_parts, 2)
+
+    c.put_bits(job.segments[0].index, 7)
+    for _ in 0..3 { c.put_signed(0, 4) }
+    c.put_signed(job.chroma.dc, 4)
+    c.put_signed(job.chroma.ac, 4)
+    c.put_bits(0, 1)
+
+    for i in 0..1056 {
+        let changed = probs[i] != DEFAULT_COEFF_PROBS[i]
+        c.put(changed, COEFF_UPDATE_PROBS[i].to_u32())
+        if changed { c.put_bits(probs[i].to_u32(), 8) }
+    }
+    c.put(true, 128)
+    c.put_bits(skip_prob.to_u32(), 8)
+    let rows = row_index(shares, down)
+    let count = 4 * std.num.clamp(tokens / MODES_PER_TASK, 1, down / 4 + 1)
+    let pieces = std.tasks.par_map<u64, Tape>([i for i in 0..count]) { i =>
+        let t = Tape.new()
+        for (s, r) in rows[i * down / count..(i + 1) * down / count] { settle(shares[s].rows[r].modes, tree, skip_prob, mut t) }
+        t
+    }
+    write_apart(mut c, pieces, steps)
+    c.finish()
+}
+
+priv fn segment_or_first(job: Job, i: u64) -> Segment { job.segments[if i < job.segments.len() { i } else { 0 }] }
+
+/// Raises the loop filter where macroblocks without AC levels would show their blocks.
+priv fn hide_blocks(mut job: Job, shares: [Share], sharpness: u32) {
+    for i in 0..job.segments.len() {
+        let edge: i32 = 0
+        for s in shares { edge = std.num.max(edge, s.edges[i]) }
+        let step = (edge * job.segments[i].y2.step[1].to_i32()) >> 3
+        job.segments[i].filter = std.num.max(job.segments[i].filter, weakest_filter(step.to_u64(), sharpness))
+    }
+}
+
+/// Which share holds a row, and where.
+priv fn row_index(shares: [Share], down: u64) -> Vec<(u64, u64)> {
+    let out = Vec.filled<(u64, u64)>(down, (0, 0))
+    for s in 0..shares.len() { for r in 0..shares[s].rows.len() { out[shares[s].rows[r].index] = (s, r) } }
+    out
+}
+
+/// Puts the kept macroblocks into bands.
+priv fn gather(across: u64, down: u64, shares: [Share]) -> Planes {
+    let bands: Vec<Vec<u8>> = []
+    for (s, r) in row_index(shares, down) {
+        let from = shares[s].rows[r].pixels.view_of()
+        let band = Vec.filled<u8>(across * 384, 0)
+        for x in 0..across {
+            for i in 0..256 { band[i / 16 * across * 16 + x * 16 + i % 16] = from[x * 384 + i] }
+            for i in 0..128 { band[across * (256 + i / 8 * 8) + x * 8 + i % 8] = from[x * 384 + 256 + i] }
+        }
+        bands.push(move band)
+    }
+    Planes { across, bands }
+}

@@ -1,0 +1,219 @@
+// Kernel: differences to the clamped gradient predictor and the classes of samples, 16 at a time.
+// Reference: pix/jxl/encode/residual.blood#reference_symbol
+// Test: pix/jxl/encode/residual.blood#symbols follow the format's description
+namespace pix.jxl.encode
+
+/// The side of a group, which is coded without looking at others.
+priv const GROUP: u64 = 256
+
+/// A part of the picture of at most `GROUP` pixels in each direction.
+@derive(Copy)
+priv struct Area { pub x: u64, pub y: u64, pub w: u64, pub h: u64 }
+
+/// What lies beyond the ends of a row: to the west, in both rows, the first sample above; to the north-east the last one above.
+@inline(always) @overflow(wrap)
+priv fn note_ends(mut above: [i16], mut here: [i16], n: u64) {
+    here[0] = above[1]
+    above[0] = above[1]
+    above[n + 1] = above[n]
+}
+
+/// The differences of 16 samples from place `i` on to what the ones around them suggest: even numbers from zero up, odd
+/// ones for -1 and below.
+@inline(always) @overflow(wrap)
+priv fn differences(above: [i16], here: [i16], i: u64) -> simd<i16, 16> {
+    let (v, west) = (std.simd.i16x16.load_slice(here, i), std.simd.i16x16.load_slice(here, i - 1))
+    let (north, nw) = (std.simd.i16x16.load_slice(above, i), std.simd.i16x16.load_slice(above, i - 1))
+    let (low, high) = (std.simd.i16x16.min(west, north), std.simd.i16x16.max(west, north))
+    let d = v - std.simd.i16x16.min(std.simd.i16x16.max(west + north - nw, low), high)
+    (d << std.simd.i16x16.splat(1)) ^ (d >> std.simd.i16x16.splat(15))
+}
+
+/// The classes of 16 samples, as in `tree`.
+@inline(always) @overflow(wrap)
+priv fn classes(above: [i16], here: [i16], i: u64) -> simd<i16, 16> {
+    let west = std.simd.i16x16.load_slice(here, i - 1)
+    let (nw, north, ne) = (std.simd.i16x16.load_slice(above, i - 1), std.simd.i16x16.load_slice(above, i), std.simd.i16x16.load_slice(above, i + 1))
+    let most = pix.simd.narrow_u8(std.simd.i16x16.max(std.simd.i16x16.max(magnitude(west - nw), magnitude(nw - north)), magnitude(north - ne)))
+    let small = std.simd.u8x16.swizzle(std.simd.u8x16.from_array([0, 1, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4]), std.simd.u8x16.min(most, std.simd.u8x16.splat(15)))
+    let large = std.simd.u8x16.swizzle(std.simd.u8x16.from_array([0, 5, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7]), most >> std.simd.u8x16.splat(4))
+    std.simd.i16x16.widen_u8(std.simd.u8x16.max(small, large))
+}
+
+@inline(always) @overflow(wrap)
+priv fn magnitude(v: simd<i16, 16>) -> simd<i16, 16> { std.simd.i16x16.max(v, std.simd.i16x16.splat(0) - v) }
+
+/// The symbols of a row that has one above it.
+@overflow(wrap)
+priv fn row_symbols(above: [i16], here: [i16], context: i16, mut out: [u16]) {
+    let n = out.len()
+    let base = std.simd.i16x16.splat(context)
+    let x: u64 = 0
+    while x < n {
+        let v = unsigned((differences(above, here, x + 1) << std.simd.i16x16.splat(6)) | base + classes(above, here, x + 1))
+        if x + 16 <= n { std.simd.u16x16.store_slice(v, mut out, x) } else {
+            let last = v.to_array()
+            for i in x..n { out[i] = last[i - x] }
+        }
+        x += 16
+    }
+}
+
+/// The same bits as unsigned numbers.
+@inline(always)
+priv fn unsigned(v: simd<i16, 16>) -> simd<u16, 16> {
+    let x = v.to_array()
+    std.simd.u16x16.from_array([
+        x[0].to_u16(), x[1].to_u16(), x[2].to_u16(), x[3].to_u16(), x[4].to_u16(), x[5].to_u16(), x[6].to_u16(), x[7].to_u16(),
+        x[8].to_u16(), x[9].to_u16(), x[10].to_u16(), x[11].to_u16(), x[12].to_u16(), x[13].to_u16(), x[14].to_u16(), x[15].to_u16(),
+    ])
+}
+
+/// The first row of an area only has the sample to the west to go by, and class 0.
+@overflow(wrap)
+priv fn first_symbols(here: [i16], context: i16, mut out: [u16]) {
+    let last: i16 = 0
+    for x in 0..out.len() {
+        let d = here[x + 1] - last
+        last = here[x + 1]
+        out[x] = ((((d << 1) ^ (d >> 15)) << 6) | context).to_u16()
+    }
+}
+
+/// The symbols of all samples of an area, one channel after the other, and how often each occurs.
+@overflow(wrap)
+pub fn Source.symbols(s: Source, a: Area, mut out: [u16], mut counts: [u32]) {
+    let (one, two) = (Rows.new(), Rows.new())
+    for y in 0..a.h {
+        if y % 2 == 0 { s.symbols_of_row(a, y, mut two, mut one, mut out, mut counts) } else { s.symbols_of_row(a, y, mut one, mut two, mut out, mut counts) }
+    }
+}
+
+@overflow(wrap)
+priv fn Source.symbols_of_row(s: Source, a: Area, y: u64, mut above: Rows, mut here: Rows, mut out: [u16], mut counts: [u32]) {
+    s.load(a.x, a.y + y, a.w, mut here)
+    for c in 0..s.coded() {
+        let from = (c * a.h + y) * a.w
+        let context = (CLASSES * c).to_i16()
+        if y == 0 { first_symbols(here.of[c], context, mut out[from..from + a.w]) } else {
+            note_ends(mut above.of[c], mut here.of[c], a.w)
+            row_symbols(above.of[c], here.of[c], context, mut out[from..from + a.w])
+        }
+        count(out[from..from + a.w], mut counts)
+    }
+}
+
+/// The symbols of one sample of each pixel of an area, for the contexts from 0 on. Pixels are `step` bytes apart.
+@overflow(wrap)
+priv fn channel_symbols(from: [u8], step: u64, stride: u64, w: u64, h: u64, mut out: [u16], mut counts: [u32]) {
+    let (above, here): ([i16; 288], [i16; 288]) = ([0; 288], [0; 288])
+    for y in 0..h {
+        let row = from[y * stride..y * stride + (w - 1) * step + 1]
+        for x in 0..w { here[x + 1] = row[x * step].to_i16() }
+        if y == 0 { first_symbols(here, 0, mut out[0..w]) } else {
+            note_ends(mut above, mut here, w)
+            row_symbols(above, here, 0, mut out[y * w..(y + 1) * w])
+        }
+        above = here
+    }
+    count(out, mut counts)
+}
+
+/// Four equal symbols in a row, as flat areas have them, count at once: a sum that was only just stored is slow to load.
+@inline(never) @overflow(wrap)
+priv fn count(symbols: [u16], mut counts: [u32]) {
+    let i: u64 = 0
+    while i + 4 <= symbols.len() {
+        let (a, b, c, d) = (symbols[i], symbols[i + 1], symbols[i + 2], symbols[i + 3])
+        if (a ^ b) | (a ^ c) | (a ^ d) == 0 { counts[a.to_u64()] += 4 } else { for s in [a, b, c, d] { counts[s.to_u64()] += 1 } }
+        i += 4
+    }
+    for s in symbols[i..] { counts[s.to_u64()] += 1 }
+}
+
+/// Rows that `Source.choose_colors` looks at, each with the one above it.
+priv const PROBES: u64 = 128
+
+/// The way to make the colours independent that leaves the smallest differences, by the look of some rows.
+@overflow(wrap)
+pub fn Source.choose_colors(mut s: Source) {
+    if s.channels < 3 { return }
+    let across = ceil_div(s.w, GROUP)
+    let pieces = across * s.h
+    let n = std.num.min(PROBES, (pieces + 7) / 8)
+    let (above, here) = (Rows.new(), Rows.new())
+    let (best, least) = (s.colors, 0xFFFFFFFFFFFFFFFFu64)
+    for order in 0..6u64 {
+        for kind in [0u64, 3, 5, 6] {
+            // The other orders would only change which channel is which.
+            if kind == 0 && order > 0 || (kind == 3 || kind == 6) && order > 2 { continue }
+            s.colors = Colors { order, kind }
+            let sum: u64 = 0
+            for i in 0..n {
+                let at = i * pieces / n + pieces / n / 2
+                let (x, y) = ((at + i) % across * GROUP, std.num.max(at / across, 1))
+                if y >= s.h { continue }
+                let w = std.num.min(s.w - x, GROUP)
+                s.load(x, y - 1, w, mut above)
+                s.load(x, y, w, mut here)
+                for c in 0..3 {
+                    note_ends(mut above.of[c], mut here.of[c], w)
+                    sum += total(above.of[c], here.of[c], w)
+                }
+            }
+            if sum < least {
+                least = sum
+                best = s.colors
+            }
+        }
+    }
+    s.colors = best
+}
+
+/// The sum of the differences in a row, counted up to a multiple of 16.
+@overflow(wrap)
+priv fn total(above: [i16], here: [i16], n: u64) -> u64 {
+    let sum = std.simd.i32x8.splat(0)
+    let x: u64 = 0
+    while x < n {
+        sum = sum + std.simd.i16x16.madd(differences(above, here, x + 1), std.simd.i16x16.splat(1))
+        x += 16
+    }
+    std.simd.i32x8.reduce_add(sum).to_u64()
+}
+
+/// What a decoder predicts and looks at, sample by sample as the format describes it, for place `x` of row `y` of a channel.
+priv fn reference_symbol(v: [i32], w: u64, x: u64, y: u64) -> u16 {
+    let at = y * w + x
+    let west = if x > 0 { v[at - 1] } else if y > 0 { v[at - w] } else { 0 }
+    let north = if y > 0 { v[at - w] } else { west }
+    let nw = if x > 0 && y > 0 { v[at - w - 1] } else { west }
+    let ne = if x + 1 < w && y > 0 { v[at - w + 1] } else { north }
+    let d = v[at] - std.num.min(std.num.max(west + north - nw, std.num.min(west, north)), std.num.max(west, north))
+    let most = std.num.max(std.num.max((west - nw).abs(), (nw - north).abs()), (north - ne).abs())
+    let class = std.num.min(32 - most.to_u32().leading_zeros().to_i32(), 7)
+    ((if d < 0 { -2 * d - 1 } else { 2 * d }) * 64 + class).to_u16()
+}
+
+test "symbols follow the format's description" {
+    let seed: u64 = 5
+    for w in [1u64, 2, 15, 16, 17, 33, 256] {
+        let v: Vec<i32> = []
+        for i in 0..5 * w {
+            seed = (seed * 1103515245 + 12345) & 0x7FFF_FFFF
+            // The largest numbers there are, small ones and flat stretches.
+            v.push(match i / 7 % 3 { 0 => if seed & 65536 != 0 { 255 } else { -255 }, 1 => (seed >> 20).to_i32() % 9, _ => 77 })
+        }
+        let (above, here): ([i16; 288], [i16; 288]) = ([0; 288], [0; 288])
+        for y in 0..5 {
+            for x in 0..w { here[x + 1] = v[y * w + x].to_i16() }
+            let out: Vec<u16> = Vec.filled(w, 0)
+            if y == 0 { first_symbols(here, 0, mut out[0..]) } else {
+                note_ends(mut above, mut here, w)
+                row_symbols(above, here, 0, mut out[0..])
+            }
+            for x in 0..w { assert out[x] == reference_symbol(v, w, x, y) }
+            above = here
+        }
+    }
+}

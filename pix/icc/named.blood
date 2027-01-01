@@ -1,0 +1,152 @@
+/// Profiles for colours that a file names instead of embedding a profile.
+namespace pix.icc
+
+/// How coded values become light.
+@derive(Eq, Show, Copy)
+pub enum Tone {
+    Srgb,
+    /// The coded value to this power.
+    Gamma(f64),
+    Bt709,
+    /// High dynamic range in absolute light, up to 10,000 nits: SMPTE ST 2084.
+    Pq,
+    /// High dynamic range in parts of what the screen can do: hybrid log-gamma.
+    Hlg,
+}
+
+/// By the code points of ITU-T H.273. The curves of television without high dynamic range pass for that of sRGB, as in
+/// browsers: they describe cameras, and the pictures are meant for screens much like those of sRGB.
+pub fn Tone.from_code(transfer: u32) -> Tone {
+    match transfer {
+        4 => .Gamma(2.2),
+        5 => .Gamma(2.8),
+        8 => .Gamma(1.0),
+        16 => .Pq,
+        17 => .Gamma(2.6),
+        18 => .Hlg,
+        _ => .Srgb,
+    }
+}
+
+/// By the code points of ITU-T H.273. The primaries of older television pass for those of sRGB.
+pub fn Primaries.from_code(primaries: u32) -> Primaries {
+    match primaries {
+        9 => Primaries { white: SRGB.white, red: [0.708, 0.292], green: [0.17, 0.797], blue: [0.131, 0.046] },
+        11 => Primaries { white: [0.314, 0.351], ..DISPLAY_P3 },
+        12 => DISPLAY_P3,
+        _ => SRGB,
+    }
+}
+
+priv const DISPLAY_P3: Primaries = Primaries { white: [0.3127, 0.329], red: [0.68, 0.32], green: [0.265, 0.69], blue: [0.15, 0.06] }
+
+/// The brightness of white paper in pictures of high dynamic range, and the brightest highlight that keeps its detail.
+priv const WHITE_NITS: f64 = 203.0
+priv const PEAK_NITS: f64 = 1000.0
+
+/// Light from a coded value. High dynamic range is made to fit ordinary screens, 1 being their white.
+priv fn Tone.light(t: Tone, v: f64) -> f64 {
+    match t {
+        .Srgb => srgb_decode(v),
+        .Gamma(g) => power(v, g),
+        .Bt709 => if v < 0.081 { v / 4.5 } else { power((v + 0.099) / 1.099, 1.0 / 0.45) },
+        .Pq => {
+            let p = power(v, 1.0 / 78.84375)
+            compress(10000.0 * power((p - 0.8359375) / (18.8515625 - 18.6875 * p), 1.0 / 0.1593017578125))
+        },
+        .Hlg => {
+            let scene = if v <= 0.5 { v * v / 3.0 } else { (std.f64.exp((v - 0.55991073) / 0.17883277) + 0.28466892) / 12.0 }
+            compress(PEAK_NITS * power(scene, 1.2))
+        },
+    }
+}
+
+/// Reinhard's curve, extended so that the peak becomes white. Paper gets a light gray, which leaves room for highlights.
+priv fn compress(nits: f64) -> f64 {
+    let (x, peak) = (nits / WHITE_NITS, PEAK_NITS / WHITE_NITS)
+    std.num.min(x * (1.0 + x / (peak * peak)) / (1.0 + x), 1.0)
+}
+
+/// A profile for RGB pixels, empty for sRGB and for a space that cannot be.
+pub fn Primaries.profile(p: Primaries, tone: Tone) -> Vec<u8> {
+    if p == SRGB && tone == .Srgb { return [] }
+    let (.Ok(rgb), .Ok(white)) = (try p.to_xyz(), try adaptation(p.white)) else { return [] }
+    let curve = tone.element()
+    let parts: Vec<(str, Vec<u8>)> = [("wtpt", numbers("XYZ ", D50)), ("chad", numbers("sf32", white.m))]
+    for (i, name) in [(0u64, "rXYZ"), (1, "gXYZ"), (2, "bXYZ")] {
+        parts.push((name.clone(), numbers("XYZ ", [rgb.m[i], rgb.m[i + 3], rgb.m[i + 6]])))
+    }
+    for name in ["rTRC", "gTRC", "bTRC"] { parts.push((name.clone(), curve.clone())) }
+    lay_out("RGB ", move parts)
+}
+
+/// A profile for gray pixels, empty for the tones of sRGB.
+pub fn Tone.gray_profile(t: Tone) -> Vec<u8> {
+    if t == .Srgb { [] } else { lay_out("GRAY", [("wtpt", numbers("XYZ ", D50)), ("kTRC", t.element())]) }
+}
+
+/// Header, tag table and tags of a profile for screens. Equal neighbours share their bytes.
+priv fn lay_out(space: str, move colours: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let parts: Vec<(str, Vec<u8>)> = [("desc", text("Colours named by the file")), ("cprt", text("CC0"))]
+    for c in move colours { parts.push(move c) }
+    let start = 128 + 4 + 12 * parts.len()
+    let (table, body): (Vec<u8>, Vec<u8>) = ([], [])
+    let at = start
+    for i in 0..parts.len() {
+        if i == 0 || parts[i].1 != parts[i - 1].1 {
+            at = start + body.len()
+            body.push_bytes(parts[i].1)
+            body.resize_u8((body.len() + 3) / 4 * 4, 0)
+        }
+        table.push_str(parts[i].0)
+        table.push_u32_be(at.to_u32())
+        table.push_u32_be(parts[i].1.len().to_u32())
+    }
+    let out: Vec<u8> = []
+    out.push_u32_be((start + body.len()).to_u32())
+    out.push_bytes(b"\0\0\0\0\x04\x40\0\0mntr")
+    out.push_str(space)
+    out.push_str("XYZ ")
+    // A date is required.
+    for v in [2025u16, 1, 1, 0, 0, 0] { out.push_u16_be(v) }
+    out.push_str("acsp")
+    out.resize_u8(68, 0)
+    for v in D50 { push_fixed(mut out, v) }
+    out.resize_u8(128, 0)
+    out.push_u32_be(parts.len().to_u32())
+    out.push_bytes(table)
+    out.push_bytes(body)
+    out
+}
+
+priv fn push_fixed(mut out: Vec<u8>, v: f64) { out.push_u32_be((v * 65536.0).round().to_i32().to_u32()) }
+
+priv fn numbers(kind: str, values: [f64]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str(kind)
+    out.push_u32_be(0)
+    for v in values { push_fixed(mut out, v) }
+    out
+}
+
+/// One text in English.
+priv fn text(s: str) -> Vec<u8> {
+    let out: Vec<u8> = b"mluc\0\0\0\0\0\0\0\x01\0\0\0\x0cenUS".to_vec()
+    out.push_u32_be((s.len() * 2).to_u32())
+    out.push_u32_be(28)
+    for i in 0..s.len() { out.push_u16_be(s.byte(i).to_u16()) }
+    out
+}
+
+priv const CURVE_SAMPLES: u64 = 1024
+
+/// The curve as a profile holds it: a plain power as its number, others as samples.
+pub fn Tone.element(t: Tone) -> Vec<u8> {
+    if t is .Gamma(g) { return numbers("para", [0.0, g]) }
+    let out: Vec<u8> = []
+    out.push_str("curv")
+    out.push_u32_be(0)
+    out.push_u32_be(CURVE_SAMPLES.to_u32())
+    for i in 0..CURVE_SAMPLES { out.push_u16_be((t.light(i.to_f64() / (CURVE_SAMPLES - 1).to_f64()) * 65535.0).round().to_u16()) }
+    out
+}

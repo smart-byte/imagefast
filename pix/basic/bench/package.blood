@@ -1,0 +1,12 @@
+/// Times pix.basic decoding against the reference tools: `basic LIB decode FILE [--want N] [--dump OUT]`.
+Package {
+    name: "pix.basic.bench"
+    entry: "pix.basic.bench.main"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.basic", caps: [.Scheduler] }
+        Dep { name: "pix.png", caps: [.Scheduler] }
+        Dep { name: "pix.harness", caps: [.Fs, .Stdio, .Scheduler] }
+    ]
+}

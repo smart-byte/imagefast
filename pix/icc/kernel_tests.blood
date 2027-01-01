@@ -1,0 +1,132 @@
+/// The pixel kernels against plain versions of the same formulas.
+namespace pix.icc
+
+@derive(Copy)
+priv struct Noise { state: u64 }
+
+priv fn next(mut r: Noise, n: u64) -> u64 {
+    r.state ^= r.state << 13
+    r.state ^= r.state >> 7
+    r.state ^= r.state << 17
+    (r.state >> 11) % n
+}
+
+priv fn noise(seed: u64, len: u64) -> Vec<u8> {
+    let r = Noise { state: seed }
+    [next(mut r, 256).to_u8() for _ in 0..len]
+}
+
+/// Curves, matrix and sRGB encoding of one pixel in floating point.
+priv fn exact_matrix(curves: [[f64; 256]; 3], m: Mat3, pixel: [u8; 3]) -> [f64; 3] {
+    let v = m.apply([curves[0][pixel[0].to_u64()], curves[1][pixel[1].to_u64()], curves[2][pixel[2].to_u64()]])
+    [srgb_encode(v[0]) * 255.0, srgb_encode(v[1]) * 255.0, srgb_encode(v[2]) * 255.0]
+}
+
+test "matrix conversion matches exact arithmetic in every layout and width" {
+    let wide = Primaries { white: [0.3127, 0.3290], red: [0.68, 0.32], green: [0.265, 0.69], blue: [0.15, 0.06] }
+    let m = xyz_to_srgb()?.mul(wide.to_xyz()?)
+    let curves = [Curve.gamma(2.2).table(), Curve.gamma(1.8).table(), Curve.gamma(2.4).table()]
+    let s = Shaper.new(curves, m, [0.0, 0.0, 0.0])
+    for layout in [pix.Layout.Rgb, .Rgba] {
+        let step = layout.channels()
+        for w in 0..40u64 {
+            let count = if w == 39 { 5000 } else { w }
+            let input = noise(w + 1, count * step)
+            let band = input.clone()
+            convert_band(s, layout, mut band)
+            for i in 0..count {
+                let at = i * step
+                let want = exact_matrix(curves, m, [input[at], input[at + 1], input[at + 2]])
+                for c in 0..3u64 { assert std.f64.abs(band[at + c].to_f64() - want[c]) <= 1.0 }
+                if step == 4 { assert band[at + 3] == input[at + 3] }
+            }
+        }
+    }
+}
+
+/// Interpolation in whole numbers. The channels after the first one of CMYK are walked in the order of their fractions,
+/// found by comparing them one by one.
+priv fn exact_table(g: Grid, pixel: [u8]) -> [u8; 3] {
+    let lead = g.channels - 3
+    let base: u64 = 0
+    for c in 0..g.channels { base += g.axes.view()[c * 256 + pixel[c].to_u64()] >> POINT_AT & 0xFF_FFFF }
+    let ends: [[i64; 3]; 2] = [[0; 3]; 2]
+    for end in 0..lead + 1 {
+        let at = base + (if end == 1 { g.axes.view()[pixel[0].to_u64()] & 0xFF_FFFF } else { 0 })
+        let used = [false; 4]
+        for c in 0..3u64 { ends[end][c] = value(g, at, c) * 256 }
+        for _ in 0..3 {
+            let best: u64 = 4
+            for c in lead..g.channels { if !used[c] && (best == 4 || way(g, pixel, c) > way(g, pixel, best)) { best = c } }
+            used[best] = true
+            let to = at + (g.axes.view()[best * 256 + pixel[best].to_u64()] & 0xFF_FFFF)
+            for c in 0..3u64 { ends[end][c] += (value(g, to, c) - value(g, at, c)) * way(g, pixel, best) }
+            at = to
+        }
+    }
+    let out: [u8; 3] = [0; 3]
+    for c in 0..3u64 {
+        let far = if lead == 1 { (ends[1][c] - ends[0][c]) * way(g, pixel, 0) } else { 0 }
+        out[c] = ((ends[0][c] * 256 + far + (1 << 22)) >> 23).to_u8()
+    }
+    out
+}
+
+priv fn way(g: Grid, pixel: [u8], c: u64) -> i64 { (g.axes.view()[c * 256 + pixel[c].to_u64()] >> FRACTION_AT).to_i64() }
+priv fn value(g: Grid, at: u64, c: u64) -> i64 { std.bytes.load_u16_le(g.nodes, at + c * 2).to_i64() }
+
+/// A grid of random colours, among them the extremes.
+priv fn noisy_grid(channels: u64, points: u64) -> Grid {
+    let g = Grid.new(channels, points) { c, v => if c == 1 { v * v } else { v } }
+    let r = Noise { state: 77 }
+    for i in 0..ROOM {
+        for c in 0..3u64 { store_node(mut g.nodes, i, c, match next(mut r, 4) { 0 => 0.0, 1 => 1.0, _ => next(mut r, 1000).to_f64() / 999.0 }) }
+    }
+    g
+}
+
+test "table conversion matches exact arithmetic in every layout and width" {
+    let grid = noisy_grid(3, 33)
+    for layout in [pix.Layout.Rgb, .Rgba] {
+        let step = layout.channels()
+        for w in 0..40u64 {
+            let count = if w == 39 { 5000 } else { w }
+            let input = noise(w + 1, count * step)
+            let band = input.clone()
+            convert_band(grid, layout, mut band)
+            for i in 0..count {
+                let at = i * step
+                assert band.slice(at, at + 3) == exact_table(grid, input[at..at + step]).to_vec()
+                if step == 4 { assert band[at + 3] == input[at + 3] }
+            }
+        }
+    }
+    let inks = noisy_grid(4, 17)
+    for w in 0..40u64 {
+        let count = if w == 39 { 5000 } else { w }
+        let input = noise(w + 1, count * 4)
+        let band = input.clone()
+        convert_inks(inks, false, mut band)
+        let flipped: Vec<u8> = [255 - v for v in input]
+        convert_inks(inks, true, mut flipped)
+        assert flipped == band
+        for i in 0..count {
+            assert band.slice(i * 4, i * 4 + 3) == exact_table(inks, input[i * 4..i * 4 + 4]).to_vec()
+            assert band[i * 4 + 3] == 255
+        }
+    }
+}
+
+test "the encoder follows the sRGB curve" {
+    let e = Encoder.new()
+    for i in 0..2000u64 {
+        let v = i.to_f64() / 1999.0
+        assert std.f64.abs(e.encode(v) - srgb_encode(v)) < 0.0005
+        assert std.f64.abs(srgb_decode(srgb_encode(v)) - v) < 1e-6
+    }
+    let table = encode_table()
+    let codes = table.view()
+    for i in 0..16384u64 {
+        assert std.f64.abs(codes[i ^ 8192].to_f64() - srgb_encode((i.to_f64() * 4.0 + 1.5) / 65535.0) * 255.0) < 0.6
+    }
+}

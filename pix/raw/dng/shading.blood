@@ -1,0 +1,256 @@
+/// DNG: the gains that give back the light which the lens kept from the edges, as phones, drones and converters
+/// store them (GainMap and FixVignetteRadial). They change slowly from place to place, so those that are meant for the
+/// finished colours do the same for the photosites behind each filter.
+namespace pix.raw.dng
+
+priv const VIGNETTE: u64 = 3
+priv const GAIN_MAP: u64 = 9
+
+/// Black level of samples that gains have gone over. What is darker than black by chance stays so, and a dark area keeps
+/// its mean.
+priv const PEDESTAL: u16 = 4096
+/// Cells per side of the grid that stands for a radial polynomial. Such a grid is off by less than a thousandth.
+priv const RADIAL_CELLS: u64 = 64
+/// No lens takes more light.
+priv const GAIN_MAX: f64 = 64.0
+/// A row takes time for every point of a map, so there may be as many as photosites in a row, or this many.
+priv const COLS_FREE: u64 = 256
+/// Points that are closer than this to the next, the picture being 1 wide, say nothing, and places counted in them can be endless.
+priv const SPACING_MIN: f64 = 1e-6
+/// Pairs of rows in which the smallest gain is looked for.
+priv const PROBES: u64 = 32
+
+/// Gains at the points of a grid over the lit area, for the samples of a region. In between they are interpolated, and
+/// beyond the last points they stay the same.
+priv struct Shade {
+    area: Region,
+    /// Whether the planes of the area are the finished colours. If not, a mosaic is one plane.
+    finished: bool,
+    /// Number of points, and the gains that each has: one, or one for each colour.
+    rows: u64,
+    cols: u64,
+    planes: u64,
+    /// Row and column of the first point in the lit area, and the way to the next ones.
+    from: (f64, f64),
+    step: (f64, f64),
+    gains: Vec<f32>,
+}
+
+/// Reads the shading of all lists. Shading that follows a warp is meant for the straight picture and has to move with it.
+priv fn shades_of(dir: pix.ifd.Directory, l: Layout, lit: Lit) -> Vec<Shade> {
+    let out: Vec<Shade> = []
+    let left_over = ROUNDS_MAX * l.w * l.h * l.spp
+    let bend: Option<pix.raw.sensor.Bend> = .None
+    for tag in [TAG_OPCODES_STORED, TAG_OPCODES_LINEAR, TAG_OPCODES_COLORED] {
+        for (id, data) in opcodes(dir, tag) {
+            if tag == TAG_OPCODES_COLORED { bend = bent_by(move bend, id, data, lit) }
+            let p = Parameters { data, at: 0 }
+            let found: Option<Shade> = match id {
+                GAIN_MAP => gain_map(mut p, lit, tag == TAG_OPCODES_COLORED),
+                VIGNETTE => .Some(vignette(mut p, lit)),
+                _ => .None,
+            }
+            let shade = found ?? { continue }
+            let cost = shade.area.size()
+            if cost == 0 || cost > left_over { continue }
+            left_over -= cost
+            out.push(if bend is .Some(b) { shade.behind(b, lit) } else { shade })
+        }
+    }
+    out
+}
+
+priv fn gain_map(mut p: Parameters, lit: Lit, finished: bool) -> Option<Shade> {
+    let area = region_of(mut p, lit)
+    let (rows, cols) = (p.u32(), p.u32())
+    let (down, across) = (spacing(p.f64(), rows)?, spacing(p.f64(), cols)?)
+    let (top, left) = (p.f64(), p.f64())
+    if !(top.abs() < 1000.0 && left.abs() < 1000.0) { return .None }
+    let planes = p.u32()
+    let n = p.data.len() / 4
+    if rows == 0 || cols == 0 || planes == 0 || rows > n || cols > n / rows || planes > n / (rows * cols) { return .None }
+    if cols > std.num.max(lit.w, COLS_FREE) { return .None }
+    let gains: Vec<f32> = Vec.with_capacity(rows * cols * planes)
+    for _ in 0..rows * cols * planes { gains.push(gain_of(p.f32())) }
+    let (h, w) = (lit.h.to_f64(), lit.w.to_f64())
+    // Relative places count from the edge of the first photosite, not from its middle.
+    .Some(Shade { area, finished, rows, cols, planes, from: (top * h - 0.5, left * w - 0.5), step: (down * h, across * w), gains })
+}
+
+/// The way from one point to the next, which means nothing where there is only one.
+priv fn spacing(v: f64, points: u64) -> Option<f64> { if points == 1 { .Some(1.0) } else if v > SPACING_MIN && v < 1000.0 { .Some(v) } else { .None } }
+
+/// A polynomial in the square of the distance from the optical centre, 1 being the farthest corner.
+priv fn vignette(mut p: Parameters, lit: Lit) -> Shade {
+    let k: [f64; 5] = [0.0; 5]
+    for c in mut k { c = p.f64() }
+    let (right, bottom) = ((lit.w - 1).to_f64(), (lit.h - 1).to_f64())
+    let (cx, cy) = (p.f64() * right, p.f64() * bottom)
+    let (wide, high) = (std.num.max(cx, right - cx), std.num.max(cy, bottom - cy))
+    let n = RADIAL_CELLS + 1
+    let step = radial_step(lit)
+    let gains: Vec<f32> = Vec.with_capacity(n * n)
+    for i in 0..n * n {
+        let (y, x) = ((i / n).to_f64() * step.0 - cy, (i % n).to_f64() * step.1 - cx)
+        let r = (x * x + y * y) / std.num.max(wide * wide + high * high, 1.0)
+        gains.push(gain_of(1.0 + r * (k[0] + r * (k[1] + r * (k[2] + r * (k[3] + r * k[4]))))))
+    }
+    let area = Region { top: 0, left: 0, bottom: lit.h, right: lit.w, plane: 0, planes: 3, row_step: 1, col_step: 1 }
+    Shade { area, finished: true, rows: n, cols: n, planes: 1, from: (0.0, 0.0), step, gains }
+}
+
+/// The way from one point to the next in a grid of `RADIAL_CELLS` cells per side. Never zero, also not for a single row or column.
+priv fn radial_step(lit: Lit) -> (f64, f64) {
+    let cells = RADIAL_CELLS.to_f64()
+    (std.num.max((lit.h - 1).to_f64(), 1.0) / cells, std.num.max((lit.w - 1).to_f64(), 1.0) / cells)
+}
+
+priv fn gain_of(v: f64) -> f32 { if v >= 0.0 && v <= GAIN_MAX { v.to_f32() } else { 1.0 } }
+
+/// The same shading for a picture that is still bent.
+priv fn Shade.behind(s: Shade, b: pix.raw.sensor.Bend, lit: Lit) -> Shade {
+    let n = RADIAL_CELLS + 1
+    let step = radial_step(lit)
+    let (left, top) = (lit.x.to_f64() - b.x, lit.y.to_f64() - b.y)
+    // No picture has more than three planes, but a map may claim any number, and each would get a grid of its own.
+    let planes = std.num.min(s.planes, 3)
+    let gains: Vec<f32> = Vec.with_capacity(n * n * planes)
+    for i in 0..n * n {
+        let (x, y) = undo(b, ((i % n).to_f64() * step.1 + left) / b.unit, ((i / n).to_f64() * step.0 + top) / b.unit)
+        for plane in 0..planes { gains.push(s.at(y * b.unit - top, x * b.unit - left, plane)) }
+    }
+    Shade { area: s.area, finished: s.finished, rows: n, cols: n, planes, from: (0.0, 0.0), step, gains }
+}
+
+/// The gain at a row and column of the lit area.
+priv fn Shade.at(s: Shade, y: f64, x: f64, plane: u64) -> f32 {
+    let (above, down) = cell_at((y - s.from.0) / s.step.0, s.rows)
+    let (left, across) = cell_at((x - s.from.1) / s.step.1, s.cols)
+    let (below, right) = (std.num.min(above + 1, s.rows - 1), std.num.min(left + 1, s.cols - 1))
+    let (a, b) = (s.point(above, left, plane), s.point(above, right, plane))
+    let (c, d) = (s.point(below, left, plane), s.point(below, right, plane))
+    let (upper, lower) = (a + (b - a) * across, c + (d - c) * across)
+    upper + (lower - upper) * down
+}
+
+/// Applies the shading of all lists, and spreads the samples from `PEDESTAL` at black to the largest number at white.
+/// Returns whether there was any.
+priv fn lighten(dir: pix.ifd.Directory, l: Layout, lit: Lit, mosaic: pix.raw.sensor.Mosaic, black: [u16; 4], white: u16, mut samples: Vec<u16>) -> bool
+    needs { std.tasks.Tasks }
+{
+    let shades = shades_of(dir, l, lit)
+    if shades.is_empty() { return false }
+    let stride = l.w * l.spp
+    // The smallest gain becomes 1 if it is above 1: what is full stays full, and nothing else is.
+    let least = std.f32.MAX
+    for i in 0..PROBES * 2 {
+        let y = lit.y + std.num.min(i / 2 * lit.h / (PROBES - 1) + (i & 1), lit.h - 1)
+        let row: Vec<f32> = Vec.filled(stride, 1.0)
+        for s in shades { s.multiply(l, lit, mosaic, y, mut row.view_of_mut()) }
+        for g in row[lit.x * l.spp..(lit.x + lit.w) * l.spp] { least = std.num.min(least, g) }
+    }
+    if !(least > 0.0) { return false }
+    let blacks: Vec<Vec<f32>> = Vec.from_fn(2) { y => Vec.from_fn(stride) { i => black[y * 2 + i / l.spp % 2].to_f32() } }
+    let range = white.to_f32() - (black[0].to_f32() + black[1].to_f32() + black[2].to_f32() + black[3].to_f32()) * 0.25
+    // Gains below one darken what they cover, and the rest of the picture keeps its level.
+    let scale = (std.u16.MAX - PEDESTAL).to_f32() / (range * std.num.max(least, 1.0))
+    std.tasks.par_for_chunks_mut<u16>(mut samples.view_of_mut(), stride) { y, mut row =>
+        let gains: Vec<f32> = Vec.filled(stride, scale)
+        if y >= lit.y && y < lit.y + lit.h { for s in shades { s.multiply(l, lit, mosaic, y, mut gains.view_of_mut()) } }
+        brighten(mut row, blacks[y & 1], gains)
+    }
+    true
+}
+
+@inline(never) @overflow(wrap)
+priv fn brighten(mut row: [u16], black: [f32], gains: [f32]) requires black.len == row.len requires gains.len == row.len {
+    for i in 0..row.len { row[i] = ((row[i].to_f32() - black[i]) * gains[i] + (PEDESTAL.to_f32() + 0.5)).to_u16() }
+}
+
+/// The point before a place that is counted in points, and the part of the way to the next.
+priv fn cell_at(place: f64, points: u64) -> (u64, f32) {
+    let v = std.num.clamp(place, 0.0, (points - 1).to_f64())
+    (v.to_u64(), (v - v.floor()).to_f32())
+}
+
+@inline
+priv fn Shade.point(s: Shade, row: u64, col: u64, plane: u64) -> f32 { s.gains[(row * s.cols + col) * s.planes + plane] }
+
+/// Multiplies the gains for the samples in row `sample_y` by those of this shading.
+priv fn Shade.multiply(s: Shade, l: Layout, lit: Lit, mosaic: pix.raw.sensor.Mosaic, sample_y: u64, mut gains: [f32]) {
+    let r = s.area
+    let y = sample_y - lit.y
+    if y < r.top || y >= r.bottom || (y - r.top) % r.row_step != 0 { return }
+    let (above, share) = cell_at((y.to_f64() - s.from.0) / s.step.0, s.rows)
+    let below = std.num.min(above + 1, s.rows - 1)
+    let end = (lit.x + r.right) * l.spp
+    // Gains that all colours share need no look at the tile of a mosaic.
+    let by_color = s.finished && (s.planes > 1 || r.plane > 0 || r.planes < 3)
+    let period: u64 = if !by_color { 1 } else { match mosaic { .Bayer(_) => 2, .XTrans(_) => 6, .Full | .Mono => 1 } }
+    for sample in 0..l.spp {
+        for shift in 0..period {
+            let x = r.left + shift * r.col_step
+            let plane = if by_color && l.spp == 1 { color_at(mosaic, sample_y, lit.x + x) } else { sample }
+            if plane < r.plane || plane >= r.plane + r.planes { continue }
+            let own = std.num.min(plane - r.plane, s.planes - 1)
+            let line: Vec<f32> = Vec.from_fn(s.cols) { c =>
+                let (a, b) = (s.point(above, c, own), s.point(below, c, own))
+                a + (b - a) * share
+            }
+            let step = r.col_step * period
+            let at = (lit.x + x) * l.spp + sample
+            if at < end { ramp(line, (x.to_f64() - s.from.1) / s.step.1, step.to_f64() / s.step.1, step * l.spp, mut gains[at..end]) }
+        }
+    }
+}
+
+priv fn color_at(mosaic: pix.raw.sensor.Mosaic, y: u64, x: u64) -> u64 {
+    match mosaic {
+        .Bayer(t) => t[(y & 1) * 2 + (x & 1)].to_u64(),
+        .XTrans(t) => t[y % 6 * 6 + x % 6].to_u64(),
+        .Full | .Mono => 0,
+    }
+}
+
+/// Multiplies every `stride`th gain by the line through the points of `line`; the first lies at `from`, counted in
+/// points, and each next one `step` further.
+priv fn ramp(line: [f32], from: f64, step: f64, stride: u64, mut gains: [f32]) {
+    let n = (gains.len - 1) / stride + 1
+    let k: u64 = 0
+    while k < n {
+        let t = from + k.to_f64() * step
+        let cell = if t > 0.0 { std.num.min(t.to_u64(), line.len - 1) } else { 0 }
+        // The number of samples up to the next point, or to the end where the line stays level.
+        let level = t < 0.0 || cell + 1 == line.len
+        let next = if t < 0.0 { 0.0 } else { (cell + 1).to_f64() }
+        let count = if cell + 1 == line.len { n - k } else { std.num.min(((next - t) / step).ceil().to_u64(), n - k) }
+        let slope = if level { 0.0 } else { (line[cell + 1] - line[cell]).to_f64() }
+        count = std.num.max(count, 1)
+        let end = std.num.min((k + count) * stride, gains.len)
+        segment(line[cell] + ((t - cell.to_f64()) * slope).to_f32(), (slope * step).to_f32(), stride, mut gains[k * stride..end])
+        k += count
+    }
+}
+
+/// Multiplies every `stride`th gain by `first`, `first + step` and so on.
+priv fn segment(first: f32, step: f32, stride: u64, mut gains: [f32]) {
+    match stride {
+        1 => rise(first, step, mut gains),
+        2 => rise_by_pairs(first, step * 0.5, mut gains),
+        _ => for i in 0..(gains.len + stride - 1) / stride { gains[i * stride] *= first + step * i.to_f32() },
+    }
+}
+
+@inline(never) @overflow(wrap)
+priv fn rise(first: f32, step: f32, mut gains: [f32]) {
+    for i in 0..gains.len { gains[i] = gains[i] * (first + step * i.to_u32().to_f32()) }
+}
+
+/// The same with every second gain left as it is.
+@inline(never) @overflow(wrap)
+priv fn rise_by_pairs(first: f32, step: f32, mut gains: [f32]) {
+    for i in 0..gains.len {
+        let k = i.to_u32()
+        gains[i] = gains[i] * (if k & 1 == 0 { first + step * k.to_f32() } else { 1.0 })
+    }
+}

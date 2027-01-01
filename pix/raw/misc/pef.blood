@@ -1,0 +1,145 @@
+/// Pentax files: PEF, and those of the Samsung bodies that Pentax made.
+namespace pix.raw.misc
+
+/// Left and top, then width and height of the picture.
+priv const TAG_PEF_CORNER: u16 = 0x38
+priv const TAG_PEF_SIZE: u16 = 0x39
+/// Of red, two greens and blue.
+priv const TAG_PEF_BLACK: u16 = 0x200
+priv const TAG_PEF_GAINS: u16 = 0x201
+priv const TAG_PEF_CODES: u16 = 0x220
+/// Length and place of the preview.
+priv const TAG_PEF_PREVIEW_BYTES: u16 = 3
+priv const TAG_PEF_PREVIEW: u16 = 4
+priv const TAG_PEF_COLOR_SPACE: u16 = 0x37
+
+/// The lit part of a frame whose file does not tell it.
+@derive(Copy)
+priv struct Lit { w: u64, h: u64, x: u64, y: u64, wide: u64, high: u64 }
+
+priv fn area_of(l: Lit) -> Option<pix.raw.sensor.Area> { pix.raw.sensor.Area.inside(l.w, l.h, l.x, l.y, l.wide, l.high) }
+
+priv const PEF_FRAMES: [Lit; 8] = [
+    // K-S1 and K-S2.
+    Lit { w: 5504, h: 3664, x: 0, y: 0, wide: 5492, high: 3664 },
+    // K-3 and K-3 II.
+    Lit { w: 6080, h: 4032, x: 4, y: 0, wide: 6040, high: 4032 },
+    // K-70 and KF.
+    Lit { w: 6080, h: 4064, x: 60, y: 32, wide: 6020, high: 4016 },
+    // KP.
+    Lit { w: 6112, h: 4060, x: 54, y: 28, wide: 6028, high: 4032 },
+    // K-1 and K-1 II, at full size and with the crop for smaller lenses.
+    Lit { w: 7392, h: 4950, x: 6, y: 18, wide: 7376, high: 4932 },
+    Lit { w: 4832, h: 3238, x: 0, y: 18, wide: 4832, high: 3220 },
+    // K-3 III.
+    Lit { w: 6304, h: 4224, x: 26, y: 34, wide: 6224, high: 4160 },
+    // K-30, K-50 and K-500.
+    Lit { w: 4992, h: 3300, x: 0, y: 12, wide: 4952, high: 3288 },
+]
+
+priv fn pef_sniff(d: pix.ifd.Directory) -> bool {
+    let maker = d.text(TAG_MAKE)
+    let ours = maker.starts_with("PENTAX") || maker.starts_with("RICOH") || maker.starts_with("SAMSUNG TECHWIN")
+    let kind = d.number(TAG_PHOTOMETRIC) ?? 0
+    ours && (kind == FILTERS || kind == LINEAR)
+}
+
+priv fn pef_note(first: pix.ifd.Directory) -> Option<pix.ifd.Directory> {
+    let t = first.tiff
+    let e = first.maker_note()?
+    let b = t.bytes(e)
+    if b.len() < 16 { return .None }
+    if b.starts_with(b"AOC\0") {
+        let big_endian = b[4] == 'M' || (b[4] != 'I' && t.big_endian)
+        return (pix.ifd.Tiff { big_endian, ..t }).directory(e.at + 6)
+    }
+    if b.starts_with(b"PENTAX \0") { return rebased(t, e.at, b[8] == 'M').directory(10) }
+    .None
+}
+
+priv fn pef_preview(first: pix.ifd.Directory) -> Option<(u64, u64)> {
+    let n = pef_note(first)?
+    let e = first.maker_note()?
+    // Notes that begin with PENTAX count from their own start, the others from the file's.
+    let base = if first.tiff.bytes(e).starts_with(b"PENTAX \0") { e.at } else { 0 }
+    let from = base + n.number(TAG_PEF_PREVIEW)?
+    .Some((from, from + n.number(TAG_PEF_PREVIEW_BYTES)?))
+}
+
+/// The table of codes: a count, 12 bytes, then the codes, aligned to the top of 12 bits, and their lengths.
+priv fn pef_codes(note: pix.ifd.Directory) -> pix.raw.stream.Table fails { pix.Error } {
+    let .Some(e) = note.find(TAG_PEF_CODES) else { fail .Unsupported }
+    let b = note.tiff.bytes(e)
+    if b.len() < 14 { fail .Malformed }
+    let u16_at = if note.tiff.big_endian { 0u64 } else { 1 }
+    let count = (b[1 ^ u16_at].to_u64() + 12) & 15
+    if b.len() < 14 + count * 3 { fail .Malformed }
+    let words: Vec<pix.raw.stream.Word> = []
+    for i in 0..count {
+        let at = 14 + i * 2
+        let code = b[at ^ u16_at].to_u32() << 8 | b[(at + 1) ^ u16_at].to_u32()
+        let len = b[14 + count * 2 + i].to_u32()
+        if len > 12 || code > 4095 { fail .Malformed }
+        words.push(pix.raw.stream.Word { code: code >> (12 - len), len, size: i.to_u32() })
+    }
+    pix.raw.stream.Table.of(words)?
+}
+
+/// How the samples are packed, `.None` if they are coded.
+priv fn pef_packing(d: pix.ifd.Directory, w: u64) -> Option<pix.raw.packed.Rows> fails { pix.Error } {
+    match d.number(TAG_COMPRESSION) ?? 1 {
+        65535 => .None,
+        32773 => .Some(fitted(.High(12), w)?),
+        1 => .Some(plain_words(d.tiff.big_endian)),
+        _ => fail .Unsupported,
+    }
+}
+
+priv fn pef_samples(d: pix.ifd.Directory, note: Option<pix.ifd.Directory>, w: u64, h: u64) -> Vec<u16> needs { std.tasks.Tasks } fails { pix.Error } {
+    let s = strips_of(d)?
+    let data = samples_from(d.tiff.data, s.at)?
+    if pef_packing(d, w)? is .Some(p) { return pix.raw.packed.unpack(data, p, w, h)? }
+    let codes = pef_codes(note ?? { fail .Malformed })?
+    pix.raw.stream.Stream { data, claimed: s.len, w, h, chain: .Two, start: [[0; 4]; 2] }.decode([(h, codes)])?
+}
+
+priv fn pef_frame(d: pix.ifd.Directory) -> pix.raw.sensor.Frame fails { pix.Error } {
+    let (w, h) = size_of(d)?
+    let note = pef_note(d)
+    if pef_packing(d, w)?.is_none() && note is .Some(n) && n.find(TAG_PEF_CODES).is_none() { fail .Unsupported }
+    let _ = strips_of(d)?
+    let crop = pef_crop(note, w, h)
+    if crop.is_none() { for l in PEF_FRAMES { if l.w == w && l.h == h { crop = area_of(l) } } }
+    framed_by(crop, w, h, d.orientation())
+}
+
+/// The picture by the notes.
+priv fn pef_crop(note: Option<pix.ifd.Directory>, w: u64, h: u64) -> Option<pix.raw.sensor.Area> {
+    let n = note?
+    pix.raw.sensor.Area.inside(w, h, n.number(TAG_PEF_CORNER)?, n.number_at(TAG_PEF_CORNER, 1)?, n.number(TAG_PEF_SIZE)?, n.number_at(TAG_PEF_SIZE, 1)?)
+}
+
+priv fn pef_read(d: pix.ifd.Directory, f: pix.raw.sensor.Frame) -> pix.raw.sensor.Sensor needs { std.tasks.Tasks } fails { pix.Error } {
+    let note = pef_note(d)
+    let samples = pef_samples(d, note, f.w, f.h)?
+    let camera = camera_of(d.text(TAG_MAKE), d.text(TAG_MODEL))
+    let mono = d.number(TAG_PHOTOMETRIC) == .Some(LINEAR)
+    let tile = tile_of(d) ?? [0, 1, 1, 2]
+    let (black, balance): ([u64; 4], [u64; 4]) = ([0; 4], [0; 4])
+    if note is .Some(n) {
+        black = four(n, TAG_PEF_BLACK) ?? black
+        balance = four(n, TAG_PEF_GAINS) ?? balance
+    }
+    pix.raw.sensor.Sensor {
+        w: f.w.to_u32(),
+        h: f.h.to_u32(),
+        samples,
+        mosaic: if mono { .Mono } else { .Bayer(tile) },
+        crop: f.crop,
+        black: placed(tile, black),
+        white: if camera.white != 0 { camera.white } else if d.number(TAG_BITS) == .Some(14) { 16383 } else { 4095 },
+        gains: if mono { [1.0; 3] } else { gains_of(balance[0].to_f64(), balance[1].to_f64(), balance[3].to_f64()) },
+        from_xyz: camera.from_xyz,
+        orientation: f.orientation,
+    }
+}

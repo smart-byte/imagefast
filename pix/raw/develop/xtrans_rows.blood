@@ -1,0 +1,225 @@
+// Kernel: one row of each stage of the X-Trans demosaic, a table's 24 columns at a time.
+// Reference: pix/raw/develop/mosaic_tests.blood#Field.xtrans
+// Test: pix/raw/develop/mosaic_tests.blood#the X-Trans kernels agree with the plain formulas
+namespace pix.raw.develop
+
+/// Values before the first column of the tables, for neighbours.
+priv const SPARE: u64 = 8
+
+/// `a` where the mask is set, `b` elsewhere.
+@inline(always)
+priv fn pick(m: simd<i16, 8>, a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 8> { (a & m) | (b & ~m) }
+
+@inline(always)
+priv fn load_f(t: [f32; 24], at: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(t, at) }
+
+@inline(always)
+priv fn load_i(t: [i16; 24], at: u64) -> simd<i16, 8> { std.simd.i16x8.load_slice(t, at) }
+
+/// Balances and takes the roots of a row. It ends eight places after a multiple of `TURN`, so that it
+/// can go in steps of sixteen.
+@inline(never) @overflow(wrap)
+priv fn root_row(raw: [u16], k: Kind, mut out: [i16]) requires out.len == raw.len {
+    let top = std.simd.i16x8.splat(ROOT_ONE.to_i16())
+    let black = std.simd.u16x16.from_array(k.black)
+    let i: u64 = 0
+    let turn: u64 = 0
+    while i + 16 <= raw.len {
+        let c = std.simd.u16x16.sat_sub(std.simd.u16x16.load_slice(raw, i), black).to_array()
+        let next = if turn == 16 { 0 } else { turn + 8 }
+        save8(std.simd.i16x8.min(root8(c, 0, k.scale, turn), top), mut out, i)
+        save8(std.simd.i16x8.min(root8(c, 8, k.scale, next), top), mut out, i + 8)
+        turn = if next == 16 { 0 } else { next + 8 }
+        i += 16
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn root8(c: [u16; 16], at: u64, scale: [f32; 24], turn: u64) -> simd<i16, 8> {
+    let f = std.simd.u32x8.to_f32(std.simd.u32x8.from_array([
+        c[at].to_u32(), c[at + 1].to_u32(), c[at + 2].to_u32(), c[at + 3].to_u32(),
+        c[at + 4].to_u32(), c[at + 5].to_u32(), c[at + 6].to_u32(), c[at + 7].to_u32(),
+    ]))
+    pix.simd.saturate_i16(std.simd.f32x8.to_i32(std.simd.f32x8.sqrt(f * load_f(scale, turn))))
+}
+
+/// Three eighths.
+@inline(always) @overflow(wrap)
+priv fn some8(d: simd<i16, 8>) -> simd<i16, 8> { (d >> std.simd.i16x8.splat(2)) + (d >> std.simd.i16x8.splat(3)) }
+
+/// Green at a red or blue photosite `x` from its neighbours at one and two places on either side. A `lone`
+/// one has greens on both sides; the others have one, on the `a` side if `first`, then another
+/// green two places away on the other side.
+@inline(always) @overflow(wrap)
+priv fn green8(x: simd<i16, 8>, a2: simd<i16, 8>, a1: simd<i16, 8>, b1: simd<i16, 8>, b2: simd<i16, 8>, lone: simd<i16, 8>, first: simd<i16, 8>) -> simd<i16, 8> {
+    let mean = mean8(a1, b1)
+    let near = pick(first, a1, b1)
+    let far = pick(first, b2, a2)
+    let same = pick(first, a2, b2)
+    let base = pick(lone, mean, near + ((far - near) >> std.simd.i16x8.splat(3)))
+    let bend = pick(lone, mean - mean8(a2, b2), x - same)
+    std.simd.i16x8.min(std.simd.i16x8.max(std.simd.i16x8.sat_add(base, some8(bend)), std.simd.i16x8.splat(0)), std.simd.i16x8.splat(ROOT_MAX))
+}
+
+@inline(never) @overflow(wrap)
+priv fn green_in_row(x: Ring, y: u64, k: Kind, mut out: [i16]) {
+    let n = out.len
+    let (a2, a1, c, b1, b2) = (x.row(y, SPARE - 2, n), x.row(y, SPARE - 1, n), x.row(y, SPARE, n), x.row(y, SPARE + 1, n), x.row(y, SPARE + 2, n))
+    let i: u64 = 0
+    while i + TURN <= n {
+        for v in 0..3u64 {
+            let at = i + v * 8
+            let x0 = load8(c, at)
+            let g = green8(x0, load8(a2, at), load8(a1, at), load8(b1, at), load8(b2, at), load_i(k.lone_h, v * 8), load_i(k.left, v * 8))
+            save8(pick(load_i(k.green, v * 8), x0, g), mut out, at)
+        }
+        i += TURN
+    }
+}
+
+@inline(never) @overflow(wrap)
+priv fn green_in_column(x: Ring, y: u64, k: Kind, mut out: [i16]) {
+    let n = out.len
+    let (a2, a1, c, b1, b2) = (x.row(y - 2, SPARE, n), x.row(y - 1, SPARE, n), x.row(y, SPARE, n), x.row(y + 1, SPARE, n), x.row(y + 2, SPARE, n))
+    let i: u64 = 0
+    while i + TURN <= n {
+        for v in 0..3u64 {
+            let at = i + v * 8
+            let x0 = load8(c, at)
+            let g = green8(x0, load8(a2, at), load8(a1, at), load8(b1, at), load8(b2, at), load_i(k.lone_v, v * 8), load_i(k.above, v * 8))
+            save8(pick(load_i(k.green, v * 8), x0, g), mut out, at)
+        }
+        i += TURN
+    }
+}
+
+/// How far a value is from the mean of its neighbours, halved.
+@inline(always) @overflow(wrap)
+priv fn bend8(a: simd<i16, 8>, x: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 8> {
+    let m = mean8(a, b)
+    (std.simd.i16x8.max(m, x) - std.simd.i16x8.min(m, x)) >> std.simd.i16x8.splat(1)
+}
+
+@inline(never)
+priv fn uneven_in_row(g: Ring, y: u64, mut out: [i16]) {
+    let n = out.len
+    let (a, c, b) = (g.row(y, SPARE - 1, n), g.row(y, SPARE, n), g.row(y, SPARE + 1, n))
+    let i: u64 = 0
+    while i + 8 <= n {
+        save8(bend8(load8(a, i), load8(c, i), load8(b, i)), mut out, i)
+        i += 8
+    }
+}
+
+@inline(never)
+priv fn uneven_in_column(g: Ring, y: u64, mut out: [i16]) {
+    let n = out.len
+    let (a, c, b) = (g.row(y - 1, SPARE, n), g.row(y, SPARE, n), g.row(y + 1, SPARE, n))
+    let i: u64 = 0
+    while i + 8 <= n {
+        save8(bend8(load8(a, i), load8(c, i), load8(b, i)), mut out, i)
+        i += 8
+    }
+}
+
+/// Sums of three rows.
+@inline(never)
+priv fn add3(e: Ring, y: u64, mut out: [i16]) {
+    let n = out.len
+    let (a, c, b) = (e.row(y - 1, SPARE, n), e.row(y, SPARE, n), e.row(y + 1, SPARE, n))
+    let i: u64 = 0
+    while i + 8 <= n {
+        save8(sat(load8(a, i), sat(load8(c, i), load8(b, i))), mut out, i)
+        i += 8
+    }
+}
+
+/// Green of row `y`, weighted as in the Bayer method, and its difference to the measured reds and blues.
+/// `th` and `tv` are the sums of three rows, from the ring's first column on.
+@inline(never) @overflow(wrap)
+priv fn mix_green(x: Ring, gh: Ring, gv: Ring, y: u64, k: Kind, th: [i16], tv: [i16], mut g: [i16], mut dr: [i16], mut db: [i16])
+    requires dr.len == g.len && db.len == g.len && th.len >= g.len + 2 * SPARE && tv.len == th.len
+{
+    let n = g.len
+    let (x0, h, v) = (x.row(y, SPARE, n), gh.row(y, SPARE, n), gv.row(y, SPARE, n))
+    let (h0, h1, h2) = (th[SPARE - 1..SPARE - 1 + n], th[SPARE..SPARE + n], th[SPARE + 1..SPARE + 1 + n])
+    let (v0, v1, v2) = (tv[SPARE - 1..SPARE - 1 + n], tv[SPARE..SPARE + n], tv[SPARE + 1..SPARE + 1 + n])
+    let i: u64 = 0
+    while i + TURN <= n {
+        for p in 0..3u64 {
+            let at = i + p * 8
+            let eh = float8(sat(load8(h0, at), sat(load8(h1, at), load8(h2, at))))
+            let ev = float8(sat(load8(v0, at), sat(load8(v1, at), load8(v2, at))))
+            let wh = pix.simd.mla(ev, ev, all8(CALM))
+            let share = wh / (pix.simd.mla(eh, eh, all8(CALM)) + wh)
+            let down = load8(v, at)
+            let step = std.simd.f32x8.to_i32(float8(load8(h, at) - down) * share)
+            let green = down + pix.simd.saturate_i16(step)
+            let d = green - load8(x0, at)
+            save8(green, mut g, at)
+            save8(d & load_i(k.red, p * 8), mut dr, at)
+            save8(d & load_i(k.blue, p * 8), mut db, at)
+        }
+        i += TURN
+    }
+}
+
+/// Quarters of the sums of five rows, weighted 1 2 3 2 1.
+@inline(never) @overflow(wrap)
+priv fn down5(d: Ring, y: u64, mut out: [i16]) {
+    let n = out.len
+    let (a2, a1, c, b1, b2) = (d.row(y - 2, SPARE, n), d.row(y - 1, SPARE, n), d.row(y, SPARE, n), d.row(y + 1, SPARE, n), d.row(y + 2, SPARE, n))
+    let two = std.simd.i16x8.splat(2)
+    let one = std.simd.i16x8.splat(1)
+    let i: u64 = 0
+    while i + 8 <= n {
+        // Halves first: (c + (a1 + b1)) / 2 + (c / 2 + (a2 + b2) / 2) / 2 is a quarter of the weighted sum.
+        let x = load8(c, i)
+        let near = sat(mean8(load8(a1, i), load8(b1, i)), x >> one)
+        let wide = (x >> two) + ((load8(a2, i) >> two) + (load8(b2, i) >> two))
+        save8(sat(near, wide), mut out, i)
+        i += 8
+    }
+}
+
+/// Linear red, green and blue of row `y`, from the sums of five rows of both differences.
+@inline(never) @overflow(wrap)
+priv fn color_row(x: Ring, g: Ring, y: u64, k: Kind, tr: [i16], tb: [i16], mut light: Light) requires tb.len == tr.len {
+    let n = light.r.len() / TURN * TURN
+    let lead = SPARE + XTRANS_MARGIN
+    let (x0, g0) = (x.row(y, lead, n), g.row(y, lead, n))
+    let (r1, r2, r3, r4, r5) = (tr[lead - 2..lead - 2 + n], tr[lead - 1..lead - 1 + n], tr[lead..lead + n], tr[lead + 1..lead + 1 + n], tr[lead + 2..lead + 2 + n])
+    let (b1, b2, b3, b4, b5) = (tb[lead - 2..lead - 2 + n], tb[lead - 1..lead - 1 + n], tb[lead..lead + n], tb[lead + 1..lead + 1 + n], tb[lead + 2..lead + 2 + n])
+    let i: u64 = 0
+    while i + TURN <= n {
+        for v in 0..3u64 {
+            let at = i + v * 8
+            let gf = float8(load8(g0, at))
+            let own = float8(load8(x0, at))
+            let r = across5(load8(r1, at), load8(r2, at), load8(r3, at), load8(r4, at), load8(r5, at))
+            let b = across5(load8(b1, at), load8(b2, at), load8(b3, at), load8(b4, at), load8(b5, at))
+            savef(light_of(gf, r, load_f(k.red_part, v * 8), own), mut light.r, at)
+            savef(gf * gf, mut light.g, at)
+            savef(light_of(gf, b, load_f(k.blue_part, v * 8), own), mut light.b, at)
+        }
+        i += TURN
+    }
+}
+
+/// Halves of the sums of five values, weighted 1 2 3 2 1.
+@inline(always) @overflow(wrap)
+priv fn across5(a2: simd<i16, 8>, a1: simd<i16, 8>, x: simd<i16, 8>, b1: simd<i16, 8>, b2: simd<i16, 8>) -> simd<f32, 8> {
+    let one = std.simd.i16x8.splat(1)
+    let near = sat(sat(a1, b1), x)
+    let wide = sat(sat(a2 >> one, b2 >> one), x >> one)
+    float8(sat(near, wide))
+}
+
+/// The square of a red or blue root: the measured one where `part` is 0, else green less the mean difference.
+@inline(always) @overflow(wrap)
+priv fn light_of(green: simd<f32, 8>, sum: simd<f32, 8>, part: simd<f32, 8>, measured: simd<f32, 8>) -> simd<f32, 8> {
+    let zero = all8(0.0)
+    let computed = std.simd.f32x8.min(std.simd.f32x8.max(green - sum * part, zero), all8(ROOT_MAX.to_f32()))
+    let root = std.simd.f32x8.select(part > zero, computed, measured)
+    root * root
+}

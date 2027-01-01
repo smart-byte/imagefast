@@ -1,0 +1,789 @@
+namespace pix.raw.dng
+
+/// A directory entry. `values` are integers, or for kind 10 numbers in units of 1/10,000.
+priv struct Tag { id: u32, kind: u32, values: Vec<i64> }
+
+priv fn short_tag(id: u32, move values: Vec<i64>) -> Tag { Tag { id, kind: 3, values } }
+priv fn long_tag(id: u32, move values: Vec<i64>) -> Tag { Tag { id, kind: 4, values } }
+priv fn wide_tag(id: u32, move values: Vec<i64>) -> Tag { Tag { id, kind: 16, values } }
+priv fn byte_tag(id: u32, bytes: [u8]) -> Tag { Tag { id, kind: 1, values: [b.to_i64() for b in bytes] } }
+priv fn real_tag(id: u32, move values: Vec<i64>) -> Tag { Tag { id, kind: 10, values } }
+
+priv fn width_of(kind: u32) -> u64 { match kind { 1 => 1, 3 => 2, 10 | 16 => 8, _ => 4 } }
+
+/// A little-endian DNG with one directory: `tags` and those for size, version and blocks.
+priv fn dng_file(w: u64, h: u64, tile: Option<(u64, u64)>, move tags: Vec<Tag>, blocks: Vec<Vec<u8>>) -> Vec<u8> {
+    tags.push(long_tag(256, [w.to_i64()]))
+    tags.push(long_tag(257, [h.to_i64()]))
+    tags.push(byte_tag(50706, [1, 4, 0, 0]))
+    let counts: Vec<i64> = [b.len().to_i64() for b in blocks]
+    let zeros: Vec<i64> = [0i64 for _ in blocks]
+    if tile is .Some((tw, th)) {
+        tags.push(long_tag(322, [tw.to_i64()]))
+        tags.push(long_tag(323, [th.to_i64()]))
+        tags.push(long_tag(324, move zeros))
+        tags.push(long_tag(325, move counts))
+    } else {
+        tags.push(long_tag(273, move zeros))
+        tags.push(long_tag(279, move counts))
+    }
+    tags.sort_by_key { t => t.id }
+    let end = 8 + 2 + 12 * tags.len() + 4
+    for t in tags { let n = t.values.len() * width_of(t.kind); if n > 4 { end += n + n % 2 } }
+    let at = end
+    for t in mut tags {
+        if t.id == 273 || t.id == 324 {
+            for i in 0..blocks.len() { t.values[i] = at.to_i64(); at += blocks[i].len() }
+        }
+    }
+    let out: Vec<u8> = [0x49, 0x49, 42, 0, 8, 0, 0, 0]
+    out.push_u16_le(tags.len().to_u16())
+    let extra: Vec<u8> = []
+    let extra_at = 8 + 2 + 12 * tags.len() + 4
+    for t in tags {
+        let data: Vec<u8> = []
+        for v in t.values {
+            match t.kind {
+                1 => data.push(v.to_u8()),
+                3 => data.push_u16_le(v.to_u16()),
+                10 => { data.push_u32_le(v.to_u32()); data.push_u32_le(10000) },
+                16 => data.push_u64_le(v.to_u64()),
+                _ => data.push_u32_le(v.to_u32()),
+            }
+        }
+        out.push_u16_le(t.id.to_u16())
+        out.push_u16_le(t.kind.to_u16())
+        out.push_u32_le(t.values.len().to_u32())
+        if data.len() <= 4 {
+            while data.len() < 4 { data.push(0) }
+            out.push_bytes(data)
+        } else {
+            out.push_u32_le((extra_at + extra.len()).to_u32())
+            if data.len() % 2 == 1 { data.push(0) }
+            extra.push_bytes(data)
+        }
+    }
+    out.push_u32_le(0)
+    out.push_bytes(extra)
+    for b in blocks { out.push_bytes(b) }
+    out
+}
+
+/// Tags of a Bayer mosaic.
+priv fn mosaic_tags(bits: i64, compression: i64) -> Vec<Tag> {
+    [
+        short_tag(258, [bits]), short_tag(259, [compression]), short_tag(262, [32803]), short_tag(277, [1]),
+        short_tag(33421, [2, 2]), byte_tag(33422, [0, 1, 1, 2]),
+    ]
+}
+
+priv fn le16(samples: [u16]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for v in samples { out.push_u16_le(v) }
+    out
+}
+
+/// Samples in the range of 12 bits that no simple pattern repeats.
+priv fn scene(count: u64) -> Vec<u16> { Vec.from_fn(count) { i => (((i * 7919) ^ (i >> 3)) & 4095).to_u16() } }
+
+/// A lossless JPEG with predictor 1 and one table that has a 5-bit code for each category.
+priv fn jpeg_of(samples: [u16], w: u64, h: u64, components: u64, bits: u8) -> Vec<u8> {
+    let out: Vec<u8> = [0xFF, 0xD8, 0xFF, 0xC4, 0, 35, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for s in 0..16u8 { out.push(s) }
+    out.push_bytes([0xFF, 0xC3])
+    out.push_u16_be((8 + 3 * components).to_u16())
+    out.push(bits)
+    out.push_u16_be(h.to_u16())
+    out.push_u16_be(w.to_u16())
+    out.push(components.to_u8())
+    for c in 0..components { out.push_bytes([c.to_u8(), 0x11, 0]) }
+    out.push_bytes([0xFF, 0xDA])
+    out.push_u16_be((6 + 2 * components).to_u16())
+    out.push(components.to_u8())
+    for c in 0..components { out.push_bytes([c.to_u8(), 0]) }
+    out.push_bytes([1, 0, 0])
+    let row = w * components
+    let acc: u64 = 0
+    let have: u64 = 0
+    for i in 0..row * h {
+        let x = i % row
+        let before: i32 = if x >= components { samples[i - components].to_i32() }
+            else if i >= row { samples[i - row].to_i32() }
+            else { 1i32 << (bits - 1).to_i32() }
+        let d = samples[i].to_i32() - before
+        let size: u64 = 0
+        while d >= (1i32 << size.to_i32()) || d <= -(1i32 << size.to_i32()) { size += 1 }
+        let rest = (if d >= 0 { d } else { d + (1i32 << size.to_i32()) - 1 }).to_u64()
+        acc = (acc << (5 + size)) | (size << size) | rest
+        have += 5 + size
+        while have >= 8 { have -= 8; push_stuffed(mut out, (acc >> have).to_u8()) }
+        acc = acc & ((1u64 << have) - 1)
+    }
+    if have > 0 { push_stuffed(mut out, ((acc << (8 - have)) | ((1u64 << (8 - have)) - 1)).to_u8()) }
+    out.push_bytes([0xFF, 0xD9])
+    out
+}
+
+priv fn push_stuffed(mut out: Vec<u8>, b: u8) {
+    out.push(b)
+    if b == 0xFF { out.push(0) }
+}
+
+/// Cuts a `w` by `h` picture into tiles of `tw` by `th`; what lies outside repeats the edge.
+priv fn tiles_of(samples: [u16], w: u64, h: u64, tw: u64, th: u64) -> Vec<Vec<u16>> {
+    let out: Vec<Vec<u16>> = []
+    for ty in 0..(h + th - 1) / th {
+        for tx in 0..(w + tw - 1) / tw {
+            let tile: Vec<u16> = []
+            for y in 0..th { for x in 0..tw { tile.push(samples[std.num.min(ty * th + y, h - 1) * w + std.num.min(tx * tw + x, w - 1)]) } }
+            out.push(tile)
+        }
+    }
+    out
+}
+
+/// Tiles of lossless JPEG as converters write them: two components for each pair of photosites.
+priv fn tiled_file() -> Vec<u8> {
+    let blocks: Vec<Vec<u8>> = [jpeg_of(t, 16, 24, 2, 12) for t in tiles_of(scene(150 * 100), 150, 100, 32, 24)]
+    dng_file(150, 100, .Some((32, 24)), mosaic_tags(12, 7), blocks)
+}
+
+/// One opcode: number, version, flags and size, then its parameters.
+priv fn push_opcode(mut out: Vec<u8>, id: u32, parameters: [u8]) {
+    out.push_u32_be(id)
+    out.push_u32_be(0x0103_0000)
+    out.push_u32_be(0)
+    out.push_u32_be(parameters.len().to_u32())
+    out.push_bytes(parameters)
+}
+
+/// Every photosite of `left`, `top`, `right`, `bottom`, one plane.
+priv fn area_of(top: u32, left: u32, bottom: u32, right: u32, step: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for v in [top, left, bottom, right, 0, 1, step, step] { out.push_u32_be(v) }
+    out
+}
+
+test "a strip of 16-bit samples reads back with its levels and pattern" {
+    provide { std.tasks.PoolTasks } {
+        let tags = mosaic_tags(16, 1)
+        // The lit area starts at an odd column, so the pattern of the samples starts with green.
+        tags.push(short_tag(50829, [2, 3, 10, 13]))
+        tags.push(short_tag(50713, [2, 2]))
+        tags.push(short_tag(50714, [100, 110, 120, 130]))
+        tags.push(short_tag(50717, [4000]))
+        tags.push(short_tag(50719, [1, 2]))
+        tags.push(short_tag(50720, [8, 4]))
+        tags.push(short_tag(274, [6]))
+        let bytes = dng_file(14, 10, .None, move tags, [le16(scene(140))])
+        assert sniff(bytes)
+        let s = read(bytes)?
+        assert s.w == 14 && s.h == 10
+        assert s.samples == scene(140)
+        assert s.mosaic == .Bayer([1u8, 0, 2, 1])
+        assert s.black == [110u16, 100, 130, 120]
+        assert s.white == 4000
+        assert s.crop == pix.raw.sensor.Area { x: 4, y: 4, w: 8, h: 4 }
+        assert probe(bytes)? == pix.raw.sensor.Frame { w: 14, h: 10, crop: s.crop, orientation: s.orientation }
+        assert s.orientation == pix.Orientation.from_exif(6)
+        assert !sniff([0x49, 0x49, 42, 0, 8, 0, 0, 0])
+    }
+}
+
+test "tiles and a strip of lossless JPEG give the same samples" {
+    provide { std.tasks.PoolTasks } {
+        assert read(tiled_file())?.samples == scene(15000)
+        // Few blocks take another way than many. This one calls two rows of the image one of its own.
+        let strip = jpeg_of(scene(15000), 150, 50, 2, 12)
+        assert read(dng_file(150, 100, .None, mosaic_tags(12, 7), [strip]))?.samples == scene(15000)
+    }
+}
+
+test "packed bits, deflate and horizontal differences" {
+    provide { std.tasks.PoolTasks } {
+        // Twelve bits, two samples in three bytes.
+        let src = scene(60)
+        let packed: Vec<u8> = []
+        for i in 0..30u64 {
+            packed.push((src[i * 2] >> 4).to_u8())
+            packed.push(((src[i * 2] << 4) | (src[i * 2 + 1] >> 8)).to_u8())
+            packed.push(src[i * 2 + 1].to_u8())
+        }
+        assert read(dng_file(10, 6, .None, mosaic_tags(12, 1), [packed]))?.samples == src
+
+        for (predictor, step) in [(2i64, 1u64), (34892, 2), (34893, 4)] {
+            let differences: Vec<u16> = Vec.from_fn(60) { i => if i % 10 >= step { src[i].wrapping_sub(src[i - step]) } else { src[i] } }
+            let tags = mosaic_tags(16, 8)
+            tags.push(short_tag(317, [predictor]))
+            assert read(dng_file(10, 6, .None, move tags, [pix.flate.zlib(le16(differences), 6)]))?.samples == src
+        }
+    }
+}
+
+/// A grey JPEG of two blocks, one per restart interval, whose blocks have only a mean: 40 / 8 above and below the middle.
+priv fn lossy_jpeg(w: u8, h: u8, bits: u8) -> Vec<u8> {
+    let out: Vec<u8> = [0xFF, 0xD8, 0xFF, 0xDB, 0, 67, 0]
+    for _ in 0..64u64 { out.push(1) }
+    // DC: codes 00 and 01 for sizes 6 and 0. AC: code 0 for the end of a block.
+    out.push_bytes([0xFF, 0xC4, 0, 21, 0x00, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 0])
+    out.push_bytes([0xFF, 0xC4, 0, 20, 0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    out.push_bytes([0xFF, 0xDD, 0, 4, 0, 1])
+    out.push_bytes([0xFF, 0xC1, 0, 11, bits, 0, h, 0, w, 1, 1, 0x11, 0])
+    out.push_bytes([0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0])
+    out.push_bytes([0x28, 0x7F, 0xFF, 0xD0, 0x17, 0x7F, 0xFF, 0xD9])
+    out
+}
+
+test "restart intervals of a lossy block follow each other" {
+    provide { std.tasks.PoolTasks } {
+        let tags: Vec<Tag> = [short_tag(258, [8]), short_tag(259, [34892]), short_tag(262, [34892]), short_tag(277, [1])]
+        // The image ends inside the second interval.
+        let s = read(dng_file(7, 12, .Some((8, 16)), move tags, [lossy_jpeg(8, 16, 8)]))?
+        assert s.mosaic == .Mono
+        assert s.samples == Vec.from_fn(84) { i => if i < 56 { 133u16 } else { 123 } }
+    }
+}
+
+/// The first block of `lossy_jpeg` in a progressive JPEG with `idle` more scans that change nothing.
+priv fn idle_jpeg(bits: u8, idle: u64) -> Vec<u8> {
+    let out = lossy_jpeg(8, 8, bits)[0..116].to_vec()
+    out.push_bytes([0xFF, 0xC2, 0, 11, bits, 0, 8, 0, 8, 1, 1, 0x11, 0])
+    out.push_bytes([0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 0, 0, 0x28])
+    for _ in 0..idle { out.push_bytes([0xFF, 0xDA, 0, 8, 1, 1, 0, 1, 63, 0]) }
+    out.push_bytes([0xFF, 0xD9])
+    out
+}
+
+test "a lossy block has no more scans than encoders write, because there can be many blocks" {
+    provide { std.tasks.PoolTasks } {
+        for (idle, good) in [(31u64, true), (32, false)] {
+            let tags: Vec<Tag> = [short_tag(258, [8]), short_tag(259, [34892]), short_tag(262, [34892]), short_tag(277, [1])]
+            let plain = try read(dng_file(8, 8, .Some((8, 8)), move tags, [idle_jpeg(8, idle)]))
+            let deep = try read(dng_file(8, 8, .Some((8, 8)), mosaic_tags(12, 7), [idle_jpeg(12, idle)]))
+            assert plain.is_ok() == good && deep.is_ok() == good
+            if plain is .Ok(s) { assert s.samples == Vec.filled<u16>(64, 133) }
+        }
+    }
+}
+
+test "a mosaic in a lossy JPEG with 12 bits has one or two rows to a line" {
+    provide { std.tasks.PoolTasks } {
+        // Two rows to a line: the left block has the even rows.
+        let two = read(dng_file(6, 12, .Some((8, 16)), mosaic_tags(12, 7), [lossy_jpeg(16, 8, 12)]))?
+        assert two.samples == Vec.from_fn(72) { i => if i / 6 % 2 == 0 { 2053u16 } else { 2043 } }
+        let one = read(dng_file(6, 12, .Some((8, 16)), mosaic_tags(12, 7), [lossy_jpeg(8, 16, 12)]))?
+        assert one.samples == Vec.from_fn(72) { i => if i / 6 < 8 { 2053u16 } else { 2043 } }
+        // Neither half a row to a line nor too few rows.
+        assert (try read(dng_file(12, 4, .Some((32, 4)), mosaic_tags(12, 7), [lossy_jpeg(16, 8, 12)]))) is .Err(.Malformed)
+        assert (try read(dng_file(8, 17, .Some((8, 24)), mosaic_tags(12, 7), [lossy_jpeg(8, 16, 12)]))) is .Err(.Malformed)
+        // Three colours for each pixel, of which such a JPEG has none.
+        let colors: Vec<Tag> = [short_tag(258, [12, 12, 12]), short_tag(259, [7]), short_tag(262, [34892]), short_tag(277, [3])]
+        assert (try read(dng_file(6, 8, .Some((8, 8)), move colors, [lossy_jpeg(16, 8, 12)]))) is .Err(.Malformed)
+    }
+}
+
+test "levels without a meaning are refused" {
+    provide { std.tasks.PoolTasks } {
+        // A correction of the black of a row that is no number.
+        let nan = mosaic_tags(16, 1)
+        nan.push(Tag { id: 50716, kind: 11, values: [0, 0x7FC0_0000] })
+        assert (try read(dng_file(2, 2, .None, move nan, [le16([1, 2, 3, 4])]))) is .Err(.Malformed)
+        // White below black, which a tone map would turn into a negative.
+        let list: Vec<u8> = [0, 0, 0, 1]
+        let halve = area_of(0, 0, 2, 2, 1)
+        halve.push_u32_be(1)
+        halve.push_u32_be((0.5f32).to_bits())
+        push_opcode(mut list, 12, halve)
+        let low = mosaic_tags(16, 1)
+        low.push(short_tag(50714, [1000]))
+        low.push(short_tag(50717, [500]))
+        low.push(byte_tag(51009, list))
+        assert (try read(dng_file(2, 2, .None, move low, [le16([1, 2, 3, 4])]))) is .Err(.Malformed)
+    }
+}
+
+test "a pattern of six by six starts at the lit area" {
+    provide { std.tasks.PoolTasks } {
+        let pattern: [u8; 36] = [
+            1, 1, 0, 1, 1, 2, 1, 1, 2, 1, 1, 0, 2, 0, 1, 0, 2, 1, 1, 1, 2, 1, 1, 0, 1, 1, 0, 1, 1, 2, 0, 2, 1, 2, 0, 1,
+        ]
+        let tags = mosaic_tags(16, 1)
+        for t in mut tags {
+            if t.id == 33421 { t.values = [6, 6] }
+            if t.id == 33422 { t.values = [v.to_i64() for v in pattern] }
+        }
+        tags.push(short_tag(50829, [1, 2, 12, 12]))
+        let .XTrans(tile) = read(dng_file(12, 12, .None, move tags, [le16(scene(144))]))?.mosaic else { fail pix.Error.Malformed }
+        for y in 0..6u64 { for x in 0..6u64 { assert tile[((y + 1) % 6) * 6 + (x + 2) % 6] == pattern[y * 6 + x] } }
+    }
+}
+
+test "linear samples go through their table, and black that varies is evened out" {
+    provide { std.tasks.PoolTasks } {
+        let table: Vec<i64> = [i * 3 + 100 for i in 0..200i64]
+        let tags: Vec<Tag> = [
+            short_tag(258, [8, 8, 8]), short_tag(259, [1]), short_tag(262, [34892]), short_tag(277, [3]),
+            short_tag(50712, move table), short_tag(50714, [10, 20, 30]), short_tag(50716, [0, 5]), short_tag(50717, [700]),
+        ]
+        let plain: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 255]
+        let s = read(dng_file(2, 2, .None, move tags, [plain]))?
+        assert s.mosaic == .Full
+        assert s.black == [10u16; 4]
+        assert s.white == 700
+        // 100 + 3 * v, less the black of the plane and row, spread so that every colour ends at 700.
+        assert s.samples == [104u16, 98, 92, 113, 107, 101, 117, 111, 105, 126, 120, 697]
+    }
+}
+
+test "colours with black levels far apart all end at white" {
+    provide { std.tasks.PoolTasks } {
+        let tags: Vec<Tag> = [
+            short_tag(258, [16, 16, 16]), short_tag(259, [1]), short_tag(262, [34892]), short_tag(277, [3]),
+            short_tag(50714, [10000, 0, 2000]), short_tag(50717, [50000]),
+        ]
+        // Black, the middle and white of each colour.
+        let s = read(dng_file(3, 1, .None, move tags, [le16([10000, 0, 2000, 30000, 25000, 26000, 50000, 50000, 50000])]))?
+        assert s.samples == [0u16, 0, 0, 25000, 25000, 25000, 50000, 50000, 50000]
+        assert s.black == [0u16; 4] && s.white == 50000
+    }
+}
+
+test "half floats spread over sixteen bits" {
+    provide { std.tasks.PoolTasks } {
+        let tags = mosaic_tags(16, 1)
+        tags.push(short_tag(339, [3]))
+        // 0, 1, 0.5, 0.25, -1 and infinity.
+        let s = read(dng_file(6, 1, .None, move tags, [le16([0, 0x3C00, 0x3800, 0x3400, 0xBC00, 0x7C00])]))?
+        assert s.white == 65535
+        assert s.samples == [0u16, 65535, 32768, 16384, 0, 65535]
+
+        // Black that differs by a quarter from row to row, in the unit of the samples.
+        let uneven = mosaic_tags(16, 1)
+        uneven.push(short_tag(339, [3]))
+        uneven.push(real_tag(50716, [0, 2500]))
+        assert read(dng_file(2, 2, .None, move uneven, [le16([0x3800, 0x3800, 0x3800, 0x3800])]))?.samples == [32768u16, 32768, 16384, 16384]
+
+        // White that sixteen bits cannot hold.
+        let wide = mosaic_tags(32, 1)
+        wide.push(short_tag(339, [3]))
+        wide.push(long_tag(50717, [100000]))
+        let bits: Vec<u8> = []
+        for v in [0.0f32, 50000.0, 80000.0, 100000.0] { bits.push_u32_le(v.to_bits()) }
+        let far = read(dng_file(4, 1, .None, move wide, [bits]))?
+        assert far.white == 65535 && far.samples == [0u16, 32768, 52428, 65535]
+    }
+}
+
+test "opcodes repair bad pixels and curve the samples" {
+    provide { std.tasks.PoolTasks } {
+        let list: Vec<u8> = [0, 0, 0, 2]
+        // Photosites with value 0 are bad; so is the one at row 2, column 3.
+        push_opcode(mut list, 4, [0, 0, 0, 0, 0, 0, 0, 0])
+        push_opcode(mut list, 5, [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 3])
+        let flat: Vec<u16> = Vec.filled<u16>(36, 1000)
+        flat[14] = 0
+        flat[15] = 4000
+        let tags = mosaic_tags(16, 1)
+        tags.push(byte_tag(51008, list))
+        assert read(dng_file(6, 6, .None, move tags, [le16(flat)]))?.samples == Vec.filled<u16>(36, 1000)
+
+        // x * x on every second photosite of the first row.
+        let curve: Vec<u8> = [0, 0, 0, 1]
+        let parameters = area_of(0, 0, 2, 6, 2)
+        parameters.push_u32_be(2)
+        for v in [0.0f64, 0.0, 1.0] { parameters.push_u64_be(v.to_bits()) }
+        push_opcode(mut curve, 8, parameters)
+        let curved = mosaic_tags(16, 1)
+        curved.push(byte_tag(51009, curve))
+        curved.push(short_tag(50714, [500]))
+        curved.push(short_tag(50717, [1500]))
+        let s = read(dng_file(6, 6, .None, move curved, [le16(Vec.filled<u16>(36, 1000))]))?
+        assert s.black == [0u16; 4] && s.white == 65535
+        assert s.samples[0] == 16384 && s.samples[1] == 32768 && s.samples[2] == 16384 && s.samples[6] == 32768
+    }
+}
+
+test "opcodes that go over the picture again and again are left out" {
+    provide { std.tasks.PoolTasks } {
+        // Two areas that make up the picture but for its last column, named bad once, and four times.
+        let bad: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+        for v in [0u32, 0, 8, 5, 8, 0, 12, 5] { bad.push_u32_be(v) }
+        let halve = area_of(0, 0, 12, 6, 1)
+        halve.push_u32_be(1)
+        halve.push_u32_be((0.5f32).to_bits())
+        let mended: Vec<Vec<u16>> = []
+        for count in [1u32, 4] {
+            let list: Vec<u8> = []
+            list.push_u32_be(count)
+            for _ in 0..count { push_opcode(mut list, 5, bad) }
+            let tags = mosaic_tags(16, 1)
+            tags.push(byte_tag(51008, list))
+            mended.push(read(dng_file(6, 12, .None, move tags, [le16(scene(72))]))?.samples.clone())
+        }
+        assert mended[0] == mended[1] && mended[0] != scene(72)
+        let list: Vec<u8> = [0, 0, 0, 60]
+        for _ in 0..60 { push_opcode(mut list, 12, halve) }
+        let tags = mosaic_tags(16, 1)
+        tags.push(byte_tag(51009, list))
+        assert read(dng_file(6, 12, .None, move tags, [le16(Vec.filled<u16>(72, 65535))]))?.samples == Vec.filled<u16>(72, 256)
+    }
+}
+
+test "blocks with different faults are judged alike on any number of cores" {
+    provide { std.tasks.PoolTasks } {
+        let good = jpeg_of(scene(64), 4, 8, 2, 12)
+        let blocks: Vec<Vec<u8>> = Vec.from_fn(80) { _ => good.clone() }
+        // One that ends early, and behind it one whose scan names the components in another order.
+        blocks[1].truncate(good.len() - 20)
+        let scan: u64 = 0
+        while good[scan] != 0xFF || good[scan + 1] != 0xDA { scan += 1 }
+        blocks[20][scan + 5] = 1
+        let bytes = dng_file(80, 64, .Some((8, 8)), mosaic_tags(12, 7), blocks)
+        let one = provide { std.tasks.Tasks.Deterministic } { (try read(bytes)).err() }
+        assert one == .Some(pix.Error.Unsupported)
+        assert (try read(bytes)).err() == one
+    }
+}
+
+/// A camera that sees XYZ, under two lights; the second also doubles the scale.
+priv fn shot(move neutral: Vec<i64>, move more: Vec<Tag>) -> pix.raw.sensor.Sensor needs { std.tasks.Tasks } fails { pix.Error } {
+    let tags = mosaic_tags(16, 1)
+    for t in move more { tags.push(move t) }
+    tags.push(real_tag(50721, [10000, 0, 0, 0, 10000, 0, 0, 0, 10000]))
+    tags.push(real_tag(50722, [20000, 0, 0, 0, 20000, 0, 0, 0, 20000]))
+    tags.push(short_tag(50778, [17]))
+    tags.push(short_tag(50779, [21]))
+    tags.push(real_tag(50728, move neutral))
+    read(dng_file(2, 2, .None, move tags, [le16([1, 2, 3, 4])]))?
+}
+
+/// How far the camera's answer to the white of D65 is from the expected one.
+priv fn off(s: pix.raw.sensor.Sensor, expected: [f32; 3]) -> f32 {
+    let most: f32 = 0.0
+    for i in 0..3u64 {
+        let v = s.from_xyz[i * 3] * 0.95047 + s.from_xyz[i * 3 + 1] + s.from_xyz[i * 3 + 2] * 1.08883
+        most = std.num.max(most, std.f32.abs(v - expected[i]))
+    }
+    most
+}
+
+test "the colour matrix follows the light of the shot, whose white stands for that of D65" {
+    provide { std.tasks.PoolTasks } {
+        // The white points of illuminant A, of D65 and of a light between them.
+        let warm = shot([10985, 10000, 3558], [])?
+        let cool = shot([9505, 10000, 10888], [])?
+        let between = shot([9810, 10000, 7000], [])?
+        assert off(warm, [1.0985, 1.0, 0.3558]) < 0.01
+        assert off(cool, [1.901, 2.0, 2.1776]) < 0.01
+        let scale = between.from_xyz[0] * 0.95047 + between.from_xyz[1] + between.from_xyz[2] * 1.08883
+        assert scale > 1.2 && scale < 1.9 && off(between, [scale, scale / 0.981, scale / 0.981 * 0.7]) < 0.01
+        assert std.f32.abs(warm.gains[2] - 2.8106) < 0.001 && warm.gains[1] == 1.0
+    }
+}
+
+test "a forward matrix leads from the balanced camera to D50, unless it relies on tables" {
+    provide { std.tasks.PoolTasks } {
+        let forward = [9642i64, 0, 0, 0, 10000, 0, 0, 0, 8252]
+        assert off(shot([10985, 10000, 3558], [real_tag(50964, forward.to_vec())])?, [1.0, 1.0, 1.0]) < 0.01
+        assert off(shot([10985, 10000, 3558], [real_tag(50964, forward.to_vec()), long_tag(50937, [6, 6, 1])])?, [1.0985, 1.0, 0.3558]) < 0.01
+    }
+}
+
+test "a strip that is longer than its count says is read to its end" {
+    provide { std.tasks.PoolTasks } {
+        let bytes = dng_file(14, 10, .None, mosaic_tags(16, 1), [le16(scene(140))])
+        for i in 0..std.bytes.load_u16_le(bytes.view_of(), 8).to_u64() {
+            let at = 10 + 12 * i
+            if std.bytes.load_u16_le(bytes.view_of(), at) == 279 { bytes[at + 8] = 200 }
+        }
+        assert read(bytes)?.samples == scene(140)
+    }
+}
+
+test "blocks, fields and directories that claim more than an image needs are not followed" {
+    provide { std.tasks.PoolTasks } {
+        // One pixel in a block of more than four million, all of which the file holds.
+        let block: Vec<u8> = Vec.filled<u8>(1024 * 1025, 0)
+        let padded = dng_file(1, 1, .Some((4096, 1025)), mosaic_tags(2, 1), [block])
+        assert (try read(padded)).is_err()
+        // A column of blocks that are small enough each, but would take minutes if they were many.
+        let zeros = pix.flate.zlib(Vec.filled<u8>(1 << 20, 0), 6)
+        let column = dng_file(1, 17 * 2048, .Some((2048, 2048)), mosaic_tags(2, 8), Vec.from_fn(17) { _ => zeros.clone() })
+        assert (try read(column)) is .Err(.Malformed)
+        // A field of an unknown type passes with any count; it must not become a table of zeros.
+        let tags = mosaic_tags(16, 1)
+        tags.push(short_tag(50712, [1, 1]))
+        let bytes = dng_file(14, 10, .None, move tags, [le16(scene(140))])
+        for i in 0..std.bytes.load_u16_le(bytes.view_of(), 8).to_u64() {
+            let at = 10 + 12 * i
+            if std.bytes.load_u16_le(bytes.view_of(), at) != 50712 { continue }
+            for k in 2..4u64 { bytes[at + k] = 0 }
+            for k in 4..8u64 { bytes[at + k] = 255 }
+        }
+        assert read(bytes)?.samples == scene(140)
+        let many = mosaic_tags(16, 1)
+        for i in 0..5000u32 { many.push(short_tag(60000 + i, [0])) }
+        assert (try read(dng_file(14, 10, .None, move many, [le16(scene(140))]))).is_err()
+    }
+}
+
+@overflow(wrap)
+priv fn step(s: u64) -> u64 { s * 6364136223846793005 + 1442695040888963407 }
+
+test "cut and damaged files end in samples or an error" {
+    provide { std.tasks.PoolTasks } {
+        let small = dng_file(4, 4, .Some((2, 4)), mosaic_tags(12, 7), [jpeg_of(t, 1, 4, 2, 12) for t in tiles_of(scene(16), 4, 4, 2, 4)])
+        assert read(small)?.samples == scene(16)
+        for cut in 0..small.len() { assert (try read(small[0..cut])).is_err() || cut >= small.len() - 2 }
+        let sources = [small, tiled_file()]
+        let s: u64 = 20261225
+        let read_well: u64 = 0
+        for i in 0..600u64 {
+            let bytes = sources[i % 2].clone()
+            for _ in 0..1 + (s >> 62) {
+                s = step(s)
+                let at = if s >> 62 == 0 { (s >> 16) % 300 } else { (s >> 16) % bytes.len() }
+                bytes[at] = (s >> 48).to_u8()
+            }
+            if (try read(bytes)) is .Ok(sensor) {
+                assert sensor.crop.x + sensor.crop.w <= sensor.w && sensor.crop.y + sensor.crop.h <= sensor.h
+                read_well += 1
+            }
+        }
+        assert read_well > 50
+    }
+}
+
+test "a short final deflate strip is read like the others" {
+    provide { std.tasks.PoolTasks } {
+        // The last strip holds one row, which Deflate packs far below what 128 rows could take.
+        let tags = mosaic_tags(16, 8)
+        tags.push(long_tag(278, [128]))
+        let top = pix.flate.zlib(le16(Vec.filled<u16>(1024 * 128, 164)), 6)
+        let last = pix.flate.zlib(le16(Vec.filled<u16>(1024, 164)), 6)
+        let s = read(dng_file(1024, 129, .None, move tags, [top, last]))?
+        assert s.samples.len() == 1024 * 129 && s.samples.all({ v => v == 164 })
+    }
+}
+
+test "sub-tiles are refused, since their samples come out in the wrong places" {
+    provide { std.tasks.PoolTasks } {
+        let tags = mosaic_tags(16, 1)
+        tags.push(short_tag(50974, [2, 2]))
+        assert (try read(dng_file(8, 4, .None, move tags, [le16(scene(32))]))) is .Err(.Unsupported)
+    }
+}
+
+priv fn signature_tag(id: u32, last: u8) -> Tag { byte_tag(id, [116, 101, 115, 116, 95, last, 0]) }
+
+/// A CameraCalibration1 that mixes green into red.
+priv fn calibration_tag() -> Tag { real_tag(50723, [7500, 2500, 0, 0, 10000, 0, 0, 0, 10000]) }
+
+test "camera calibration is used only when the two signatures agree" {
+    provide { std.tasks.PoolTasks } {
+        let plain = shot([10985, 10000, 3558], [])?
+        let agree = shot([10985, 10000, 3558], [calibration_tag(), signature_tag(50931, 49), signature_tag(50932, 49)])?
+        let differ = shot([10985, 10000, 3558], [calibration_tag(), signature_tag(50931, 49), signature_tag(50932, 50)])?
+        assert agree.from_xyz != plain.from_xyz
+        assert differ.from_xyz == plain.from_xyz
+    }
+}
+
+test "listed bad photosites are not averaged from one another" {
+    provide { std.tasks.PoolTasks } {
+        // Two bad photosites of one colour, two columns apart, in a picture of 1000.
+        let places: Vec<u8> = []
+        places.push_u32_be(0)
+        places.push_u32_be(2)
+        places.push_u32_be(0)
+        places.push_u32_be(16)
+        places.push_u32_be(16)
+        places.push_u32_be(16)
+        places.push_u32_be(18)
+        let list: Vec<u8> = [0, 0, 0, 1]
+        push_opcode(mut list, 5, places)
+        let raw = Vec.filled<u16>(1024, 1000)
+        raw[16 * 32 + 16] = 65535
+        raw[16 * 32 + 18] = 65535
+        let tags = mosaic_tags(16, 1)
+        tags.push(byte_tag(51008, list))
+        let s = read(dng_file(32, 32, .None, move tags, [le16(raw)]))?
+        assert s.samples[16 * 32 + 16] == 1000 && s.samples[16 * 32 + 18] == 1000
+    }
+}
+
+/// Whether a picture of 1000 comes out whole if these photosites are bad and listed: points as row and column, areas as top,
+/// left, bottom and right.
+priv fn repaired(points: [(u32, u32)], areas: [[u32; 4]]) -> bool needs { std.tasks.Tasks } fails { pix.Error } {
+    let raw = Vec.filled<u16>(1024, 1000)
+    let places: Vec<u8> = []
+    for v in [0u32, points.len().to_u32(), areas.len().to_u32()] { places.push_u32_be(v) }
+    for (y, x) in points {
+        for v in [y, x] { places.push_u32_be(v) }
+        raw[(y * 32 + x).to_u64()] = 65535
+    }
+    for a in areas {
+        for v in a { places.push_u32_be(v) }
+        for y in a[0]..a[2] { for x in a[1]..a[3] { raw[(y * 32 + x).to_u64()] = 65535 } }
+    }
+    let list: Vec<u8> = [0, 0, 0, 1]
+    push_opcode(mut list, 5, places)
+    let tags = mosaic_tags(16, 1)
+    tags.push(byte_tag(51008, list))
+    read(dng_file(32, 32, .None, move tags, [le16(raw)]))?.samples.all({ v => v == 1000 })
+}
+
+test "areas and clusters of listed photosites are repaired from the good ones around them" {
+    provide { std.tasks.PoolTasks } {
+        for area in [[4u32, 4, 20, 20], [0u32, 16, 32, 17], [16, 0, 17, 32], [10, 10, 15, 15], [0, 0, 3, 3], [29, 29, 32, 32]] { assert repaired([], [area])? }
+        assert repaired([(16, 14)], [[16, 16, 17, 17]])?
+        // The one in the middle has no good neighbour of its colour.
+        assert repaired([(16, 16), (14, 16), (18, 16), (16, 14), (16, 18)], [])?
+    }
+}
+
+test "a repeat grid beyond all bounds does not matter where one black stands for all" {
+    provide { std.tasks.PoolTasks } {
+        let tags: Vec<Tag> = [
+            short_tag(258, [16, 16, 16]), short_tag(259, [1]), short_tag(262, [34892]), short_tag(277, [3]),
+            short_tag(50717, [12000, 24000, 48000]), wide_tag(50713, [1 << 40, 1 << 40]),
+        ]
+        assert read(dng_file(1, 1, .None, move tags, [le16([3000, 6000, 12000])]))?.samples == [12000u16, 12000, 12000]
+    }
+}
+
+test "bad photosites are found in the stored codes, before their linearisation" {
+    provide { std.tasks.PoolTasks } {
+        // Stored code 0 is bad; the table maps code 100 to 15100, the code of its neighbours.
+        let list: Vec<u8> = [0, 0, 0, 1]
+        push_opcode(mut list, 4, [0, 0, 0, 0])
+        let table = Vec.from_fn(256) { i => 100 + 150 * i.to_i64() }
+        let raw = Vec.filled<u8>(1024, 100)
+        raw[16 * 32 + 16] = 0
+        let tags = mosaic_tags(8, 1)
+        tags.push(short_tag(50712, table))
+        tags.push(byte_tag(51008, list))
+        let s = read(dng_file(32, 32, .None, move tags, [raw]))?
+        assert s.samples[16 * 32 + 16] == 15100 && s.samples[0] == 15100
+    }
+}
+
+test "a curve in the first list maps the stored samples before they are linearised" {
+    provide { std.tasks.PoolTasks } {
+        let list: Vec<u8> = [0, 0, 0, 1]
+        let parameters = area_of(0, 0, 6, 6, 1)
+        parameters.push_u32_be(1)
+        for v in [0.0f64, 2.0] { parameters.push_u64_be(v.to_bits()) }
+        push_opcode(mut list, 8, parameters)
+        let tags = mosaic_tags(16, 1)
+        tags.push(byte_tag(51008, list))
+        assert read(dng_file(6, 6, .None, move tags, [le16(Vec.filled<u16>(36, 1000))]))?.samples == Vec.filled<u16>(36, 2000)
+    }
+}
+
+test "a first-list curve that names too many planes maps the one there is" {
+    provide { std.tasks.PoolTasks } {
+        let list: Vec<u8> = [0, 0, 0, 1]
+        let parameters: Vec<u8> = []
+        for v in [0u32, 0, 6, 6, 0, 4294967295, 1, 1] { parameters.push_u32_be(v) }
+        parameters.push_u32_be(1)
+        for v in [0.0f64, 2.0] { parameters.push_u64_be(v.to_bits()) }
+        push_opcode(mut list, 8, parameters)
+        let tags = mosaic_tags(16, 1)
+        tags.push(byte_tag(51008, list))
+        assert read(dng_file(6, 6, .None, move tags, [le16(Vec.filled<u16>(36, 1000))]))?.samples == Vec.filled<u16>(36, 2000)
+    }
+}
+
+test "colours with their own white levels end at the same white" {
+    provide { std.tasks.PoolTasks } {
+        // A quarter of each colour's range: 3000 of 12000, 6000 of 24000 and 12000 of 48000.
+        let tags: Vec<Tag> = [
+            short_tag(258, [16, 16, 16]), short_tag(259, [1]), short_tag(262, [34892]), short_tag(277, [3]),
+            short_tag(50717, [12000, 24000, 48000]),
+        ]
+        let s = read(dng_file(1, 1, .None, move tags, [le16([3000, 6000, 12000])]))?
+        assert s.white == 48000 && s.samples == [12000u16, 12000, 12000]
+    }
+}
+
+test "a black level that repeats the same colours over a grid is one black level" {
+    provide { std.tasks.PoolTasks } {
+        let tags: Vec<Tag> = [
+            short_tag(258, [16, 16, 16]), short_tag(259, [1]), short_tag(262, [34892]), short_tag(277, [3]),
+            short_tag(50713, [2, 2]), short_tag(50714, [16000, 0, 8000, 16000, 0, 8000, 16000, 0, 8000, 16000, 0, 8000]),
+            short_tag(50717, [24000]),
+        ]
+        // A quarter of each colour's range above its black, so the three come out alike.
+        let s = read(dng_file(1, 1, .None, move tags, [le16([18000, 6000, 12000])]))?
+        assert s.samples == [6000u16, 6000, 6000]
+    }
+}
+
+test "a curve on a patterned black level measures every photosite on one range" {
+    provide { std.tasks.PoolTasks } {
+        // Black levels of 16000, 0, 0 and 8000 over the 2x2 tile; each photosite is 2000 above its own.
+        let tags = mosaic_tags(16, 1)
+        tags.push(short_tag(50713, [2, 2]))
+        tags.push(short_tag(50714, [16000, 0, 0, 8000]))
+        tags.push(short_tag(50717, [24000]))
+        let curve: Vec<u8> = [0, 0, 0, 1]
+        let parameters = area_of(0, 0, 2, 2, 1)
+        parameters.push_u32_be(1)
+        for v in [0.0f64, 1.0] { parameters.push_u64_be(v.to_bits()) }
+        push_opcode(mut curve, 8, parameters)
+        tags.push(byte_tag(51009, curve))
+        let s = read(dng_file(2, 2, .None, move tags, [le16([18000, 2000, 2000, 10000])]))?
+        assert s.samples.all({ v => v == 16384 })
+    }
+}
+
+test "float colours with a black of their own each scale to their own white" {
+    provide { std.tasks.PoolTasks } {
+        // Each colour is 0.5, with a black of 0.01, 0.02 and 0.03 and a white of 1.0.
+        let tags: Vec<Tag> = [
+            short_tag(258, [32, 32, 32]), short_tag(259, [1]), short_tag(262, [34892]), short_tag(277, [3]),
+            short_tag(339, [3, 3, 3]), real_tag(50714, [100, 200, 300]), real_tag(50717, [10000, 10000, 10000]),
+        ]
+        let s = read(dng_file(1, 1, .None, move tags, [[0u8, 0, 0, 63, 0, 0, 0, 63, 0, 0, 0, 63].to_vec()]))?
+        assert s.samples[0].to_i64() > 32766 && s.samples[0].to_i64() < 32770
+        assert s.samples[1].to_i64() > 32431 && s.samples[1].to_i64() < 32437
+        assert s.samples[2].to_i64() > 32087 && s.samples[2].to_i64() < 32094
+    }
+}
+
+test "colours end at white each, also with a black level for each row or column" {
+    provide { std.tasks.PoolTasks } {
+        for extra in [real_tag(50716, [0, 0]), real_tag(50715, [0, 0])] {
+            let tags: Vec<Tag> = [
+                short_tag(258, [16, 16, 16]), short_tag(259, [1]), short_tag(262, [34892]), short_tag(277, [3]),
+                short_tag(50717, [12000, 24000, 48000]), Tag { id: extra.id, kind: extra.kind, values: extra.values.clone() },
+            ]
+            assert read(dng_file(2, 2, .None, move tags, [le16([3000, 6000, 12000, 3000, 6000, 12000, 3000, 6000, 12000, 3000, 6000, 12000])]))?.samples == Vec.filled<u16>(12, 12000)
+        }
+    }
+}
+
+test "a corner of photosites with the bad value is repaired" {
+    provide { std.tasks.PoolTasks } {
+        let raw = Vec.filled<u16>(1024, 1000)
+        for y in 0..5u64 { for x in 0..5u64 { raw[y * 32 + x] = 0 } }
+        let list: Vec<u8> = [0, 0, 0, 1]
+        push_opcode(mut list, 4, [0, 0, 0, 0, 0, 0, 0, 0])
+        let tags = mosaic_tags(16, 1)
+        tags.push(byte_tag(51008, list))
+        assert read(dng_file(32, 32, .None, move tags, [le16(raw)]))?.samples.all({ v => v == 1000 })
+    }
+}
+
+test "rows with a black of their own keep their proportions where every colour has its own white" {
+    provide { std.tasks.PoolTasks } {
+        let tags: Vec<Tag> = [
+            short_tag(258, [16, 16, 16]), short_tag(259, [1]), short_tag(262, [34892]), short_tag(277, [3]),
+            short_tag(50716, [0, 6000]), long_tag(50717, [12000, 24000, 48000]),
+        ]
+        // The same light in both rows.
+        let s = read(dng_file(1, 2, .None, move tags, [le16([1500, 4500, 10500, 7500, 10500, 16500])]))?
+        assert s.samples == [12000u16, 12000, 12000, 12000, 12000, 12000] && s.white == 48000
+    }
+}

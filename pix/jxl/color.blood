@@ -1,0 +1,109 @@
+/// The colour encoding of the codestream: enumerated spaces and transfer functions, custom white points,
+/// primaries and gamma, or the note that an ICC profile follows.
+namespace pix.jxl
+
+@derive(Copy, Eq, Show)
+priv enum Space { Rgb, Gray, Xyb, Unknown }
+
+@derive(Copy, Eq, Show)
+priv enum Transfer { Bt709, Unknown, Linear, Srgb, Pq, Dci, Hlg, Gamma(f64) }
+
+@derive(Eq, Show)
+pub struct Color {
+    /// Whether an ICC profile describes the colours; then only `space` is meaningful.
+    pub profile: bool = false,
+    pub space: Space = .Rgb,
+    /// Of gray pictures only the white counts.
+    pub primaries: pix.icc.Primaries = pix.icc.SRGB,
+    pub transfer: Transfer = .Srgb,
+    /// ICC numbering: perceptual, relative, saturation, absolute.
+    pub intent: u64 = 1,
+}
+
+/// A profile that describes them, empty for those of sRGB and where none can.
+pub fn Color.to_profile(c: Color) -> Vec<u8> {
+    let tone: pix.icc.Tone = match c.transfer {
+        .Srgb => .Srgb,
+        .Bt709 => .Bt709,
+        .Linear => .Gamma(1.0),
+        .Gamma(g) => .Gamma(1.0 / g),
+        .Dci => .Gamma(2.6),
+        .Pq => .Pq,
+        .Hlg => .Hlg,
+        .Unknown => return [],
+    }
+    if c.profile { return [] }
+    match c.space {
+        .Rgb => c.primaries.profile(tone),
+        .Gray => tone.gray_profile(),
+        .Xyb | .Unknown => [],
+    }
+}
+
+priv fn read_color(mut r: Bits) -> Color fails { pix.Error } {
+    let c = Color {}
+    if r.flag()? { return c }
+    c.profile = r.flag()?
+    c.space = match r.enum_value()? {
+        0 => .Rgb,
+        1 => .Gray,
+        2 => .Xyb,
+        3 => .Unknown,
+        _ => fail .Malformed,
+    }
+    if c.profile { return c }
+    if c.space == .Unknown { fail .Malformed }
+    if c.space != .Xyb {
+        c.primaries.white = match r.enum_value()? {
+            1 => pix.icc.SRGB.white,
+            2 => read_xy(mut r)?,
+            10 => [1.0 / 3.0, 1.0 / 3.0],
+            11 => [0.314, 0.351],
+            _ => fail .Malformed,
+        }
+    }
+    if c.space == .Rgb {
+        let white = c.primaries.white
+        c.primaries = match r.enum_value()? {
+            1 => pix.icc.Primaries { white, ..pix.icc.SRGB },
+            2 => pix.icc.Primaries { white, red: read_xy(mut r)?, green: read_xy(mut r)?, blue: read_xy(mut r)? },
+            9 => pix.icc.Primaries { white, ..pix.icc.Primaries.from_code(9) },
+            11 => pix.icc.Primaries { white, ..pix.icc.Primaries.from_code(12) },
+            _ => fail .Malformed,
+        }
+    }
+    c.transfer = if c.space == .Xyb { .Gamma(1.0 / 3.0) } else { read_transfer(mut r)? }
+    c.intent = r.enum_value()?
+    if c.intent > 3 { fail .Malformed }
+    c
+}
+
+priv fn read_transfer(mut r: Bits) -> Transfer fails { pix.Error } {
+    if r.flag()? {
+        let g = r.take(24)?
+        if g > 10000000 || g * 8192 < 10000000 { fail .Malformed }
+        return .Gamma(g.to_f64() / 10000000.0)
+    }
+    match r.enum_value()? {
+        1 => .Bt709,
+        8 => .Linear,
+        13 => .Srgb,
+        16 => .Pq,
+        17 => .Dci,
+        18 => .Hlg,
+        _ => fail .Malformed,
+    }
+}
+
+/// CIE x and y.
+priv fn read_xy(mut r: Bits) -> [f64; 2] fails { pix.Error } { [read_coordinate(mut r)?, read_coordinate(mut r)?] }
+
+/// A signed count of millionths.
+priv fn read_coordinate(mut r: Bits) -> f64 fails { pix.Error } {
+    let v = r.u32(.Bits { n: 19, offset: 0 }, .Bits { n: 19, offset: 524288 }, .Bits { n: 20, offset: 1048576 }, .Bits { n: 21, offset: 2097152 })?
+    unpack_signed(v.to_u32()).to_f64() / 1000000.0
+}
+
+/// Even codes are zero and up, odd codes are -1 and down.
+@inline(always) @overflow(wrap)
+priv fn unpack_signed(v: u32) -> i32 { (v >> 1).to_i32() ^ -((v & 1).to_i32()) }

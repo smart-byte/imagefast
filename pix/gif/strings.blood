@@ -1,0 +1,158 @@
+// Kernel: spell decodes four LZW codes per bit window; a string is a place in the output, so a code is one wide copy.
+// Reference: pix/gif/strings_tests.blood#spell_plainly
+// Test: pix/gif/strings_tests.blood#the kernel spells the same pixels as the plain decoder
+namespace pix.gif
+
+priv const CODES: u64 = 4096
+/// Strings of up to this many pixels take a single copy.
+priv const STEP: u64 = 16
+/// Every buffer starts with one string for each literal.
+priv const LITERALS: u64 = 256
+/// Room behind the last wanted pixel: four strings, none longer than the table, and what their copies write too much.
+priv const SLACK: u64 = 4 * (CODES + STEP)
+/// One pixel in the length field of a string.
+priv const ONE: u64 = 0x1_0000_0000
+
+/// Why the kernel stopped.
+@derive(Copy, Eq)
+priv enum Halt {
+    /// The buffer is full.
+    Room
+    /// The codes ended without an end code.
+    Input
+    /// A clear code at or behind the bit it was asked to stop at.
+    Clear
+    End
+    Broken
+}
+
+/// A decoder between two codes. It lives on the heap, because the threads of a host program may have little stack.
+priv struct Speller {
+    /// For each code its string: position in the output, and from bit 32 on its length. The clear and the end code have
+    /// length 0. The second half is never read; writes go there once the table is full.
+    strings: [u64; 8192],
+    clear: u64,
+    /// Position of the next code in the stream.
+    bit: u64,
+    /// Codes that have a string, or 0 right after a clear code.
+    known: u64,
+    /// The string of the last code.
+    last: u64,
+    /// Where the next string goes.
+    at: u64,
+}
+
+/// A decoder that starts at `bit`, with the literals written into `out`.
+priv fn speller(min_code: u64, bit: u64, mut out: [u8]) -> Box<Speller> {
+    // Only a value that is all zeros is made in place instead of on the stack.
+    let made = Box.new(Speller { strings: [0; 8192], clear: 0, bit: 0, known: 0, last: 0, at: 0 })
+    let s = made.view_of_mut()
+    s[0].clear = 1 << min_code
+    s[0].bit = bit
+    s[0].at = LITERALS
+    for i in 0..LITERALS { out[i] = i.to_u8() }
+    for i in 0..s[0].clear { s[0].strings[i] = i + ONE }
+    made
+}
+
+/// Copies a string that is longer than one step, or that ends with its own first pixel.
+@inline(never) @overflow(wrap)
+priv fn copy_long(mut out: [u8], from: u64, at: u64, len: u64) {
+    let done: u64 = 0
+    while done < len {
+        std.simd.u8x16.store(std.simd.u8x16.load(out, from + done), mut out, at + done)
+        done += STEP
+    }
+    if from + len > at { out[at + len - 1] = out[from] }
+}
+
+/// Decodes until something in `Halt` happens. `codes` needs `CODE_PAD` bytes behind bit `end`.
+@inline(never) @overflow(wrap)
+priv fn spell(codes: [u8], end: u64, until: u64, mut out: [u8], mut s: Speller) -> Halt {
+    if out.len() < SLACK || out.len() > ONE || codes.len() < CODE_PAD || end > (codes.len() - CODE_PAD) * 8 { return .Broken }
+    let safe = out.len() - SLACK
+    let clear = s.clear
+    let start_width = clear.trailing_zeros() + 1
+    let bit = s.bit
+    let known = s.known
+    let last = s.last
+    let at = s.at
+    let halt: Halt = .Room
+    while at < safe {
+        if known == 0 {
+            if bit + start_width > end { halt = .Input; break }
+            let code = (std.bytes.load_u64_le(codes, bit >> 3) >> (bit & 7)) & (2 * clear - 1)
+            bit += start_width
+            if code < clear {
+                out[at] = code.to_u8()
+                last = at + ONE
+                at += 1
+                known = clear + 2
+            } else if code > clear {
+                halt = if code == clear + 1 { .End } else { .Broken }
+                break
+            } else if bit >= until {
+                halt = .Clear
+                break
+            }
+            continue
+        }
+        // The string at `known` is the last one plus the pixel that comes next, so that code is valid already.
+        let grow: u64 = if known < CODES { 1 } else { 0 }
+        let width = 64 - std.num.min(known, CODES - 1).leading_zeros()
+        let mask = (1u64 << width) - 1
+        let phase = if known < CODES { (1u64 << width) - known } else { std.u64.MAX }
+        let odd = std.u64.MAX
+        while phase >= 4 && bit + 4 * width <= end && at < safe {
+            let window = std.bytes.load_u64_le(codes, bit >> 3) >> (bit & 7)
+            let left: u64 = 4
+            while left > 0 {
+                let code = window & mask
+                window >>= width
+                bit += width
+                s.strings[known & 8191] = last + ONE
+                let string = s.strings[code & 4095]
+                let len = string >> 32
+                if len - 1 >= STEP || code >= known {
+                    odd = code
+                    break
+                }
+                std.simd.u8x16.store(std.simd.u8x16.load(out, string & 0xffff_ffff), mut out, at)
+                last = at + (len << 32)
+                at += len
+                known += grow
+                left -= 1
+            }
+            phase -= 4 - left
+            if odd != std.u64.MAX { break }
+        }
+        if odd == std.u64.MAX {
+            if at >= safe { break }
+            if phase == 0 { continue }
+            // Fewer than four codes are left of this width or of the stream.
+            if bit + width > end { halt = .Input; break }
+            odd = (std.bytes.load_u64_le(codes, bit >> 3) >> (bit & 7)) & mask
+            bit += width
+            s.strings[known & 8191] = last + ONE
+        }
+        let string = s.strings[odd & 4095]
+        let len = string >> 32
+        if odd == clear {
+            known = 0
+            if bit >= until { halt = .Clear; break }
+        } else if odd > known || len == 0 {
+            halt = if odd == clear + 1 { .End } else { .Broken }
+            break
+        } else {
+            copy_long(mut out, string & 0xffff_ffff, at, len)
+            last = at + (len << 32)
+            at += len
+            known += grow
+        }
+    }
+    s.bit = bit
+    s.known = known
+    s.last = last
+    s.at = at
+    halt
+}

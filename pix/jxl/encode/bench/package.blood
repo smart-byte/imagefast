@@ -1,0 +1,11 @@
+/// Times the JPEG XL encoder; see `main.blood` for the arguments.
+Package {
+    name: "pix.jxl.encode.bench"
+    entry: "pix.jxl.encode.bench.main"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.jxl.encode", caps: [.Scheduler] }
+        Dep { name: "pix.harness", caps: [.Fs, .Stdio, .Scheduler] }
+    ]
+}

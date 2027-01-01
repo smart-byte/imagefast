@@ -1,0 +1,81 @@
+/// Fujifilm RAF: every body from the first Super CCD ones to the X and GFX series, with uncompressed
+/// samples of 12, 14 and 16 bits and the lossless and lossy compressed formats.
+///
+/// `read` gives a sensor picture for development. Bayer and X-Trans samples come exactly as stored.
+///
+/// Super CCD sensors have their photosites turned by 45 degrees, which no `Mosaic` can say. Their pictures
+/// come upright and with `Mosaic.Full`: twice as many points as photosites, the size the cameras' own
+/// pictures have. At the points where there is a photosite its sample stands unchanged in its colour; if
+/// the colours of a body differ in black level, only that difference is taken off, so that `black` holds
+/// for all three. The other values are interpolated. Only the picture itself is delivered, so `crop` is
+/// all of it. Files of bodies with two kinds of photosite hold two frames; the one of the sensitive kind,
+/// which comes first, is read.
+namespace pix.raw.fuji
+
+/// The bytes from the first sample on.
+priv fn data_of(bytes: [u8], h: Header) -> [u8] fails { pix.Error } {
+    let raw = sections(bytes)?.raw
+    if h.data_at > raw.len() { fail .Malformed }
+    raw[h.data_at..]
+}
+
+/// The samples of the main frame as the file has them, row by row, masked borders included.
+priv fn samples_of(bytes: [u8], h: Header) -> Vec<u16> needs { std.tasks.Tasks } fails { pix.Error } {
+    let data = data_of(bytes, h)?
+    if h.packing is .Some(p) { unpack(data, h, p)? } else { decompress(data, h)? }
+}
+
+/// Size, picture and orientation of what `read` gives, from headers alone.
+pub fn probe(bytes: [u8]) -> pix.raw.sensor.Frame fails { pix.Error } { frame_of(bytes, header(bytes)?)? }
+
+priv fn frame_of(bytes: [u8], h: Header) -> pix.raw.sensor.Frame fails { pix.Error } {
+    let refused = if h.packing is .Some(p) { (try runs_of(h, p)).err() } else { (try layout(data_of(bytes, h) ?? [], h)).err() }
+    // What else may be wrong there is for `read` to find.
+    if refused == .Some(.Unsupported) { fail .Unsupported }
+    if h.lattice == .Square { return pix.raw.sensor.Frame { w: h.w.to_u64(), h: h.h.to_u64(), crop: h.crop, orientation: h.orientation } }
+    let (w, high) = (h.crop.w.to_u64(), h.crop.h.to_u64())
+    // The reflections at the edges need a few points.
+    if w < 16 || high < 16 { fail .Unsupported }
+    pix.raw.sensor.Frame { w, h: high, crop: pix.raw.sensor.Area.whole(w, high), orientation: h.orientation }
+}
+
+/// Reads the main frame of a file for development.
+pub fn read(bytes: [u8]) -> pix.raw.sensor.Sensor needs { std.tasks.Tasks } fails { pix.Error } {
+    let h = header(bytes)?
+    let f = frame_of(bytes, h)?
+    pix.raw.sensor.admit(f.w, f.h)?
+    let gains = gains_of(h.balance)
+    let sensor = pix.raw.sensor.Sensor {
+        w: f.w.to_u32(),
+        h: f.h.to_u32(),
+        samples: [],
+        mosaic: h.mosaic,
+        crop: f.crop,
+        black: h.black,
+        white: h.white,
+        gains,
+        from_xyz: matrix_of(h.model),
+        orientation: f.orientation,
+    }
+    let samples = samples_of(bytes, h)?
+    if h.lattice == .Square { return pix.raw.sensor.Sensor { samples: move samples, ..sensor } }
+    let (w, rows) = grid_size(h.lattice, h.w.to_u64(), h.h.to_u64())
+    let base = std.num.min(std.num.min(h.black[0], h.black[1]), h.black[3])
+    let grid = Grid {
+        samples,
+        lattice: h.lattice,
+        stored_w: h.w.to_u64(),
+        w,
+        h: rows,
+        black: [h.black[0].to_f32(), h.black[1].to_f32(), h.black[3].to_f32()],
+        gains,
+    }
+    pix.raw.sensor.Sensor { samples: upright(grid, h.crop, base), black: [base; 4], ..sensor }
+}
+
+/// Multipliers with green at 1, or none when the file does not give all three.
+priv fn gains_of(balance: [u16; 3]) -> [f32; 3] {
+    if balance[0] == 0 || balance[1] == 0 || balance[2] == 0 { return [1.0, 1.0, 1.0] }
+    let green = balance[1].to_f32()
+    [balance[0].to_f32() / green, 1.0, balance[2].to_f32() / green]
+}

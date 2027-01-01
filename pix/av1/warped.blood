@@ -1,0 +1,53 @@
+/// Prediction of blocks that turn, shear or grow between frames (AV1 section 7.11.3.5).
+namespace pix.av1
+
+/// Predicts an area of `b.w * b.h` samples in a plane. `b.x`, `b.y` are the position of the block in the frame in pixels.
+@overflow(wrap)
+pub fn Window.warp(mut w: Window, g: Warp, b: Fetch, from: Plane, ss_x: u64, ss_y: u64, mut out: [i16], first: u64, stride: u64) {
+    let shears = g.shears()
+    for y in 0..b.h / 8 {
+        for x in 0..b.w / 8 {
+            // Where the centre of these 8x8 samples comes from.
+            let cx = b.x + ((x * 8 + 4) << ss_x).to_i64()
+            let cy = b.y + ((y * 8 + 4) << ss_y).to_i64()
+            let from_x = (g.m[2] * cx + g.m[3] * cy + g.m[0]) >> ss_x.to_i64()
+            let from_y = (g.m[4] * cx + g.m[5] * cy + g.m[1]) >> ss_y.to_i64()
+            let part = b
+            part.x = ((from_x >> 16) - 4) * 16
+            part.y = ((from_y >> 16) - 4) * 16
+            part.w = 8
+            part.h = 8
+            w.fetch(part, from)
+            let at_x = ((from_x & 0xffff) - shears[0] * 4 - shears[1] * 7) & ~63
+            let at_y = ((from_y & 0xffff) - shears[2] * 4 - shears[3] * 4) & ~63
+            w.warp_area(b, shears, at_x, at_y, mut out, first + (y * stride + x) * 8, stride)
+        }
+    }
+}
+
+priv fn taps_at(position: i64) -> u64 { ((64 + ((position + 512) >> 10)) & 255).to_u64() * 8 }
+
+/// Filters the 8x8 samples in the window. Every sample has its own position between those of the reference.
+@overflow(wrap)
+priv fn Window.warp_area(w: Window, b: Fetch, shears: [i64; 4], at_x: i64, at_y: i64, mut out: [i16], first: u64, stride: u64) {
+    let extra = extra_bits(b.depth)
+    // Columns of 16, so that the second pass reads along memory.
+    let mid: [i16; 128] = [0; 128]
+    let shift = 7 - extra
+    for row in 0..15 {
+        for x in 0..8 {
+            let k = std.simd.i16x8.load_slice(WARP_TAPS, taps_at(at_x + row.to_i64() * shears[1] + x.to_i64() * shears[0]))
+            let v = std.simd.i16x8.madd(std.simd.i16x8.load_slice(w.source, row * ROOM + x), k).reduce_add()
+            mid[x * 16 + row] = ((v + (1i32 << (shift - 1))) >> shift).to_i16()
+        }
+    }
+    let last = if b.finish { 7 + extra } else { 7 }
+    let (low, high) = if b.finish { (0i32, (1i32 << b.depth.to_i32()) - 1) } else { (-32768i32, 32767i32) }
+    for y in 0..8 {
+        for x in 0..8 {
+            let k = std.simd.i16x8.load_slice(WARP_TAPS, taps_at(at_y + y.to_i64() * shears[3] + x.to_i64() * shears[2]))
+            let v = std.simd.i16x8.madd(std.simd.i16x8.load_slice(mid, x * 16 + y), k).reduce_add()
+            out[first + y * stride + x] = std.num.clamp((v + (1i32 << (last - 1))) >> last, low, high).to_i16()
+        }
+    }
+}

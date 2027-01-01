@@ -1,0 +1,362 @@
+/// Decoding of one channel of a modular image: walk the tree, read a residual, add the prediction.
+/// Follows libjxl's encoding.cc and context_predict.h (BSD-3).
+namespace pix.jxl
+
+/// A channel. The shifts tell how much smaller it is than the image, as powers of two; channels that
+/// hold no image samples have the shift -1.
+pub struct Plane {
+    pub w: u64,
+    pub h: u64,
+    pub shift_x: i64 = 0,
+    pub shift_y: i64 = 0,
+    pub data: Vec<i32> = [],
+}
+
+/// The current row until it is complete, and what the weighted predictor learned from it. In both kinds of
+/// rows two values follow the last sample, both equal to it.
+pub struct Row { samples: Vec<i32>, memory: Memory }
+
+/// The rows above the current one.
+pub struct Past { above: Vec<i32>, above2: Vec<i32>, memory: Memory }
+
+pub fn Row.new(w: u64, weighted: bool) -> Row { Row { samples: Vec.filled(w + 2, 0), memory: Memory.new(if weighted { w } else { 0 }) } }
+
+pub fn Past.new(w: u64, weighted: bool) -> Past {
+    Past { above: Vec.filled(w + 2, 0), above2: Vec.filled(w + 2, 0), memory: Memory.new(if weighted { w } else { 0 }) }
+}
+
+/// Copies the finished row to `out` and makes it the one above.
+pub fn Past.take(mut p: Past, mut row: Row, mut out: [i32], weighted: bool) {
+    let w = out.len()
+    row.samples[w] = row.samples[w - 1]
+    row.samples[w + 1] = row.samples[w - 1]
+    std.slice.copy_from(mut out, row.samples[0..w])
+    std.mem.swap(mut p.above2, mut p.above)
+    std.mem.swap(mut p.above, mut row.samples)
+    if weighted {
+        row.memory.close()
+        std.mem.swap(mut row.memory, mut p.memory)
+    }
+}
+
+/// How to decode a channel.
+priv enum Way {
+    /// All samples have this value.
+    Constant(i32),
+    /// They have one leaf.
+    Uniform,
+    Slope(Box<Slope>),
+    Steps(Steps),
+    Lanes(Plan),
+    Slow,
+}
+
+/// Preparing a plan takes about as long as decoding this many samples, or more if the tree is large.
+priv const WORTH_A_PLAN: u64 = 3000
+
+priv fn way_of(t: Tree, reach: Reach, samples: u64, repeats: bool) -> Way {
+    let first = reach.leaves[0]
+    let one = reach.leaves.len() == 1
+    // Later copies can refer to these samples, so where there are copies even a channel without bits has to be read.
+    if one && t.codes.copies.is_none() && first.predictor == PREDICT_ZERO && constant_of(t.codes, first.cluster.to_u64()) is .Some(v) {
+        return .Constant(sample(v, first, 0))
+    }
+    if one && (t.codes.copies.is_none() || repeats) && first.predictor != PREDICT_WEIGHTED { return .Uniform }
+    if t.codes.copies.is_some() || samples < WORTH_A_PLAN || samples < reach.nodes.len() || reach.properties > PROPERTY_EARLIER { return .Slow }
+    let slope = slope_of(t.codes, reach)
+    if move slope is .Some(g) { return .Slope(move g) }
+    let steps = row_steps(t.codes, reach, samples)
+    if move steps is .Some(g) { return .Steps(move g) }
+    let plan = plan_lanes(t.codes, reach, samples)
+    match move plan {
+        .Some(p) => .Lanes(move p),
+        .None => .Slow,
+    }
+}
+
+/// Decodes `planes[at]`, whose data is still empty.
+priv fn decode_plane(mut planes: Vec<Plane>, at: u64, t: Tree, stream: u64, k: Mixer, mut s: Source) {
+    if t.dwarfs(planes[at].w * planes[at].h) {
+        let out: Vec<i32> = Vec.filled(planes[at].w * planes[at].h, 0)
+        decode_slowly(planes.view_of(), at, stream, t.codes, t.all, k, mut s, mut out[0..])
+        planes[at].data = move out
+        return
+    }
+    let reach = t.reach(at.to_u32(), stream.to_u32())
+    let way = way_of(t, reach, planes[at].w * planes[at].h, s.repeats)
+    take_way(mut planes, at, t, reach, way, k, mut s)
+}
+
+priv fn take_way(mut planes: Vec<Plane>, at: u64, t: Tree, reach: Reach, way: Way, k: Mixer, mut s: Source) {
+    let (w, h) = (planes[at].w, planes[at].h)
+    if way is .Constant(v) {
+        planes[at].data = Vec.filled(w * h, v)
+        return
+    }
+    let out: Vec<i32> = Vec.filled(w * h, 0)
+    match way {
+        .Constant(_) => {}
+        .Uniform => decode_uniform(t.codes, reach.leaves[0], mut s, w, mut out[0..]),
+        .Slope(g) => decode_slope(t.codes, g.view(), mut s, w, mut out[0..]),
+        .Steps(g) => decode_steps(t.codes, reach, g, mut s, w, mut out[0..]),
+        .Lanes(plan) => {
+            s.steps += walk_cost(plan, w * h)
+            if s.steps <= s.most { decode_lane(Channel { codes: t.codes, reach, plan, mixer: k }, mut s, w, mut out[0..]) }
+        }
+        .Slow => decode_slowly(planes.view_of(), at, 0, t.codes, reach, k, mut s, mut out[0..]),
+    }
+    planes[at].data = move out
+}
+
+/// Decodes a channel each of two tiles, which are of one size.
+priv fn decode_two_planes(
+    mut planes_a: Vec<Plane>, at_a: u64, ta: Tree, stream_a: u64, ka: Mixer, mut sa: Source,
+    mut planes_b: Vec<Plane>, at_b: u64, tb: Tree, stream_b: u64, kb: Mixer, mut sb: Source,
+) {
+    let (w, h) = (planes_a[at_a].w, planes_a[at_a].h)
+    if ta.dwarfs(w * h) || tb.dwarfs(w * h) {
+        decode_plane(mut planes_a, at_a, ta, stream_a, ka, mut sa)
+        decode_plane(mut planes_b, at_b, tb, stream_b, kb, mut sb)
+        return
+    }
+    let reach_a = ta.reach(at_a.to_u32(), stream_a.to_u32())
+    let reach_b = tb.reach(at_b.to_u32(), stream_b.to_u32())
+    let a = way_of(ta, reach_a, w * h, sa.repeats)
+    let b = way_of(tb, reach_b, w * h, sb.repeats)
+    if a is .Slope(ga) {
+        if b is .Slope(gb) && ga.view().look == gb.view().look {
+            let (out_a, out_b): (Vec<i32>, Vec<i32>) = (Vec.filled(w * h, 0), Vec.filled(w * h, 0))
+            decode_two_slopes(ta.codes, ga.view(), mut sa, mut out_a[0..], tb.codes, gb.view(), mut sb, mut out_b[0..], w)
+            planes_a[at_a].data = move out_a
+            planes_b[at_b].data = move out_b
+            return
+        }
+    }
+    if a is .Lanes(plan_a) {
+        if b is .Lanes(plan_b) {
+            let (more_a, more_b) = (walk_cost(plan_a, w * h), walk_cost(plan_b, w * h))
+            if plans_fit(plan_a, plan_b) && sa.steps + more_a <= sa.most && sb.steps + more_b <= sb.most {
+                sa.steps += more_a
+                sb.steps += more_b
+                let out_a: Vec<i32> = Vec.filled(w * h, 0)
+                let out_b: Vec<i32> = Vec.filled(w * h, 0)
+                decode_two_lanes(
+                    Channel { codes: ta.codes, reach: reach_a, plan: plan_a, mixer: ka }, mut sa, mut out_a[0..],
+                    Channel { codes: tb.codes, reach: reach_b, plan: plan_b, mixer: kb }, mut sb, mut out_b[0..], w,
+                )
+                planes_a[at_a].data = move out_a
+                planes_b[at_b].data = move out_b
+                return
+            }
+        }
+    }
+    take_way(mut planes_a, at_a, ta, reach_a, a, ka, mut sa)
+    take_way(mut planes_b, at_b, tb, reach_b, b, kb, mut sb)
+}
+
+/// Decodes a channel for any tree and any codes, unless it takes too many steps. `stream` matters only if `reach` is a whole tree.
+priv fn decode_slowly(planes: [Plane], at: u64, stream: u64, codes: Codes, reach: Reach, k: Mixer, mut s: Source, mut out: [i32]) {
+    let (w, h) = (planes[at].w, planes[at].h)
+    let row = Row.new(w, reach.weighted)
+    let past = Past.new(w, reach.weighted)
+    let near = alike_before(planes, at, reach.properties)
+    let extra = 4 * near.len()
+    let earlier: Vec<i32> = Vec.filled(extra * w, 0)
+    let place = (at.to_i32(), stream.to_i32())
+    // What a tree asks about the row has one answer for all its samples. libjxl writes trees that ask for each of 256 rows.
+    let by_row = reach.nodes.len() <= 8 * w && (reach.nodes.find_index { n => n.property == PROPERTY_ROW }).is_some()
+    let here = Reach { nodes: if by_row { reach.nodes.clone() } else { [] }, leaves: if by_row { reach.leaves.clone() } else { [] }, only: reach.only, properties: reach.properties, weighted: reach.weighted }
+    for y in 0..h {
+        describe_earlier(planes, near.view_of(), y, mut earlier)
+        if by_row {
+            settle_row(mut here, reach, y.to_i32())
+            s.steps += reach.nodes.len()
+        }
+        let tree: view Reach = if by_row { here } else { reach }
+        if reach.weighted {
+            tree_row(codes, tree, place, k, earlier.view_of(), extra, mut s, past, mut row, y, true)
+        } else {
+            tree_row(codes, tree, place, k, earlier.view_of(), extra, mut s, past, mut row, y, false)
+        }
+        past.take(mut row, mut out[y * w..(y + 1) * w], reach.weighted)
+        s.steps += near.len() * w
+        if s.steps > s.most { return }
+    }
+}
+
+/// Takes the nodes of `from`, with those that ask about the row replaced by what they lead to in row `y`.
+priv fn settle_row(mut r: Reach, from: Reach, y: i32) {
+    let i = r.nodes.len()
+    while i > 0 {
+        i -= 1
+        let n = from.nodes[i]
+        // Children come after their parents.
+        r.nodes[i] = if n.property == PROPERTY_ROW { r.nodes[n.at.to_u64() + (if y > n.value { 0 } else { 1 })] } else { n }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn sample(v: u32, leaf: Leaf, guess: i64) -> i32 {
+    (unpack_signed(v).to_i64() * leaf.scale.to_i64() + leaf.offset.to_i64() + guess).to_i32()
+}
+
+@inline(always) @overflow(wrap)
+priv fn clamped_gradient(n: i64, w: i64, nw: i64) -> i64 {
+    let low = std.num.min(n, w)
+    let high = std.num.max(n, w)
+    if nw < low { high } else if nw > high { low } else { n + w - nw }
+}
+
+/// A row with a full tree. `place` has the numbers of the channel and the stream, for a tree that still asks for them.
+@inline(always) @overflow(wrap)
+priv fn tree_row(codes: Codes, reach: Reach, place: (i32, i32), k: Mixer, earlier: [i32], extra: u64, mut s: Source, past: Past, mut row: Row, y: u64, weighted: bool) {
+    let w = past.above.len() - 2
+    let p = Weigher.start(past.memory.misses.view_of())
+    let west: i64 = if y > 0 { past.above[0].to_i64() } else { 0 }
+    let (nw, ww) = (west, west)
+    let properties: [i32; 16] = [0; 16]
+    properties[0] = place.0
+    properties[1] = place.1
+    properties[2] = y.to_i32()
+    let gradient: i64 = 0
+    let steps: u64 = 0
+    for x in 0..w {
+        let (n, ne, nn, nee) = (west, west, west, west)
+        if y > 0 {
+            n = past.above[x].to_i64()
+            ne = past.above[x + 1].to_i64()
+            nee = past.above[x + 2 - (x + 1) / w].to_i64()
+            nn = if y > 1 { past.above2[x].to_i64() } else { n }
+        } else {
+            nw = west
+        }
+        if weighted {
+            p.predict(k, x, x + 1 == w, past.memory.errors.view_of(), past.memory.misses.view_of(), n, west, ne, nw, nn)
+            properties[15] = p.property.to_i32()
+        }
+        properties[3] = x.to_i32()
+        properties[4] = n.abs().to_i32()
+        properties[5] = west.abs().to_i32()
+        properties[6] = n.to_i32()
+        properties[7] = west.to_i32()
+        properties[8] = (west - gradient).to_i32()
+        gradient = (west + n - nw).to_i32().to_i64()
+        properties[9] = gradient.to_i32()
+        properties[10] = (west - nw).to_i32()
+        properties[11] = (nw - n).to_i32()
+        properties[12] = (n - ne).to_i32()
+        properties[13] = (n - nn).to_i32()
+        properties[14] = (west - ww).to_i32()
+
+        let node = reach.nodes[0]
+        while node.property != LEAF {
+            let i = node.property.to_u64()
+            // A tree may ask for more channels than there are.
+            let v = if i < 16 { properties[i & 15] } else if i - 16 < extra { earlier[x * extra + i - 16] } else { 0 }
+            node = reach.nodes[(node.at + (if v > node.value { 0 } else { 1 })).to_u64()]
+            steps += 1
+        }
+        let leaf = reach.leaves[node.at.to_u64()]
+        let guess = guess_from(leaf.predictor, Around { n, w: west, nw, ne, nn, ww, nee }, (p.guess + 3) >> 3)
+        let v = s.next_of(codes, leaf.cluster.to_u64())
+        ww = west
+        west = sample(v, leaf, guess).to_i64()
+        if x == 0 { ww = west }
+        if weighted { p.learn(west, x, mut row.memory.errors[0..w + 2], mut row.memory.misses[0..w + 2]) }
+        nw = n
+        row.samples[x] = west.to_i32()
+    }
+    s.steps += steps
+}
+
+/// The samples around the current one, named by direction. Outside the image they repeat others.
+@derive(Copy)
+priv struct Around { n: i64, w: i64, nw: i64, ne: i64, nn: i64, ww: i64, nee: i64 }
+
+@inline(always) @overflow(wrap)
+priv fn guess_from(predictor: u32, a: Around, weighted: i64) -> i64 {
+    match predictor {
+        0 => 0,
+        1 => a.w,
+        2 => a.n,
+        3 => half(a.w + a.n),
+        4 => if (a.n - a.nw).abs() < (a.w - a.nw).abs() { a.w } else { a.n },
+        5 => clamped_gradient(a.n, a.w, a.nw),
+        6 => weighted,
+        7 => a.ne,
+        8 => a.nw,
+        9 => a.ww,
+        10 => half(a.w + a.nw),
+        11 => half(a.n + a.nw),
+        12 => half(a.n + a.ne),
+        _ => average(a.n, a.w, a.nn, a.ww, a.nee, a.ne),
+    }
+}
+
+/// The samples around `(x, y)` in a plane that is filled up to there.
+@overflow(wrap)
+priv fn neighbours(data: [i32], width: u64, x: u64, y: u64) -> Around {
+    let i = y * width + x
+    let w = if x > 0 { data[i - 1].to_i64() } else if y > 0 { data[i - width].to_i64() } else { 0 }
+    let n = if y > 0 { data[i - width].to_i64() } else { w }
+    let ne = if x + 1 < width && y > 0 { data[i - width + 1].to_i64() } else { n }
+    Around {
+        n,
+        w,
+        nw: if x > 0 && y > 0 { data[i - width - 1].to_i64() } else { w },
+        ne,
+        nn: if y > 1 { data[i - 2 * width].to_i64() } else { n },
+        ww: if x > 1 { data[i - 2].to_i64() } else { w },
+        nee: if x + 2 < width && y > 0 { data[i - width + 2].to_i64() } else { ne },
+    }
+}
+
+/// Half of `v`, rounded towards zero.
+@inline(always) @overflow(wrap)
+priv fn half(v: i64) -> i64 { (v - (v >> 63)) >> 1 }
+
+@inline(always) @overflow(wrap)
+priv fn average(n: i64, w: i64, nn: i64, ww: i64, nee: i64, ne: i64) -> i64 {
+    let v = 6 * n - 2 * nn + 7 * w + ww + nee + 3 * ne + 8
+    (v + ((v >> 63) & 15)) >> 4
+}
+
+/// The earlier channels of the same size that a tree asks about, nearest first.
+priv fn alike_before(planes: [Plane], at: u64, properties: u32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let me = planes[at]
+    let i = at
+    while i > 0 && PROPERTY_EARLIER.to_u64() + 4 * out.len() < properties.to_u64() {
+        i -= 1
+        let p = planes[i]
+        if p.w == me.w && p.h == me.h && p.shift_x == me.shift_x && p.shift_y == me.shift_y { out.push(i) }
+    }
+    out
+}
+
+/// Fills in the properties that come from the channels `near`: size and value of the sample, and of its difference to the
+/// clamped gradient there.
+@overflow(wrap)
+priv fn describe_earlier(planes: [Plane], near: [u64], y: u64, mut out: Vec<i32>) {
+    let extra = 4 * near.len()
+    for k in 0..near.len() {
+        let p = planes[near[k]]
+        let slot = 4 * k
+        let row = p.data[y * p.w..(y + 1) * p.w]
+        let above = p.data[(if y > 0 { y - 1 } else { 0 }) * p.w..(if y > 0 { y } else { 1 }) * p.w]
+        let west: i64 = 0
+        let nw: i64 = 0
+        for x in 0..p.w {
+            let v = row[x].to_i64()
+            let n = if y > 0 { above[x].to_i64() } else { west }
+            if x == 0 || y == 0 { nw = west }
+            let d = v - clamped_gradient(n, west, nw)
+            out[x * extra + slot] = v.abs().to_i32()
+            out[x * extra + slot + 1] = v.to_i32()
+            out[x * extra + slot + 2] = d.abs().to_i32()
+            out[x * extra + slot + 3] = d.to_i32()
+            west = v
+            nw = n
+        }
+    }
+}

@@ -1,7 +1,17 @@
 node_modules
 dist
-bench/results/*.tmp
+js/bench/results/*.tmp
 .DS_Store
 site-dist
 .wrangler
 video
+.private
+.claude
+design-explorations
+
+# What the commands in README.md and bench/README.md write
+/imagefast-cli
+/imagefast-bench
+/imagefast.h
+/imagefast.wasm
+/libimagefast.*

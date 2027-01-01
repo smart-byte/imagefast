@@ -1,0 +1,274 @@
+/// The symbol decoder (AV1 section 8.2): an adaptive multi-symbol range decoder over one tile's bytes.
+namespace pix.av1
+
+/// `window` holds the inverted bits of the stream, topped by the 16 bits compared with the range.
+@derive(Copy, Show)
+pub struct Msac {
+    window: u64 = 0,
+    /// In the top 16 bits, of which the first one is always set.
+    range: u64 = 0x8000_0000_0000_0000,
+    /// Bits in the window below the top 16. Negative values down to -14 use up zero bits after the end of the data.
+    count: i64 = -15,
+    /// Next byte to load.
+    pos: u64 = 0,
+    /// 1 to adapt the probabilities after each symbol, else 0. A whole word, so that a `Tile` has no gap here.
+    adapt: u64 = 1,
+}
+
+/// Probabilities of one tile as 16-bit little-endian numbers; `AT_*` gives the first row of each symbol. The padding allows
+/// for masked indices with wide stores.
+pub struct Cdfs {
+    pub p: [u8; 16416],
+}
+
+@inline(always)
+pub fn Cdfs.get(c: Cdfs, at: u64) -> u64 { std.bytes.load_u16_le(c.p, (at & 8191) * 2).to_u64() }
+
+@inline(always)
+pub fn Cdfs.set(mut c: Cdfs, at: u64, v: u64) { std.bytes.store_u16_le_slice(mut c.p, (at & 8191) * 2, v.to_u16()) }
+
+/// The defaults for a base quantiser index, on the heap because the threads of a host program may have little stack.
+pub fn Cdfs.new(qidx: u64) -> Box<Cdfs> {
+    let made = Box.new(Cdfs { p: [0; 16416] })
+    let c = made.view_of_mut()
+    let class: u64 = if qidx <= 20 { 0 } else if qidx <= 60 { 1 } else if qidx <= 120 { 2 } else { 3 }
+    for i in 0..COEF_LEN { c[0].set(i, COEF_CDF[class * COEF_LEN + i].to_u64()) }
+    for i in 0..MODE_CDF.len() { c[0].set(COEF_LEN + i, MODE_CDF[i].to_u64()) }
+    made
+}
+
+pub fn Cdfs.to_bytes(c: Cdfs) -> Vec<u8> { c.p[..].to_vec() }
+
+pub fn Msac.new(data: [u8], adapt: bool) -> Msac {
+    let m = Msac { adapt: if adapt { 1 } else { 0 } }
+    m.refill(data)
+    m
+}
+
+@inline(always) @overflow(wrap)
+priv fn Msac.refill(mut m: Msac, data: [u8]) {
+    if m.pos + 8 <= data.len() {
+        let shift = (m.count + 16).to_u64() & 63
+        m.window |= ~std.bytes.load_u64_be(data, m.pos) >> shift
+        let bytes = (64 - shift) >> 3
+        m.pos += bytes
+        m.count += (bytes * 8).to_i64()
+    } else {
+        // By value, so that a reader in local variables stays in registers.
+        let (window, count, pos) = refill_tail(data, m.window, m.count, m.pos)
+        m.window = window
+        m.count = count
+        m.pos = pos
+    }
+}
+
+/// Fewer than eight bytes are left; zero bits follow the last one.
+@inline(never) @overflow(wrap)
+priv fn refill_tail(data: [u8], before: u64, count: i64, from: u64) -> (u64, i64, u64) {
+    let window = before
+    let pos = from
+    let at = 40 - count
+    while at >= 0 {
+        if pos >= data.len() {
+            window |= (1u64 << (at + 8).to_u64()) - 1
+            break
+        }
+        window |= (data[pos] ^ 0xff).to_u64() << at.to_u64()
+        pos += 1
+        at -= 8
+    }
+    (window, 40 - at, pos)
+}
+
+/// Takes the part `[low, low + range)` of the interval and scales it up again.
+@inline(always) @overflow(wrap)
+priv fn Msac.keep(mut m: Msac, data: [u8], low: u64, range: u64) {
+    let shift = range.leading_zeros()
+    let d = shift - 48
+    m.window = (m.window - (low << 48)) << (d & 63)
+    m.range = range << (shift & 63)
+    let before = m.count
+    m.count = before - d.to_i64()
+    // A count that was negative already has seen the end of the data.
+    if before.to_u64() < d { m.refill(data) }
+}
+
+/// The stream was read past its end by more than the decoder is allowed to.
+pub fn Msac.overread(m: Msac) -> bool { m.count <= -15 }
+
+/// The data ends as exit_symbol() demands: a one bit after the last symbol, then only zeros.
+pub fn Msac.ends_cleanly(m: Msac, data: [u8]) -> bool {
+    if m.overread() { return false }
+    // Unread bits, counted back from `pos`, including the 14 that initialisation reads ahead.
+    let unread = (m.count + 14).to_u64()
+    let bit = m.pos * 8 - unread
+    let first = (bit - 1) >> 3
+    let marker = 128u64 >> ((bit - 1) & 7)
+    if first >= data.len() || data[first].to_u64() & (2 * marker - 1) != marker { return false }
+    data[first + 1..].all(|b| b == 0)
+}
+
+@inline(always) @overflow(wrap)
+pub fn Msac.bool(mut m: Msac, data: [u8], p: u64) -> bool {
+    let split = (((m.range >> 56) * (p >> 6)) >> 1) + 4
+    let zero = (m.window >> 48) >= split
+    m.keep(data, if zero { split } else { 0 }, if zero { (m.range >> 48) - split } else { split })
+    !zero
+}
+
+/// An unadapted bit with probability one half.
+@inline(always) @overflow(wrap)
+pub fn Msac.bit(mut m: Msac, data: [u8]) -> u64 { if m.bool(data, 16384) { 1 } else { 0 } }
+
+/// literal(n)
+pub fn Msac.bits(mut m: Msac, data: [u8], n: u64) -> u64 {
+    let v: u64 = 0
+    for _ in 0..n { v = v * 2 + m.bit(data) }
+    v
+}
+
+/// A yes-or-no symbol: one probability and its count.
+@inline(always) @overflow(wrap)
+pub fn Msac.flag(mut m: Msac, data: [u8], mut cdf: Cdfs, at: u64) -> bool {
+    let i = (at & 8191) * 2
+    let row = std.bytes.load_u32_le(cdf.p, i).to_u64()
+    let p = row & 0xffff
+    let bit = m.bool(data, p)
+    if m.adapt != 0 {
+        let n = row >> 16
+        std.bytes.store_u32_le_slice(mut cdf.p, i, (adapted(p, n, bit) | (n + 1 - (n >> 5)) << 16).to_u32())
+    }
+    bit
+}
+
+/// The probability `p` of a yes after one more answer, the one after `n` others.
+@inline(always) @overflow(wrap)
+pub fn adapted(p: u64, n: u64, bit: bool) -> u64 {
+    let rate = (4 + (n >> 4)) & 15
+    if bit { p + ((32768 - p) >> rate) } else { p - (p >> rate) }
+}
+
+priv const LANES: [u16; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+/// A symbol with up to 16 values; `top` is the largest.
+@inline(never) @overflow(wrap)
+pub fn Msac.symbol(mut m: Msac, data: [u8], mut cdf: Cdfs, at: u64, top: u64) -> u64 {
+    let c = m.window >> 48
+    let r = m.range >> 56
+    let above = m.range >> 48
+    let low = ((r * (cdf.get(at) >> 6)) >> 1) + 4 * top
+    let value: u64 = 0
+    while c < low {
+        value += 1
+        above = low
+        low = ((r * (cdf.get(at + value) >> 6)) >> 1) + 4 * (top - value)
+    }
+    m.keep(data, low, above - low)
+    if m.adapt != 0 { cdf.adapt(at, top, value) }
+    value
+}
+
+/// Makes `value` more likely in the row at `at`, whose largest value is `top`.
+@inline(always) @overflow(wrap)
+pub fn Cdfs.adapt(mut c: Cdfs, at: u64, top: u64, value: u64) {
+    // The whole row in one store: what follows `top` stays as it is.
+    let i = (at & 8191) * 2
+    let n = c.get(at + top)
+    let rate = std.simd.u16x16.splat((((if top > 2 { 5u64 } else { 4 }) + (n >> 4)) & 15).to_u16())
+    let p = std.simd.u16x16.load(c.p, i)
+    let lanes = std.simd.u16x16.from_array(LANES)
+    let last = std.simd.u16x16.splat(top.to_u16())
+    let up = p + ((std.simd.u16x16.splat(32768) - p) >> rate)
+    let next = std.simd.u16x16.select(lanes < std.simd.u16x16.splat(value.to_u16()), up, p - (p >> rate))
+    let rest = std.simd.u16x16.select(lanes > last, p, std.simd.u16x16.splat((n + 1 - (n >> 5)).to_u16()))
+    std.simd.u16x16.store(std.simd.u16x16.select(lanes < last, next, rest), mut c.p, i)
+}
+
+/// Kernel: `symbol` for four values, without branches on the value. Rows of coefficient levels.
+/// Reference: `Msac.symbol`.
+/// Test: "the four-value kernel agrees with the general one".
+///
+/// What the next symbol waits for is the range, so everything that follows from the value is made ready for all four of
+/// them and then selected.
+@inline(always) @overflow(wrap)
+pub fn Msac.symbol4(mut m: Msac, data: [u8], mut cdf: Cdfs, at: u64) -> u64 {
+    let i = (at & 8191) * 2
+    let row = std.bytes.load_u64_le(cdf.p, i)
+    // Bounds and window with one bit more than usual: the window's is set, so that comparing rounds the bounds down.
+    let r = m.range >> 56
+    let c = m.window >> 47 | 1
+    let twice0 = ((row >> 6) & 0x3ff) * r + 24
+    let twice1 = ((row >> 22) & 0x3ff) * r + 16
+    let twice2 = ((row >> 38) & 0x3ff) * r + 8
+    let (from1, from2, from3) = (c < twice0, c < twice1, c < twice2)
+    let (v0, v1, v2) = (twice0 >> 1, twice1 >> 1, twice2 >> 1)
+    let low = pick(from2, pick(from3, 0, v2), pick(from1, v1, v0))
+    let above = pick(from2, pick(from3, v2, v1), pick(from1, v0, m.range >> 48))
+    m.keep(data, low, above - low)
+    if m.adapt != 0 {
+        // Those of the three probabilities below the value move towards 32768, the others towards 0.
+        let n = row >> 48
+        let rate = 5 + (n >> 4) & 15
+        let lanes = (0xffffu64 >> rate) * 0x1_0001_0001
+        let p = row & 0xffff_ffff_ffff
+        let down = p - ((p >> rate) & lanes)
+        let up = p + (((0x8000_8000_8000 - p) >> rate) & lanes)
+        let one = down & ~0xffff | up & 0xffff
+        let two = down & ~0xffff_ffff | up & 0xffff_ffff
+        let next = pick(from2, pick(from3, up, two), pick(from1, one, down))
+        std.bytes.store_u64_le_slice(mut cdf.p, i, next | (n + 1 - (n >> 5)) << 48)
+    }
+    one_if(from1) + one_if(from2) + one_if(from3)
+}
+
+@inline(always)
+priv fn one_if(on: bool) -> u64 { if on { 1 } else { 0 } }
+
+@inline(always)
+priv fn pick(on: bool, a: u64, b: u64) -> u64 { if on { a } else { b } }
+
+/// Levels from 3 up: up to four symbols that each add 0 to 3, going on after a 3.
+@inline(always) @overflow(wrap)
+pub fn Msac.high_level(mut m: Msac, data: [u8], mut cdf: Cdfs, at: u64) -> u64 {
+    let level: u64 = 3
+    for _ in 0..4 {
+        let more = m.symbol4(data, mut cdf, at)
+        level += more
+        if more < 3 { break }
+    }
+    level
+}
+
+/// Exponential Golomb code of the rest of a large level.
+@inline(never) @overflow(wrap)
+pub fn Msac.golomb(mut m: Msac, data: [u8]) -> u64 {
+    let len: u64 = 0
+    while m.bit(data) == 0 && len < 32 { len += 1 }
+    ((1u64 << len) | m.bits(data, len)) - 1
+}
+
+/// NS(n) for the colour indices of a palette block: an index below `n` with a shorter code for small values.
+pub fn Msac.uniform(mut m: Msac, data: [u8], n: u64) -> u64 {
+    let len = 64 - n.leading_zeros()
+    let short = (1u64 << len) - n
+    let v = m.bits(data, len - 1)
+    if v < short { v } else { v * 2 - short + m.bit(data) }
+}
+
+/// decode_signed_subexp_with_ref_bool(): a value in 0..n, coded as its distance from `near`.
+pub fn Msac.subexp(mut m: Msac, data: [u8], near: u64, n: u64, k: u64) -> u64 {
+    let base: u64 = 0
+    let len = k
+    if m.bit(data) == 1 {
+        if m.bit(data) == 1 { len += m.bit(data) + 1 }
+        base = 1 << len
+    }
+    let v = m.bits(data, len) + base
+    if near * 2 <= n { recenter(near, v) } else { n - 1 - recenter(n - 1 - near, v) }
+}
+
+/// inverse_recenter()
+@overflow(wrap)
+priv fn recenter(near: u64, v: u64) -> u64 {
+    if v > 2 * near { v } else if v & 1 == 0 { near + (v >> 1) } else { near - ((v + 1) >> 1) }
+}

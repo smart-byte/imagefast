@@ -1,0 +1,71 @@
+/// Undeveloped sensor samples: what the camera readers produce and the developer consumes.
+namespace pix.raw.sensor
+
+/// Colour of each photosite as a repeating tile of 0 red, 1 green and 2 blue, starting at the
+/// first sample.
+@derive(Eq, Show, Copy)
+pub enum Mosaic {
+    /// Top left, top right, bottom left, bottom right.
+    Bayer([u8; 4]),
+    /// Six rows of six, Fujifilm X-Trans.
+    XTrans([u8; 36]),
+    /// Red, green and blue at every pixel: linear DNG and reduced-size RAW.
+    Full,
+    /// No colour filter.
+    Mono,
+}
+
+@derive(Eq, Show, Copy)
+pub struct Area { pub x: u32, pub y: u32, pub w: u32, pub h: u32 }
+
+/// All of a frame of `w` by `h` photosites.
+pub fn Area.whole(w: u64, h: u64) -> Area { Area { x: 0, y: 0, w: w.to_u32(), h: h.to_u32() } }
+
+/// A part of such a frame, `.None` if it does not lie inside or is smaller than a colour tile.
+pub fn Area.inside(w: u64, h: u64, x: u64, y: u64, wide: u64, high: u64) -> Option<Area> {
+    if wide < 2 || high < 2 || x >= w || y >= h || wide > w - x || high > h - y { return .None }
+    .Some(Area { x: x.to_u32(), y: y.to_u32(), w: wide.to_u32(), h: high.to_u32() })
+}
+
+/// What the headers of a file say of its samples.
+@derive(Eq, Show, Copy)
+pub struct Frame {
+    /// Size in photosites, masked borders included.
+    pub w: u64,
+    pub h: u64,
+    /// The picture inside.
+    pub crop: Area,
+    pub orientation: pix.Orientation,
+}
+
+/// Checks the size of a frame and returns how many photosites it has. More than this limit no header can mean: the largest
+/// sensors have 150 million, and pictures put together from several of their shots four times as many. The limit of the
+/// caller, which is lower as a rule, is up to `pix.raw`.
+pub fn admit(w: u64, h: u64) -> u64 fails { pix.Error } {
+    let most = std.u32.MAX.to_u64()
+    pix.Options { max_pixels: 1 << 30 }.admit(std.num.min(w, most).to_u32(), std.num.min(h, most).to_u32())?
+}
+
+pub struct Sensor {
+    /// Size of `samples` in photosites, masked borders included.
+    pub w: u32,
+    pub h: u32,
+    /// Row by row without padding, linear, black level still in it; three per pixel for `Mosaic.Full`.
+    pub samples: Vec<u16>,
+    pub mosaic: Mosaic,
+    /// The picture inside the samples.
+    pub crop: Area,
+    /// Value of no light for each position of a 2x2 tile that starts at the first sample.
+    pub black: [u16; 4],
+    /// Value at which a photosite is full.
+    pub white: u16,
+    /// As-shot gains for red, green and blue, green being 1.
+    pub gains: [f32; 3],
+    /// CIE XYZ under D65 to camera RGB, row by row, as in the ColorMatrix tags of DNG.
+    pub from_xyz: [f32; 9],
+    pub orientation: pix.Orientation = pix.Orientation.Up,
+    /// What there is to straighten.
+    pub bend: Option<Bend> = Option.None,
+    /// How to fit the light to a screen, for the straight picture.
+    pub tones: Option<ToneMap> = Option.None,
+}

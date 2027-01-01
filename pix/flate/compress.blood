@@ -1,0 +1,45 @@
+/// Compressing on all cores.
+namespace pix.flate
+
+/// Bytes per piece. It does not depend on the number of cores, so neither does the output.
+priv const PIECE_LEN: u64 = 524288
+priv const JOIN_CHUNK: u64 = 262144
+
+/// Compresses into a zlib stream using every core: the input is cut into pieces that are deflated at once, each with
+/// the 32 KiB before it as history, and joined into one stream. The output is valid for any inflater, but it differs
+/// from `zlib(input, level)` because matches and blocks end with a piece. Small inputs take the single-threaded path.
+pub fn zlib_parallel(input: [u8], level: u8) -> Vec<u8> needs { std.tasks.Tasks } {
+    if input.len() < 2 * PIECE_LEN { return zlib(input, level) }
+    // The last piece takes what is left over.
+    let count = input.len() / PIECE_LEN
+    let all: Vec<u64> = [i for i in 0..count]
+    let parts = std.tasks.par_map_dynamic(all, 1) { i =>
+        let from = i * PIECE_LEN
+        let to = if i + 1 == count { input.len() } else { from + PIECE_LEN }
+        let s = sink_for(to - from)
+        if i == 0 { put_zlib_header(mut s, level) }
+        deflate_from(input[0..to], from, level, MIN_MATCH, i + 1 == count, mut s)
+        (finish(move s), adler32(input[from..to]), to - from)
+    }
+    let sum: u32 = 1
+    let ends = Vec.with_capacity<u64>(count)
+    let total: u64 = 0
+    for i in 0..count {
+        sum = adler32_combine(sum, parts[i].1, parts[i].2)
+        total += parts[i].0.len()
+        ends.push(total)
+    }
+    let out = Vec.zeroed_u8(total + 4)
+    std.tasks.par_for_chunks_mut(mut out[0..total], JOIN_CHUNK) { c, mut chunk =>
+        let from = c * JOIN_CHUNK
+        let to = from + chunk.len()
+        for i in 0..count {
+            let begin = ends[i] - parts[i].0.len()
+            let a = std.num.max(begin, from)
+            let b = std.num.min(ends[i], to)
+            if a < b { std.slice.copy_bytes(mut chunk[a - from..b - from], parts[i].0[a - begin..b - begin]) }
+        }
+    }
+    std.bytes.store_u32_le_slice(mut out, total, sum.swap_bytes())
+    out
+}

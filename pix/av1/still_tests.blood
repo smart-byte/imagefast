@@ -1,0 +1,107 @@
+namespace pix.av1
+
+priv fn item(data: [u8]) -> Item { Item { data, max_pixels: 1 << 24, budget: 1 << 26 } }
+
+priv fn plane(s: Shown, c: u64) -> pix.Plane { match c { 0 => s.y.clone(), 1 => s.cb.clone(), _ => s.cr.clone() } }
+
+/// The mean of a square, or of the part of it that lies in the plane.
+priv fn mean(p: pix.Plane, x: u64, y: u64, k: u64) -> u8 {
+    let (w, h) = (p.w.to_u64(), p.h.to_u64())
+    let (sum, n) = (0u64, 0u64)
+    for r in y * k..std.num.min(h, (y + 1) * k) {
+        for c in x * k..std.num.min(w, (x + 1) * k) {
+            sum += p.data[r * p.stride + c].to_u64()
+            n += 1
+        }
+    }
+    ((sum + n / 2) / n).to_u8()
+}
+
+test "a stream without filters shrinks to the means of its squares" {
+    let data = unhex(SCREEN)
+    provide { std.tasks.PoolTasks } {
+        let full = decode_items([item(data)], Layout { cols: 1, w: 200, h: 131 })?
+        for k in [2u64, 4, 8] {
+            let small = decode_items([item(data)], Layout { cols: 1, w: 200, h: 131, reduction: k })?
+            for c in 0..3u64 {
+                let (a, b) = (plane(small[0], c), plane(full[0], c))
+                assert (a.w.to_u64(), a.h.to_u64()) == ((200 + k - 1) / k, (131 + k - 1) / k)
+                for y in 0..a.h.to_u64() { for x in 0..a.w.to_u64() { assert a.data[y * a.stride + x] == mean(b, x, y, k) } }
+            }
+        }
+    }
+}
+
+test "filters left out of small versions do not show" {
+    let data = unhex(PHOTO)
+    provide { std.tasks.PoolTasks } {
+        let full = decode_items([item(data)], Layout { cols: 1, w: 141, h: 77 })?
+        let small = decode_items([item(data)], Layout { cols: 1, w: 141, h: 77, reduction: 2 })?
+        let (a, b) = (plane(small[0], 0), plane(full[0], 0))
+        assert (a.w, a.h) == (71, 39)
+        let error: i64 = 0
+        for y in 0..39u64 {
+            for x in 0..71u64 {
+                let d = a.data[y * a.stride + x].to_i64() - mean(b, x, y, 2).to_i64()
+                error += d * d
+            }
+        }
+        // 38 dB is a mean squared error of 10.3.
+        assert error < 10 * 71 * 39
+    }
+}
+
+test "tiles are laid side by side and cut to the size of the picture" {
+    let data = unhex(SCREEN)
+    provide { std.tasks.PoolTasks } {
+        let one = decode_items([item(data)], Layout { cols: 1, w: 200, h: 131 })?
+        let all = decode_items([item(data); 4], Layout { cols: 2, w: 390, h: 200 })?
+        assert all.len() == 1
+        for c in 0..3u64 {
+            let (a, b) = (plane(all[0], c), plane(one[0], c))
+            assert (a.w, a.h) == (390, 200)
+            for y in 0..200u64 { for x in 0..390u64 { assert a.data[y * a.stride + x] == b.data[y % 131 * b.stride + x % 200] } }
+        }
+    }
+}
+
+test "tiles of different formats stay apart, and a tile must fit its limits" {
+    let (screen, photo) = (unhex(SCREEN), unhex(PHOTO))
+    provide { std.tasks.PoolTasks } {
+        let two = decode_items([item(screen), item(photo)], Layout { cols: 2, w: 341, h: 77 })?
+        assert two.len() == 2 && (two[0].y.w, two[1].y.w) == (200, 141)
+        let tight = Item { data: photo, max_pixels: 141 * 77 - 1, budget: 1 << 26 }
+        assert (try decode_items([tight], Layout { cols: 1, w: 141, h: 77 })).err() == .Some(pix.Error.TooLarge { w: 141, h: 77 })
+    }
+}
+
+test "a grid of more tiles than are decoded together" {
+    let data = unhex(TINY)
+    provide { std.tasks.PoolTasks } {
+        let one = decode_items([item(data)], Layout { cols: 1, w: 16, h: 16 })?
+        let all = decode_items([item(data); 600], Layout { cols: 24, w: 380, h: 400 })?
+        assert all.len() == 1
+        for c in 0..3u64 {
+            let (a, b) = (plane(all[0], c), plane(one[0], c))
+            let (w, h) = (b.w.to_u64(), b.h.to_u64())
+            assert (a.w, a.h) == (if c == 0 { (380, 400) } else { (190, 200) })
+            for y in 0..a.h.to_u64() { for x in 0..a.w.to_u64() { assert a.data[y * a.stride + x] == b.data[y % h * b.stride + x % w] } }
+        }
+    }
+}
+
+test "parsers are gone when their tiles are done" {
+    let data = unhex(TILES)
+    let r = Reader {}
+    let at: u64 = 0
+    let .Some(.Decode { frame }) = r.next(data, mut at)? else { fail pix.Error.Malformed }
+    provide { std.tasks.PoolTasks } {
+        let start = History {}.inputs(frame.frame)?
+        let boards: Vec<Board> = [Board.new(move frame, move start, Aim {})]
+        decode_boards(boards, [item(data)], Slots {})
+        let busy: u64 = 0
+        for i in 0..4u64 { busy += boards[0].progress[i].with { mut slot => slot.parser.len() } }
+        let done = close_all(move boards)?
+        assert busy == 0 && done[0].tiles.len() == 4
+    }
+}

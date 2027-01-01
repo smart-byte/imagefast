@@ -1,0 +1,6 @@
+/// Pixels, options and errors that every codec shares, plus readers for the containers several formats reuse.
+Package {
+    name: "pix"
+    caps: []
+    test_caps: [.Scheduler]
+}

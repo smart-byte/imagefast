@@ -1,0 +1,144 @@
+// Kernel: samples to the format's own colours, which stand for how the eye sees them.
+// Reference: pix/jxl/encode/vardct/light.blood#reference_colors
+// Test: pix/jxl/encode/vardct/light.blood#colours follow the format's description
+/// The constants and the cube roots are those of libjxl's opsin_params.h and enc_xyb.cc (BSD-3).
+namespace pix.jxl.encode
+
+/// What samples stand for: the light of each value of the three channels, and how much of these the three kinds of
+/// receptors take in.
+pub struct Light { curves: [[f32; 256]; 3], mix: [f32; 9] }
+
+priv const RECEPTORS: [f64; 9] = [
+    0.3, 0.622, 0.078,
+    0.23, 0.692, 0.078,
+    0.24342268924547819, 0.20476744424496821, 0.55180986650955360,
+]
+priv const DARK: f32 = 0.0037930732552754493
+priv const ROOT_OF_DARK: f32 = 0.15595420054924863
+
+/// Light for the samples of sRGB.
+pub fn Light.srgb() -> Box<Light> {
+    let made = Box.new(Light { curves: [[0.0; 256]; 3], mix: [0.0; 9] })
+    let l = made.view_of_mut()
+    for i in 0..256 {
+        let light = light_of(i.to_f64() / 255.0)
+        for c in 0..3 { l[0].curves[c][i] = light.to_f32() }
+    }
+    for i in 0..9 { l[0].mix[i] = RECEPTORS[i].to_f32() }
+    made
+}
+
+/// The light of an sRGB sample.
+priv fn light_of(v: f64) -> f64 { if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) } }
+
+priv const GRAY_CURVE: u32 = 0x6B545243
+priv const CURVES: [u32; 3] = [0x72545243, 0x67545243, 0x62545243]
+
+/// Light for the samples of a profile. Fails if the profile is more than a curve for each channel and a matrix.
+pub fn Light.of_profile(profile: [u8], gray: bool) -> Box<Light> fails { pix.Error } {
+    let p = pix.icc.Profile.parse(profile)?
+    // Next to a table, or to lightness in place of light, a curve does not say enough.
+    if p.table() is .Some(_) || p.lab { fail .Unsupported }
+    let m = pix.icc.Mat3 { m: RECEPTORS }
+    if !gray {
+        // To the light of sRGB, by way of the profile connection space.
+        let back = pix.icc.Primaries.from_code(1).to_xyz()?.inverse()?
+        m = m.mul(back).mul(p.colorants(profile)?)
+    }
+    let made = Box.new(Light { curves: [[0.0; 256]; 3], mix: [0.0; 9] })
+    let l = made.view_of_mut()
+    for i in 0..9 { l[0].mix[i] = m.m[i].to_f32() }
+    for c in 0..3 {
+        let curve = p.curve(profile, if gray { GRAY_CURVE } else { CURVES[c] })?.table()
+        // A formula can leave the range of light, where decoders cut it off.
+        for i in 0..256 { l[0].curves[c][i] = std.num.clamp(curve[i], 0.0, 1.0).to_f32() }
+    }
+    made
+}
+
+/// Converts up to 64 pixels of `step` samples each to a row of 64, the last ones repeated. It goes to place `at` of the three
+/// planes: red against green, brightness, and blue. Gray only has the second.
+@overflow(wrap)
+pub fn Light.convert(l: Light, from: [u8], step: u64, mut out: [[f32; 4096]; 3], at: u64) requires at <= 4032 && from.len <= 256 {
+    let row: [u8; 260] = [0; 260]
+    let _ = std.slice.copy_from(mut row[0..from.len()], from)
+    for i in from.len()..64 * step { row[i & 255] = row[(i - step) & 255] }
+    if step < 3 {
+        for i in 0..64 { out[1][at + i] = l.curves[0][row[(i * step) & 255].to_u64()] }
+        return roots(mut out[1][at..at + 64])
+    }
+    let (x, y, b): ([f32; 64], [f32; 64], [f32; 64]) = ([0.0; 64], [0.0; 64], [0.0; 64])
+    if step == 3 { look_up(l.curves, row, 3, mut x, mut y, mut b) } else { look_up(l.curves, row, 4, mut x, mut y, mut b) }
+    mix(l.mix, x, y, b, mut out, at)
+}
+
+@inline(always) @overflow(wrap)
+priv fn look_up(curves: [[f32; 256]; 3], row: [u8; 260], step: u64, mut x: [f32; 64], mut y: [f32; 64], mut b: [f32; 64]) {
+    for i in 0..64 {
+        let pixel = std.bytes.load_u32_le(row, (i * step) & 255)
+        x[i] = curves[0][(pixel & 255).to_u64()]
+        y[i] = curves[1][((pixel >> 8) & 255).to_u64()]
+        b[i] = curves[2][((pixel >> 16) & 255).to_u64()]
+    }
+}
+
+/// The cube roots of light and `DARK`: a guess by the exponent, and a step after Halley. Negative light, which a profile
+/// may ask for, counts as none.
+@inline(always) @overflow(wrap)
+priv fn roots_of(light: simd<f32, 8>) -> simd<f32, 8> {
+    let zero = std.simd.f32x8.splat(0.0)
+    let v = std.simd.f32x8.select(light > zero, light, zero) + std.simd.f32x8.splat(DARK)
+    let t: [u8; 32] = [0; 32]
+    std.simd.f32x8.store(v, mut t, 0)
+    // A third of the bits, first in units of 256.
+    let third = pix.simd.mla(std.simd.i32x8.to_f32(std.simd.i32x8.load(t, 0)), std.simd.f32x8.splat(0.0013020834), std.simd.f32x8.splat(2773129.1))
+    std.simd.i32x8.store(pix.simd.whole(third) * std.simd.i32x8.splat(256), mut t, 0)
+    let guess = std.simd.f32x8.load(t, 0)
+    let cube = guess * guess * guess
+    guess * (cube + v + v) / (cube + cube + v)
+}
+
+@inline(never) @overflow(wrap)
+priv fn roots(mut v: [f32]) requires v.len == 64 {
+    for i in 0..8 { std.simd.f32x8.store_slice(roots_of(std.simd.f32x8.load_slice(v, 8 * i)) - std.simd.f32x8.splat(ROOT_OF_DARK), mut v, 8 * i) }
+}
+
+/// Red, green and blue light to the three planes.
+@inline(never) @overflow(wrap)
+priv fn mix(m: [f32; 9], red: [f32; 64], green: [f32; 64], blue: [f32; 64], mut out: [[f32; 4096]; 3], at: u64) {
+    let (half, dark) = (std.simd.f32x8.splat(0.5), std.simd.f32x8.splat(ROOT_OF_DARK))
+    let k = [std.simd.f32x8.splat(0.0); 9]
+    for i in 0..9 { k[i] = std.simd.f32x8.splat(m[i]) }
+    for i in 0..8 {
+        let (r, g, u) = (std.simd.f32x8.load_slice(red, 8 * i), std.simd.f32x8.load_slice(green, 8 * i), std.simd.f32x8.load_slice(blue, 8 * i))
+        let long = roots_of(pix.simd.mla(r, k[0], pix.simd.mla(g, k[1], u * k[2])))
+        let middle = roots_of(pix.simd.mla(r, k[3], pix.simd.mla(g, k[4], u * k[5])))
+        let short = roots_of(pix.simd.mla(r, k[6], pix.simd.mla(g, k[7], u * k[8])))
+        std.simd.f32x8.store_slice((long - middle) * half, mut out[0], at + 8 * i)
+        std.simd.f32x8.store_slice(pix.simd.mla(long + middle, half, std.simd.f32x8.splat(-ROOT_OF_DARK)), mut out[1], at + 8 * i)
+        std.simd.f32x8.store_slice(short - dark, mut out[2], at + 8 * i)
+    }
+}
+
+priv fn reference_colors(rgb: [u8]) -> [f64; 3] {
+    let light: [f64; 3] = [0.0; 3]
+    for i in 0..3 { light[i] = light_of(rgb[i].to_f64() / 255.0) }
+    let seen: [f64; 3] = [0.0; 3]
+    for i in 0..3 {
+        let sum = DARK.to_f64()
+        for k in 0..3 { sum += RECEPTORS[3 * i + k] * light[k] }
+        seen[i] = std.f64.cbrt(sum) - std.f64.cbrt(DARK.to_f64())
+    }
+    [(seen[0] - seen[1]) / 2.0, (seen[0] + seen[1]) / 2.0, seen[2]]
+}
+
+test "colours follow the format's description" {
+    let from: Vec<u8> = Vec.from_fn(192) { i => (i * i * 7 + 31 * i).to_u8() }
+    let out: [[f32; 4096]; 3] = [[0.0; 4096]; 3]
+    Light.srgb().view().convert(from[0..60 * 3], 3, mut out, 64)
+    for i in 0..64 {
+        let at = std.num.min(i, 59) * 3
+        let e = reference_colors(from[at..at + 3])
+        assert (out[0][64 + i].to_f64() - e[0]).abs() < 0.00003 && (out[1][64 + i].to_f64() - e[1]).abs() < 0.00003 && (out[2][64 + i].to_f64() - e[2]).abs() < 0.00003
+    }
+}

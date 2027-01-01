@@ -1,0 +1,96 @@
+// Kernel: scarce_row decodes coefficients that are mostly small, with runs where all around them is 0.
+// Reference: pix/raw/canon/crx_coder_tests.blood#plain_scarce
+// Test: pix/raw/canon/crx_tests.blood#wavelet files give the samples that a plain encoder saw
+/// CR3: the finer bands of C-RAW. Coefficients stand for themselves, and only the parameter of their codes
+/// and the start of runs look at the row above.
+namespace pix.raw.canon
+
+/// One row. `above` and `out` have a 0 behind their last coefficient, which counts as a neighbour. `ks` holds
+/// the parameter behind each coefficient of the row above and gets those of this one. Returns the bits
+/// that occur in any number, to find those that are too large.
+@inline(never)
+@overflow(wrap)
+priv fn scarce_row(mut state: Coder, src: [u8], above: [i16], mut out: [i16], mut ks: [u8]) -> u64
+    requires src.len >= 8 && out.len > 1 && above.len == out.len && ks.len == out.len
+{
+    let last = out.len() - 2
+    let c = state
+    let left: i16 = 0
+    let up = above[0]
+    let seen: u64 = 0
+    let lift: u64 = 0
+    let i: u64 = 0
+    while i < last {
+        let next = above[i + 1]
+        fill(mut c.bits, src)
+        // Where all around is 0, a one announces a run. A number behind a 0 bit or a run is not 0 itself,
+        // or it would have belonged to the run.
+        if (left | up | next) == 0 {
+            lift = 1
+            if take(mut c.bits, 1) == 1 {
+                let run = run_of(mut c, src, last + 1 - i)
+                for j in i..i + run {
+                    out[j] = 0
+                    ks[j] = 0
+                }
+                i += run
+                if i >= last { break }
+                next = above[i + 1]
+                fill(mut c.bits, src)
+            }
+        }
+        let v = scarce_number(mut c, src)
+        if ks[i + 1].to_u64() > c.k + 1 { c.k += 1 }
+        ks[i] = c.k.to_u8()
+        v += lift
+        seen = seen | v
+        left = alternating(v).to_i16()
+        out[i] = left
+        up = next
+        i += 1
+        lift = 0
+    }
+    // The last coefficient has no code for runs.
+    if i == last {
+        fill(mut c.bits, src)
+        let v = scarce_number(mut c, src) + lift
+        ks[i] = c.k.to_u8()
+        seen = seen | v
+        out[i] = alternating(v).to_i16()
+    }
+    state = c
+    seen
+}
+
+/// A number, and the parameter for the next one: `next_k` of twice the number, told from its first bits alone,
+/// which saves the wait for the number.
+@inline(always)
+@overflow(wrap)
+priv fn scarce_number(mut c: Coder, src: [u8]) -> u64 requires src.len >= 8 {
+    let window = c.bits.window
+    let v = golomb(mut c, src, c.k)
+    let down: u64 = if window >> 62 == 2 { 1 } else { 0 }
+    let up = (if window < 1 << 61 { 1 } else { 0u64 }) + (if window < 1 << 58 { 1 } else { 0u64 })
+    c.k = if window >> (63 - ESCAPE) <= 1 { next_k(c.k, 2 * v) } else { c.k.saturating_sub(down) + up }
+    v
+}
+
+/// Decodes a band into rows of 16-bit coefficients.
+priv fn scarce_band(src: [u8], b: Band) -> Vec<i16> fails { pix.Error } {
+    let out: Vec<i16> = Vec.filled<i16>(b.w * b.h, 0)
+    if b.from == b.to { return out }
+    let to = out.view_of_mut()
+    let above: Vec<i16> = Vec.filled<i16>(b.w + 1, 0)
+    let row: Vec<i16> = Vec.filled<i16>(b.w + 1, 0)
+    let ks: Vec<u8> = Vec.filled<u8>(b.w + 1, 0)
+    let c = coder_at(src, b.from)
+    for y in 0..b.h {
+        let seen = scarce_row(mut c, src, above, mut row.view_of_mut(), mut ks.view_of_mut())
+        if c.broken || bit_at(c.bits) > b.to * 8 { fail .Malformed }
+        // Cameras do not write coefficients beyond 16 bits.
+        if seen > 65535 { fail .Unsupported }
+        std.slice.copy_from(mut to[y * b.w..y * b.w + b.w], row.view_of()[0..b.w])
+        std.mem.swap(mut above, mut row)
+    }
+    out
+}

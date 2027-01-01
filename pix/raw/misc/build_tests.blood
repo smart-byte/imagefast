@@ -1,0 +1,674 @@
+/// Small files for the tests: directories with the tags that the readers use, and samples that are noise, which every
+/// decoder has to read in the same way, or coded here.
+namespace pix.raw.misc
+
+/// A field: tag, type and numbers. Text is a list of bytes.
+priv struct Field { tag: u16, kind: u16, of: Vec<u64> }
+
+priv struct Writer { out: Vec<u8>, big_endian: bool }
+
+priv fn Writer.put(mut w: Writer, v: u64, n: u64) {
+    for i in 0..n { w.out.push((v >> (if w.big_endian { n - 1 - i } else { i }) * 8 & 255).to_u8()) }
+}
+
+priv fn Writer.bytes(mut w: Writer, b: [u8]) -> u64 {
+    let at = w.out.len()
+    for v in b { w.out.push(v) }
+    at
+}
+
+/// Writes over four bytes.
+priv fn Writer.fix(mut w: Writer, at: u64, v: u64) {
+    for i in 0..4u64 { w.out[at + i] = (v >> (if w.big_endian { 3 - i } else { i }) * 8 & 255).to_u8() }
+}
+
+priv fn width_of(kind: u16) -> u64 { match kind { 3 => 2, 4 => 4, 5 | 10 => 4, _ => 1 } }
+
+/// Appends a directory and what its fields point to; returns where it is. Rationals are two numbers each.
+priv fn Writer.directory(mut w: Writer, fields: [Field]) -> u64 {
+    let places: Vec<u64> = []
+    for f in fields {
+        places.push(w.out.len())
+        if f.of.len() * width_of(f.kind) > 4 { for v in f.of { w.put(v, width_of(f.kind)) } }
+    }
+    let at = w.out.len()
+    w.put(fields.len(), 2)
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let size = width_of(f.kind)
+        w.put(f.tag.to_u64(), 2)
+        w.put(f.kind.to_u64(), 2)
+        w.put(if f.kind == 5 || f.kind == 10 { f.of.len() / 2 } else { f.of.len() }, 4)
+        if f.of.len() * size > 4 {
+            w.put(places[i], 4)
+        } else {
+            for v in f.of { w.put(v, size) }
+            for _ in f.of.len() * size..4 { w.put(0, 1) }
+        }
+    }
+    w.put(0, 4)
+    at
+}
+
+priv fn writer(big_endian: bool) -> Writer {
+    let w = Writer { out: [], big_endian }
+    let mark: u8 = if big_endian { 'M' } else { 'I' }
+    w.out.push(mark)
+    w.out.push(mark)
+    w.put(42, 2)
+    w.put(0, 4)
+    w
+}
+
+priv fn field(tag: u16, kind: u16, move of: Vec<u64>) -> Field { Field { tag, kind, of } }
+
+priv fn words(tag: u16, s: str) -> Field {
+    let of: Vec<u64> = [s.byte(i).to_u64() for i in 0..s.len()]
+    of.push(0)
+    Field { tag, kind: 2, of }
+}
+
+/// A file with `data` as the samples, the directory of the sensor, which gets their place and length, and `first`,
+/// which gets a link to it.
+priv fn framed(big_endian: bool, data: [u8], move sensor: Vec<Field>, move first: Vec<Field>) -> Vec<u8> { framed_at(8, big_endian, data, sensor, first) }
+
+priv fn framed_at(place: u64, big_endian: bool, data: [u8], move sensor: Vec<Field>, move first: Vec<Field>) -> Vec<u8> {
+    let w = writer(big_endian)
+    while w.out.len() < place { w.out.push(0) }
+    let at = w.bytes(data)
+    sensor.push(field(273, 4, [at]))
+    sensor.push(field(279, 4, [data.len()]))
+    let sub = w.directory(sensor)
+    first.push(field(330, 4, [sub]))
+    let ifd = w.directory(first)
+    w.fix(4, ifd)
+    std.mem.take(mut w.out)
+}
+
+priv fn sensor_fields(w: u64, h: u64, bits: u64, compression: u64) -> Vec<Field> {
+    [field(256, 4, [w]), field(257, 4, [h]), field(258, 3, [bits]), field(259, 3, [compression]), field(262, 3, [32803]), field(277, 3, [1])]
+}
+
+/// Bits from the top one down, or from the lowest up.
+priv struct BitSink { hold: u64, held: u64, words: Vec<u64>, size: u64, low_first: bool }
+
+/// Appends the lowest `n` bits of `v`.
+priv fn BitSink.put(mut b: BitSink, v: u64, n: u64) {
+    if b.low_first { b.hold |= v << b.held } else { b.hold = b.hold << n | v }
+    b.held += n
+    while b.held >= b.size {
+        b.held -= b.size
+        let mask = (1u64 << b.size) - 1
+        if b.low_first {
+            b.words.push(b.hold & mask)
+            b.hold >>= b.size
+        } else {
+            b.words.push(b.hold >> b.held & mask)
+            b.hold &= (1u64 << b.held) - 1
+        }
+    }
+}
+
+/// A random code of `n` bits, shifted by `up` when used, whose sum with `base` is a sample of 0 to `max`.
+priv fn fitting(mut d: Dice, base: i64, n: u64, up: u64, max: i64) -> u64 {
+    let low = std.num.max(0, (-base + (1i64 << up.to_i64()) - 1) >> up.to_i64())
+    let high = std.num.min((1i64 << n.to_i64()) - 1, (max - base) >> up.to_i64())
+    (low + roll(mut d, (high - low + 1).to_u64()).to_i64()).to_u64()
+}
+
+/// Phase One's code for a number of bits, and that number.
+priv fn iiq_new_length(mut d: Dice, mut b: BitSink) -> u64 {
+    let (zeros, bit) = (roll(mut d, 5) + 1, roll(mut d, 2))
+    b.put(0, zeros)
+    if zeros < 5 { b.put(1, 1) }
+    b.put(bit, 1)
+    IIQ_LENGTHS[(zeros - 1) * 2 + bit].to_u64()
+}
+
+/// A row of format 3, 5 or 8 as an encoder would write it: its words, and the samples as they are coded.
+priv fn iiq_coded(mut d: Dice, w: u64, max: i64) -> (Vec<u64>, Vec<u16>) {
+    let b = BitSink { hold: 0, held: 0, words: [], size: 32, low_first: false }
+    let out: Vec<u16> = []
+    let lens: [u64; 2] = [0, 0]
+    for x in 0..w {
+        if x >= w / 8 * 8 {
+            let v = roll(mut d, max.to_u64() + 1)
+            b.put(v, 16)
+            out.push(v.to_u16())
+            continue
+        }
+        if x % 8 == 0 { for k in 0..2u64 { if x > 0 && roll(mut d, 2) == 0 { b.put(1, 1) } else { lens[k] = iiq_new_length(mut d, mut b) } } }
+        let n = lens[x % 2]
+        let base = if n == 14 { 0i64 } else { (if x < 2 { 0i64 } else { out[x - 2].to_i64() }) + 1 - (1i64 << (n - 1).to_i64()) }
+        let code = fitting(mut d, base, if n == 14 { 16 } else { n }, 0, max)
+        b.put(code, if n == 14 { 16 } else { n })
+        out.push((base + code.to_i64()).to_u16())
+    }
+    b.put(0, 31)
+    (std.mem.take(mut b.words), out)
+}
+
+/// The same for format 6: the first group is stored plainly, later ones move a state each for even and odd columns.
+priv fn iiq_coded_states(mut d: Dice, w: u64) -> (Vec<u64>, Vec<u16>) {
+    let b = BitSink { hold: 0, held: 0, words: [0x3_0001], size: 32, low_first: false }
+    let set: [u64; 10] = [6, 5, 4, 7, 9, 8, 3, 10, 14, 11]
+    let out: Vec<u16> = []
+    let states: [u64; 2] = [14, 14]
+    let bits: u64 = 0
+    b.put(0, 1)
+    for x in 0..w {
+        if x % 8 == 0 && x > 0 && x < w / 8 * 8 {
+            for k in 0..2u64 {
+                match roll(mut d, 4) {
+                    0 => b.put(2, 2),
+                    1 if states[k] < 14 => {
+                        b.put(3, 2)
+                        states[k] = if states[k] >= 11 { 14 } else { states[k] + 1 }
+                    },
+                    2 if states[k] > 3 => {
+                        b.put(1, 2)
+                        states[k] = if states[k] > 11 { 11 } else { states[k] - 1 }
+                    },
+                    _ => {
+                        let (zeros, bit) = (roll(mut d, 5), roll(mut d, 2))
+                        b.put(0, 2 + zeros)
+                        if zeros < 4 { b.put(1, 1) }
+                        b.put(bit, 1)
+                        states[k] = set[zeros * 2 + bit]
+                    },
+                }
+            }
+            // Never more than there are.
+            bits = 3 + roll(mut d, std.num.min(std.num.min(states[0], states[1]) - 2, 5))
+            if bits == 3 { b.put(1, 1) } else { b.put(bits - 4, 3) }
+        }
+        let state = states[x % 2]
+        if x < 8 || x >= w / 8 * 8 || state > 11 {
+            let v = roll(mut d, 16384)
+            b.put(v, 14)
+            out.push(v.to_u16())
+            continue
+        }
+        let up = if state > bits { state - bits } else { 0 }
+        let base = out[x - 2].to_i64() + 1 - (1i64 << (state - 1).to_i64())
+        let code = fitting(mut d, base, bits, up, 16383)
+        b.put(code, bits)
+        out.push((base + (code << up).to_i64()).to_u16())
+    }
+    b.put(0, 31)
+    (std.mem.take(mut b.words), out)
+}
+
+/// Phase One: 324 by 240 samples, about the least that LibRaw reads, in the numbered format, and what they are.
+/// Formats below 3 hold noise.
+priv fn iiq_file(format: u64) -> (Vec<u8>, Vec<u16>) {
+    let (w, h) = (324u64, 240u64)
+    let d = Dice { state: 90 + format }
+    let samples: Vec<u16> = []
+    let packed = Writer { out: [], big_endian: false }
+    let starts: Vec<u64> = []
+    for _ in 0..h {
+        starts.push(packed.out.len())
+        if format < 3 {
+            for _ in 0..w * 2 { packed.out.push(roll(mut d, 256).to_u8()) }
+            continue
+        }
+        let (words, row) = if format == 6 { iiq_coded_states(mut d, w) } else { iiq_coded(mut d, w, if format == 8 { 65535 } else { 16383 }) }
+        for v in words { packed.put(v, 4) }
+        // Small numbers of format 5 are places in a table of squares.
+        for v in row { samples.push(if format == 8 { v } else { (if format == 5 && v < 256 { (v.to_f64() * v.to_f64() / 3.969 + 0.5).to_u16() } else { v }) << 2 }) }
+    }
+    let file = writer(false)
+    let _ = file.bytes(b"IIIICwaR")
+    file.put(0, 4)
+    file.put(0, 4)
+    let gains = file.out.len()
+    for v in [2.0f32, 1.0, 1.5] { file.put(v.to_bits().to_u64(), 4) }
+    let rows = file.out.len()
+    for at in starts { file.put(at, 4) }
+    let data = file.bytes(packed.out)
+    // LibRaw takes some other names, and names in the first bytes, for damage.
+    let model = file.bytes(b"P20+-H, Firmware: Main=5.1.2, Boot=1.3\0\0")
+    let list = file.out.len()
+    let base = IIQ_BASE
+    let tags: [(u64, u64, u64); 15] = [
+        (0x100, 4, 0), (0x107, 12, gains - base), (0x108, 4, w), (0x109, 4, h), (0x10a, 4, 6), (0x10b, 4, 3), (0x10c, 4, 300),
+        (0x10d, 4, 230), (0x10e, 4, format), (0x10f, packed.out.len(), data - base), (0x112, 4, 0x1234_abcd), (0x21c, h * 4, rows - base), (0x21d, 4, 900),
+        (0x301, 40, model - base), (0x400, 4, 0),
+    ]
+    file.put(tags.len(), 4)
+    file.put(0, 4)
+    for (tag, len, v) in tags {
+        file.put(tag, 4)
+        file.put(4, 4)
+        file.put(len, 4)
+        file.put(v, 4)
+    }
+    file.fix(base + 8, list - base)
+    let ifd = file.directory([words(271, "Phase One A/S"), words(272, "P 45+"), field(274, 3, [1])])
+    file.fix(4, ifd)
+    (std.mem.take(mut file.out), samples)
+}
+
+/// The usual tables of lossless JPEG, a frame of 16 bits and a scan with predictor 1.
+priv fn jpeg_head(w: u64, h: u64, components: u64, restart: u64) -> Vec<u8> {
+    let j = Writer { out: [], big_endian: true }
+    let _ = j.bytes([0xff, 0xd8, 0xff, 0xc3])
+    j.put(8 + 3 * components, 2)
+    j.put(16, 1)
+    j.put(h, 2)
+    j.put(w, 2)
+    j.put(components, 1)
+    for c in 0..components { let _ = j.bytes([c.to_u8(), 0x11, 0]) }
+    if restart > 0 {
+        let _ = j.bytes([0xff, 0xdd, 0, 4])
+        j.put(restart, 2)
+    }
+    // These files have a byte more here.
+    if components == 1 { j.out.push(0xff) }
+    let _ = j.bytes([0xff, 0xc4, 0, 36, 0])
+    let _ = j.bytes([0, 2, 1, 4, 3, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0])
+    let _ = j.bytes([7, 6, 5, 4, 8, 9, 10, 3, 11, 1, 2, 0, 12, 13, 14, 15, 16])
+    let _ = j.bytes([0xff, 0xda])
+    j.put(6 + 2 * components, 2)
+    j.put(components, 1)
+    // Leaf files count from one here.
+    for c in 0..components { let _ = j.bytes([(c + (if restart > 0 { 1 } else { 0 })).to_u8(), 0]) }
+    let _ = j.bytes([1, 0, 0])
+    std.mem.take(mut j.out)
+}
+
+/// The code of `jpeg_head` for each number of bits, and its length.
+const JPEG_CODES: [(u64, u64); 16] = [
+    (126, 7), (30, 5), (62, 6), (28, 5), (10, 4), (4, 3), (1, 2), (0, 2), (11, 4), (12, 4), (13, 4), (29, 5), (254, 8), (510, 9),
+    (1022, 10), (2046, 11),
+]
+
+/// The bytes of a scan, with a zero after each 0xff.
+priv fn jpeg_bytes(mut b: BitSink) -> Vec<u8> {
+    b.put(127, 7)
+    let out: Vec<u8> = []
+    for v in b.words {
+        out.push(v.to_u8())
+        if v == 255 { out.push(0) }
+    }
+    out
+}
+
+priv fn jpeg_sink() -> BitSink { BitSink { hold: 0, held: 0, words: [], size: 8, low_first: false } }
+
+/// A random sample near `from`, the number of bits of the difference, and those bits.
+priv fn near(mut d: Dice, from: i64, max: i64) -> (i64, u64, u64) {
+    let reach = 1i64 << roll(mut d, 13).to_i64()
+    let to = std.num.clamp(from - reach + roll(mut d, (2 * reach).to_u64()).to_i64(), 0, max)
+    let size = 64 - (to - from).abs().to_u64().leading_zeros()
+    (to, size, (if to < from { to - from + (1i64 << size.to_i64()) - 1 } else { to - from }).to_u64())
+}
+
+/// `h` rows of `2 * w` samples in two components with predictor 1, and what they are.
+priv fn jpeg_rows(mut d: Dice, w: u64, h: u64) -> (Vec<u8>, Vec<u16>) {
+    let b = jpeg_sink()
+    let out: Vec<u16> = []
+    for i in 0..2 * w * h {
+        let from = if i < 2 { 0x8000i64 } else if i % (2 * w) < 2 { out[i - 2 * w].to_i64() } else { out[i - 2].to_i64() }
+        let (to, size, bits) = near(mut d, from, 65535)
+        b.put(JPEG_CODES[size].0, JPEG_CODES[size].1)
+        b.put(bits, size)
+        out.push(to.to_u16())
+    }
+    (jpeg_bytes(mut b), out)
+}
+
+/// Hasselblad: 48 by 40 samples, coded in pairs with the lengths of both first, and what they are.
+priv fn hasselblad_file() -> (Vec<u8>, Vec<u16>) {
+    let data = jpeg_head(48, 40, 1, 0)
+    let d = Dice { state: 5 }
+    let b = BitSink { hold: 0, held: 0, words: [], size: 32, low_first: false }
+    let samples: Vec<u16> = []
+    for i in 0..48u64 * 20 {
+        let (left, right) = if i % 24 == 0 { (0x8000i64, 0x8000i64) } else { (samples[2 * i - 2].to_i64(), samples[2 * i - 1].to_i64()) }
+        let (p, n, low) = near(mut d, left, 65535)
+        let (q, m, high) = near(mut d, right, 65535)
+        b.put(JPEG_CODES[n].0, JPEG_CODES[n].1)
+        b.put(JPEG_CODES[m].0, JPEG_CODES[m].1)
+        b.put(low, n)
+        b.put(high, m)
+        samples.push(p.to_u16())
+        samples.push(q.to_u16())
+    }
+    b.put(0, 31)
+    for v in b.words { for k in 0..4u64 { data.push((v >> (k * 8) & 255).to_u8()) } }
+    let s = sensor_fields(48, 40, 16, 7)
+    s.push(field(50714, 5, [256, 1]))
+    s.push(field(50717, 3, [32767]))
+    s.push(field(50719, 3, [4, 2]))
+    s.push(field(50720, 3, [40, 36]))
+    (framed(false, data, move s, [words(271, "Hasselblad"), words(272, "Hasselblad H9D"), field(274, 3, [6]), field(50728, 5, [1, 2, 1, 1, 4, 5])]), samples)
+}
+
+/// Kodak's curve in `dcr_file`.
+priv fn dcr_level(v: u64) -> u64 { v * 7 / 2 }
+
+/// Kodak: 24 rows of 300 samples, which take two segments each, and what they are. One row holds plain samples.
+priv fn dcr_file() -> (Vec<u8>, Vec<u16>) {
+    let (w, h) = (300u64, 24u64)
+    let d = Dice { state: 77 }
+    let data: Vec<u8> = []
+    let samples: Vec<u16> = []
+    for y in 0..h {
+        for n in [256u64, 44] {
+            let values: Vec<u64> = []
+            let b = BitSink { hold: 0, held: 0, words: [], size: 16, low_first: true }
+            let lens: Vec<u8> = []
+            for i in 0..n {
+                let from = if i < 2 { 0i64 } else { values[i - 2].to_i64() }
+                let (to, size, bits) = near(mut d, from, 4095)
+                values.push(to.to_u64())
+                b.put(bits, size)
+                lens.push(size.to_u8())
+            }
+            for v in values { samples.push(if v < 1024 { dcr_level(v) } else { dcr_level(1023) }.to_u16()) }
+            if y == 5 {
+                // The first of the lengths would be 15.
+                values[2] |= 0xf00
+                samples[y * w + (if n == 44 { 258 } else { 2 })] = dcr_level(1023).to_u16()
+                for i in 0..(n + 7) / 8 {
+                    for k in 2..8u64 {
+                        let of_first = values[std.num.min(i * 8 + (k - 2) % 2, n - 1)] >> (8 - (k - 2) / 2 * 4)
+                        let v = (of_first & 15) << 12 | (if i * 8 + k < n { values[i * 8 + k] } else { 0 })
+                        data.push((v >> 8).to_u8())
+                        data.push((v & 255).to_u8())
+                    }
+                }
+                continue
+            }
+            for i in 0..n / 2 { data.push(lens[i * 2] | lens[i * 2 + 1] << 4) }
+            // The words come in pairs, after one alone for a segment that is not a multiple of eight.
+            b.put(0, 15)
+            while b.words.len() % 2 != (n / 4) % 2 { b.words.push(0) }
+            for v in b.words {
+                data.push((v >> 8).to_u8())
+                data.push((v & 255).to_u8())
+            }
+        }
+    }
+    let file = writer(true)
+    let at = file.bytes(data)
+    let s = sensor_fields(w, h, 12, COMPRESSION_DCS)
+    s.push(field(273, 4, [at]))
+    s.push(field(279, 4, [data.len()]))
+    let sub = file.directory(s)
+    let notes = file.directory([field(1020, 3, [2]), field(2122, 5, [1024, 1, 2048, 1, 4096, 1]), field(2317, 3, [dcr_level(i) for i in 0..1024u64])])
+    let ifd = file.directory([words(271, "Kodak"), words(272, "DCS760C"), field(274, 3, [1]), field(330, 4, [sub]), field(33424, 4, [notes])])
+    file.fix(4, ifd)
+    (std.mem.take(mut file.out), samples)
+}
+
+/// Kodak's compact cameras: 48 by 24 samples of 12 bits, whose size and place stand in fields of their own.
+priv fn kdc_file() -> Vec<u8> {
+    let file = writer(false)
+    let data = file.bytes(noise(48 * 24 * 3 / 2, 21))
+    let place = Vec.filled<u64>(14, 0)
+    place[4] = data - 4
+    place[12] = 4
+    let sub = file.directory([field(254, 4, [0]), field(262, 3, [32803]), field(TAG_KDC_PLACE, 4, move place)])
+    let notes = file.directory([field(TAG_KDC_SETTING, 3, [1]), field(TAG_KDC_SIZE, 3, [48]), field(TAG_KDC_SIZE + 1, 3, [23]), field(64040, 4, [500, 256, 400])])
+    let ifd = file.directory([
+        words(271, "EASTMAN KODAK COMPANY"), words(272, "KODAK P880 ZOOM"), field(274, 3, [1]), field(330, 4, [sub]),
+        field(TAG_KDC_NOTES, 4, [notes]),
+    ])
+    file.fix(4, ifd)
+    std.mem.take(mut file.out)
+}
+
+/// The DC50: noise in which no six bits in a row are zeros, because a scale of zero cannot be.
+priv fn dc50_file() -> Vec<u8> {
+    let data = noise(120_000, 14)
+    for v in mut data { v = v | 0x24 }
+    // LibRaw looks at this place, whatever the tags say.
+    framed_at(
+        19712, false, data, sensor_fields(756, 504, 8, COMPRESSION_DC50),
+        [words(271, "Eastman Kodak Company"), words(272, "Kodak Digital Science DC50 Zoom Camera"), field(274, 3, [1]), field(TAG_BITS_PER_PIXEL, 5, [243, 100])],
+    )
+}
+
+/// The DC120: 848 by 976 samples of 8 bits.
+priv fn dc120_file() -> Vec<u8> {
+    framed(
+        false, noise(848 * 976, 15), sensor_fields(848, 976, 8, 1),
+        [words(271, "Eastman Kodak Company"), words(272, "Kodak DC120 ZOOM Digital Camera"), field(274, 3, [1])],
+    )
+}
+
+/// A camera with a table for samples of 8 bits.
+priv fn dcs_file() -> Vec<u8> {
+    framed(
+        true, noise(60 * 40, 16), sensor_fields(60, 40, 8, 1),
+        [words(271, "KODAK"), words(272, "DCS460D FILE VERSION 3"), field(274, 3, [1]), field(TAG_TRANSFER, 3, [i * 16 + 5 for i in 0..256u64])],
+    )
+}
+
+priv fn erf_file() -> Vec<u8> {
+    let (w, h) = (40u64, 24u64)
+    let file = writer(true)
+    let data = noise(w / 10 * 16 * h, 3)
+    let at = file.bytes(data)
+    let s = sensor_fields(w, h, 12, 32769)
+    s.push(field(273, 4, [at]))
+    s.push(field(279, 4, [data.len()]))
+    let sub = file.directory(s)
+    // The note counts its offsets from the start of the file.
+    let gains = file.out.len()
+    for i in 0..256u64 { file.out.push(if i == 48 || i == 50 { 1 } else { 0 }) }
+    let black = file.out.len()
+    for v in [61u64, 64, 63, 60] { file.put(v, 4) }
+    let note = file.bytes(b"EPSON\0\x01\0")
+    file.put(4, 2)
+    for (tag, kind, count, v) in [(0x20bu64, 4u64, 1u64, 32u64), (0x20c, 4, 1, 16), (0x401, 4, 4, black), (0xe80, 7, 256, gains)] {
+        file.put(tag, 2)
+        file.put(kind, 2)
+        file.put(count, 4)
+        file.put(v, 4)
+    }
+    file.put(0, 4)
+    let end = file.out.len()
+    let exif = file.out.len()
+    file.put(1, 2)
+    file.put(37500, 2)
+    file.put(7, 2)
+    file.put(end - note, 4)
+    file.put(note, 4)
+    file.put(0, 4)
+    let ifd = file.directory([words(271, "SEIKO EPSON CORP."), words(272, "R-D1"), field(274, 3, [1]), field(330, 4, [sub]), field(34665, 4, [exif])])
+    file.fix(4, ifd)
+    std.mem.take(mut file.out)
+}
+
+priv fn mef_file() -> Vec<u8> {
+    framed(true, noise(40 * 24 * 3 / 2, 8), sensor_fields(40, 24, 12, 1), [words(271, "Mamiya-OP Co.,Ltd."), words(272, "MAMIYA ZD"), field(274, 3, [6])])
+}
+
+/// One of Leaf's packets.
+priv fn leaf_packet(name: str, value: [u8]) -> Vec<u8> {
+    let w = Writer { out: [], big_endian: true }
+    let _ = w.bytes(b"PKTS\0\0\0\x01")
+    for i in 0..40u64 { w.out.push(if i < name.len() { name.byte(i) } else { 0 }) }
+    w.put(value.len(), 4)
+    let _ = w.bytes(value)
+    std.mem.take(mut w.out)
+}
+
+/// Leaf: 64 by 40 samples, restarted every eight or four rows, and what they are before the rows get their order.
+priv fn mos_file(folded: bool) -> (Vec<u8>, Vec<u16>) {
+    let (w, h) = (64u64, 40u64)
+    let rows: u64 = if folded { 4 } else { 8 }
+    let data = jpeg_head(w / 2, h, 2, w / 2 * rows)
+    let d = Dice { state: 11 }
+    let samples: Vec<u16> = []
+    for part in 0..h / rows {
+        if part > 0 {
+            data.push(0xff)
+            data.push(0xd0 + ((part - 1) % 8).to_u8())
+        }
+        let (bytes, values) = jpeg_rows(mut d, w / 2, rows)
+        for v in bytes { data.push(v) }
+        for v in values { samples.push(v) }
+    }
+    data.push(0xff)
+    data.push(0xd9)
+    let shot = leaf_packet("NeutObj_neutrals", b"3000\n2000\n3000\n1500\0")
+    let tree: Vec<u8> = []
+    for v in leaf_packet("CaptProf_mosaic_pattern", b"2\n0\n1\n3\0") { tree.push(v) }
+    for v in leaf_packet("ShootObj_capture_setup", shot) { tree.push(v) }
+    for v in leaf_packet("ImgProf_rotation_angle", b"90\0") { tree.push(v) }
+    for v in leaf_packet("CaptProf_number_of_planes", b"1\0") { tree.push(v) }
+    let all = leaf_packet("camera_profile", tree)
+    if folded { for v in leaf_packet("Rows_data", [0, 0, 0, 1]) { all.push(v) } }
+    let file = writer(true)
+    let at = file.bytes(data)
+    let ifd = file.directory([
+        field(254, 4, [0]), field(256, 4, [w]), field(257, 4, [h]), field(258, 3, [16]), field(259, 3, [99]), field(262, 3, [1]), field(277, 3, [1]),
+        field(322, 3, [w]), field(323, 3, [h]), field(324, 4, [at]), field(325, 4, [data.len()]),
+        field(TAG_LEAF_TREE, 2, [v.to_u64() for v in all]),
+    ])
+    file.fix(4, ifd)
+    (std.mem.take(mut file.out), samples)
+}
+
+/// A grey JPEG of the size, as the library's own encoder writes it.
+priv fn small_jpeg(w: u64, h: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { pix.Error } {
+    let data: Vec<u8> = [if i % 7 == 0 { 90 } else { 200 } for i in 0..w * h]
+    pix.jpeg.encode.encode(pix.Pixels.Packed(pix.Raster { w: w.to_u32(), h: h.to_u32(), layout: .Gray, data }), pix.jpeg.encode.Options {})?
+}
+
+/// The note is the last field of an EXIF directory of the first directory, which names the maker.
+priv fn finish_maker(mut w: Writer, make: str, note: u64, note_len: u64) -> Vec<u8> {
+    let exif = w.out.len()
+    w.put(1, 2)
+    w.put(37500, 2)
+    w.put(7, 2)
+    w.put(note_len, 4)
+    w.put(note, 4)
+    w.put(0, 4)
+    let ifd = w.directory([words(271, make), field(34665, 4, [exif])])
+    w.fix(4, ifd)
+    std.mem.take(mut w.out)
+}
+
+/// Epson: the JPEG sits in the note at tag 0x280, its first byte not 0xff, with offsets from the file's start.
+priv fn epson_file(jpeg: [u8]) -> Vec<u8> {
+    let w = writer(true)
+    let jpeg_copy: Vec<u8> = [if i == 0 { 0xee } else { jpeg[i] } for i in 0..jpeg.len()]
+    let at = w.bytes(jpeg_copy)
+    let note = w.out.len()
+    let _ = w.bytes(b"EPSON\0\x01\0")
+    w.put(1, 2)
+    w.put(0x280, 2)
+    w.put(7, 2)
+    w.put(jpeg.len(), 4)
+    w.put(at, 4)
+    w.put(0, 4)
+    finish_maker(mut w, "SEIKO EPSON CORP.", note, 26)
+}
+
+/// Leica: the JPEG sits in the note at tag 0x300, with offsets from the file's start.
+priv fn leica_file(jpeg: [u8]) -> Vec<u8> {
+    let w = writer(true)
+    let at = w.bytes(jpeg)
+    let note = w.out.len()
+    let _ = w.bytes(b"LEICA\0\0\0")
+    w.put(1, 2)
+    w.put(0x300, 2)
+    w.put(7, 2)
+    w.put(jpeg.len(), 4)
+    w.put(at, 4)
+    w.put(0, 4)
+    finish_maker(mut w, "LEICA CAMERA AG", note, 26)
+}
+
+/// Olympus: the thumbnail sits in the note at tag 0x100, and the offsets count from the note.
+priv fn olympus_file(jpeg: [u8]) -> Vec<u8> {
+    let w = writer(false)
+    let note = w.out.len()
+    let _ = w.bytes(b"OLYMPUS\0II\x03\0")
+    w.put(1, 2)
+    w.put(0x100, 2)
+    w.put(7, 2)
+    w.put(jpeg.len(), 4)
+    w.put(30, 4)
+    w.put(0, 4)
+    let _ = w.bytes(jpeg)
+    finish_maker(mut w, "OLYMPUS IMAGING CORP.", note, 30)
+}
+
+/// Pentax: the JPEG follows the note, and its offset counts from the note.
+priv fn pentax_file(jpeg: [u8]) -> Vec<u8> {
+    let w = writer(false)
+    let note = w.out.len()
+    let _ = w.bytes(b"PENTAX \0II")
+    w.put(2, 2)
+    w.put(4, 2)
+    w.put(4, 2)
+    w.put(1, 4)
+    w.put(40, 4)
+    w.put(3, 2)
+    w.put(4, 2)
+    w.put(1, 4)
+    w.put(jpeg.len(), 4)
+    w.put(0, 4)
+    let _ = w.bytes(jpeg)
+    finish_maker(mut w, "PENTAX Corporation", note, 40 + jpeg.len())
+}
+
+/// Samsung: tag 0x35 of the note points to a directory with the JPEG; the offsets count from the note.
+priv fn samsung_file(jpeg: [u8]) -> Vec<u8> {
+    let w = writer(false)
+    let note = w.out.len()
+    w.put(1, 2)
+    w.put(0x35, 2)
+    w.put(4, 2)
+    w.put(1, 4)
+    w.put(18, 4)
+    w.put(0, 4)
+    w.put(2, 2)
+    w.put(0x201, 2)
+    w.put(4, 2)
+    w.put(1, 4)
+    w.put(48, 4)
+    w.put(0x202, 2)
+    w.put(4, 2)
+    w.put(1, 4)
+    w.put(jpeg.len(), 4)
+    w.put(0, 4)
+    let _ = w.bytes(jpeg)
+    finish_maker(mut w, "SAMSUNG", note, 48 + jpeg.len())
+}
+
+/// Panasonic: a second JPEG in the first directory, at tag 0x127 of an RW2 file.
+priv fn panasonic_file(jpeg: [u8]) -> Vec<u8> {
+    let w = writer(false)
+    w.out[2] = 0x55
+    let of: Vec<u64> = [v.to_u64() for v in jpeg]
+    let ifd = w.directory([field(0x127, 7, of)])
+    w.fix(4, ifd)
+    std.mem.take(mut w.out)
+}
+
+priv fn has_preview(bytes: [u8], w: u32, h: u32) -> bool {
+    for p in pix.raw.previews(bytes) {
+        if p.w == w && p.h == h { return true }
+    }
+    false
+}
+
+test "the JPEGs in the notes of Epson, Leica, Olympus, Pentax, Samsung and Panasonic files are previews" {
+    provide { std.tasks.PoolTasks } {
+        let jpeg = small_jpeg(640, 424)?
+        assert has_preview(epson_file(jpeg.clone()), 640, 424)
+        assert has_preview(leica_file(jpeg.clone()), 640, 424)
+        assert has_preview(olympus_file(jpeg.clone()), 640, 424)
+        assert has_preview(pentax_file(jpeg.clone()), 640, 424)
+        assert has_preview(samsung_file(jpeg.clone()), 640, 424)
+        assert has_preview(panasonic_file(small_jpeg(1616, 1080)?), 1616, 1080)
+    }
+}

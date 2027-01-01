@@ -1,0 +1,74 @@
+/// Rows of the merged image, which stores one whole channel after the other.
+namespace pix.psd
+
+pub struct Rows {
+    /// Bytes of a row without compression.
+    pub line: u64,
+    pub is_packed: bool,
+    priv h: u64,
+    priv start: u64 = 0,
+    /// Place and length of every packed row, channel after channel.
+    priv places: Vec<(u64, u64)> = [],
+    /// All channels, if they had to be decompressed first.
+    pub inflated: Vec<u8> = [],
+}
+
+/// Finds the rows of the first `used` channels and checks that they are there.
+pub fn Rows.find(bytes: [u8], h: Header, used: u64) -> Rows needs { std.tasks.Tasks } fails { pix.Error } {
+    if bytes.len() - h.data_at < 2 { fail .Malformed }
+    let compression = number(bytes, h.data_at, 2)
+    let start = h.data_at + 2
+    let there = bytes.len() - start
+    let r = Rows { line: (h.w * h.depth + 7) / 8, is_packed: compression == 1, h: h.h, start }
+    match compression {
+        0 => if there / r.line < h.h * used { fail .Malformed },
+        1 => {
+            let width: u64 = if h.big { 4 } else { 2 }
+            let table = h.channels * h.h * width
+            if there < table { fail .Malformed }
+            let at = start + table
+            for i in 0..h.h * used {
+                let len = number(bytes, start + i * width, width)
+                // Two bytes give at most 128.
+                if len > bytes.len() - at || len * 64 < r.line { fail .Malformed }
+                r.places.push((at, len))
+                at += len
+            }
+        },
+        2 | 3 => r.inflate(bytes[start..], h, compression == 3)?,
+        _ => fail .Unsupported,
+    }
+    r
+}
+
+priv fn Rows.inflate(mut r: Rows, src: [u8], h: Header, is_predicted: bool) needs { std.tasks.Tasks } fails { pix.Error } {
+    let size = h.channels * h.h * r.line
+    // Deflate cannot do better than 1032 to 1.
+    if size / 1100 > src.len() { fail .Malformed }
+    r.inflated = Vec.filled<u8>(size, 0)
+    if pix.flate.unzlib_parallel_into(src, mut r.inflated)? != size { fail .Malformed }
+    r.start = 0
+    if is_predicted {
+        let line = r.line
+        // Floats are stored as in TIFF files too.
+        let predictor: u64 = if h.depth == 32 { 3 } else { 2 }
+        std.tasks.par_for_chunks_mut(mut r.inflated, line * 64) { _, mut rows =>
+            let scratch: Vec<u8> = []
+            for y in 0..rows.len() / line {
+                pix.tiff.undo_row(mut rows[y * line..(y + 1) * line], predictor, 1, std.num.max(h.depth / 8, 1), true, mut scratch)
+            }
+        }
+    }
+}
+
+/// Row `y` of a channel that is not packed, from the file or from `inflated`.
+pub fn Rows.stored(r: view Rows, data: [u8], channel: u64, y: u64) -> [u8] {
+    let from = r.start + (channel * r.h + y) * r.line
+    data[from..from + r.line]
+}
+
+/// Unpacks a row; false if it is too short.
+pub fn Rows.unpack(r: view Rows, data: [u8], channel: u64, y: u64, mut out: [u8]) -> bool {
+    let (at, len) = r.places[channel * r.h + y]
+    pix.tiff.unpack_bits(data[at..at + len], mut out[0..r.line]) == r.line
+}

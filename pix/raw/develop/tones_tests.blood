@@ -1,0 +1,235 @@
+namespace pix.raw.develop
+
+/// A grid of tables over all of a picture that go by the light of green.
+priv fn map_over(w: u32, h: u32, rows: u64, cols: u64, points: u64, factor: (u64, u64, u64) -> f32) -> pix.raw.sensor.ToneMap {
+    let (step_x, step_y) = (w.to_f64() / cols.to_f64(), h.to_f64() / rows.to_f64())
+    let factors: Vec<f32> = Vec.from_fn(rows * cols * points) { i => factor(i / (cols * points), i / points % cols, i % points) }
+    pix.raw.sensor.ToneMap { rows, cols, points, x: step_x * 0.5 - 0.5, y: step_y * 0.5 - 0.5, step_x, step_y, factors, weights: [0.0, 1.0, 0.0, 0.0, 0.0] }
+}
+
+/// The two places around `v` among `n`, and how far it is on the way to the second.
+priv fn around(v: f64, n: u64) -> (u64, u64, f64) {
+    let held = std.num.clamp(v, 0.0, (n - 1).to_f64())
+    (held.to_u64(), std.num.min(held.to_u64() + 1, n - 1), held - held.floor())
+}
+
+/// The factor for light in linear RIMM at photosite (x, y), by the words of the DNG specification.
+priv fn plain_factor(map: pix.raw.sensor.ToneMap, light: [f64; 3], x: f64, y: f64) -> f64 {
+    let (r, g, b) = (light[0], light[1], light[2])
+    let terms = [r, g, b, std.num.min(r, std.num.min(g, b)), std.num.max(r, std.num.max(g, b))]
+    let sum: f64 = 0.0
+    for i in 0..5u64 { sum += terms[i] * map.weights[i].to_f64() }
+    let value = std.f64.pow(std.num.clamp(sum, 0.0, 1.0), map.gamma.to_f64())
+    let (point, next, part) = around(value * map.points.to_f64(), map.points)
+    let (left, right, across) = around((x - map.x) / map.step_x, map.cols)
+    let (above, below, down) = around((y - map.y) / map.step_y, map.rows)
+    let factor: f64 = 0.0
+    for (row, a) in [(above, 1.0 - down), (below, down)] {
+        for (col, b) in [(left, 1.0 - across), (right, across)] {
+            let table = (row * map.cols + col) * map.points
+            factor += a * b * (map.factors[table + point].to_f64() * (1.0 - part) + map.factors[table + next].to_f64() * part)
+        }
+    }
+    factor
+}
+
+test "factors are those of the specification" {
+    let seed: u64 = 3
+    let s = flat(4, 4, .Full, [0; 3])
+    s.gains = [2.0, 1.0, 1.5]
+    s.from_xyz = pix.raw.matrix.typical().from_xyz
+    let m = camera_to_srgb(s.from_xyz) ?? { fail pix.Error.Malformed }
+    for round in 0..300u64 {
+        let height: f32 = 1.0
+        let map = map_over(400, 300, 1 + next(mut seed) % 5, 1 + next(mut seed) % 6, 2 + next(mut seed) % 40) { _, _, _ =>
+            height = std.num.clamp(height + (next(mut seed) % 21).to_f32() * 0.01 - 0.1, 0.0, 4.0)
+            height
+        }
+        map.x += (next(mut seed) % 200).to_f64() - 100.0
+        map.exposure = (next(mut seed) % 5).to_f32() - 2.0
+        map.gamma = [1.0f32, 0.25, 0.6, 2.2, 4.0][round % 5]
+        for v in mut map.weights { v = (next(mut seed) % 50).to_f32() * 0.01 }
+        if round % 2 == 0 { map.weights[3] = 0.0; map.weights[4] = 0.0 }
+        // A pixel is as wide as three photosites and as high as two, and the picture begins at (5, 7).
+        s.tones = .Some(map.clone())
+        let t = Tones.of(s, m, (5, 7), (3.0, 2.0))? ?? { fail pix.Error.Malformed }
+        let one = [1.0f32, ROOT_ONE * ROOT_ONE][round / 2 % 2]
+        let light = Light.new(48)
+        for x in 0..48u64 {
+            light.r[x] = (next(mut seed) % 900).to_f32() * 0.001 * one
+            light.g[x] = (next(mut seed) % 900).to_f32() * 0.001 * one
+            light.b[x] = (next(mut seed) % 900).to_f32() * 0.001 * one
+        }
+        let before = [light.r.clone(), light.g.clone(), light.b.clone()]
+        let (x0, y) = (next(mut seed) % 130, next(mut seed) % 160)
+        t.apply(one, x0, y, mut light)
+        for x in 0..48u64 {
+            let wide: [f64; 3] = [0.0; 3]
+            for i in 0..27u64 {
+                let (row, c, k) = (i / 9, i / 3 % 3, i % 3)
+                wide[row] += SRGB_TO_RIMM[row * 3 + k].to_f64() * m[k * 3 + c].to_f64() * before[c][x].to_f64() * t.gain.to_f64() / one.to_f64()
+            }
+            let want = plain_factor(map, wide, 5.0 + (x0 + x).to_f64() * 3.0 + 1.0, 7.0 + y.to_f64() * 2.0 + 0.5) * t.gain.to_f64()
+            let after = [light.r[x], light.g[x], light.b[x]]
+            for c in 0..3u64 { assert (after[c].to_f64() - before[c][x].to_f64() * want).abs() < 0.002 * one.to_f64() * t.gain.to_f64() }
+        }
+    }
+}
+
+test "a map of one factor is a change of exposure" {
+    provide { std.tasks.PoolTasks } {
+        for m in [pix.raw.sensor.Mosaic.Bayer(RGGB), .XTrans(XTRANS), .Full, .Mono] {
+            let s = waves(300, 150, 10, m, 0, 0)
+            s.gains = [1.9, 1.0, 1.4]
+            for i in 0..s.samples.len() / 9 { s.samples[i * 9] = 4000 }
+            for bend in [Option<pix.raw.sensor.Bend>.None, .Some(bent(s.w, s.h, 100.0, 90.0, [even(0.99)]))] {
+                s.bend = bend.clone()
+                for want in [0u32, 100] {
+                    s.tones = .None
+                    let plain = develop_as(s, pix.Options { long_edge: want }, PLAIN)?
+                    // Two stops up and down again. The look asks for the same two stops, which the map adds.
+                    let map = map_over(s.w, s.h, 1, 1, 2) { _, _, _ => 0.25 }
+                    map.exposure = 2.0
+                    s.tones = .Some(map)
+                    assert develop_as(s, pix.Options { long_edge: want }, Look { exposure: 2.0, ..PLAIN })?.data == plain.data
+                }
+            }
+        }
+    }
+}
+
+test "a map with a curve is shown with that one and not metered" {
+    provide { std.tasks.PoolTasks } {
+        for m in [pix.raw.sensor.Mosaic.Bayer(RGGB), .XTrans(XTRANS), .Full] {
+            let map = map_over(64, 64, 1, 1, 2) { _, _, _ => 1.0 }
+            map.curve = [0.0, 0.1, 0.5, 0.8, 1.0]
+            map.exposure = 1.0
+            for counts in [0u16, 40, 400, 1000, 1100, 1900, 2000, 3900] {
+                let s = flat(64, 64, m, [counts; 3])
+                s.tones = .Some(map.clone())
+                let light = std.num.min(counts.to_f64() / 2000.0, 1.0)
+                let (k, next, part) = around(light * 4.0, 5)
+                let shown = map.curve[k].to_f64() * (1.0 - part) + map.curve[next].to_f64() * part
+                let want = (Curve.Srgb.at(shown, 1.0) * 255.0).round().to_i32()
+                for want_edge in [0u32, 16] {
+                    // The preview would have the picture much brighter.
+                    let got = develop_as(s, pix.Options { long_edge: want_edge }, Look { exposure: 1.0, metering: .Preview(0.9) })?
+                    for v in got.data { assert (v.to_i32() - want).abs() <= 1 }
+                    let plain = develop_as(s, pix.Options { long_edge: want_edge }, Look { exposure: 1.0, ..PLAIN })?
+                    for v in plain.data { assert (v.to_i32() - (Curve.Srgb.at(light, 1.0) * 255.0).round().to_i32()).abs() <= 1 }
+                }
+            }
+        }
+    }
+}
+
+test "factors by place reach every pixel without seams between bands and tiles" {
+    provide { std.tasks.PoolTasks } {
+        for m in [pix.raw.sensor.Mosaic.Bayer(RGGB), .XTrans(XTRANS), .Full] {
+            // At full size two tiles and two bands with a bend, three bands without.
+            let s = flat(560, 280, m, [1500; 3])
+            s.crop = pix.raw.sensor.Area { x: 12, y: 6, w: 530, h: 270 }
+            let map = map_over(560, 280, 3, 4, 2) { row, col, _ => 0.2 + (row * 5 + col * 7 % 4).to_f32() * 0.15 }
+            s.tones = .Some(map.clone())
+            for bend in [Option<pix.raw.sensor.Bend>.None, .Some(bent(560, 280, 100.0, 90.0, [even(0.9)]))] {
+                s.bend = bend.clone()
+                for want in [0u32, 250, 60] {
+                    let got = develop_as(s, pix.Options { long_edge: want }, PLAIN)?
+                    let n = (530 / got.w).to_f64()
+                    // X-Trans cells may begin a photosite or two into the crop.
+                    let slack = if m is .XTrans(_) && want != 0 { 2 } else { 1 }
+                    for i in 0..got.data.len() / 3 {
+                        let (x, y) = ((i % got.w.to_u64()).to_f64(), (i / got.w.to_u64()).to_f64())
+                        let factor = plain_factor(map, [0.0; 3], 12.0 + (x + 0.5) * n - 0.5, 6.0 + (y + 0.5) * n - 0.5)
+                        let level = display((1500.0 * factor).round().to_u16())
+                        for v in got.data[i * 3..i * 3 + 3] { assert (v.to_i32() - level).abs() <= slack }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "factors by brightness give one factor to all colours of a pixel" {
+    provide { std.tasks.PoolTasks } {
+        let s = flat(1000, 4, .Full, [0; 3])
+        for i in 0..4000u64 {
+            s.samples[i * 3] = (i % 1000 * 3).to_u16()
+            s.samples[i * 3 + 1] = (i % 1000 * 2).to_u16()
+            s.samples[i * 3 + 2] = (i % 1000).to_u16()
+        }
+        let map = map_over(1000, 4, 1, 1, 9) { _, _, point => 1.6 - point.to_f32() * 0.15 }
+        map.exposure = 1.0
+        // The sum of red, green and blue in RIMM, and the largest of them.
+        map.weights = [0.1, 0.4, 0.1, 0.0, 0.3]
+        s.tones = .Some(map.clone())
+        let got = develop_as(s, pix.Options {}, Look { exposure: 1.0, ..PLAIN })?
+        for x in 0..1000u64 {
+            let light = x.to_f64() / 2000.0
+            let wide: [f64; 3] = [0.0; 3]
+            for i in 0..9u64 { wide[i / 3] += SRGB_TO_RIMM[i].to_f64() * (3 - i % 3).to_f64() * light }
+            let factor = plain_factor(map, wide, x.to_f64(), 0.0)
+            for c in 0..3u64 {
+                let want = (Curve.Srgb.at((3 - c).to_f64() * light * factor, 1.0) * 255.0).round()
+                assert (got.data[x * 3 + c].to_f64() - want).abs() <= 1.0
+            }
+        }
+    }
+}
+
+test "a picture gets as bright as its preview whatever its map" {
+    provide { std.tasks.PoolTasks } {
+        let s = flat(90, 60, .Bayer(RGGB), [100; 3])
+        let map = map_over(90, 60, 1, 1, 2) { _, _, _ => 0.7 }
+        map.exposure = 3.0
+        s.tones = .Some(map)
+        for want in [0.2f32, 0.5] { assert (mean(develop_as(s, pix.Options {}, Look { exposure: 3.0, metering: .Preview(want) })?) - want).abs() < 0.01 }
+    }
+}
+
+test "maps without sense end in a picture or an error" {
+    provide { std.tasks.PoolTasks } {
+        let (nan, endless) = (0.0f64 / 0.0, 1.0f64 / 0.0)
+        for m in [pix.raw.sensor.Mosaic.Bayer(RGGB), .Full] {
+            let s = waves(90, 50, 5, m, 0, 0)
+            let good = map_over(100, 60, 2, 3, 4) { _, _, _ => 1.0 }
+            for v in [nan, endless, -endless, 1e300, -1e30, 1e-300, 0.0, -1.0] {
+                let factors = good.factors.clone()
+                for f in mut factors { f = v.to_f32() }
+                let maps = [
+                    pix.raw.sensor.ToneMap { x: v, ..good.clone() }, pix.raw.sensor.ToneMap { y: v, ..good.clone() },
+                    pix.raw.sensor.ToneMap { step_x: v, ..good.clone() }, pix.raw.sensor.ToneMap { step_y: v, ..good.clone() },
+                    pix.raw.sensor.ToneMap { gamma: v.to_f32(), ..good.clone() }, pix.raw.sensor.ToneMap { exposure: v.to_f32(), ..good.clone() },
+                    pix.raw.sensor.ToneMap { weights: [v.to_f32(); 5], ..good.clone() }, pix.raw.sensor.ToneMap { factors, ..good.clone() },
+                ]
+                for map in maps {
+                    s.tones = .Some(map.clone())
+                    for want in [0u32, 20] { if (try develop(s, pix.Options { long_edge: want })) is .Err(e) { assert e == .Malformed } }
+                }
+            }
+            // One bad factor among good ones, which the metering may never meet.
+            for v in [nan, endless, -1.0] {
+                let factors = good.factors.clone()
+                factors[5] = v.to_f32()
+                s.tones = .Some(pix.raw.sensor.ToneMap { factors, ..good.clone() })
+                assert (try develop(s, pix.Options {})) is .Err(.Malformed)
+            }
+            for (rows, cols, points) in [
+                (0u64, 3u64, 4u64), (2, 0, 4), (2, 3, 0), (24, 1, 1), (2, 3, 5), (3, 3, 4), (std.u64.MAX, 3, 4), (2, 1 << 63, 4), (1 << 62, 1 << 62, 4),
+            ] {
+                s.tones = .Some(pix.raw.sensor.ToneMap { rows, cols, points, ..good.clone() })
+                assert (try develop(s, pix.Options {})) is .Err(.Malformed)
+            }
+        }
+    }
+}
+
+test "a map too large for its places is refused" {
+    provide { std.tasks.PoolTasks } {
+        let s = waves(90, 50, 5, .Bayer(RGGB), 0, 0)
+        for (cols, points) in [(1u64, 1u64 << 23), (1 << 23, 2)] {
+            s.tones = .Some(map_over(100, 60, 1, cols, points) { _, _, _ => 1.0 })
+            assert (try develop(s, pix.Options {})) is .Err(.Unsupported)
+        }
+    }
+}

@@ -1,0 +1,132 @@
+/// The compressed samples of Kodak's DCS cameras.
+///
+/// A row is cut into segments of 256 samples that start from nothing: first the length of every difference in four
+/// bits, then the differences, in big-endian words of 16 bits that fill up from their lowest bit on. Each belongs to
+/// the sample two columns before.
+namespace pix.raw.misc
+
+priv const KODAK_SEGMENT: u64 = 256
+priv const KODAK_BAND: u64 = 16
+
+/// Samples that a segment of `n` stores: it always holds a multiple of four.
+@inline(always) @overflow(wrap)
+priv fn kodak_stored(n: u64) -> u64 { (n + 3) / 4 * 4 }
+
+/// The sum of all lengths, and other than 0 if one of them is above 12. No segment has more than 256.
+@inline(never) @overflow(wrap)
+priv fn kodak_lengths(lengths: [u8]) -> (u16, u8) {
+    let sum: u16 = 0
+    let over: u8 = 0
+    for b in lengths {
+        let (low, high) = (b & 15, b >> 4)
+        sum += (low + high).to_u16()
+        over |= std.num.max(std.num.max(low, high), 12) - 12
+    }
+    (sum, over)
+}
+
+/// Bytes of the segment at `at` with `n` stored samples, or `.None` if it does not lie inside.
+@overflow(wrap)
+priv fn kodak_segment(data: [u8], at: u64, n: u64) -> Option<u64> {
+    if at + n / 2 > data.len() { return .None }
+    let (sum, over) = kodak_lengths(data[at..at + n / 2])
+    // A length that cannot be marks a segment of plain samples.
+    let head: u64 = if n % 8 == 4 { 2 } else { 0 }
+    let used = if over != 0 { n / 8 * 12 + (if n % 8 != 0 { 12u64 } else { 0 }) } else { n / 2 + head + (std.num.max(sum.to_u64(), head * 8) - head * 8 + 31) / 32 * 4 }
+    if used > data.len() - at { .None } else { .Some(used) }
+}
+
+/// 49 bits or more from bit `pos` of the differences on, the first one lowest. Past the end follow zeros.
+@inline(always) @overflow(wrap)
+priv fn kodak_bits(data: [u8], pos: u64) -> u64 {
+    let v = pix.raw.stream.eight_bytes(data, (pos >> 4) * 2)
+    ((v & 0x00ff_00ff_00ff_00ff) << 8 | (v >> 8 & 0x00ff_00ff_00ff_00ff)) >> (pos & 15)
+}
+
+/// The difference of `n` bits at the bottom of `bits`.
+@inline(always) @overflow(wrap)
+priv fn low_difference(bits: u64, n: u64) -> u32 {
+    let all = (1u32 << n.to_u32()) - 1
+    let v = bits.to_u32() & all
+    // Without its top bit it is negative.
+    v - (if v <= all >> 1 { all } else { 0 })
+}
+
+/// Reads the segment at the start of `data` through `curve`.
+@inline(never) @overflow(wrap)
+priv fn kodak_segment_into(data: [u8], curve: view [u16; 4096], mut out: [u16]) {
+    let n = kodak_stored(out.len())
+    let lengths = data[..n / 2]
+    if kodak_lengths(lengths).1 != 0 {
+        kodak_plain(data, curve, mut out)
+        return
+    }
+    let bits = data[n / 2..]
+    let pos: u64 = 0
+    let (even, odd) = (0u32, 0u32)
+    let i: u64 = 0
+    while i + 4 <= out.len() {
+        let v = kodak_bits(bits, pos)
+        let (p, q) = (lengths[i / 2].to_u64(), lengths[i / 2 + 1].to_u64())
+        let (n0, n1, n2, n3) = (p & 15, p >> 4, q & 15, q >> 4)
+        even += low_difference(v, n0)
+        out[i] = curve[(even & 4095).to_u64()]
+        odd += low_difference(v >> n0, n1)
+        out[i + 1] = curve[(odd & 4095).to_u64()]
+        even += low_difference(v >> (n0 + n1), n2)
+        out[i + 2] = curve[(even & 4095).to_u64()]
+        odd += low_difference(v >> (n0 + n1 + n2), n3)
+        out[i + 3] = curve[(odd & 4095).to_u64()]
+        pos += n0 + n1 + n2 + n3
+        i += 4
+    }
+    while i < out.len() {
+        let len = (lengths[i / 2] >> (i % 2 * 4).to_u8() & 15).to_u64()
+        let d = low_difference(kodak_bits(bits, pos), len)
+        if i % 2 == 0 { even += d } else { odd += d }
+        out[i] = curve[((if i % 2 == 0 { even } else { odd }) & 4095).to_u64()]
+        pos += len
+        i += 1
+    }
+}
+
+priv fn word_at(data: [u8], at: u64) -> u64 { if at + 2 <= data.len() { be16(data, at) } else { 0 } }
+
+/// A segment of plain samples: of eight, the first two are spread over the top bits of the other six.
+priv fn kodak_plain(data: [u8], curve: view [u16; 4096], mut out: [u16]) {
+    for i in 0..out.len() {
+        let at = i / 8 * 12
+        let k = at + i % 8 * 2
+        let v = if i % 8 > 1 { word_at(data, k - 4) & 4095 } else { word_at(data, k) >> 12 << 8 | word_at(data, k + 4) >> 12 << 4 | word_at(data, k + 8) >> 12 }
+        out[i] = curve[v]
+    }
+}
+
+/// Decodes `h` rows of `w` samples. Fails if a segment lies outside the data.
+priv fn kodak_rows(data: [u8], curve: view [u16; 4096], w: u64, h: u64) -> Vec<u16> needs { std.tasks.Tasks } fails { pix.Error } {
+    // Half a byte for the length of each sample is the least they take.
+    if w * h / 2 > data.len() { fail .Malformed }
+    let across = (w + KODAK_SEGMENT - 1) / KODAK_SEGMENT
+    let starts: Vec<u64> = Vec.with_capacity(h * across)
+    let at: u64 = 0
+    for _ in 0..h {
+        let x: u64 = 0
+        while x < w {
+            starts.push(at)
+            let .Some(used) = kodak_segment(data, at, kodak_stored(std.num.min(w - x, KODAK_SEGMENT))) else { fail .Malformed }
+            at += used
+            x += KODAK_SEGMENT
+        }
+    }
+    let out = Vec.filled<u16>(w * h, 0)
+    std.tasks.par_for_chunks_mut<u16>(mut out.view_of_mut(), w * KODAK_BAND) { band, mut chunk =>
+        for i in 0..chunk.len() / w {
+            for k in 0..across {
+                let x = k * KODAK_SEGMENT
+                let from = starts[(band * KODAK_BAND + i) * across + k]
+                kodak_segment_into(data[from..], curve, mut chunk[i * w + x..i * w + std.num.min(x + KODAK_SEGMENT, w)])
+            }
+        }
+    }
+    out
+}

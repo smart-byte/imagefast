@@ -1,0 +1,196 @@
+/// Samsung files: SRW.
+namespace pix.raw.misc
+
+/// Where the table of row offsets starts, in the directory of the samples.
+priv const TAG_SRW_ROWS: u16 = 0xa010
+/// A tag of the note that points to a directory of its own, which holds a JPEG.
+priv const TAG_SRW_PREVIEW_DIR: u16 = 0x35
+priv const TAG_SRW_JPEG: u16 = 0x201
+priv const TAG_SRW_JPEG_BYTES: u16 = 0x202
+/// Numbers that the maker note adds to the levels and gains after them.
+priv const TAG_SRW_ADDED: u16 = 0xa020
+priv const TAG_SRW_GAINS: u16 = 0xa021
+priv const TAG_SRW_BLACK: u16 = 0xa028
+
+/// What the files do not tell about a sensor, or tell wrongly.
+@derive(Copy)
+priv struct SrwBody { lit: Lit, tile: [u8; 4] }
+
+priv const SRW_BODIES: [SrwBody; 10] = [
+    // NX5, NX10, NX11 and NX100.
+    SrwBody { lit: Lit { w: 4704, h: 3124, x: 8, y: 8, wide: 4688, high: 3116 }, tile: [2, 1, 1, 0] },
+    // NX20, NX200, NX210, NX1000 and NX1100.
+    SrwBody { lit: Lit { w: 5632, h: 3720, x: 44, y: 2, wide: 5530, high: 3694 }, tile: [1, 0, 2, 1] },
+    // NX2000.
+    SrwBody { lit: Lit { w: 5536, h: 3714, x: 0, y: 0, wide: 5536, high: 3696 }, tile: [1, 0, 2, 1] },
+    // NX30, NX300 and EK-GN120.
+    SrwBody { lit: Lit { w: 5546, h: 3714, x: 0, y: 0, wide: 5536, high: 3696 }, tile: [1, 0, 2, 1] },
+    // NX3300. The NX3000 has the same size but shows less.
+    SrwBody { lit: Lit { w: 5600, h: 3714, x: 64, y: 18, wide: 5536, high: 3696 }, tile: [1, 0, 2, 1] },
+    // NX mini.
+    SrwBody { lit: Lit { w: 5664, h: 3710, x: 96, y: 18, wide: 5544, high: 3692 }, tile: [0, 1, 1, 2] },
+    // NX1 and NX500.
+    SrwBody { lit: Lit { w: 6496, h: 4336, x: 0, y: 0, wide: 6496, high: 4336 }, tile: [1, 0, 2, 1] },
+    // EX1.
+    SrwBody { lit: Lit { w: 3688, h: 2780, x: 0, y: 2, wide: 3682, high: 2760 }, tile: [0, 1, 1, 2] },
+    // WB2000.
+    SrwBody { lit: Lit { w: 3728, h: 2781, x: 0, y: 2, wide: 3718, high: 2778 }, tile: [0, 1, 1, 2] },
+    // EX2F.
+    SrwBody { lit: Lit { w: 4176, h: 3058, x: 24, y: 16, wide: 4040, high: 3029 }, tile: [0, 1, 1, 2] },
+]
+
+priv const EX2F_WIDTH: u64 = 4176
+
+priv const NX3000: Lit = Lit { w: 5600, h: 3714, x: 92, y: 38, wide: 5456, high: 3634 }
+
+/// The directory of the samples: one of the first two below the first directory.
+priv fn srw_raw(first: pix.ifd.Directory) -> Option<pix.ifd.Directory> {
+    let e = first.find(TAG_CHILDREN)?
+    for i in 0..2u64 {
+        if first.tiff.uint(e, i) is .Some(at) {
+            if first.tiff.directory(at) is .Some(d) {
+                let kind = d.number(TAG_COMPRESSION) ?? 0
+                if kind >= 32769 && kind <= 32773 { return .Some(d) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn srw_sniff(first: pix.ifd.Directory) -> bool { first.text(TAG_MAKE).starts_with("SAMSUNG") && srw_raw(first).is_some() }
+
+/// How the samples are stored: packed or in one of three compressions.
+@derive(Copy)
+priv enum SrwCoding {
+    Packed(pix.raw.packed.Rows),
+    /// Blocks of 16 samples. A table at this place in the file tells where each row starts.
+    Rows(u64),
+    /// One stream of differences.
+    Stream,
+    /// Blocks again, in rows that can only be found one after the other.
+    Blocks,
+}
+
+priv fn srw_coding(d: pix.ifd.Directory, claimed: u64, w: u64, h: u64) -> SrwCoding fails { pix.Error } {
+    match d.number(TAG_COMPRESSION) ?? 0 {
+        32770 => if d.number(TAG_SRW_ROWS) is .Some(table) { return .Rows(table) },
+        32772 => return .Stream,
+        32773 => {
+            if w % 16 != 0 { fail .Unsupported }
+            return .Blocks
+        },
+        _ => {},
+    }
+    // Only the EX2F counts in steps of a half.
+    if claimed == w * h * 2 { return .Packed(pix.raw.packed.Rows { packing: .Little(if w == EX2F_WIDTH { 1 } else { 0 }) }) }
+    if claimed * 2 != w * h * 3 { fail .Unsupported }
+    .Packed(fitted(if w == SRW_BODIES[0].lit.w { .High(12) } else { .Low(12) }, w)?)
+}
+
+priv fn srw_samples(d: pix.ifd.Directory, w: u64, h: u64, top: u16) -> Vec<u16> needs { std.tasks.Tasks } fails { pix.Error } {
+    let s = strips_of(d)?
+    let all = d.tiff.data
+    let data = samples_from(all, s.at)?
+    match srw_coding(d, s.len, w, h)? {
+        .Packed(p) => pix.raw.packed.unpack(data, p, w, h)?,
+        .Rows(table) => srw1_unpack(all, table, data, w, h)?,
+        .Stream => {
+            let stream = pix.raw.stream.Stream { data, claimed: s.len, w, h, chain: .Two, start: [[0; 4]; 2] }
+            stream.decode([(h, pix.raw.stream.Table.of(srw2_codes())?)])?
+        },
+        .Blocks => srw3_unpack(data, s.len, w, h, top)?,
+    }
+}
+
+/// The one table of the second compression: code, its length and the bits of difference that it stands for.
+priv fn srw2_codes() -> Vec<pix.raw.stream.Word> {
+    let words: [(u32, u32, u32); 14] = [
+        (0, 3, 4), (1, 3, 7), (1, 2, 6), (2, 2, 5), (12, 4, 3), (52, 6, 0), (106, 7, 9),
+        (214, 8, 10), (430, 9, 11), (862, 10, 12), (863, 10, 13), (27, 5, 1), (14, 4, 8), (15, 4, 2),
+    ]
+    [pix.raw.stream.Word { code: c, len, size } for (c, len, size) in words]
+}
+
+/// Means of the columns beside the picture, for each place of a tile. `.None` if they hold nothing.
+@overflow(wrap)
+priv fn masked_black(samples: [u16], f: Lit) -> Option<[u16; 4]> {
+    let (sum, n): ([u64; 4], [u64; 4]) = ([0; 4], [0; 4])
+    let zeros: u64 = 0
+    for y in f.y..f.y + f.high {
+        for (from, to) in [(0u64, f.x), (f.x + f.wide, f.w)] {
+            for x in from..to {
+                let v = samples[y * f.w + x].to_u64()
+                let place = (y & 1) * 2 | (x & 1)
+                sum[place] += v
+                n[place] += 1
+                if v == 0 { zeros += 1 }
+            }
+        }
+    }
+    if zeros >= n[0] { return .None }
+    .Some([(sum[0] / n[0]).to_u16(), (sum[1] / n[1]).to_u16(), (sum[2] / n[2]).to_u16(), (sum[3] / n[3]).to_u16()])
+}
+
+/// The maker note, a directory from the first byte on, whose offsets count from there too.
+priv fn srw_note(first: pix.ifd.Directory) -> Option<pix.ifd.Directory> {
+    let t = rebased(first.tiff, first.maker_note()?.at, first.tiff.big_endian)
+    let count = t.u16_at(0)?.to_u64()
+    if 2 + count * 12 > t.data.len() { return .None }
+    .Some(pix.ifd.Directory { tiff: t, at: 2, count, next: 0 })
+}
+
+/// The JPEG in the directory that the note points to. Its offsets count from the start of the note.
+priv fn srw_preview(first: pix.ifd.Directory) -> Option<(u64, u64)> {
+    if !first.text(TAG_MAKE).starts_with("SAMSUNG") { return .None }
+    let base = first.maker_note()?.at
+    let p = srw_note(first)?.child(TAG_SRW_PREVIEW_DIR)?
+    let from = base + p.number(TAG_SRW_JPEG)?
+    .Some((from, from + p.number(TAG_SRW_JPEG_BYTES)?))
+}
+
+/// Four values of the note without the numbers added to them.
+priv fn srw_four(note: pix.ifd.Directory, tag: u16) -> [u64; 4] {
+    let (v, added) = (four(note, tag) ?? [0; 4], four(note, TAG_SRW_ADDED) ?? [0; 4])
+    for i in 0..4u64 { v[i] = v[i].saturating_sub(added[i]) }
+    v
+}
+
+/// What is known of a sensor by its size.
+priv fn srw_body(first: pix.ifd.Directory, w: u64, h: u64) -> SrwBody {
+    if w == NX3000.w && h == NX3000.h && first.text(TAG_MODEL) == "NX3000" { return SrwBody { lit: NX3000, tile: [1, 0, 2, 1] } }
+    for b in SRW_BODIES { if b.lit.w == w && b.lit.h == h { return b } }
+    SrwBody { lit: Lit { w, h, x: 0, y: 0, wide: w, high: h }, tile: [1, 0, 2, 1] }
+}
+
+priv fn srw_frame(first: pix.ifd.Directory) -> pix.raw.sensor.Frame fails { pix.Error } {
+    let d = srw_raw(first) ?? { fail .Malformed }
+    let (w, h) = size_of(d)?
+    let _ = srw_coding(d, strips_of(d)?.len, w, h)?
+    framed_by(area_of(srw_body(first, w, h).lit), w, h, first.orientation())
+}
+
+priv fn srw_read(first: pix.ifd.Directory, f: pix.raw.sensor.Frame) -> pix.raw.sensor.Sensor needs { std.tasks.Tasks } fails { pix.Error } {
+    let d = srw_raw(first) ?? { fail .Malformed }
+    let top: u16 = if d.number(TAG_BITS) == .Some(14) { 16383 } else { 4095 }
+    let samples = srw_samples(d, f.w, f.h, top)?
+    let camera = camera_of(first.text(TAG_MAKE), first.text(TAG_MODEL))
+    let body = srw_body(first, f.w, f.h)
+    let (balance, black): ([u64; 4], [u16; 4]) = ([0; 4], [0; 4])
+    if srw_note(first) is .Some(note) {
+        balance = srw_four(note, TAG_SRW_GAINS)
+        black = placed(body.tile, srw_four(note, TAG_SRW_BLACK))
+    }
+    if f.w == SRW_BODIES[0].lit.w && f.h == SRW_BODIES[0].lit.h { black = masked_black(samples, body.lit) ?? black }
+    pix.raw.sensor.Sensor {
+        w: f.w.to_u32(),
+        h: f.h.to_u32(),
+        samples,
+        mosaic: .Bayer(body.tile),
+        crop: f.crop,
+        black,
+        white: if camera.white != 0 { camera.white } else { top },
+        gains: gains_of(balance[0].to_f64(), balance[1].to_f64(), balance[3].to_f64()),
+        from_xyz: camera.from_xyz,
+        orientation: f.orientation,
+    }
+}

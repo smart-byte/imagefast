@@ -1,0 +1,11 @@
+/// Times `decode FILE` for WebP, in the command-line form of the reference tools.
+Package {
+    name: "pix.webp.bench"
+    entry: "pix.webp.bench.main"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.webp", caps: [.Scheduler] }
+        Dep { name: "pix.harness", caps: [.Fs, .Stdio, .Scheduler] }
+    ]
+}

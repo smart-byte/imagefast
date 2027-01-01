@@ -1,0 +1,11 @@
+/// AV1 encoding of still pictures: one key frame with 8 bits per sample, in 4:2:0 or monochrome.
+Package {
+    name: "pix.av1.encode"
+    caps: [.Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.av1", caps: [.Scheduler] }
+        Dep { name: "pix.color", caps: [.Scheduler] }
+        Dep { name: "pix.simd" }
+    ]
+}

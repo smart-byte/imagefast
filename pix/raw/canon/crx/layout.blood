@@ -1,0 +1,228 @@
+/// CR3: what stands in front of the samples of a CRX picture, the box CMP1 and the list of tiles, planes and
+/// bands, and the size that follows from it for every band.
+namespace pix.raw.canon
+
+priv const TILE_MARK: u16 = 0xFF01
+priv const PLANE_MARK: u16 = 0xFF02
+priv const BAND_MARK: u16 = 0xFF03
+/// Added to the marks by files whose quantiser changes from place to place.
+priv const LATER: u16 = 0x10
+
+/// Photosites a byte may stand for. Even pictures of darkness need more than a tenth of a bit for each.
+priv const DENSEST: u64 = 256
+/// Wavelet pictures smaller than this in either direction are not made by any camera.
+priv const SMALLEST: u64 = 16
+
+@derive(Copy)
+priv struct CrxFormat {
+    w: u64,
+    h: u64,
+    tile_w: u64,
+    tile_h: u64,
+    /// Bits of a photosite, and those that the planes of `mixed` files are put together with.
+    bits: u32,
+    mixed_bits: u32,
+    /// Colours of the first four photosites: 0 RGGB, 1 GRBG, 2 GBRG, 3 BGGR. The planes hold red, green, green
+    /// and blue in any case, and place `i` of a cell takes its samples from plane `i ^ colors`.
+    colors: u32,
+    /// The planes hold a brightness, two colour differences and the difference of the greens.
+    mixed: bool,
+    /// Wavelet levels, 0 for lossless files.
+    levels: u64,
+    /// Bytes of the list of tiles, planes and bands.
+    head: u64,
+}
+
+/// Where the coefficients of a band or the samples of a lossless plane are, and how many.
+@derive(Copy)
+priv struct Band {
+    from: u64,
+    to: u64,
+    w: u64,
+    h: u64,
+    /// Columns at the left that only serve the edge towards a neighbouring tile.
+    lead: u16,
+    /// 1 for the finest level; 0 for a lossless plane.
+    level: u16,
+    /// Coefficients are multiples of `base` plus an eighth of `factor` times the tile's own steps.
+    base: i32,
+    factor: i32,
+    /// Predicted from its neighbours like a lossless plane.
+    predicted: bool,
+}
+
+/// A part of the picture, coded on its own. Positions and sizes count photosites.
+priv struct CrxTile {
+    x: u64,
+    y: u64,
+    w: u64,
+    h: u64,
+    /// The packed quantiser steps, empty when every band has one for all.
+    steps_from: u64,
+    steps_to: u64,
+    /// The bands of the first plane, then those of the others.
+    bands: Vec<Band>,
+}
+
+priv fn word(d: [u8], at: u64) -> u64 { std.bytes.load_u32_be(d, at).to_u64() }
+
+/// Reads the content of CMP1.
+priv fn crx_format(box: [u8]) -> CrxFormat fails { pix.Error } {
+    if box.len() < 36 { fail .Malformed }
+    let version = std.bytes.load_u16_be(box, 4)
+    if version != 0x100 && version != 0x200 { fail .Unsupported }
+    let bits = box[24].to_u32()
+    let mixed = match box[26] >> 4 { 0 => false, 3 => true, _ => fail .Unsupported }
+    let f = CrxFormat {
+        w: word(box, 8), h: word(box, 12), tile_w: word(box, 16), tile_h: word(box, 20), bits, mixed_bits: bits,
+        colors: (box[25] & 15).to_u32(), mixed, levels: (box[26] & 15).to_u64(), head: word(box, 28),
+    }
+    // Longer boxes can name another depth for the planes of mixed files.
+    if box.len() > 84 && box[32] >> 7 == 1 && box[56] & 0x40 != 0 { f.mixed_bits = box[84].to_u32() }
+    if box[25] >> 4 != 4 || f.colors > 3 || f.levels > 3 { fail .Unsupported }
+    // Cameras mix the planes of wavelet files only, and the lossless decoder does not undo it.
+    if mixed && f.levels == 0 { fail .Unsupported }
+    if bits < 8 || bits > 15 || f.mixed_bits < 8 || f.mixed_bits > 15 { fail .Unsupported }
+    if f.w == 0 || f.h == 0 || f.w > 65535 || f.h > 65535 || f.tile_w == 0 || f.tile_h == 0 { fail .Malformed }
+    // The planes take every second photosite of every second row.
+    if (f.w | f.h | f.tile_w | f.tile_h) & 1 != 0 { fail .Malformed }
+    f
+}
+
+/// How a line of samples splits into low and high coefficients at one level.
+@derive(Copy)
+priv struct Split { low: u64, high: u64, lead: u16 }
+
+/// The splits of a line of `n` samples from the finest level on. Towards a neighbour the bands go on for
+/// as long as samples of this tile depend on them, and low bands that split again have an odd length there.
+priv fn splits(n: u64, levels: u64, before: bool, after: bool) -> [Split; 3] {
+    let out = [Split { low: 0, high: 0, lead: 0 }; 3]
+    let need = n
+    let lead: u16 = if before { 1 } else { 0 }
+    for k in 0..3u64 {
+        let high = if after { need / 2 + 1 } else { need / 2 }
+        let low = if !after { need - high } else if k + 1 < levels { high | 1 } else { high }
+        out[k] = Split { low, high: high + lead.to_u64(), lead }
+        need = low
+    }
+    out
+}
+
+/// Reads the headers one after another.
+@derive(Copy)
+priv struct Heads { data: [u8], at: u64, end: u64 }
+
+/// The place of the next header, which must have this mark, alone or with `LATER` added.
+priv fn next_head(mut s: Heads, mark: u16) -> u64 fails { pix.Error } {
+    if s.at + 12 > s.end { fail .Malformed }
+    let at = s.at
+    let found = std.bytes.load_u16_be(s.data, at)
+    if found != mark && found != mark + LATER { fail .Malformed }
+    let size = std.bytes.load_u16_be(s.data, at + 2).to_u64()
+    if size != 8 && !(size == 16 && found != mark) { fail .Malformed }
+    s.at += 4 + size
+    if s.at > s.end { fail .Malformed }
+    at
+}
+
+/// The tiles of the picture `data`, whose size has been checked before anything depends on it.
+priv fn crx_tiles(data: [u8], f: CrxFormat) -> Vec<CrxTile> fails { pix.Error } {
+    let count = (pix.Options {}).admit(f.w.to_u32(), f.h.to_u32())?
+    if f.head > data.len() || count / DENSEST > data.len() { fail .Malformed }
+    let heads = Heads { data, at: 0, end: f.head }
+    let tiles: Vec<CrxTile> = []
+    let at = f.head
+    let y: u64 = 0
+    while y < f.h {
+        let x: u64 = 0
+        while x < f.w {
+            let t = next_head(mut heads, TILE_MARK)?
+            let size = word(data, t + 4)
+            if size > data.len() - at { fail .Malformed }
+            let tile = CrxTile {
+                x, y, w: std.num.min(f.tile_w, f.w - x), h: std.num.min(f.tile_h, f.h - y),
+                steps_from: at, steps_to: at, bands: [],
+            }
+            let planes = at
+            if heads.at - t == 20 {
+                tile.steps_to = at + word(data, t + 12)
+                planes = tile.steps_to + std.bytes.load_u16_be(data, t + 16).to_u64()
+            }
+            at += size
+            if tile.steps_to > at || planes > at { fail .Malformed }
+            push_planes(mut tile, mut heads, f, planes, at)?
+            tiles.push(tile)
+            x += f.tile_w
+        }
+        y += f.tile_h
+    }
+    tiles
+}
+
+/// Adds the bands of a tile's four planes, which lie between `from` and `end`.
+priv fn push_planes(mut tile: CrxTile, mut heads: Heads, f: CrxFormat, from: u64, end: u64) fails { pix.Error } {
+    let across = splits(tile.w / 2, f.levels, tile.x > 0, tile.x + tile.w < f.w)
+    let down = splits(tile.h / 2, f.levels, false, false)
+    // Cameras put wavelet tiles side by side only, so how those above each other overlap is not known.
+    if f.levels > 0 && (std.num.min(tile.w, tile.h) < SMALLEST || tile.h < f.h) { fail .Unsupported }
+    let at = from
+    for _ in 0..4u64 {
+        let p = next_head(mut heads, PLANE_MARK)?
+        let size = word(heads.data, p + 4)
+        if size > end - at { fail .Malformed }
+        let flags = heads.data[p + 8]
+        // Lossless planes with dropped low bits, and planes without prediction, occur in films only.
+        if flags & 7 != 0 || flags & 8 == 0 { fail .Unsupported }
+        let stop = at + size
+        for i in 0..1 + 3 * f.levels {
+            let b = next_band(mut heads, at, stop)?
+            at = b.next
+            let band = b.band
+            band.predicted = i == 0
+            if f.levels == 0 {
+                band.w = tile.w / 2
+                band.h = tile.h / 2
+            } else {
+                // The coarsest level comes first: its low band, then of every level the bands high across,
+                // high down, and high in both directions.
+                let level = if i == 0 { f.levels } else { f.levels - (i - 1) / 3 }
+                let kind = if i == 0 { 0 } else { (i - 1) % 3 + 1 }
+                let sx = across[level - 1]
+                let sy = down[level - 1]
+                band.level = level.to_u16()
+                if kind & 1 == 1 { band.w = sx.high; band.lead = sx.lead } else { band.w = sx.low }
+                if kind & 2 == 2 { band.h = sy.high } else { band.h = sy.low }
+            }
+            tile.bands.push(band)
+        }
+        at = stop
+    }
+}
+
+@derive(Copy)
+priv struct Placed { band: Band, next: u64 }
+
+/// The next band, whose bytes begin at `at` and end before `stop`. The size is left to the caller.
+priv fn next_band(mut heads: Heads, at: u64, stop: u64) -> Placed fails { pix.Error } {
+    let b = next_head(mut heads, BAND_MARK)?
+    let d = heads.data
+    let size = word(d, b + 4)
+    if size > stop - at { fail .Malformed }
+    let band = Band { from: at, to: at, w: 0, h: 0, lead: 0, level: 0, base: 1, factor: 0, predicted: false }
+    let unused: u64 = 0
+    if heads.at - b == 20 {
+        band.factor = std.bytes.load_u16_be(d, b + 10).to_i32()
+        band.base = word(d, b + 12).to_i32()
+        if band.factor == 0 { band.base = std.num.clamp(band.base, 1, LARGEST_STEP) }
+        unused = std.bytes.load_u16_be(d, b + 16).to_u64()
+    } else {
+        let bits = word(d, b + 8)
+        // A quantiser that changes with every row occurs in films only.
+        if bits >> 27 & 1 != 0 { fail .Unsupported }
+        band.base = step_of((bits >> 19 & 255).to_i32())
+        unused = bits & 0x7FFFF
+    }
+    if unused > size { fail .Malformed }
+    band.to = at + size - unused
+    Placed { band, next: at + size }
+}

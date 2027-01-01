@@ -1,0 +1,218 @@
+/// Pictures at 1/2, 1/4 and 1/8 of the size: which frames give them without being decoded in full, and how. The
+/// transforms give the means of neighbours at once.
+namespace pix.jxl
+
+/// By how many halves to reduce a frame's own samples so that the picture comes out at `1 / (1 << level)`. 0 if the frame
+/// has to be decoded in full: something is drawn into it, it does not fill the picture, or its samples are enlarged
+/// (they are sharpened for that, so they are not means of the picture's).
+priv fn level_of_frame(f: Frame, head: Header, level: u64) -> u64 {
+    // Colours count by their alpha when pixels are averaged, which is unknown here. Grain that is averaged over few
+    // pixels remains, and it needs the full size.
+    if f.upsampling != 1 || (level == 1 && f.has(FLAG_NOISE)) || needs_canvas(f) || f.has(FLAG_PATCHES | FLAG_SPLINES) { return 0 }
+    if head.alpha().is_some() || !takes_no_extras(f, head) || !averages_well(head) { return 0 }
+    level
+}
+
+/// Whether means of XYB are about those of the picture's samples. They are not where a curve is much steeper than a cube
+/// root, nor if a file has its own colours for XYB, which may be far out of range.
+priv fn averages_well(head: Header) -> bool {
+    !head.xyb || (head.output().transfer != .Pq && head.transform.opsin == Transform {}.opsin)
+}
+
+/// The frame as it is drawn at `1 / (1 << level)` of its size.
+priv fn small_frame(f: Frame, level: u64) -> Frame {
+    let (w, h) = (div_up(f.w, 1 << level), div_up(f.h, 1 << level))
+    let k = Filters { gaborish: f.filters.gaborish && level < 3, epf_iterations: 0 }
+    for c in 0..3 {
+        let (a, b) = (f.filters.gaborish_weights[2 * c], f.filters.gaborish_weights[2 * c + 1])
+        let sum = 1.0 + 4.0 * (a + b)
+        let (near, far) = (a / sum * BLUR_NEAR[level & 3], b / sum * BLUR_FAR[level & 3])
+        let middle = 1.0 - 4.0 * (near + far)
+        k.gaborish_weights[2 * c] = near / middle
+        k.gaborish_weights[2 * c + 1] = far / middle
+    }
+    Frame { level, w, h, full_w: w, full_h: h, filters: k }
+}
+
+/// What is left of the weights of the blur for samples that stand for squares of 1, 2, 4 and 8.
+priv const BLUR_NEAR: [f32; 4] = [1.0, 0.375, 0.15, 0.0]
+priv const BLUR_FAR: [f32; 4] = [1.0, 0.15, 0.03, 0.0]
+
+/// The picture from a frame whose samples are halved `level` times.
+priv fn small_picture(
+    data: [u8], s: Sections, f: Frame, level: u64, head: Header, move opened: Opened, low: Option<Layer>, full: Packing, options: pix.Options,
+) -> pix.Raster needs { std.tasks.Tasks } fails { pix.Error } {
+    let v = small_frame(f, level)
+    let p = Packing { w: v.w, h: v.h, ..full.clone() }
+    let small = if f.modular { squeezed_picture(data, s, f, v, head, move opened, p)? }
+    else if level == 3 && f.full_planes() { low_picture(data, s, f, head, move opened, low, p)? }
+    else { direct_bytes(data, s, f, v, head, move opened, low, p, [])? }
+    reduce(move small, options.reduction(v.w.to_u32(), v.h.to_u32()).to_u64())
+}
+
+/// The picture from the image at 1/8 of the size alone.
+priv fn low_picture(
+    data: [u8], s: Sections, f: Frame, head: Header, move opened: Opened, low: Option<Layer>, p: Packing,
+) -> pix.Raster needs { std.tasks.Tasks } fails { pix.Error } {
+    let coarse = read_coarse_all(data, s, f, mut opened, low)?.coarse
+    let (w, h) = f.blocks()
+    let view = Frame { w, h, full_w: w, full_h: h, subsampling: f.subsampling }
+    let l = Layer { w, h }
+    for c in 0..3 { l.planes.push(stretch(std.mem.take(mut coarse.low[c]), view, c)) }
+    for _e in head.extras { l.planes.push([]) }
+    paint_layer(mut l, paint_of(head, f)?, [])
+    finish(l, head, p)?
+}
+
+/// How many passes are needed at `1 / (1 << level)` of the size. Those that are said to be enough for it lack too much, so
+/// it takes the ones for twice the size.
+priv fn passes_for(p: Passes, level: u64) -> u64 {
+    for i in 0..p.downsample.len() { if p.downsample[i] <= 1 << (level - 1) { return p.last[i] + 1 } }
+    p.count
+}
+
+/// What becomes of each of the `n` frequencies when neighbours are averaged `level` times: the frequency it then looks
+/// like, and its share of that.
+priv fn folding(n: u64, level: u64) -> Vec<(u64, f32)> {
+    let out: Vec<(u64, f32)> = []
+    for first in 0..n {
+        let (k, m, share) = (first, n, 1.0f64)
+        for _i in 0..level {
+            let cos = (k.to_f64() * std.f64.PI / (2 * m).to_f64()).cos()
+            if 2 * k < m {
+                share *= cos
+            } else {
+                // Exactly half way nothing is left.
+                share *= if 2 * k == m { 0.0 } else { -cos }
+                k = if 2 * k == m { 0 } else { m - k }
+            }
+            m /= 2
+        }
+        out.push((k, share.to_f32()))
+    }
+    out
+}
+
+/// The places and step sizes of the coefficients of smaller blocks. Blocks that are transformed in another way keep
+/// theirs, and so do planes that are reduced differently in both directions.
+priv fn fold(fine: Fine, cuts: [(u64, u64); 3]) -> Vec<Vec<Slot>> {
+    let last = fine.passes[fine.passes.len() - 1].scans.view_of()
+    let out: Vec<Vec<Slot>> = []
+    for i in 0..last.len() {
+        let (t, (lx, ly)) = (i / 3, cuts[i % 3])
+        if TABLE_ORDERS[t] == 1 || lx != ly {
+            out.push(last[i].clone())
+            continue
+        }
+        let (rows, cols) = TABLE_SIZES[t]
+        let side = cols * 8
+        let (down, across) = (folding(rows * 8, lx), folding(side, lx))
+        let slots: Vec<Slot> = Vec.with_capacity(last[i].len())
+        for slot in last[i] {
+            let ((y, a), (x, b)) = (down[slot.at.to_u64() / side], across[slot.at.to_u64() % side])
+            slots.push(Slot { at: (y * side + x).to_u32(), step: slot.step * a * b })
+        }
+        out.push(move slots)
+    }
+    out
+}
+
+/// Like `put_block`, for samples that stand for squares of `1 << lx` by `1 << ly`.
+priv fn put_small_block(
+    shape: Shape, id: u8, lifts: Lifts, low: [f32], low_w: u64, reach: u64, cut: (u64, u64), mut x: [f32], mut bench: Workbench, mut out: [f32],
+    stride: u64,
+) {
+    let (lx, ly) = cut
+    if shape.area() == 1 {
+        let (w, h) = (8u64 >> lx, 8u64 >> ly)
+        if reach == 0 {
+            for y in 0..h { std.slice.fill(mut out[y * stride..y * stride + w], low[0]) }
+            return
+        }
+        x[0] = low[0]
+        if shape.method == .Dct && lx == ly {
+            idct_cut(x, 8, h, w, reach, mut bench, mut out, stride)
+        } else {
+            let full: [f32; 64] = [0.0; 64]
+            special_block(shape.method, ((id + 2) & 3).to_u64(), x, mut full, 8)
+            mean_block(full, lx, ly, mut out, stride)
+        }
+    } else {
+        let side = std.num.max(shape.rows, shape.cols) * 8
+        let lowest: [f32; 1024] = [0.0; 1024]
+        let (rows, cols) = (std.num.min(shape.rows, shape.cols), side / 8)
+        lift(lifts, low, low_w, shape.rows, shape.cols, mut lowest, cols)
+        for j in 0..rows { for i in 0..cols { x[j * side + i] += lowest[j * cols + i] } }
+        idct_cut(x, side, shape.rows * 8 >> ly, shape.cols * 8 >> lx, std.num.max(reach, side / 8), mut bench, mut out, stride)
+    }
+    std.slice.fill(mut x, 0.0)
+}
+
+@overflow(wrap)
+priv fn mean_block(full: [f32; 64], lx: u64, ly: u64, mut out: [f32], stride: u64) {
+    let share = 1.0 / (1u64 << (lx + ly)).to_f32()
+    for y in 0..8u64 >> ly {
+        for x in 0..8u64 >> lx {
+            let sum: f32 = 0.0
+            for j in y << ly..(y + 1) << ly { for i in x << lx..(x + 1) << lx { sum += full[j * 8 + i] } }
+            out[y * stride + x] = sum * share
+        }
+    }
+}
+
+/// Transforms as many vectors as `v` has, a power of two.
+@inline(always)
+priv fn idct_any(mut v: [simd<f32, 8>], mut spare: [simd<f32, 8>]) {
+    match v.len() {
+        1 => {}
+        2 => {
+            let (a, b) = (v[0], v[1])
+            v[0] = a + b
+            v[1] = a - b
+        }
+        4 => {
+            let y = idct4([v[0], v[1], v[2], v[3]])
+            for i in 0..4 { v[i] = y[i] }
+        }
+        _ => idct_long(mut v, mut spare),
+    }
+}
+
+/// `idct_block` for the first `rows` by `cols` coefficients, powers of two, of a block whose rows are `side` long.
+@overflow(wrap)
+priv fn idct_cut(x: [f32], side: u64, rows: u64, cols: u64, reach: u64, mut b: Workbench, mut out: [f32], stride: u64) {
+    let zero = std.simd.f32x8.splat(0.0)
+    let wide = std.num.max(cols, 8)
+    for i in cols..wide { b.lanes[i] = zero }
+    for at in 0..div_up(rows, 8) {
+        if rows >= cols {
+            if 8 * at >= reach {
+                for y in 0..8 { std.slice.fill(mut b.mid[(8 * at + y) * wide..(8 * at + y + 1) * wide], 0.0) }
+                continue
+            }
+            for y in 0..cols { b.lanes[y] = std.simd.f32x8.load_slice(x, y * side + 8 * at) }
+        } else {
+            for part in 0..div_up(cols, 8) {
+                let v = if 8 * part < reach { pix.simd.turn8(pix.simd.rows8(x, 8 * at * side + 8 * part, side)) } else { [zero; 8] }
+                for i in 0..8 { b.lanes[8 * part + i] = v[i] }
+            }
+        }
+        idct_any(mut b.lanes[0..cols], mut b.spare[0..cols])
+        // Of a narrow block the other vectors may hold frequencies that are left out, but nobody reads those columns.
+        store_columns(b.lanes[0..wide], mut b.mid, 8 * at * wide, wide)
+    }
+    for at in 0..div_up(cols, 8) {
+        for y in 0..rows { b.lanes[y] = std.simd.f32x8.load_slice(b.mid, y * wide + 8 * at) }
+        idct_any(mut b.lanes[0..rows], mut b.spare[0..rows])
+        for y in 0..rows {
+            if cols >= 8 {
+                std.simd.f32x8.store_slice(b.lanes[y], mut out, y * stride + 8 * at)
+            } else if cols == 4 {
+                put_half(b.lanes[y], mut out, y * stride)
+            } else {
+                let v = b.lanes[y].to_array()
+                for i in 0..cols { out[y * stride + i] = v[i] }
+            }
+        }
+    }
+}

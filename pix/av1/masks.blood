@@ -1,0 +1,156 @@
+/// Weights for blending two predictions inside a block (AV1 section 7.11.3.11 and following).
+namespace pix.av1
+
+/// Rows of masks and of unfinished predictions are this long.
+priv const BLEND_STRIDE: u64 = 128
+
+/// Weights in 64ths across an edge, by distance from it: slanted edges on even and on odd rows, and upright edges.
+priv const EDGE: [[i16; 8]; 3] = [[1, 4, 11, 27, 46, 58, 62, 63], [1, 2, 6, 18, 37, 53, 60, 63], [0, 2, 7, 21, 43, 57, 62, 64]]
+
+priv const LEVEL_EDGE: u8 = 0
+priv const PLUMB_EDGE: u8 = 1
+priv const DOWN_27: u8 = 2
+priv const DOWN_63: u8 = 3
+priv const DOWN_117: u8 = 4
+priv const DOWN_153: u8 = 5
+
+/// Direction and centre of the wedges in eighths of the block: those that depend on its shape, then those that do not.
+priv const UPRIGHT: [[[u8; 3]; 4]; 3] = [
+    [[LEVEL_EDGE, 4, 2], [LEVEL_EDGE, 4, 4], [LEVEL_EDGE, 4, 6], [PLUMB_EDGE, 4, 4]],
+    [[PLUMB_EDGE, 2, 4], [PLUMB_EDGE, 4, 4], [PLUMB_EDGE, 6, 4], [LEVEL_EDGE, 4, 4]],
+    [[LEVEL_EDGE, 4, 2], [LEVEL_EDGE, 4, 6], [PLUMB_EDGE, 2, 4], [PLUMB_EDGE, 6, 4]],
+]
+priv const SLANTED: [[u8; 3]; 16] = [
+    [DOWN_27, 4, 4], [DOWN_63, 4, 4], [DOWN_117, 4, 4], [DOWN_153, 4, 4],
+    [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0],
+    [DOWN_27, 4, 2], [DOWN_27, 4, 6], [DOWN_153, 4, 2], [DOWN_153, 4, 6],
+    [DOWN_63, 2, 4], [DOWN_63, 6, 4], [DOWN_117, 2, 4], [DOWN_117, 6, 4],
+]
+
+/// Falling weights of an intra prediction with distance from its edge, for 32 samples.
+priv const FADE: [i16; 32] = [
+    60, 52, 45, 39, 34, 30, 26, 22, 19, 17, 15, 13, 11, 10, 8, 7, 6, 6, 5, 4, 4, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 1,
+]
+
+/// The weight at a place of a 64x64 area that an edge through its centre divides.
+@overflow(wrap)
+priv fn divided_area(direction: u8, x: i64, y: i64) -> i16 {
+    let (along, away, kind) = match direction {
+        LEVEL_EDGE => (0i64, y, 2u64),
+        PLUMB_EDGE => (0i64, x, 2u64),
+        DOWN_27 => (x, y, 0u64),
+        DOWN_63 => (y, x, 0u64),
+        DOWN_117 => (y, 63 - x, 0u64),
+        _ => (63 - x, y, 0u64),
+    }
+    let centre = if kind == 2 { 32 } else { 48 - (along >> 1) - (along & 1) }
+    let i = away - centre + 4
+    if i < 0 { return 0 }
+    if i > 7 { return 64 }
+    EDGE[if kind == 2 { 2 } else { (along & 1).to_u64() }][i.to_u64() & 7]
+}
+
+/// Fills the mask of wedge number `n` for a block.
+priv fn wedge_mask(mut out: [i16], n: u64, w: u64, h: u64) {
+    let shape: u64 = if h > w { 0 } else if h < w { 1 } else { 2 }
+    let code = if n >= 4 && n < 8 { UPRIGHT[shape][n - 4] } else { SLANTED[n & 15] }
+    // Which wedges are turned inside out.
+    let flips: u64 = if w == h {
+        0x7bfb
+    } else if w == 32 && h == 8 {
+        0x6beb
+    } else if w == 8 && h == 32 {
+        0x7aeb
+    } else {
+        0x7beb
+    }
+    let flipped = (flips >> n) & 1 == 1
+    let left = 32 - (w * code[1].to_u64() >> 3).to_i64()
+    let top = 32 - (h * code[2].to_u64() >> 3).to_i64()
+    for y in 0..h {
+        for x in 0..w {
+            let v = divided_area(code[0], left + x.to_i64(), top + y.to_i64())
+            out[y * BLEND_STRIDE + x] = if flipped { 64 - v } else { v }
+        }
+    }
+}
+
+/// Fills the weights of an intra prediction that fades out from its edge.
+priv fn fading_mask(mut out: [i16], mode: u8, w: u64, h: u64) {
+    let step = 32 / std.num.max(w, h)
+    for y in 0..h {
+        for x in 0..w {
+            let far = if mode == VERT_PRED { y } else if mode == HOR_PRED { x } else { std.num.min(x, y) }
+            out[y * BLEND_STRIDE + x] = if mode == DC_PRED { 32 } else { FADE[far * step & 31] }
+        }
+    }
+}
+
+/// Fills the mask from the difference of two unfinished predictions.
+@overflow(wrap)
+priv fn difference_mask(mut out: [i16], a: [i16], b: [i16], w: u64, h: u64, depth: u64) {
+    let shift = depth.to_i32() + extra_bits(depth) - 4
+    let half = std.simd.i32x8.splat(1i32 << (shift - 5))
+    let zero = std.simd.i32x8.splat(0)
+    for y in 0..h {
+        let x: u64 = 0
+        while x < w {
+            let at = y * BLEND_STRIDE + x
+            let d = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(a, at)) - std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(b, at))
+            let v = std.simd.i32x8.splat(38) + ((std.simd.i32x8.max(d, zero - d) + half) >> std.simd.i32x8.splat(shift))
+            std.simd.i16x8.store_slice(pix.simd.narrow_i16(std.simd.i32x8.min(v, std.simd.i32x8.splat(64))), mut out, at)
+            x += 8
+        }
+    }
+}
+
+/// Halves the resolution of a luma mask of `w * h` for chroma. Inverted masks round the other way.
+@overflow(wrap)
+priv fn shrink_mask(mut m: [i16], w: u64, h: u64, ss_x: u64, ss_y: u64, inverted: bool) {
+    if ss_x == 0 { return }
+    let less: i16 = if inverted { 1 } else { 0 }
+    for y in 0..h >> ss_y {
+        for x in 0..w / 2 {
+            let at = (y << ss_y) * BLEND_STRIDE + 2 * x
+            let sum = m[at] + m[at + 1] + 1
+            if ss_y == 1 { sum += m[at + BLEND_STRIDE] + m[at + BLEND_STRIDE + 1] + 1 }
+            m[y * BLEND_STRIDE + x] = (sum - less) >> (1 + ss_y).to_i16()
+        }
+    }
+}
+
+/// Blends `more` into finished samples, with the weight of `more` in 64ths.
+@overflow(wrap)
+priv fn blend_in(mut out: [i16], first: u64, stride: u64, more: [i16], mask: [i16], w: u64, h: u64) {
+    for y in 0..h {
+        for x in 0..w {
+            let (at, i) = (first + y * stride + x, y * BLEND_STRIDE + x)
+            let m = mask[i].to_i32()
+            out[at] = ((out[at].to_i32() * (64 - m) + more[i].to_i32() * m + 32) >> 6).to_i16()
+        }
+    }
+}
+
+/// Finishes two predictions: the weights of `a` are those of the mask in 64ths, or without one `weight` in 16ths.
+@overflow(wrap)
+priv fn join(mut out: [i16], first: u64, stride: u64, a: [i16], b: [i16], mask: [i16], weight: i32, w: u64, h: u64, depth: u64) {
+    let extra = extra_bits(depth)
+    let max = std.simd.i32x8.splat((1i32 << depth.to_i32()) - 1)
+    let zero = std.simd.i32x8.splat(0)
+    let has_mask = mask.len() > 0
+    let (bits, all) = if has_mask { (extra + 6, 64i32) } else { (extra + 4, 16i32) }
+    let half = std.simd.i32x8.splat(1i32 << (bits - 1))
+    for y in 0..h {
+        let x: u64 = 0
+        while x < w {
+            let at = y * BLEND_STRIDE + x
+            let m = std.simd.i32x8.splat(weight)
+            if has_mask { m = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(mask, at)) }
+            let va = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(a, at))
+            let vb = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(b, at))
+            let v = (va * m + vb * (std.simd.i32x8.splat(all) - m) + half) >> std.simd.i32x8.splat(bits)
+            put_some(mut out, first + y * stride + x, pix.simd.narrow_i16(std.simd.i32x8.min(std.simd.i32x8.max(v, zero), max)), w - x)
+            x += 8
+        }
+    }
+}

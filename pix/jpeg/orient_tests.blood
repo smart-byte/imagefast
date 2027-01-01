@@ -1,0 +1,122 @@
+namespace pix.jpeg
+
+/// EXIF data with one tag, whose value takes four bytes.
+fn exif_with(order: [u8], tag: [u8], value: [u8]) -> Vec<u8> {
+    let out = b"Exif\0\0".to_vec()
+    for part in [order, tag, value, [0u8, 0, 0, 0]] { out.push_bytes(part) }
+    out
+}
+
+test "a picture turns by one byte of its EXIF data, or by a block of its own" {
+    let plain = file_start(0xc0, 16, 8, [0x11], plain_dc(), annex_k_luma_ac())
+    let other = exif_with(b"MM\0\x2a\0\0\0\x08\0\x01", b"\x01\x0f\0\x03\0\0\0\x01", [0, 7, 0, 0])
+    let big = exif_with(b"MM\0\x2a\0\0\0\x08\0\x01", b"\x01\x12\0\x03\0\0\0\x01", [0, 1, 0, 0])
+    let little = exif_with(b"II\x2a\0\x08\0\0\0\x01\0", b"\x12\x01\x04\0\x01\0\0\0", [3, 0, 0, 0])
+    // The first block with the tag counts, as in browsers.
+    let cases: Vec<(Vec<Vec<u8>>, pix.Orientation, u64)> = [
+        ([], .Up, 36),
+        ([other.clone()], .Up, 36),
+        ([big.clone()], .Up, 0),
+        ([other, little, big], .Rotate180, 0),
+    ]
+    for (blocks, before, grows) in cases {
+        let file = plain[0..2].to_vec()
+        for b in blocks { segment(mut file, 0xe1, b) }
+        file.push_bytes(plain.view_of()[2..])
+        assert probe(file)? == pix.Info { w: 16, h: 8, orientation: before }
+        assert with_orientation(file, before)? == file
+        let turned = with_orientation(file, .Rotate90)?
+        assert turned.len() == file.len() + grows
+        assert probe(turned)? == pix.Info { w: 16, h: 8, orientation: .Rotate90 }
+        assert probe(with_orientation(turned, .Up)?)? == pix.Info { w: 16, h: 8, orientation: .Up }
+    }
+    assert (try with_orientation(b"\xff\xd8\xff\xd9", .Up)) is .Err(.Malformed)
+}
+
+test "EXIF data after the frame header gives the orientation, and a short value turns whole" {
+    let plain = file_start(0xc0, 16, 8, [0x11], plain_dc(), annex_k_luma_ac())
+    let after = plain.clone()
+    segment(mut after, 0xe1, exif_with(b"MM\0\x2a\0\0\0\x08\0\x01", b"\x01\x12\0\x03\0\0\0\x01", [0, 6, 0, 0]))
+    after.push_bytes([0xff, 0xda])
+    assert probe(after)? == pix.Info { w: 16, h: 8, orientation: .Rotate90 }
+    let h = Headers.start(after)?
+    assert h.advance(after, false)?
+    assert h.orientation == .Rotate90
+    let upper = plain.clone()
+    segment(mut upper, 0xe1, exif_with(b"MM\0\x2a\0\0\0\x08\0\x01", b"\x01\x12\0\x03\0\0\0\x01", [1, 1, 0, 0]))
+    upper.push_bytes([0xff, 0xda])
+    assert probe(upper)? == pix.Info { w: 16, h: 8, orientation: .Up }
+    let turned = with_orientation(upper, .Rotate90)?
+    assert turned.len() == upper.len()
+    assert probe(turned)? == pix.Info { w: 16, h: 8, orientation: .Rotate90 }
+}
+
+test "EXIF data and colour transforms behind the first scan do not count" {
+    let file = file_start(0xc0, 16, 8, [0x11, 0x11, 0x11], plain_dc(), annex_k_luma_ac())
+    scan_start(mut file, 1, 1, [0, 63, 0])
+    segment(mut file, 0xe1, exif_with(b"MM\0\x2a\0\0\0\x08\0\x01", b"\x01\x12\0\x03\0\0\0\x01", [0, 6, 0, 0]))
+    segment(mut file, 0xee, b"Adobe\0\x64\0\0\0\0\0")
+    scan_start(mut file, 2, 1, [0, 63, 0])
+    let h = Headers.start(file)?
+    assert h.advance(file, false)?
+    let _ = h.scan(file)?
+    assert h.advance(file, false)?
+    assert h.orientation == .Up && h.adobe is .None
+}
+
+test "16-bit quantisation values above 32767 keep their sign" {
+    let body: Vec<u8> = [0x10]
+    for k in 0..64u64 {
+        body.push(if k == 0 { 0x80 } else { 0x00 })
+        body.push(if k == 0 { 0x00 } else { 0x01 })
+    }
+    let file = b"\xff\xd8".to_vec()
+    segment(mut file, 0xdb, body)
+    file.push_bytes([0xff, 0xd9])
+    let h = Headers.start(file)?
+    let _more = h.advance(file, false)?
+    assert h.quant[0][0] == 32767 && h.quant[0][1] == 1
+}
+
+/// The gray levels of an arithmetic-coded picture of noise, with the conditioning values `own` in its stream and `shared` in
+/// the tables that go with it.
+fn arithmetic_noise(own: [u8], shared: [u8]) -> Vec<u8> needs { std.tasks.Tasks } fails { pix.Error } {
+    let out = file_start(0xc9, 32, 32, [0x11], plain_dc(), annex_k_luma_ac())
+    if !own.is_empty() { segment(mut out, 0xcc, own) }
+    scan_start(mut out, 1, 1, [0, 63, 0])
+    let seed: u64 = 7
+    for _ in 0..400 { out.push(dice(mut seed, 255).to_u8()) }
+    out.push_bytes([0xff, 0xd9])
+    let tables = b"\xff\xd8".to_vec()
+    segment(mut tables, 0xcc, shared)
+    tables.push_bytes([0xff, 0xd9])
+    let .Packed(r) = decode_with_tables(out, tables, false, MOST_SCANS, 1, 1024)?.pixels else { fail .Unsupported }
+    r.data
+}
+
+test "a stream in a TIFF file starts with its own conditioning values, not with those of the shared tables" {
+    provide { std.tasks.PoolTasks } {
+        let plain = arithmetic_noise([], [])?
+        assert arithmetic_noise([], [0x00, 0x62, 0x10, 0x01])? == plain
+        assert arithmetic_noise([0x00, 0x62, 0x10, 0x01], [])? != plain
+    }
+}
+
+test "arithmetic-coded scans follow the order of the standard, since they cost time without data" {
+    provide { std.tasks.PoolTasks } {
+        // Bands with their high and low bits, and whether they may follow each other.
+        let cases: Vec<(Vec<[u8; 3]>, bool)> = [
+            ([[0u8, 0, 0x01], [1, 5, 0x02], [6, 63, 0x02], [1, 63, 0x21], [0, 0, 0x10], [1, 63, 0x10]], true),
+            ([[0, 0, 0x00], [1, 63, 0x00], [1, 63, 0x00]], false),
+            ([[0, 0, 0x00], [1, 63, 0x01], [1, 63, 0x10], [1, 63, 0x10]], false),
+            ([[0, 0, 0x00], [1, 63, 0x02], [1, 63, 0x10]], false),
+        ]
+        for (bands, good) in cases {
+            let out = file_start(0xca, 16, 16, [0x11], plain_dc(), annex_k_luma_ac())
+            for band in bands { scan_start(mut out, 1, 1, band) }
+            out.push_bytes([0xff, 0xd9])
+            let result = try decode(out, pix.Options {})
+            if good { assert result is .Ok(_) } else { assert result is .Err(.Malformed) }
+        }
+    }
+}

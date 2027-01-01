@@ -1,0 +1,5 @@
+/// Shuffles, narrowings and products that `std.simd` lacks, in forms that compile to one or two instructions.
+Package {
+    name: "pix.simd"
+    caps: []
+}

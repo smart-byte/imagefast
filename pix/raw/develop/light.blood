@@ -1,0 +1,81 @@
+/// A row of linear camera RGB, where every method but the full-size Bayer one ends, and its last steps.
+namespace pix.raw.develop
+
+/// Values per colour are whole vectors of sixteen; 1 stands for a full green photosite.
+pub struct Light { r: Vec<f32>, g: Vec<f32>, b: Vec<f32> }
+
+pub fn Light.new(w: u64) -> Light {
+    let n = (w + 15) / 16 * 16
+    Light { r: Vec.filled<f32>(n, 0.0), g: Vec.filled<f32>(n, 0.0), b: Vec.filled<f32>(n, 0.0) }
+}
+
+@inline(always)
+priv fn loadf(xs: [f32], at: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(xs, at) }
+
+@inline(always)
+priv fn savef(v: simd<f32, 8>, mut xs: [f32], at: u64) { std.simd.f32x8.store_slice(v, mut xs, at) }
+
+/// Pixels that the loop for highlights takes at a time.
+priv const HOT_PIXELS: u64 = 128
+
+/// Turns pixels from `from` on into bytes and returns where it stopped: with `hot` off before the first
+/// nearly full value, with it on after `HOT_PIXELS`.
+@inline(always) @overflow(wrap)
+priv fn finish_light(
+    r: [f32], g: [f32], b: [f32], f: Finish, encoding: Encoding, hot: bool, from: u64, w: u64, mut out: [u8],
+) -> u64 requires g.len == r.len && b.len == r.len && out.len == w * 3 {
+    let weave: view Weave = f.straight
+    let (nr, ng, nb) = (all8(f.full[0] * NEARLY_FULL), all8(f.full[1] * NEARLY_FULL), all8(f.full[2] * NEARLY_FULL))
+    let i = from
+    while i < w && i + 16 <= r.len {
+        if hot && i >= from + HOT_PIXELS { return i }
+        let (r0, r1) = (loadf(r, i), loadf(r, i + 8))
+        let (g0, g1) = (loadf(g, i), loadf(g, i + 8))
+        let (b0, b1) = (loadf(b, i), loadf(b, i + 8))
+        if !hot {
+            let over_r = std.simd.f32x8.max(r0, r1) - nr
+            let over_g = std.simd.f32x8.max(g0, g1) - ng
+            let over_b = std.simd.f32x8.max(b0, b1) - nb
+            if (std.simd.f32x8.max(std.simd.f32x8.max(over_r, over_g), over_b) > all8(0.0)).any() { return i }
+        }
+        let p = f.pixels(encoding, hot, r0, g0, b0)
+        let q = f.pixels(encoding, hot, r1, g1, b1)
+        let r8 = pack(p[0], q[0])
+        let g8 = pack(p[1], q[1])
+        let b8 = pack(p[2], q[2])
+        if i + 16 <= w {
+            weave.store(r8, g8, b8, mut out[i * 3..i * 3 + 48])
+        } else {
+            let last: [u8; 48] = [0; 48]
+            weave.store(r8, g8, b8, mut last)
+            for j in 0..out.len - i * 3 { out[i * 3 + j] = last[j] }
+        }
+        i += 16
+    }
+    i
+}
+
+@inline(never)
+priv fn finish_light_cool(l: Light, f: Finish, from: u64, w: u64, mut out: [u8]) -> u64 requires out.len == w * 3 {
+    match f.encoding {
+        .Camera => finish_light(l.r.view_of(), l.g.view_of(), l.b.view_of(), f, .Camera, false, from, w, mut out),
+        .Srgb => finish_light(l.r.view_of(), l.g.view_of(), l.b.view_of(), f, .Srgb, false, from, w, mut out),
+        .Table => finish_light(l.r.view_of(), l.g.view_of(), l.b.view_of(), f, .Table, false, from, w, mut out),
+    }
+}
+
+@inline(never)
+priv fn finish_light_hot(l: Light, f: Finish, from: u64, w: u64, mut out: [u8]) -> u64 requires out.len == w * 3 {
+    finish_light(l.r.view_of(), l.g.view_of(), l.b.view_of(), f, f.encoding, true, from, w, mut out)
+}
+
+/// Writes the row as display RGB. Its first pixel is in column `x` and row `y` of the picture.
+pub fn Light.finish(mut l: Light, f: Finish, x: u64, y: u64, mut out: [u8]) {
+    let w = out.len / 3
+    if f.tones is .Some(t) { t.apply(f.one, x, y, mut l) }
+    let i: u64 = 0
+    while i < w {
+        i = finish_light_cool(l, f, i, w, mut out)
+        if i < w { i = finish_light_hot(l, f, i, w, mut out) }
+    }
+}

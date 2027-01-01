@@ -1,0 +1,274 @@
+/// Divides a superblock into blocks and finds modes for them, with predictions from the picture itself. What is coded nearby
+/// does not matter here, so superblocks can be planned in any order.
+namespace pix.av1.encode
+
+/// A luma mode, its angle and what it is thought to cost in bits.
+@derive(Copy)
+priv struct Choice { mode: u8 = 0, angle: i8 = 0, cost: f32 = std.f32.INFINITY }
+
+/// For every square of a superblock: 64x64, then its quarters and so on down to 8x8, each level in the order of the stream.
+priv struct Plan {
+    /// Whether the square is divided, and how often its transform is.
+    divided: [bool; 88],
+    depth: [u8; 88],
+    /// The best two modes
+    first: [Choice; 88],
+    second: [Choice; 88],
+    slopes: [Slopes; 88],
+    /// Quantiser steps of the superblock
+    steps: Steps,
+}
+
+/// What a bit is worth in squared steps. That is less than what gives the smallest error for the size, because the eye likes a
+/// wrong texture better than none.
+priv const LAMBDA: f32 = 0.05
+/// Bits that a division has to save.
+priv const SPLIT: f32 = 10.0
+/// Bits for each quantiser step in the sum of a Hadamard transform, which has an eighth of the scale of the steps.
+priv const DETAIL: f32 = 31.0
+/// What the blocks of 8 by 8 samples in a square may hold besides their means, in squared steps, if its quarters are not worth a look.
+priv const CALM: f32 = 8.0
+
+/// Index of the first square of each level, from 1 for 64x64 to 4 for 8x8.
+priv const LEVEL_START: [u64; 5] = [0, 0, 1, 5, 21]
+/// Block size of each level.
+priv const SQUARES: [u8; 5] = [0, 3, 7, 12, 17]
+
+/// A block at a position in the frame, with the largest transforms.
+priv fn block_at(f: pix.av1.Frame, x: u64, y: u64, size: u8, edges: u8) -> pix.av1.Block {
+    let d = size.to_u64() * 4
+    pix.av1.Block {
+        x: x.to_u16(),
+        y: y.to_u16(),
+        size,
+        edges,
+        has_chroma: f.layout != 0,
+        tx: pix.av1.MAX_TX[d],
+        uv_tx: pix.av1.MAX_TX[d + 1],
+    }
+}
+
+/// `EDGE_*` bits for the quarters of a square.
+priv fn quarter_edges(edges: u8) -> [u8; 4] {
+    let (right, left) = (pix.av1.EDGE_TOP_RIGHT, pix.av1.EDGE_BOTTOM_LEFT)
+    [right | left, edges & right, edges & left | right, 0]
+}
+
+/// Plans the superblock at `x`, `y`, in units of four samples of the frame.
+pub fn Worker.plan(mut w: Worker, j: Job, x: u64, y: u64) {
+    w.survey(j, x, y)
+    let p = w.plan.view_of_mut()
+    p[0].steps = j.steps(superblock_index(j, p[0].slopes[21..85]))
+    let _ = w.divide(j, 1, 0, x, y, pix.av1.EDGE_TOP_RIGHT)
+}
+
+/// Fills in the slopes of all squares.
+priv fn Worker.survey(mut w: Worker, j: Job, x: u64, y: u64) {
+    let p = w.plan.view_of_mut()
+    let luma = w.source[0]
+    let (left, top) = ((x - w.area.x0) * 4, (y - w.area.y0) * 4)
+    for n in 0..64u64 {
+        let (bx, by) = (n & 1 | n >> 1 & 2 | n >> 2 & 4, n >> 1 & 1 | n >> 2 & 2 | n >> 3 & 4)
+        // Without neighbours the block starts one sample later.
+        let (sx, sy) = (std.num.max(left + bx * 8, 1) - 1, std.num.max(top + by * 8, 1) - 1)
+        p[0].slopes[21 + n] = slopes_of(luma.data[luma.at(sx, sy)..], luma.stride)
+    }
+    for k in 0..21u64 {
+        let n = 20 - k
+        let below = n * 4 + 1
+        p[0].slopes[n] = p[0].slopes[below].add(p[0].slopes[below + 1]).add(p[0].slopes[below + 2]).add(p[0].slopes[below + 3])
+    }
+}
+
+/// Finds the best way to code square number `n` of a level and all below it. Returns what it costs, in squared steps.
+priv fn Worker.divide(mut w: Worker, j: Job, level: u64, n: u64, x: u64, y: u64, edges: u8) -> f32 {
+    let half = 16u64 >> level
+    let slot = LEVEL_START[level] + n
+    if level == 4 { return w.sketch(j, level, slot, block_at(j.f, x, y, SQUARES[level], edges)) }
+    let inside = x + half < j.f.cols && y + half < j.f.rows
+    if inside && w.is_calm(level, slot) { return w.sketch(j, level, slot, block_at(j.f, x, y, SQUARES[level], edges)) }
+    let quarters = quarter_edges(edges)
+    let sum: f32 = 0.0
+    for q in 0..4u64 {
+        let (qx, qy) = (x + (q & 1) * half, y + (q >> 1) * half)
+        if qx < j.f.cols && qy < j.f.rows { sum += w.divide(j, level + 1, n * 4 + q, qx, qy, quarters[q]) }
+    }
+    let whole = std.f32.INFINITY
+    // With so much detail that two quarters want smaller blocks, one block will not do.
+    let busy: u64 = 0
+    for q in 1..5u64 {
+        let p = w.plan.view_of()
+        if p[0].divided[slot * 4 + q] || level < 3 && p[0].depth[slot * 4 + q] > 0 { busy += 1 }
+    }
+    if busy < 2 && inside { whole = w.sketch(j, level, slot, block_at(j.f, x, y, SQUARES[level], edges)) }
+    let p = w.plan.view_of_mut()
+    sum += SPLIT * LAMBDA
+    p[0].divided[slot] = sum < whole
+    p[0].depth[slot] = 0
+    if sum >= whole { return whole }
+    // Quarters that agree can be one block with smaller transforms.
+    let below = slot * 4 + 1
+    let c = p[0].first[below]
+    for q in 0..4u64 {
+        let o = p[0].first[below + q]
+        if p[0].divided[below + q] || p[0].depth[below + q] > 0 || o.mode != c.mode || o.angle != c.angle { return sum }
+    }
+    if !inside { return sum }
+    p[0].divided[slot] = false
+    p[0].depth[slot] = 1
+    p[0].second[slot] = p[0].second[below]
+    p[0].first[slot] = c
+    sum - 3.0 * LAMBDA * (j.mode_bits[(c.mode & 15).to_u64()] + 1.0)
+}
+
+/// Whether the blocks of 8 by 8 samples in a square have next to nothing to code but their mean.
+priv fn Worker.is_calm(w: Worker, level: u64, slot: u64) -> bool {
+    let p = w.plan.view_of()
+    let step = p[0].steps.ac[0].to_f32() / 8.0
+    p[0].slopes[slot].variance < CALM * step * step
+}
+
+/// The direction along which a square changes least, as a mode and its angle, if there is a clear one.
+priv fn direction(s: Slopes) -> Option<(u8, i8)> {
+    let (across, twice) = (s.xx - s.yy, 2.0 * s.xy)
+    let clear = (across * across + twice * twice).sqrt()
+    if clear <= 0.25 * (s.xx + s.yy) { return .None }
+    // Steepest ascent, counted from the x axis downwards, then the line across it as AV1 counts angles.
+    let angle = 90.0 - 0.5 * degrees_of(across, twice)
+    if angle < 34.0 { angle += 180.0 }
+    let best: (u8, i8, f32) = (0, 0, 1000.0)
+    for m in 0..8u64 {
+        let away = angle - pix.av1.ANGLES[m].to_f32()
+        if away.abs() < best.2.abs() { best = ((m + 1).to_u8(), 0, away) }
+    }
+    .Some((best.0, std.num.clamp((best.2 / 3.0).round(), -3.0, 3.0).to_i8()))
+}
+
+/// The angle of a vector from -180 to 180 degrees, to a tenth of a degree or so.
+priv fn degrees_of(x: f32, y: f32) -> f32 {
+    let (a, b) = (std.num.max(x.abs(), y.abs()), std.num.min(x.abs(), y.abs()))
+    let t = b / a
+    let first = t * (57.297 - t * t * (18.9 - t * t * (9.0 - t * t * 2.4)))
+    let quarter = if y.abs() > x.abs() { 90.0 - first } else { first }
+    let half = if x < 0.0 { 180.0 - quarter } else { quarter }
+    if y < 0.0 { -half } else { half }
+}
+
+/// Compares some modes for a block, and guesses what the best one costs in squared steps.
+priv fn Worker.sketch(mut w: Worker, j: Job, level: u64, slot: u64, b: pix.av1.Block) -> f32 {
+    let tx = b.tx.to_u64()
+    let units = pix.av1.TX_DIM[tx * 8].to_u64()
+    let (a, d) = w.place(j, b, 0, 0, 0, units, units)
+    let edges = w.edges.view_of_mut()
+    edges[0].load(w.source[0], a, 8, (true, true), (true, true))
+    let t = Trial { a, d, corner: edges[0].p[pix.av1.CORNER], ac: w.plan.view_of()[0].steps.ac[0].to_f32() }
+    let p = w.plan.view_of()
+    let found = Best {}
+    w.try_mode(j, t, pix.av1.DC_PRED, 0, mut found)
+    if level < 4 { w.try_mode(j, t, pix.av1.SMOOTH_PRED, 0, mut found) }
+    if direction(p[0].slopes[slot]) is .Some((mode, angle)) {
+        w.try_mode(j, t, mode, angle, mut found)
+        // Edges are worth a closer look.
+        if found.first.mode == mode && found.first.angle == angle && found.rest > 20.0 {
+            if angle > -3 { w.try_mode(j, t, mode, angle - 1, mut found) }
+            if angle < 3 { w.try_mode(j, t, mode, angle + 1, mut found) }
+        }
+    }
+    let bits = found.first.cost - found.rest
+    let at = start_in_square(t.a)
+    let whole = w.cost_of(j, tx, at, found.slot)
+    let depth: u8 = 0
+    if level == 4 && whole > 4.0 {
+        // Sharp details often take fewer coefficients in the smallest transforms.
+        let parts = w.cost_of_quarters(j, at, found.slot) + SPLIT * LAMBDA
+        if parts < whole {
+            whole = parts
+            depth = 1
+        }
+    }
+    let done = w.plan.view_of_mut()
+    done[0].first[slot] = found.first
+    done[0].second[slot] = found.second
+    done[0].divided[slot] = false
+    done[0].depth[slot] = depth
+    whole + bits * LAMBDA
+}
+
+/// The two best of the modes that were tried, what the first one leaves to be coded, in bits, and which of the first two
+/// `Worker.tries` has its prediction.
+@derive(Copy)
+priv struct Best { first: Choice = Choice {}, second: Choice = Choice {}, rest: f32 = 0.0, slot: u64 = 0 }
+
+/// What the trials of a block have in common.
+priv struct Trial { a: pix.av1.Place, d: pix.av1.Directions, corner: i16, ac: f32 }
+
+/// Predicts from the edges that are loaded and compares the result with the source. The best prediction stays.
+priv fn Worker.try_mode(mut w: Worker, j: Job, t: Trial, mode: u8, angle: i8, mut found: Best) {
+    if found.first.mode == mode && found.first.angle == angle && found.first.cost != std.f32.INFINITY { return }
+    let edges = w.edges.view_of_mut()
+    let tries = w.tries.view_of_mut()
+    let slot = (found.slot ^ 1) & 1
+    predict(mut edges[0], mut tries[0][slot], t.a, t.d, mode, angle, t.corner)
+    let rest = hadamard_sum(w.cut.view_of()[0][0], start_in_square(t.a), tries[0][slot], t.a.w * 4) * DETAIL / t.ac
+    let bits = j.mode_bits[(mode & 15).to_u64()]
+    if has_angle(mode) { bits += if angle == 0 { 1.5 } else { 3.0 } }
+    let c = Choice { mode, angle, cost: rest + bits }
+    if c.cost < found.first.cost {
+        found.second = found.first
+        found.first = c
+        found.rest = rest
+        found.slot = slot
+    } else if c.cost < found.second.cost { found.second = c }
+}
+
+/// Transforms and quantises what a prediction leaves of the source from sample `at` on. Returns the cost in squared steps.
+priv fn Worker.cost_of(mut w: Worker, j: Job, tx: u64, at: u64, slot: u64) -> f32 {
+    let bench = w.bench.view_of_mut()
+    let now = w.now.view_of_mut()
+    let cut = w.cut.view_of()
+    let tries = w.tries.view_of()
+    bench[0].forward(cut[0][0], at, tries[0][slot & 1], tx + 2, 0, mut now[0].coefs)
+    let steps = w.plan.view_of()[0].steps
+    let found = now[0].divide(j, Divisor {
+        scan: j.f.scan_at[tx].to_u64(), n: 16 << (2 * std.num.min(tx, 3)), part: 0, dc: steps.dc[0].to_f32(), ac: steps.ac[0].to_f32(),
+    })
+    // The largest transform has no room for the finest details.
+    let lost: f32 = if tx == 4 {
+        let all_of_it = energy(cut[0][0], tries[0][slot & 1]) * 64.0
+        std.num.max(all_of_it - sum_of_squares(now[0].coefs[..1024]), 0.0) / (steps.ac[0] * steps.ac[0]).to_f32()
+    } else { 0.0 }
+    if found.count == 0 { return found.energy + lost }
+    std.num.min(found.energy + lost, found.error + lost + j.prices.view_of()[0].levels(found) * LAMBDA)
+}
+
+/// The same for the smallest transforms in a block of 8 by 8 samples.
+priv fn Worker.cost_of_quarters(mut w: Worker, j: Job, at: u64, slot: u64) -> f32 {
+    let bench = w.bench.view_of_mut()
+    let now = w.now.view_of_mut()
+    bench[0].forward_quarters(w.cut.view_of()[0][0], at, w.tries.view_of()[0][slot & 1], mut now[0].coefs)
+    let steps = w.plan.view_of()[0].steps
+    let found = now[0].divide_quarters(j, steps.dc[0].to_f32(), steps.ac[0].to_f32())
+    found.error + (j.prices.view_of()[0].levels(found) + 15.0) * LAMBDA
+}
+
+/// The quantiser index of a superblock. Smooth ones get finer steps, because the eye sees errors there that texture would hide.
+/// Ported from the variance boost of libaom.
+priv fn superblock_index(j: Job, blocks: [Slopes]) -> u64 {
+    let base = j.f.header.quant.base
+    // The logarithm of the variance that three eighths of the blocks exceed, in eighths.
+    let counts = [0u8; 128]
+    for b in blocks { counts[(std.num.max(b.variance / 64.0, 1.0).to_bits() - 1.0f32.to_bits() >> 20 & 127).to_u64()] += 1 }
+    let (seen, level) = (counts[0], 0u64)
+    while seen < 40 {
+        level += 1
+        seen += counts[level]
+    }
+    let ratio = std.num.clamp(1.0 + 0.3 * (10.0 - level.to_f32() / 8.0), 1.0, 8.0)
+    let wanted = pix.av1.DQ[base * 2 + 1].to_f32() / ratio
+    let target = base
+    while target > 0 && pix.av1.DQ[(target - 1) * 2 + 1].to_f32() >= wanted { target -= 1 }
+    let boost = std.num.min(((base.to_f32() + 544.0) * (base - target).to_f32() / 1279.0).round(), 80.0).to_u64()
+    let shift = j.f.header.delta.q_shift
+    let step = 1u64 << shift
+    std.num.max(1, base.saturating_sub((boost + step / 2) >> shift << shift))
+}

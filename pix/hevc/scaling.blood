@@ -1,0 +1,127 @@
+/// Scaling lists (H.265 sections 7.3.4 and 7.4.5): per-frequency weights of the dequantiser.
+namespace pix.hevc
+
+/// The four sizes keep their lists one after the other: six of 16 values, then three times six of 64.
+priv const LIST_VALUES: u64 = 16 * 6 + 64 * 18
+/// First weight of each transform size in `Scaling.weights`.
+priv const WEIGHTS_AT: [u64; 4] = [0, 96, 480, 2016]
+priv const WEIGHT_COUNT: u64 = 2016 + 6 * 1024
+
+/// Raster order; the inter list is symmetric too.
+priv const INTRA_DEFAULT: [u8; 64] = [
+    16, 16, 16, 16, 17, 18, 21, 24, 16, 16, 16, 16, 17, 19, 22, 25, 16, 16, 17, 18, 20, 22, 25, 29, 16, 16, 18, 21, 24, 27, 31, 36,
+    17, 17, 20, 24, 30, 35, 41, 47, 18, 19, 22, 27, 35, 44, 54, 65, 21, 22, 25, 31, 41, 54, 70, 88, 24, 25, 29, 36, 47, 65, 88, 115,
+]
+priv const INTER_DEFAULT: [u8; 64] = [
+    16, 16, 16, 16, 17, 18, 20, 24, 16, 16, 16, 17, 18, 20, 24, 25, 16, 16, 17, 18, 20, 24, 25, 28, 16, 17, 18, 20, 24, 25, 28, 33,
+    17, 18, 20, 24, 25, 28, 33, 41, 18, 20, 24, 25, 28, 33, 41, 54, 20, 24, 25, 28, 33, 41, 54, 71, 24, 25, 28, 33, 41, 54, 71, 91,
+]
+
+/// Weights for every transform size and matrix, expanded to one per coefficient in raster order.
+pub struct Scaling { weights: Vec<u8> }
+
+/// Lists as they are coded: raster order within a list, plus the separate first weight of the two large sizes.
+pub struct Lists {
+    values: Vec<u8>,
+    dc: [u8; 24],
+}
+
+/// Start of list `matrix` for transforms of 4 << `size`.
+priv fn list_at(size: u64, matrix: u64) -> u64 {
+    if size == 0 { matrix * 16 } else { 96 + ((size - 1) * 6 + matrix) * 64 }
+}
+
+priv fn Lists.set_default(mut l: Lists, size: u64, matrix: u64) {
+    let at = list_at(size, matrix)
+    if size == 0 {
+        for i in 0..16u64 { l.values[at + i] = 16 }
+    } else {
+        for i in 0..64u64 { l.values[at + i] = if matrix < 3 { INTRA_DEFAULT[i] } else { INTER_DEFAULT[i] } }
+    }
+    l.dc[size * 6 + matrix] = 16
+}
+
+priv fn Lists.reuse(mut l: Lists, size: u64, from: u64, to: u64) {
+    let count: u64 = if size == 0 { 16 } else { 64 }
+    for i in 0..count { l.values[list_at(size, to) + i] = l.values[list_at(size, from) + i] }
+    l.dc[size * 6 + to] = l.dc[size * 6 + from]
+}
+
+pub fn Lists.defaults() -> Lists {
+    let l = Lists { values: Vec.filled(LIST_VALUES, 16), dc: [16; 24] }
+    for size in 0..4u64 {
+        for matrix in 0..6u64 { l.set_default(size, matrix) }
+    }
+    l
+}
+
+/// The weights a stream uses when it enables scaling lists without sending any.
+pub fn Scaling.defaults() -> Scaling { expand(Lists.defaults()) }
+
+/// Positions of an up-right diagonal scan over an 8x8 or 4x4 square, as row * edge + column.
+priv fn diagonal(edge: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for sum in 0..2 * edge - 1 {
+        for x in 0..edge {
+            if x <= sum && sum - x < edge { out.push((sum - x) * edge + x) }
+        }
+    }
+    out
+}
+
+/// Reads `scaling_list_data`.
+priv fn read_scaling(mut b: Bits) -> Scaling fails { pix.Error } {
+    let l = Lists.defaults()
+    let small = diagonal(4)
+    let large = diagonal(8)
+    for size in 0..4u64 {
+        // The largest size codes only the two luma lists; chroma borrows the lists of the size below.
+        let step: u64 = if size == 3 { 3 } else { 1 }
+        for k in 0..6 / step {
+            let matrix = k * step
+            if !b.flag()? {
+                let back = b.ue(k.to_u32())?.to_u64() * step
+                if back == 0 { l.set_default(size, matrix) } else { l.reuse(size, matrix - back, matrix) }
+                continue
+            }
+            let next: i32 = 8
+            if size > 1 {
+                next = b.se(247)? + 8
+                if next < 1 { fail .Malformed }
+                l.dc[size * 6 + matrix] = next.to_u8()
+            }
+            let count: u64 = if size == 0 { 16 } else { 64 }
+            for i in 0..count {
+                next = (next + b.se(128)? + 256) & 255
+                l.values[list_at(size, matrix) + if size == 0 { small[i] } else { large[i] }] = next.to_u8()
+            }
+        }
+    }
+    for matrix in [1u64, 2, 4, 5] {
+        for i in 0..64u64 { l.values[list_at(3, matrix) + i] = l.values[list_at(2, matrix) + i] }
+        l.dc[18 + matrix] = l.dc[12 + matrix]
+    }
+    expand(l)
+}
+
+priv fn expand(l: Lists) -> Scaling {
+    let weights: Vec<u8> = Vec.filled(WEIGHT_COUNT, 16)
+    for size in 0..4u64 {
+        let edge = 4u64 << size
+        for matrix in 0..6u64 {
+            let from = list_at(size, matrix)
+            let to = WEIGHTS_AT[size] + matrix * edge * edge
+            for y in 0..edge {
+                for x in 0..edge {
+                    weights[to + y * edge + x] = if size == 0 {
+                        l.values[from + y * 4 + x]
+                    } else {
+                        l.values[from + (y >> (size - 1)) * 8 + (x >> (size - 1))]
+                    }
+                }
+            }
+            if size > 1 { weights[to] = l.dc[size * 6 + matrix] }
+        }
+    }
+    Scaling { weights }
+}

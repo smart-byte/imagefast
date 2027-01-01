@@ -1,0 +1,131 @@
+/// Film grain that a frame describes by its strength at eight levels of brightness. Follows libjxl's dec_noise.cc,
+/// xorshift128plus-inl.h and stage_noise.cc (BSD-3).
+namespace pix.jxl
+
+/// Strengths of the grain from dark to bright.
+@derive(Copy)
+priv struct Grain { pub levels: [f32; 8] = [0.0; 8] }
+
+priv fn read_grain(mut r: Bits) -> Grain fails { pix.Error } {
+    let g = Grain {}
+    for i in 0..8 { g.levels[i] = r.take(10)?.to_f32() / 1024.0 }
+    g
+}
+
+priv fn Grain.visible(g: Grain) -> bool { g.levels.find_index { v => v > 0.001 }.is_some() }
+
+/// How many frames that are shown came up to this one, and how many hidden ones after the last of those.
+@derive(Copy)
+priv struct Count { pub shown: u64 = 0, pub hidden: u64 = 0 }
+
+/// Eight generators of the xorshift128+ kind.
+@derive(Copy)
+priv struct Dice { a: [u64; 8], b: [u64; 8] }
+
+@overflow(wrap)
+priv fn split_mix(v: u64) -> u64 {
+    let z = v
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z ^ (z >> 31)
+}
+
+@overflow(wrap)
+priv fn new_dice(n: Count, x: u64, y: u64) -> Dice {
+    let d = Dice { a: [0; 8], b: [0; 8] }
+    d.a[0] = split_mix((n.shown << 32) + n.hidden + 0x9E3779B97F4A7C15)
+    d.b[0] = split_mix((x << 32) + y + 0x9E3779B97F4A7C15)
+    for i in 1..8 {
+        d.a[i] = split_mix(d.a[i - 1])
+        d.b[i] = split_mix(d.b[i - 1])
+    }
+    d
+}
+
+/// Fills a row with numbers from 1 to 2, sixteen at a time.
+@overflow(wrap)
+priv fn Dice.fill(mut d: Dice, mut row: [f32]) {
+    let x: u64 = 0
+    while x < row.len() {
+        let few: [f32; 16] = [0.0; 16]
+        for i in 0..8 {
+            let (s, t) = (d.a[i], d.b[i])
+            let bits = s + t
+            d.a[i] = t
+            s = s ^ (s << 23)
+            d.b[i] = s ^ t ^ (s >> 18) ^ (t >> 5)
+            few[2 * i] = std.f32.from_bits(((bits & 0xFFFFFFFF) >> 9).to_u32() | 0x3F800000)
+            few[2 * i + 1] = std.f32.from_bits((bits >> 41).to_u32() | 0x3F800000)
+        }
+        let n = std.num.min(16, row.len() - x)
+        std.slice.copy_from(mut row[x..x + n], few[0..n])
+        x += 16
+    }
+}
+
+/// Adds the grain to XYB samples at their full size. Tiles of `dim` samples have generators of their own.
+priv fn add_grain(mut l: Layer, g: Grain, count: Count, dim: u64, tint: [f32; 2]) needs { std.tasks.Tasks } {
+    if !g.visible() { return }
+    let (w, h) = (l.w, l.h)
+    // Rows for red, green and what they have in common, next to each other.
+    let raw: Vec<f32> = Vec.filled(w * h * 3, 0.0)
+    std.tasks.par_for_chunks_mut<f32>(mut raw.view_of_mut(), w * 3 * dim) { band, mut rows =>
+        for tile in 0..div_up(w, dim) {
+            let dice = new_dice(count, tile * dim, band * dim)
+            let (from, to) = (tile * dim, std.num.min((tile + 1) * dim, w))
+            for c in 0..3 { for y in 0..rows.len() / (3 * w) { dice.fill(mut rows[(y * 3 + c) * w + from..(y * 3 + c) * w + to]) } }
+        }
+    }
+    let part = whole(l)
+    let stride = part.stride()
+    let done = std.tasks.par_map_dynamic<u64, Vec<f32>>(bands_of(part).view_of(), 1) { y0 =>
+        let rows = take_band(l, part, 3, y0)
+        let sharp: [Vec<f32>; 3] = [Vec.filled(w, 0.0), Vec.filled(w, 0.0), Vec.filled(w, 0.0)]
+        let sums: Vec<f32> = Vec.filled(w + 4, 0.0)
+        for y in 0..rows.len() / (3 * stride) {
+            for c in 0..3 { sharpen(raw.view_of(), w, h, y0 + y, c, mut sums, mut sharp[c][0..]) }
+            grain_row(g, tint, [sharp[0].view_of(), sharp[1].view_of(), sharp[2].view_of()], stride, mut rows[y * 3 * stride..(y + 1) * 3 * stride])
+        }
+        rows
+    }
+    put_bands(mut l, part, 3, done)
+}
+
+/// Four times the difference of row `y` and its mean over 5x5 samples.
+@overflow(wrap)
+priv fn sharpen(raw: [f32], w: u64, h: u64, y: u64, c: u64, mut sums: Vec<f32>, mut out: [f32]) {
+    let near: [[f32]; 5] = [raw[0..0]; 5]
+    for i in 0..5 {
+        let at = (mirror((y + i).to_i64() - 2, h) * 3 + c) * w
+        near[i] = raw[at..at + w]
+    }
+    let (r0, r1, r2, r3, r4) = (near[0], near[1], near[2], near[3], near[4])
+    if r0.len() != w || r1.len() != w || r2.len() != w || r3.len() != w || r4.len() != w || out.len() != w { return }
+    for x in 0..w { sums[2 + x] = r0[x] + r1[x] + r2[x] + r3[x] + r4[x] }
+    for i in [(0u64, -2i64), (1, -1), (w + 2, w.to_i64()), (w + 3, w.to_i64() + 1)] { sums[i.0] = sums[2 + mirror(i.1, w)] }
+    let s = sums[0..w + 4]
+    for x in 0..w { out[x] = pix.simd.mla1(s[x] + s[x + 1] + s[x + 2] + s[x + 3] + s[x + 4], 0.16, r2[x] * -4.0) }
+}
+
+/// The strength for a brightness, between the levels.
+@inline(always) @overflow(wrap)
+priv fn Grain.strength(g: Grain, v: f32) -> f32 {
+    let at = if v > 0.0 { v * 6.0 } else { 0.0 }
+    let (i, part) = if at >= 7.0 { (6u64, 1.0f32) } else { (at.to_u64(), at - at.to_u64().to_f32()) }
+    limit(pix.simd.mla1(g.levels[(i + 1) & 7] - g.levels[i & 7], part, g.levels[i & 7]), true)
+}
+
+@overflow(wrap)
+priv fn grain_row(g: Grain, tint: [f32; 2], sharp: [[f32]; 3], stride: u64, mut rows: [f32]) {
+    let (red, green, both) = (sharp[0], sharp[1], sharp[2])
+    for i in 0..red.len() {
+        let (x, y) = (rows[i], rows[stride + i])
+        let common = both[i] * 0.22 * 0.9921875
+        let r = g.strength((y + x) * 0.5) * pix.simd.mla1(red[i] * 0.22, 0.0078125, common)
+        let s = g.strength((y - x) * 0.5) * pix.simd.mla1(green[i] * 0.22, 0.0078125, common)
+        let sum = r + s
+        rows[i] = pix.simd.mla1(tint[0], sum, r - s) + x
+        rows[stride + i] = y + sum
+        rows[2 * stride + i] = pix.simd.mla1(tint[1], sum, rows[2 * stride + i])
+    }
+}

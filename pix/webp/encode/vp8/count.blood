@@ -1,0 +1,95 @@
+/// Counting levels, and token probabilities fitted to the counts.
+namespace pix.webp.encode
+
+/// How often each kind of level occurs. By context (96 of them), 16 numbers: levels 0 to 10 one by one, the groups up
+/// to 18, 34, 66 and above, and last the ends of blocks. Behind them, by context, blocks with levels that begin there.
+priv const COUNTS: u64 = 2048
+priv const BEGINS: u64 = 1536
+
+@inline(always) @overflow(wrap)
+priv fn tick(mut counts: [u32], at: u64) requires counts.len == 2048 { counts[at & 2047] += 1 }
+
+/// Counts the levels of one block. `first` is where it starts, `ctx` how many of the blocks above and to the left have
+/// levels.
+@inline(never) @overflow(wrap)
+priv fn count_levels(levels: [i16; 16], kind: u64, first: u64, ctx: u64, mut counts: [u32]) requires counts.len == 2048 {
+    let context = (kind * 8 + first) * 3 + ctx
+    let mask = std.simd.boolx16.bitmask(std.simd.i16x16.from_array(levels) != std.simd.i16x16.splat(0))
+    if mask == 0 {
+        tick(mut counts, context * 16 + 15)
+        return
+    }
+    tick(mut counts, BEGINS + context)
+    let last = (31 - std.u32.leading_zeros(mask)).to_u64()
+    for n in first..last + 1 {
+        let v = levels[n & 15].to_i32().abs().to_u32()
+        let group = if v <= 10 { v } else if v <= 18 { 11 } else if v <= 34 { 12 } else if v <= 66 { 13 } else { 14 }
+        tick(mut counts, context * 16 + group.to_u64())
+        context = (kind * 8 + BANDS[n + 1]) * 3 + std.num.min(v, 2).to_u64()
+    }
+    if last < 15 { tick(mut counts, context * 16 + 15) }
+}
+
+/// Which way each decision of the token tree goes for the counted groups, for nodes 1 to 10: bit masks of the groups
+/// that take a 0 and those that take a 1.
+priv const ZEROS: [u32; 10] = [0x1, 0x2, 0x1c, 0x4, 0x8, 0x7e0, 0x60, 0x1800, 0x800, 0x2000]
+priv const ONES: [u32; 10] = [0x7ffe, 0x7ffc, 0x7fe0, 0x18, 0x10, 0x7800, 0x780, 0x6000, 0x1000, 0x4000]
+
+/// Uses of node `node` of a context with a 0 and with a 1.
+priv fn node_uses(counts: [u32], context: u64, node: u64) -> (u64, u64) {
+    let c = counts[16 * context..16 * context + 16]
+    let (zeros, ones): (u64, u64) = (0, 0)
+    if node == 0 {
+        zeros = c[15].to_u64()
+        ones = if context % 3 == 0 { counts[BEGINS + context].to_u64() } else {
+            // Only a block's first level can come without a look at whether there is one.
+            let sum: u64 = 0
+            for i in 0..15 { sum += c[i].to_u64() }
+            sum
+        }
+        return (zeros, ones)
+    }
+    for i in 0..15 {
+        if (ZEROS[node - 1] >> i.to_u32()) & 1 == 1 { zeros += c[i].to_u64() }
+        if (ONES[node - 1] >> i.to_u32()) & 1 == 1 { ones += c[i].to_u64() }
+    }
+    (zeros, ones)
+}
+
+/// Probabilities to choose from, by the ideal one. Each distinct one needs 768 bytes of tables, and those must fit
+/// the first cache; the rounding costs less than 0.05 percent. The steps are smaller towards the ends.
+priv const FEW_PROBS: [u8; 256] = few_probs()
+
+priv fn few_probs() -> [u8; 256] {
+    let out: [u8; 256] = [255; 256]
+    out[0] = 1
+    let from: u64 = 1
+    while from < 255 {
+        let step = std.num.max(std.u64.isqrt(from * (256 - from)) / 16, 1)
+        for i in from..std.num.min(from + step, 255) { out[i] = (from + step / 2).to_u8() }
+        from += step
+    }
+    out
+}
+
+/// Probabilities that make these counts cheapest, where a change saves more than it costs to send. `scale` is how many
+/// times the counts stand for.
+priv fn fit_probs(counts: [u32], scale: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(1056)
+    for i in 0..1056 {
+        let old = DEFAULT_COEFF_PROBS[i]
+        let (a, b) = node_uses(counts, i / 11, i % 11)
+        let (zeros, ones) = (a * scale, b * scale)
+        let total = zeros + ones
+        let new: u8 = if ones == 0 { 255 } else { FEW_PROBS[255 - ones * 255 / total] }
+        let flag = COEFF_UPDATE_PROBS[i]
+        let keep = cost_of(old, zeros, ones) + bit_cost(flag, false).to_u64()
+        let change = cost_of(new, zeros, ones) + bit_cost(flag, true).to_u64() + 8 * 256
+        out.push(if keep > change { new } else { old })
+    }
+    out
+}
+
+priv fn cost_of(prob: u8, zeros: u64, ones: u64) -> u64 {
+    zeros * bit_cost(prob, false).to_u64() + ones * bit_cost(prob, true).to_u64()
+}

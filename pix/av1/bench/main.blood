@@ -1,0 +1,231 @@
+/// Times and checks AV1 streams in IVF files:
+///
+///     av1 LIB parse FILE      times the parsing of all frames
+///     av1 LIB decode FILE     times the decoding of all pictures
+///     av1 LIB check FILE...   parses every tile and says how many ended as they must
+///     av1 LIB fuzz FILE N     decodes N damaged copies, which must all end in pictures or an error
+///     av1 LIB log FILE        prints what every tile holds, for a comparison with another decoder
+///     av1 LIB small FACTOR FILE...
+///                             how far (PSNR of the planes) each picture made FACTOR times smaller while decoding is from the
+///                             whole one made smaller afterwards
+///     av1 LIB planes OUT STAGES FILE...
+///                             writes the planes of every shown picture of each FILE to a file of that name with `.yuv` in the
+///                             folder OUT, as `dav1d --muxer yuv` does; STAGES names those that run: a string of d, c, r and g
+namespace pix.av1.bench
+
+/// The stream inside an IVF file. The units are joined, because a tile group may come in a later unit than its frame header.
+priv fn stream(file: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 32
+    while at + 12 <= file.len() {
+        let end = std.num.min(at + 12 + std.bytes.load_u32_le(file, at).to_u64(), file.len())
+        out.push_bytes(file[at + 12..end])
+        at = end
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Counts {
+    frames: u64 = 0,
+    tiles: u64 = 0,
+    blocks: u64 = 0,
+    coefs: u64 = 0,
+    /// Frames that refer to others
+    inter: u64 = 0,
+}
+
+priv fn parse_all(data: [u8]) -> Counts fails { pix.Error } {
+    let r = pix.av1.Reader {}
+    let h = pix.av1.History {}
+    let n = Counts {}
+    for step in r.read(data)? {
+        match step {
+            .Decode { frame } => {
+                for t in h.parse(frame, data)? {
+                    n.tiles += 1
+                    n.blocks += t.blocks.len()
+                    n.coefs += t.coefs.len()
+                }
+                n.frames += 1
+                if frame.frame.header.inter is .Some(_) { n.inter += 1 }
+            }
+            .Show { slot, is_key } => h.show(slot, is_key)?,
+        }
+    }
+    n
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, pix.harness.Error } {
+    provide { std.tasks.PoolTasks } {
+        let job = pix.harness.Job.parse(std.os.args())?
+        let data: Vec<u8> = if job.args[0] == "planes" || job.args[0] == "small" { [] } else { stream(std.sys.Fs.read(job.args[1])?) }
+        match job.args[0] {
+            "planes" => return planes(job.args[1], job.args[2], job.args[3..])?,
+            "small" => return small(job.number(1)?.to_u64(), job.args[2..])?,
+            "check" => return check(job.args[1..])?,
+            "fuzz" => fuzz(data, job.number(2)?.to_u64())?,
+            "log" => {
+                let text = log(data) catch { e => { std.sys.Stdio.eprintln("$e"); return 1 } }
+                std.sys.Stdio.write_out(text)?
+            }
+            "decode" => pix.harness.run(job, "pix.av1") {
+                let d = pix.av1.Decoder {}
+                let shown = d.decode(data) catch { pix.Error.Malformed | pix.Error.Unsupported | pix.Error.TooLarge { .. } => [] }
+                let (w, h) = if shown.len() > 0 { (shown[0].planes[0].width, shown[0].planes[0].height) } else { (0u64, 0u64) }
+                pix.harness.Output { w: w.to_u32(), h: h.to_u32(), bytes: [] }
+            }?,
+            _ => pix.harness.run(job, "pix.av1") {
+                let n = parse_all(data) catch { pix.Error.Malformed | pix.Error.Unsupported | pix.Error.TooLarge { .. } => Counts {} }
+                pix.harness.Output { w: n.tiles.to_u32(), h: n.blocks.to_u32(), bytes: [] }
+            }?,
+        }
+        0
+    }
+}
+
+priv fn check(names: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let failed: u8 = 0
+    let sum = Counts {}
+    for name in names {
+        let data = stream(std.sys.Fs.read(name)?)
+        match try { std.Result<Counts, pix.Error>.Ok(parse_all(data)?) } catch { e => std.Result<Counts, pix.Error>.Err(e) } {
+            .Ok(n) => {
+                sum.frames += n.frames
+                sum.tiles += n.tiles
+                sum.blocks += n.blocks
+                sum.coefs += n.coefs
+                sum.inter += n.inter
+            }
+            .Err(e) => {
+                failed = 1
+                std.sys.Stdio.write_out("FAILED $name: $e\n")?
+            }
+        }
+    }
+    std.sys.Stdio.write_out("${names.len()} files, ${sum.frames} frames (${sum.inter} of them inter frames), ${sum.tiles} tiles, ")?
+    std.sys.Stdio.write_out("${sum.blocks} blocks, ${sum.coefs} coefficients\n")?
+    failed
+}
+
+priv fn planes(out: str, stages: str, names: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let failed: u8 = 0
+    for name in names {
+        let d = pix.av1.Decoder {
+            stages: pix.av1.Stages {
+                deblock: stages.contains("d"),
+                cdef: stages.contains("c"),
+                restoration: stages.contains("r"),
+                grain: stages.contains("g"),
+            },
+        }
+        let data = stream(std.sys.Fs.read(name)?)
+        let bytes: Vec<u8> = []
+        let pictures = d.decode(data) catch { e => {
+            failed = 1
+            std.sys.Stdio.write_out("FAILED $name: $e\n")?
+            []
+        } }
+        for p in pictures { append(mut bytes, p) }
+        std.sys.Fs.write(std.path.join(out, "${std.path.file_name(name) catch { std.NotFound => name }}.yuv"), bytes)?
+    }
+    failed
+}
+
+priv fn small(factor: u64, names: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let failed: u8 = 0
+    for name in names {
+        let data = stream(std.sys.Fs.read(name)?)
+        match try compared(data, factor) {
+            .Ok(text) => std.sys.Stdio.write_out("$text  $name\n")?,
+            .Err(e) => {
+                failed = 1
+                std.sys.Stdio.write_out("FAILED $name: $e\n")?
+            }
+        }
+    }
+    failed
+}
+
+priv fn compared(data: [u8], factor: u64) -> str needs { std.tasks.Tasks } fails { pix.Error } {
+    let r = pix.av1.Reader {}
+    let at: u64 = 0
+    let .Some(.Decode { frame }) = r.next(data, mut at)? else { fail .Malformed }
+    let h = frame.frame.header
+    let item = pix.av1.Item { data, max_pixels: std.u32.MAX.to_u64(), budget: std.u32.MAX.to_u64() }
+    let layout = pix.av1.Layout { cols: 1, w: h.upscaled_width, h: h.height }
+    let whole = pix.av1.decode_items([item], layout)?
+    let less = pix.av1.decode_items([item], pix.av1.Layout { reduction: factor, ..layout })?
+    let out = "quantiser ${h.quant.base}, ${less[0].y.w}x${less[0].y.h}: ${psnr(whole[0].y, less[0].y)}"
+    if whole[0].cb.w > 0 { out = "$out ${psnr(whole[0].cb, less[0].cb)} ${psnr(whole[0].cr, less[0].cr)}" }
+    out
+}
+
+/// The power of two by which `n` samples became `few`.
+priv fn step(n: u32, few: u32) -> u64 {
+    let k: u64 = 1
+    while (n.to_u64() + k - 1) / k > few.to_u64() { k *= 2 }
+    k
+}
+
+/// PSNR in dB between a plane and another one, of which each sample stands for a square of the first.
+priv fn psnr(a: pix.Plane, b: pix.Plane) -> f64 {
+    let (across, along) = (step(a.w, b.w), step(a.h, b.h))
+    let sum: u64 = 0
+    for y in 0..b.h.to_u64() {
+        for x in 0..b.w.to_u64() {
+            let (v, n) = (0u64, 0u64)
+            for j in y * along..std.num.min((y + 1) * along, a.h.to_u64()) {
+                for i in x * across..std.num.min((x + 1) * across, a.w.to_u64()) {
+                    v += a.data[j * a.stride + i].to_u64()
+                    n += 1
+                }
+            }
+            let mean = ((v + n / 2) / n).to_i64()
+            let d = mean - b.data[y * b.stride + x].to_i64()
+            sum += (d * d).to_u64()
+        }
+    }
+    let mean = std.num.max(sum.to_f64(), 0.01) / (b.w.to_u64() * b.h.to_u64()).to_f64()
+    10.0 * std.f64.log10(255.0 * 255.0 / mean)
+}
+
+/// One byte per sample for 8 bit, else two, the low one first.
+priv fn append(mut out: Vec<u8>, p: pix.av1.Picture) {
+    for plane in p.planes {
+        for y in 0..plane.height {
+            for v in plane.data[y * plane.stride..y * plane.stride + plane.width] {
+                out.push(v.to_u8())
+                if p.depth > 8 { out.push((v >> 8).to_u8()) }
+            }
+        }
+    }
+}
+
+/// Changes a few bytes at a time, mostly near the start, where the headers are. Half of the copies are cut short.
+priv fn fuzz(data: [u8], rounds: u64) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let state: u64 = 0x9e3779b97f4a7c15
+    let good: u64 = 0
+    for _ in 0..rounds {
+        let copy = data.to_vec()
+        for _ in 0..1 + random(mut state, 4) {
+            let span = if random(mut state, 2) == 0 { std.num.min(64, copy.len()) } else { copy.len() }
+            let at = random(mut state, span)
+            copy[at] = if random(mut state, 2) == 0 { copy[at] ^ (1u64 << random(mut state, 8)).to_u8() } else { random(mut state, 256).to_u8() }
+        }
+        if random(mut state, 2) == 0 { copy.truncate(random(mut state, copy.len())) }
+        let d = pix.av1.Decoder {}
+        let shown = d.decode(copy) catch { pix.Error.Malformed | pix.Error.Unsupported | pix.Error.TooLarge { .. } => [] }
+        if shown.len() > 0 { good += 1 }
+    }
+    std.sys.Stdio.write_out("$rounds damaged copies, $good gave pictures\n")?
+}
+
+/// xorshift64*
+@overflow(wrap)
+priv fn random(mut state: u64, n: u64) -> u64 {
+    state ^= state >> 12
+    state ^= state << 25
+    state ^= state >> 27
+    ((state * 0x2545f4914f6cdd1d) >> 32) % n
+}

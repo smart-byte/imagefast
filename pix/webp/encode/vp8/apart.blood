@@ -1,0 +1,71 @@
+/// One partition from several coders. What a token does to the coder's range does not depend on the bits before, and coders
+/// that began with different ranges have the same one after a few hundred or thousand tokens. So a stream can be cut into
+/// pieces, and the pieces into legs. The first leg of a piece begins with any range; those whose range turns out to be
+/// wrong are coded once more, and the others are added up like numbers. The bytes are always those of a single coder.
+namespace pix.webp.encode
+
+priv const LEG: u64 = 1024
+/// Zeros that a leg starts with, for a carry beyond its first byte.
+priv const HEADROOM: u64 = 8
+
+priv fn Coder.at(range: u32) -> Coder {
+    let c = Coder.new(LEG / 4)
+    c.len = HEADROOM
+    c.range = range
+    c
+}
+
+/// Adds what `piece` has coded behind the bits of this coder.
+@overflow(wrap)
+priv fn Coder.join(mut c: Coder, piece: Coder) {
+    c.room(2 * piece.len)
+    let r = c.registers()
+    r.flush(mut c.out)
+    // Its first 8 bits lie on the last 8 that this coder still holds, with the carry above them.
+    r.low += std.bytes.load_u16_be(piece.out, HEADROOM - 1).to_u64()
+    let i = HEADROOM + 1
+    while i < piece.len {
+        let bytes: u64 = if i + 4 <= piece.len { 4 } else { 1 }
+        let more = if bytes == 4 { std.bytes.load_u32_be(piece.out, i).to_u64() } else { piece.out[i].to_u64() }
+        r.low = (r.low << (8 * bytes)) + more
+        r.pending += 8 * bytes.to_u32()
+        r.flush(mut c.out)
+        i += bytes
+    }
+    r.low = (r.low << (piece.pending + 8)) + piece.low
+    r.pending += piece.pending + 8
+    r.range = piece.range.to_u8()
+    c.keep(r)
+}
+
+/// Four legs of different pieces, side by side, and the ranges they began with.
+priv struct Legs { starts: [u32; 4], coders: Coders }
+
+/// Writes a stream that is cut into pieces, four per task.
+priv fn write_apart(mut c: Coder, pieces: [Tape], s: Steps) needs { std.tasks.Tasks } {
+    let done = std.tasks.par_map<u64, Vec<Legs>>([i for i in 0..pieces.len() / 4]) { i =>
+        let (four, starts): ([Tape], [u32; 4]) = (pieces[4 * i..4 * i + 4], [255; 4])
+        let longest = std.num.max(std.num.max(four[0].len, four[1].len), std.num.max(four[2].len, four[3].len))
+        let out: Vec<Legs> = []
+        for l in 0..(longest + LEG - 1) / LEG {
+            let coders = Coders { a: Coder.at(starts[0]), b: Coder.at(starts[1]), c: Coder.at(starts[2]), d: Coder.at(starts[3]) }
+            write_four(mut coders, four, l * LEG, (l + 1) * LEG, s)
+            let ends = [coders.a.range, coders.b.range, coders.c.range, coders.d.range]
+            out.push(Legs { starts, coders: move coders })
+            starts = ends
+        }
+        out
+    }
+    for i in 0..done.len() {
+        for k in 0..4 {
+            let p = pieces[4 * i + k]
+            for l in 0..(p.len + LEG - 1) / LEG {
+                let legs = done[i][l]
+                let leg = match k { 0 => legs.coders.a, 1 => legs.coders.b, 2 => legs.coders.c, _ => legs.coders.d }
+                if legs.starts[k] == c.range && leg.len > HEADROOM { c.join(leg) } else {
+                    write_tokens(mut c, p.span(l * LEG, (l + 1) * LEG), s)
+                }
+            }
+        }
+    }
+}

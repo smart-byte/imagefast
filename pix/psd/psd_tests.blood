@@ -1,0 +1,303 @@
+namespace pix.psd
+
+/// Puts documents together. Every channel holds its samples as bytes, row by row.
+struct Maker {
+    big: bool = false,
+    mode: u64,
+    depth: u64 = 8,
+    w: u64,
+    h: u64,
+    compression: u64 = 0,
+    colours: Vec<u8> = [],
+    /// Number and content of each resource.
+    resources: Vec<(u64, Vec<u8>)> = [],
+    /// Below zero, the first channel beyond the colours is transparency.
+    layers: Option<u64> = .None,
+    channels: Vec<Vec<u8>>,
+}
+
+fn put(mut out: Vec<u8>, v: u64, width: u64) { for i in 0..width { out.push((v >> ((width - 1 - i) * 8)).to_u8()) } }
+
+fn Maker.file(m: view Maker) -> Vec<u8> {
+    let out: Vec<u8> = ['8', 'B', 'P', 'S']
+    put(mut out, if m.big { 2 } else { 1 }, 2)
+    put(mut out, 0, 6)
+    put(mut out, m.channels.len(), 2)
+    put(mut out, m.h, 4)
+    put(mut out, m.w, 4)
+    put(mut out, m.depth, 2)
+    put(mut out, m.mode, 2)
+    put(mut out, m.colours.len(), 4)
+    out.append_copy(m.colours)
+    let all: Vec<u8> = []
+    for r in m.resources {
+        all.append_copy(['8', 'B', 'I', 'M'])
+        put(mut all, r.0, 2)
+        put(mut all, 0, 2)
+        put(mut all, r.1.len(), 4)
+        all.append_copy(r.1)
+        if r.1.len() % 2 == 1 { all.push(0) }
+    }
+    put(mut out, all.len(), 4)
+    out.append_copy(all)
+    let width: u64 = if m.big { 8 } else { 4 }
+    if m.layers is .Some(count) {
+        put(mut out, width + 2, width)
+        put(mut out, 2, width)
+        put(mut out, count, 2)
+    } else {
+        put(mut out, 0, width)
+    }
+    put(mut out, m.compression, 2)
+    let line = (m.w * m.depth + 7) / 8
+    let data: Vec<u8> = []
+    match m.compression {
+        1 => for c in m.channels {
+            for y in 0..m.h {
+                let row = packed(c[y * line..(y + 1) * line])
+                put(mut out, row.len(), if m.big { 4 } else { 2 })
+                data.append_copy(row)
+            }
+        },
+        0 => for c in m.channels { data.append_copy(c) },
+        _ => {
+            for c in m.channels { data.append_copy(c) }
+            if m.compression == 3 { for y in 0..data.len() / line { differences(mut data[y * line..(y + 1) * line], m.depth) } }
+            data = pix.flate.zlib(data, 6)
+        },
+    }
+    out.append_copy(data)
+    out
+}
+
+/// Runs of equal bytes, and single ones for the rest.
+fn packed(row: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < row.len() {
+        let n: u64 = 1
+        while i + n < row.len() && n < 128 && row[i + n] == row[i] { n += 1 }
+        out.push(if n == 1 { 0 } else { (257 - n).to_u8() })
+        out.push(row[i])
+        i += n
+    }
+    out
+}
+
+fn differences(mut row: [u8], depth: u64) {
+    if depth == 32 {
+        let plain = row.to_vec()
+        let n = row.len() / 4
+        for i in 0..row.len() { row[i] = plain[i % n * 4 + i / n] }
+    }
+    let step: u64 = if depth == 16 { 2 } else { 1 }
+    let i = row.len() / step - 1
+    while i > 0 {
+        let v = (number(row, i * step, step) + 65536 - number(row, (i - 1) * step, step)) % 65536
+        if step == 2 { row[i * 2] = (v >> 8).to_u8() }
+        row[i * step + step - 1] = v.to_u8()
+        i -= 1
+    }
+}
+
+fn pixels_of(file: [u8], options: pix.Options) -> pix.Raster needs { std.tasks.Tasks } fails { pix.Error } {
+    let image = decode(file, options)?
+    match move image.pixels { .Packed(r) => r, .Planar(_) => fail .Unsupported }
+}
+
+fn row_of(mode: u64, depth: u64, w: u64, channels: Vec<Vec<u8>>) -> Maker { Maker { mode, depth, w, h: 1, channels: channels.clone() } }
+
+test "colour modes" {
+    provide { std.tasks.PoolTasks } {
+        assert pixels_of(row_of(MODE_BITMAP, 1, 10, [[0b1010_0000, 0b0100_0000]]).file(), pix.Options {})?.data == [0, 255, 0, 255, 255, 255, 255, 255, 255, 0]
+        assert pixels_of(row_of(MODE_DUOTONE, 8, 2, [[1, 2]]).file(), pix.Options {})?.data == [1, 2]
+        assert pixels_of(row_of(MODE_MULTICHANNEL, 8, 2, [[1, 2], [3, 4]]).file(), pix.Options {})?.data == [1, 2]
+        assert pixels_of(row_of(MODE_RGB, 8, 2, [[1, 2], [3, 4], [5, 6]]).file(), pix.Options {})?.data == [1, 3, 5, 2, 4, 6]
+        // No ink, and half of the magenta under half of the black.
+        assert pixels_of(row_of(MODE_CMYK, 8, 2, [[255, 255], [255, 128], [255, 255], [255, 128]]).file(), pix.Options {})?.data == [255, 255, 255, 128, 64, 128]
+        for depth in [8u64, 16] {
+            let middle: Vec<u8> = if depth == 8 { [128, 128] } else { [128, 0, 128, 0] }
+            let light: Vec<u8> = if depth == 8 { [255, 0] } else { [255, 255, 0, 0] }
+            assert pixels_of(row_of(MODE_LAB, depth, 2, [light, middle.clone(), middle]).file(), pix.Options {})?.data == [255, 255, 255, 0, 0, 0]
+        }
+        let m = row_of(MODE_INDEXED, 8, 2, [[1, 2]])
+        m.colours = [(i / 256 * 100 + i % 256).to_u8() for i in 0..768u64]
+        assert pixels_of(m.file(), pix.Options {})?.data == [1, 101, 201, 2, 102, 202]
+        m.resources = [(1047, [0, 2])]
+        assert probe(m.file())?.has_alpha
+        assert pixels_of(m.file(), pix.Options {})?.data == [1, 101, 201, 255, 2, 102, 202, 0]
+        let with_alpha = row_of(MODE_INDEXED, 8, 2, [[1, 2], [0, 128]])
+        with_alpha.colours = m.colours.clone()
+        assert pixels_of(with_alpha.file(), pix.Options {})?.data == [1, 101, 201, 0, 2, 102, 202, 128]
+    }
+}
+
+test "a document above the limit is refused, whatever its profile" {
+    provide { std.tasks.PoolTasks } {
+        let m = row_of(MODE_RGB, 8, 2, [[1, 2], [3, 4], [5, 6]])
+        m.resources = [(1039, Vec.filled<u8>(1_000_000, 0))]
+        assert (try decode(m.file(), pix.Options { max_pixels: 1 })).err() == .Some(pix.Error.TooLarge { w: 2, h: 1 })
+    }
+}
+
+test "16 and 32 bits" {
+    provide { std.tasks.PoolTasks } {
+        assert pixels_of(row_of(MODE_GRAY, 16, 3, [[0x7f, 0x80, 0x80, 0, 0xff, 0xff]]).file(), pix.Options {})?.data == [127, 128, 255]
+        // 0.5, 2 and -1.
+        assert pixels_of(row_of(MODE_GRAY, 32, 3, [[0x3f, 0, 0, 0, 0x40, 0, 0, 0, 0xbf, 0x80, 0, 0]]).file(), pix.Options {})?.data == [128, 255, 0]
+    }
+}
+
+test "transparency is taken off the white background, other channels are masks" {
+    provide { std.tasks.PoolTasks } {
+        let m = row_of(MODE_GRAY, 8, 4, [[255, 191, 0, 7], [0, 128, 128, 255]])
+        m.layers = .Some(0xffff)
+        assert pixels_of(m.file(), pix.Options {})?.data == [255, 0, 128, 128, 0, 128, 7, 255]
+        m.layers = .Some(1)
+        assert pixels_of(m.file(), pix.Options {})?.data == [255, 191, 0, 7]
+        m.layers = .None
+        assert probe(m.file())?.has_alpha
+        m.resources = [(1006, [1, 'x'])]
+        assert !probe(m.file())?.has_alpha
+        m.resources = [(1053, [0, 0, 0, 0])]
+        assert probe(m.file())?.has_alpha
+        let fine = row_of(MODE_GRAY, 16, 1, [[0xff, 0x80], [0x01, 0]])
+        fine.layers = .Some(0xffff)
+        assert pixels_of(fine.file(), pix.Options {})?.data == [128, 1]
+    }
+}
+
+/// Repeatable bytes with some runs.
+fn noise(n: u64, seed: u64) -> Vec<u8> {
+    let (state, out): (u64, Vec<u8>) = (seed, [])
+    for i in 0..n {
+        if i % 5 != 1 { state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) }
+        out.push((state >> 40).to_u8())
+    }
+    out
+}
+
+test "every compression gives the same picture, also reduced" {
+    provide { std.tasks.PoolTasks } {
+        for depth in [8u64, 16, 32] {
+            let m = Maker { mode: MODE_RGB, depth, w: 37, h: 23, channels: [noise(37 * 23 * depth / 8, c) for c in 1..5u64], layers: .Some(0xffff) }
+            for long_edge in [0u32, 10] {
+                m.compression = 0
+                m.big = false
+                let first = pixels_of(m.file(), pix.Options { long_edge })?
+                assert first.w == (if long_edge == 0 { 37 } else { 13 }) && first.layout == .Rgba
+                for c in 1..4u64 {
+                    m.compression = c
+                    m.big = !m.big
+                    assert pixels_of(m.file(), pix.Options { long_edge })?.data == first.data
+                }
+            }
+        }
+        let m = Maker { mode: MODE_GRAY, w: 4, h: 3, channels: [[1, 2, 3, 4, 5, 6, 7, 8, 100, 101, 1, 2]] }
+        assert pixels_of(m.file(), pix.Options { long_edge: 2 })?.data == [4, 6, 101, 2]
+    }
+}
+
+test "joining channels" {
+    let c = [noise(37, i) for i in 1..5u64]
+    let two = Vec.filled<u8>(74, 0)
+    let three = Vec.filled<u8>(111, 0)
+    let four = Vec.filled<u8>(148, 0)
+    join2(c[0], c[1], mut two)
+    join3(c[0], c[1], c[2], mut three)
+    join4(c[0], c[1], c[2], c[3], mut four)
+    for x in 0..37u64 {
+        for i in 0..2u64 { assert two[x * 2 + i] == c[i][x] }
+        for i in 0..3u64 { assert three[x * 3 + i] == c[i][x] }
+        for i in 0..4u64 { assert four[x * 4 + i] == c[i][x] }
+    }
+}
+
+test "headers" {
+    let m = row_of(MODE_RGB, 8, 2, [[1, 2], [3, 4], [5, 6]])
+    assert sniff(m.file()) && !sniff([1, 2])
+    assert probe(m.file())? == pix.Info { w: 2, h: 1, has_alpha: false }
+    provide { std.tasks.PoolTasks } {
+        assert (try decode(m.file(), pix.Options { max_pixels: 1 })) is .Err(.TooLarge)
+        let name: [u8; 4] = ['R', 'G', 'B', ' ']
+        let profile = Vec.filled<u8>(200, 0)
+        for i in 0..4u64 { profile[16 + i] = name[i] }
+        m.resources = [(1039, profile.clone())]
+        assert decode(m.file(), pix.Options {})?.icc == profile
+        // Layers without a merged image.
+        m.resources = [(1057, [0, 0, 0, 1, 0])]
+        assert (try decode(m.file(), pix.Options {})) is .Err(.Unsupported)
+        m.depth = 7
+        assert (try decode(m.file(), pix.Options {})) is .Err(.Unsupported)
+    }
+}
+
+/// A JPEG file of 16 by 8 gray pixels, all 50.
+const DARK: [u8; 143] = [
+    255, 216, 255, 219, 0, 67, 0, 16, 11, 12, 14, 12, 10, 16, 14, 13, 14, 18, 17, 16, 19, 24, 40, 26, 24, 22,
+    22, 24, 49, 35, 37, 29, 40, 58, 51, 61, 60, 57, 51, 56, 55, 64, 72, 92, 78, 64, 68, 87, 69, 55, 56, 80,
+    109, 81, 87, 95, 98, 103, 104, 103, 62, 77, 113, 121, 112, 100, 120, 92, 101, 103, 99, 255, 192, 0, 11, 8,
+    0, 8, 0, 16, 1, 1, 17, 0, 255, 196, 0, 21, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 255,
+    196, 0, 20, 16, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 218, 0, 8, 1, 1, 0, 0, 63, 0, 152,
+    31, 255, 217,
+]
+
+test "the thumbnail stands for a reduced picture if it is large enough" {
+    provide { std.tasks.PoolTasks } {
+        let gray = Vec.filled<u8>(64 * 32, 200)
+        let resource: Vec<u8> = []
+        for v in [1u64, 16, 8, 48, 384, 0] { put(mut resource, v, 4) }
+        put(mut resource, 24, 2)
+        put(mut resource, 1, 2)
+        resource.append_copy(DARK.to_vec())
+        let m = Maker { mode: MODE_GRAY, w: 64, h: 32, channels: [gray], resources: [(1036, resource)] }
+        let image = decode(m.file(), pix.Options { long_edge: 16 })?
+        assert image.full_w == 64
+        match image.pixels {
+            .Planar(yuv) => assert yuv.w == 16 && yuv.y.data[0] < 60,
+            .Packed(r) => assert r.w == 16 && r.data[0] < 60,
+        }
+        assert pixels_of(m.file(), pix.Options { long_edge: 17 })?.data == Vec.filled<u8>(22 * 11, 200)
+        assert pixels_of(m.file(), pix.Options {})?.w == 64
+        // Without a merged image it has to do at every size.
+        m.resources.push((1057, [0, 0, 0, 1, 0]))
+        for long_edge in [0u32, 16, 64] {
+            let w = match decode(m.file(), pix.Options { long_edge })?.pixels { .Planar(yuv) => yuv.w, .Packed(r) => r.w }
+            assert w == 16
+        }
+    }
+}
+
+test "damaged files fail or give a picture, and never trap" {
+    provide { std.tasks.PoolTasks } {
+        let state: u64 = 5
+        let whole = true
+        for kind in 0..6u64 {
+            let (mode, depth, compression, n): (u64, u64, u64, u64) = match kind {
+                0 => (MODE_RGB, 8, 1, 4),
+                1 => (MODE_GRAY, 16, 3, 2),
+                2 => (MODE_LAB, 8, 0, 3),
+                3 => (MODE_RGB, 32, 2, 3),
+                4 => (MODE_CMYK, 8, 1, 5),
+                _ => (MODE_BITMAP, 1, 1, 1),
+            }
+            let m = Maker { big: kind % 2 == 1, mode, depth, w: 16, h: 6, compression, channels: [noise(12 * depth, c) for c in 0..n], layers: .Some(0xffff) }
+            m.resources = [(1053, [0, 0, 0, 0]), (1036, noise(40, 3)), (1039, noise(140, 4)), (1057, [0, 0, 0, 1, 1])]
+            let file = m.file()
+            assert decode(file, pix.Options {})?.full_w == 16
+            for len in 0..file.len() {
+                if whole || len % 7 == 0 { assert (try decode(file[0..len], pix.Options {})) is .Err(_) }
+                if len >= 26 { assert probe(file[0..len])?.w == 16 }
+            }
+            whole = false
+            for round in 0..200u64 {
+                let bytes = file.clone()
+                for _ in 0..round % 4 + 1 {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+                    bytes[(state >> 33) % bytes.len()] = (state >> 24).to_u8()
+                }
+                let _ = try decode(bytes, pix.Options { long_edge: if round % 3 == 0 { 5 } else { 0 }, max_pixels: 1_000_000 })
+            }
+        }
+    }
+}

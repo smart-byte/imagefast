@@ -1,0 +1,74 @@
+/// TIFF entry points: sniffing, probing and decoding the first picture.
+namespace pix.tiff
+
+pub fn sniff(bytes: [u8]) -> bool { pix.ifd.Tiff.open(bytes).is_some() }
+
+/// The first directory of the file.
+priv fn first(bytes: [u8]) -> pix.ifd.Directory fails { pix.Error } {
+    let .Some(t) = pix.ifd.Tiff.open(bytes) else { fail .Malformed }
+    t.directory(t.first) ?? fail .Malformed
+}
+
+priv fn orientation_of(dir: pix.ifd.Directory) -> pix.Orientation {
+    pix.Orientation.from_exif(number_or(dir, TAG_ORIENTATION, 1))
+}
+
+/// Size, orientation and alpha of the first picture.
+pub fn probe(bytes: [u8]) -> pix.Info fails { pix.Error } {
+    let dir = first(bytes)?
+    let p = Page.read(dir)?
+    pix.Info { w: p.w.to_u32(), h: p.h.to_u32(), has_alpha: p.alpha.is_some(), orientation: orientation_of(dir) }
+}
+
+/// Decodes the first picture of the file.
+pub fn decode(bytes: [u8], options: pix.Options) -> pix.Image needs { std.tasks.Tasks } fails { pix.Error } {
+    let dir = first(bytes)?
+    let (w, h) = size_of(dir)?
+    options.admit(w.to_u32(), h.to_u32())?
+    let p = Page.read(dir)?
+    let icc = bytes_of(dir, TAG_ICC)
+    let quick: Option<pix.Pixels> = match overview(dir, p, options) {
+        .Some((d, q)) => (try decode_pixels(d, q, icc, options)).ok(),
+        .None => .None,
+    }
+    let pixels = match move quick {
+        .Some(found) => found,
+        .None => decode_pixels(dir, p, icc, options)?,
+    }
+    // The profile of inks or L*a*b* has done its work.
+    let profile: Vec<u8> = match p.space { .Inks | .Lab | .LabOffset => [], _ => icc.to_vec() }
+    pix.Image {
+        pixels, full_w: w.to_u32(), full_h: h.to_u32(),
+        orientation: orientation_of(dir), icc: profile,
+    }
+}
+
+priv fn decode_pixels(dir: pix.ifd.Directory, p: Page, icc: [u8], options: pix.Options) -> pix.Pixels
+    needs { std.tasks.Tasks } fails { pix.Error }
+{
+    let data = dir.tiff.data
+    // JPEG streams get JPEG's own weights and levels whatever the tags of the page say, as in libtiff. Only old-style ones may
+    // have the range of video.
+    if p.is_common_jpeg() {
+        let pixels = if p.compression == OLD_JPEG { p.old_jpeg_pixels(dir, options)? } else { p.jpeg_pixels(data, options)? }
+        return if p.space == .White { flipped(move pixels) } else { pixels }
+    }
+    let paint = Paint.new(dir, p, icc)?
+    let k = std.num.min(options.reduction(p.w.to_u32(), p.h.to_u32()).to_u64(), MAX_REDUCTION)
+    if p.compression == WEBP {
+        p.sound(data, paint.wanted)?
+        let samples = p.webp_samples(data)?
+        let q = Page { compression: NONE, tiled: false, block_w: p.w, block_h: p.h, across: 1, down: 1, offsets: [0],
+            counts: [], jpeg_tables: [], ..p.clone() }
+        return .Packed(render(q, samples, paint, k)?)
+    }
+    .Packed(render(p, data, paint, k)?)
+}
+
+/// Gray pixels with black and white exchanged.
+priv fn flipped(move pixels: pix.Pixels) -> pix.Pixels {
+    match move pixels {
+        .Packed(r) => .Packed(pix.Raster { w: r.w, h: r.h, layout: r.layout, data: [v ^ 255 for v in r.data] }),
+        .Planar(yuv) => .Planar(yuv),
+    }
+}

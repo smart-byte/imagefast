@@ -1,0 +1,202 @@
+// Kernel: sum_wide makes running sums of one to four components, sixteen samples at a time.
+// Reference: pix/ljpeg/predict.blood#sum_from
+// Test: pix/ljpeg/ljpeg_tests.blood#streams that cores share decode like the samples they were made of
+/// Lossless JPEG: samples from differences.
+namespace pix.ljpeg
+
+/// Rows that are made together when they predict from the row above.
+priv const TEAM: u64 = 4
+
+/// Turns the differences of a row into samples with predictor 1. `start` holds the samples that the
+/// first MCU predicts from: one per component.
+priv fn accumulate(mut row: [u16], start: [u16; 4], values: u64, lumas: u64) {
+    if lumas > 1 { sum_groups(mut row, start, values, lumas); return }
+    let from = match values {
+        1 => sum_wide(row.len(), [], mut row, start, 1),
+        2 => sum_wide(row.len(), [], mut row, start, 2),
+        4 => sum_wide(row.len(), [], mut row, start, 4),
+        _ => sum_wide(row.len(), [], mut row, start, 3),
+    }
+    sum_from(mut row, from, start, values)
+}
+
+/// The same for differences that lie elsewhere, one after another.
+priv fn accumulate_from(src: [u16], mut row: [u16], start: [u16; 4], values: u64, lumas: u64) requires src.len == row.len {
+    if lumas > 1 {
+        std.slice.copy_from(mut row, src)
+        sum_groups(mut row, start, values, lumas)
+        return
+    }
+    let from = match values {
+        1 => sum_wide(row.len(), src, mut row, start, 1),
+        2 => sum_wide(row.len(), src, mut row, start, 2),
+        4 => sum_wide(row.len(), src, mut row, start, 4),
+        _ => sum_wide(row.len(), src, mut row, start, 3),
+    }
+    std.slice.copy_from(mut row[from..], src[from..])
+    sum_from(mut row, from, start, values)
+}
+
+/// Sums from sample `from` on.
+@overflow(wrap)
+priv fn sum_from(mut row: [u16], from: u64, start: [u16; 4], values: u64) {
+    for i in from..std.num.min(values, row.len()) { row[i] += start[i & 3] }
+    for i in std.num.max(from, values)..std.num.max(row.len(), values) { row[i] += row[i - values] }
+}
+
+/// The luma samples of an MCU follow one another; both chroma samples come last.
+@overflow(wrap)
+priv fn sum_groups(mut row: [u16], start: [u16; 4], values: u64, lumas: u64) {
+    let a = start[0]
+    let b = start[1]
+    let c = start[2]
+    let i: u64 = 0
+    while i + values <= row.len() {
+        for k in 0..lumas {
+            a += row[i + k]
+            row[i + k] = a
+        }
+        b += row[i + lumas]
+        row[i + lumas] = b
+        c += row[i + lumas + 1]
+        row[i + lumas + 1] = c
+        i += values
+    }
+}
+
+/// Sums as many whole groups of 16 samples as there are and returns how many samples that makes. The sums
+/// inside a group do not wait for those before it. Without a `src` the differences are in `row`.
+@inline(always)
+@overflow(wrap)
+priv fn sum_wide(n: u64, src: [u16], mut row: [u16], start: [u16; 4], values: u64) -> u64 {
+    let first: [u16; 16] = [0; 16]
+    for i in 0..16u64 { first[i] = start[i % values] }
+    let carry = std.simd.u16x16.from_array(first)
+    let direct = src.len() == n
+    for g in 0..n / 16 {
+        let v = if direct { std.simd.u16x16.load_slice(src, g * 16) } else { std.simd.u16x16.load_slice(row, g * 16) }
+        if values == 3 {
+            v = v + later(v, 3)
+            v = v + later(v, 6)
+            v = v + later(v, 12)
+        } else {
+            if values == 1 { v = v + later(v, 1) }
+            if values <= 2 { v = v + later(v, 2) }
+            v = v + later(v, 4)
+            v = v + later(v, 8)
+        }
+        std.simd.u16x16.store_slice(v + carry, mut row, g * 16)
+        // With three components the next group starts with another one.
+        if values == 3 { carry = last_samples(v + carry, 3) } else { carry = carry + last_samples(v, values) }
+    }
+    n & ~15
+}
+
+/// The lanes `n` places further on, with zeros in front.
+@inline(always)
+priv fn later(v: simd<u16, 16>, n: u64) -> simd<u16, 16> {
+    let x = v.to_array()
+    let y: [u16; 16] = [0; 16]
+    for i in n..16 { y[i] = x[i - n] }
+    std.simd.u16x16.from_array(y)
+}
+
+/// The last `n` lanes over and over.
+@inline(always)
+@overflow(wrap)
+priv fn last_samples(v: simd<u16, 16>, n: u64) -> simd<u16, 16> {
+    let x = v.to_array()
+    let y: [u16; 16] = [0; 16]
+    for i in 0..16u64 { y[i] = x[16 - n + i % n] }
+    std.simd.u16x16.from_array(y)
+}
+
+/// Turns the differences at `out[at..at + len]` into samples with a predictor that looks at the row
+/// `stride` samples above.
+priv fn predict_row(mut out: [u16], at: u64, stride: u64, len: u64, values: u64, predictor: u8)
+    requires at >= stride && at + len <= out.len && values <= len
+{
+    for i in at..at + values { out[i] = out[i].wrapping_add(out[i - stride]) }
+    let from = at + values
+    let n = len - values
+    let done: u64 = 0
+    // Copies of the loop for the cases that cameras write.
+    if predictor == 6 && values == 1 { done = predict_run(mut out, from, stride, n, 1, 6) }
+    if predictor == 6 && values == 2 { done = predict_run(mut out, from, stride, n, 2, 6) }
+    if predictor == 7 && values == 2 { done = predict_run(mut out, from, stride, n, 2, 7) }
+    let _ = predict_run(mut out, from + done, stride, n - done, values, predictor)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn guess_of(left: i32, up: i32, corner: i32, predictor: u8) -> i32 {
+    match predictor {
+        2 => up,
+        3 => corner,
+        4 => left + up - corner,
+        5 => left + ((up - corner) >> 1),
+        6 => up + ((left - corner) >> 1),
+        _ => (left + up) >> 1,
+    }
+}
+
+/// `predict_row` for `TEAM` rows of one component. Each row stays a sample behind the one above, so that the
+/// samples of a step do not wait for one another.
+priv fn predict_team(mut out: [u16], at: u64, stride: u64, len: u64, predictor: u8)
+    requires at >= stride && at + 3 * stride + len <= out.len && len <= stride && len > TEAM
+{
+    for r in 0..TEAM { predict_row(mut out, at + r * stride, stride, TEAM - r, 1, predictor) }
+    if predictor == 6 { team_run(mut out, at, stride, len, 6) } else { team_run(mut out, at, stride, len, predictor) }
+    for r in 1..TEAM { let _ = predict_run(mut out, at + r * stride + len - r, stride, r, 1, predictor) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn team_run(mut out: [u16], at: u64, stride: u64, len: u64, predictor: u8)
+    requires at >= stride && at + 3 * stride + len <= out.len && len <= stride && len > TEAM
+{
+    let left: [i32; 4] = [0; 4]
+    let corner: [i32; 4] = [0; 4]
+    for r in 0..TEAM {
+        left[r] = out[at + r * stride + 3 - r].to_i32()
+        corner[r] = out[at + r * stride + 3 - r - stride].to_i32()
+    }
+    for i in 4..len {
+        let up = [out[at + i - stride].to_i32(), left[0], left[1], left[2]]
+        for r in 0..TEAM {
+            let p = at + r * stride + i - r
+            let v = (out[p].to_i32() + guess_of(left[r], up[r], corner[r], predictor)) & 0xFFFF
+            out[p] = v.to_u16()
+            left[r] = v
+            corner[r] = up[r]
+        }
+    }
+}
+
+/// Makes the `len` samples from `at` on, also those of an incomplete last MCU, and returns `len`.
+@inline(always)
+@overflow(wrap)
+priv fn predict_run(mut out: [u16], at: u64, stride: u64, len: u64, values: u64, predictor: u8) -> u64
+    requires at >= stride + values && at + len <= out.len
+{
+    // The samples before stay in registers, so that the next one does not wait for memory.
+    let left: [i32; 4] = [0; 4]
+    let corner: [i32; 4] = [0; 4]
+    for k in 0..values {
+        left[k & 3] = out[at - values + k].to_i32()
+        corner[k & 3] = out[at - values + k - stride].to_i32()
+    }
+    let i: u64 = 0
+    while i < len {
+        for k in 0..std.num.min(values, len - i) {
+            let up = out[at + i + k - stride].to_i32()
+            let (a, c) = (left[k & 3], corner[k & 3])
+            let v = (out[at + i + k].to_i32() + guess_of(a, up, c, predictor)) & 0xFFFF
+            out[at + i + k] = v.to_u16()
+            left[k & 3] = v
+            corner[k & 3] = up
+        }
+        i += values
+    }
+    len
+}

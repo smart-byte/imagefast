@@ -1,0 +1,84 @@
+/// Rows of the picture in the colour type of the file.
+namespace pix.png.encode
+
+/// Bytes of zeros in front of a row and behind it, so that the filters can read whole vectors.
+priv const MARGIN: u64 = 32
+
+/// Writes row `y` in the colour type of the target to `out`, which is as long as the row.
+priv fn convert_row(r: pix.Raster, t: Target, y: u64, mut out: [u8]) {
+    let w = r.w.to_u64()
+    if !t.ids.is_empty() {
+        pack_numbers(t.ids[y * w..(y + 1) * w], t.numbers[y * w / t.strip], t.depth, mut out)
+        return
+    }
+    let ch = r.layout.channels()
+    let row = r.data[y * w * ch..(y + 1) * w * ch]
+    match (ch, channels_of(t)) {
+        (4, 3) => without_alpha(row, mut out),
+        (4, 2) => pick(row, 4, 0, 3, mut out),
+        (4, 1) => pick_first(row, 4, mut out),
+        (3, 1) => pick_first(row, 3, mut out),
+        (2, 1) => pick_first(row, 2, mut out),
+        // Gray pixels of a picture with an RGB profile.
+        (1, 3) | (2, 3) | (2, 4) => repeat_gray(row, ch, channels_of(t), mut out),
+        _ => { let _n = std.slice.copy_bytes(mut out, row) },
+    }
+}
+
+@inline(never) @overflow(wrap)
+priv fn without_alpha(row: [u8], mut out: [u8]) {
+    let index = std.simd.u8x16.from_array([0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 16, 16, 16])
+    let (i, o) = (0u64, 0u64)
+    while i + 16 <= row.len() && o + 16 <= out.len() {
+        std.simd.u8x16.store(std.simd.u8x16.load(row, i).swizzle(index), mut out, o)
+        i += 16
+        o += 12
+    }
+    while i + 4 <= row.len() {
+        for c in 0..3u64 { out[o + c] = row[i + c] }
+        i += 4
+        o += 3
+    }
+}
+
+@inline(never) @overflow(wrap)
+priv fn pick_first(row: [u8], ch: u64, mut out: [u8]) { for x in 0..out.len() { out[x] = row[x * ch] } }
+
+@inline(never) @overflow(wrap)
+priv fn repeat_gray(row: [u8], ch: u64, to: u64, mut out: [u8]) {
+    for x in 0..out.len() / to {
+        for c in 0..3u64 { out[x * to + c] = row[x * ch] }
+        if to == 4 { out[x * to + 3] = row[x * ch + 1] }
+    }
+}
+
+@inline(never) @overflow(wrap)
+priv fn pick(row: [u8], ch: u64, a: u64, b: u64, mut out: [u8]) {
+    for x in 0..out.len() / 2 {
+        out[2 * x] = row[x * ch + a]
+        out[2 * x + 1] = row[x * ch + b]
+    }
+}
+
+/// Turns the numbers of a strip into those of the file and packs them, the first pixel into the highest bits.
+@inline(never) @overflow(wrap)
+priv fn pack_numbers(ids: [u8], numbers: [u8], depth: u64, mut out: [u8]) {
+    let table = [0u8; 256]
+    for i in 0..numbers.len() { table[i & 255] = numbers[i] }
+    if depth == 8 {
+        for i in 0..std.num.min(ids.len(), out.len()) { out[i] = table[ids[i].to_u64()] }
+        return
+    }
+    let each = 8 / depth
+    let full = ids.len() / each
+    for i in 0..full {
+        let v: u64 = 0
+        for k in 0..each { v = v << depth | table[ids[i * each + k].to_u64()].to_u64() }
+        out[i] = (v & 255).to_u8()
+    }
+    if full < out.len() {
+        let v: u64 = 0
+        for k in 0..each { v = v << depth | if full * each + k < ids.len() { table[ids[full * each + k].to_u64()].to_u64() } else { 0 } }
+        out[full] = (v & 255).to_u8()
+    }
+}

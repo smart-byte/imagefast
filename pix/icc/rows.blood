@@ -1,0 +1,76 @@
+/// Loops over the pixels of a band.
+namespace pix.icc
+
+/// Something that converts two pixels at once.
+priv trait Pairs {
+    /// Of the eight bytes in `pixels`, one pixel starts at 0 and the other at `second`, which is 3 or 4. The colours come
+    /// back as RGB in the halves of one word, with 0 in the fourth bytes.
+    fn pair(k: Self, pixels: [u8], second: u64) -> u64;
+}
+
+/// The alpha bytes of two pixels.
+priv const ALPHA: u64 = 0xFF00_0000_FF00_0000
+
+/// Converts pixels and keeps their alpha.
+priv fn convert_band<K: Pairs>(k: K, layout: pix.Layout, mut band: [u8]) {
+    if layout == .Rgba { four_bytes(k, mut band, ALPHA, 0) } else { three_bytes(k, mut band) }
+}
+
+/// Converts CMYK pixels to opaque RGBA.
+priv fn convert_inks<K: Pairs>(k: K, inverted: bool, mut band: [u8]) {
+    if inverted { for v in mut band { v = 255 - v } }
+    four_bytes(k, mut band, 0, ALPHA)
+}
+
+/// Of the input the bits in `keep` stay, and those in `set` are 1 in the end.
+@inline(never) @overflow(wrap)
+priv fn four_bytes<K: Pairs>(k: K, mut band: [u8], keep: u64, set: u64) {
+    let whole = band.len() & ~7
+    let at: u64 = 0
+    while at < whole {
+        let pixels = band[at..at + 8]
+        let out = k.pair(pixels, 4) | std.bytes.load_u64_le(pixels, 0) & keep | set
+        std.bytes.store_u64_le_slice(mut band, at, out)
+        at += 8
+    }
+    if whole < band.len() {
+        let last = tail(band, whole)
+        let out = k.pair(last, 4) | std.bytes.load_u64_le(last, 0) & keep | set
+        for i in 0..4u64 { band[whole + i] = (out >> (i * 8)).to_u8() }
+    }
+}
+
+@inline(never) @overflow(wrap)
+priv fn three_bytes<K: Pairs>(k: K, mut band: [u8]) {
+    let len = band.len()
+    let at: u64 = 0
+    while at + 8 <= len {
+        let out = k.pair(band[at..at + 8], 3)
+        std.bytes.store_u32_le_slice(mut band, at, (out | out >> 32 << 24).to_u32())
+        std.bytes.store_u16_le_slice(mut band, at + 4, (out >> 40).to_u16())
+        at += 6
+    }
+    while at < len {
+        let out = k.pair(tail(band, at), 3)
+        for i in 0..std.num.min(len - at, 3) { band[at + i] = (out >> (i * 8)).to_u8() }
+        at += 3
+    }
+}
+
+/// The bytes from `at` on, at most eight, filled up with zeros.
+@inline(never)
+priv fn tail(band: [u8], at: u64) -> [u8; 8] {
+    let out: [u8; 8] = [0; 8]
+    for i in 0..std.num.min(band.len() - at, 8) { out[i] = band[at + i] }
+    out
+}
+
+/// Looks up every `step`th byte.
+@inline(never) @overflow(wrap)
+priv fn gray_band(codes: [u8; 256], step: u64, mut band: [u8]) {
+    let i: u64 = 0
+    while i < band.len() {
+        band[i] = codes[band[i].to_u64()]
+        i += step
+    }
+}

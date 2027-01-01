@@ -1,26 +1,27 @@
 # Changelog
 
-All notable changes to this project are documented here. The format follows
-[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
-[Semantic Versioning](https://semver.org/).
+What changed in the library. The npm package has [a changelog of its own](js/CHANGELOG.md). The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.1.0] - unreleased
 
-### Fixed
+The first release, an alpha: it is tested, but new, and names can still change.
 
-- `thumbnail()` frees its canvas as soon as the thumbnail is encoded instead of leaving it to the garbage collector, so canvas memory no longer piles up across many thumbnails. RAW files without an embedded preview free their demosaic canvas the same way.
+- Reads camera RAW, JPEG, PNG, WebP, HEIC, AVIF, JPEG XL, TIFF, PSD, GIF, BMP, ICO, QOI, PNM and TGA.
+- Writes JPEG, WebP, AVIF, JPEG XL, PNG, GIF, BMP, QOI, PNM and TGA.
+- Finds out the format, turns pictures upright, converts them to sRGB and scales them, on all cores.
+- For Blood, for C and all languages that can call it, for the shell, and as WebAssembly for browsers, Node, Deno and Bun.
 
-## [0.1.0] - 2026-11-10
+Ready built, with nothing else to install:
 
-First public release.
+| File | For | Contains |
+|---|---|---|
+| `imagefast-macos-arm64.tar.gz` | macOS 15 or later on Apple silicon | the program `imagefast`, `libimagefast.dylib` and its header |
+| `imagefast-linux-x64.tar.gz` | Linux with glibc 2.34 or later, on processors with AVX2 and FMA | the program `imagefast`, `libimagefast.so` and its header |
+| `imagefast-linux-arm64.tar.gz` | the same on processors with ARMv8.2 and dot product | the same |
+| `imagefast-web.tar.gz` | browsers, Node, Deno and Bun | `imagefast.wasm`, one module each for RAW, AVIF, JPEG XL, TIFF and PSD, and `loader.js` |
 
-### Added
+They tell the size of HEIC files but do not decode them, because that may need a patent licence. The
+[README](https://github.com/smart-byte/imagefast#heic-files) says how to build them with HEIC.
 
-- `createImageFast()`: a pool of workers that start on demand and exit when idle. `dimensions`, `thumbnail`, `bitmap` and `decodeRaw` return promises, take an `AbortSignal`, and fail with an `ImageFastError` that carries a `code`. `workers: 0` runs everything on the calling thread instead.
-- `dimensions(file)`: oriented width and height plus the format, read from the file header for JPEG, PNG, GIF, WebP, AVIF, HEIC, JPEG XL, BMP, TIFF and PSD. Pixels are decoded only as a fallback.
-- `thumbnail(file, options)`: a JPEG, WebP or PNG that fits a `width` × `height` box, or fills it with `fit: 'cover'`. Never upscaled, EXIF orientation applied, no metadata in the output.
-- `bitmap(file, options)`: the same pixels as a transferred `ImageBitmap`, without an encode.
-- `decodeRaw(file, options)`: the smallest embedded JPEG preview of a RAW file that covers the requested size, or a half-size demosaic when there is none.
-- Opt-in decoder plugins, each fetched when the first matching file arrives: `imagefast/raw` (LibRaw 0.22.1 as WebAssembly), `imagefast/heic` (libheif), `imagefast/tiff` (UTIF) and `imagefast/psd`.
-- Custom plugins: a module that exports `{ container, decoder, matches?, configure? }`.
-- Helpers for building your own pipeline: `isRawFile`, `probeDimensions`, `jpegOrientation`, `hasMetadata` and `fitSize`.
+`gh attestation verify FILE --repo smart-byte/imagefast` proves that a file was built from this repository.

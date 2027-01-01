@@ -1,0 +1,85 @@
+/// The ALPH chunk: a transparent picture's alpha channel, lossless.
+namespace pix.webp.encode
+
+/// How each value is predicted before coding: not at all, from the left, from above, or from both.
+priv const FILTERS: u32 = 4
+
+/// Rows between those that decide on the filter.
+priv const EVERY: u64 = 8
+
+/// Differences of row `y` to its prediction. The first row looks left only, the first column up only.
+@overflow(wrap)
+priv fn filter_row(alpha: [u8], w: u64, y: u64, filter: u32, mut to: [u8]) {
+    let start = y * w
+    let row = alpha[start..start + w]
+    if filter == 0 { let _ = std.slice.copy_bytes(mut to, row); return }
+    to[0] = if y == 0 { row[0] } else { row[0] - alpha[start - w] }
+    // Before the first row there is nothing to look at.
+    let above = if y == 0 { row } else { alpha[start - w..start] }
+    let (along, up) = (y == 0 || filter == 1, filter == 2)
+    let x: u64 = 1
+    while x + 16 <= w {
+        let (v, l) = (std.simd.u8x16.load(row, x), std.simd.u8x16.load(row, x - 1))
+        let (t, tl) = (std.simd.u8x16.load(above, x), std.simd.u8x16.load(above, x - 1))
+        let high = std.simd.u8x16.max(t, tl)
+        let guess = if along { l } else if up { t } else { shifted(l, high - tl, high - t) }
+        std.simd.u8x16.store(v - guess, mut to, x)
+        x += 16
+    }
+    while x < w {
+        let (l, t) = (row[x - 1].to_i32(), above[x].to_i32())
+        let guess = if along { l } else if up { t } else { std.num.clamp(l + t - above[x - 1].to_i32(), 0, 255) }
+        to[x] = row[x] - guess.to_u8()
+        x += 1
+    }
+}
+
+/// Bits that independent coding of these values takes.
+priv fn entropy(bins: [u32]) -> f64 {
+    let (total, sum): (f64, f64) = (0.0, 0.0)
+    for n in bins { if n > 0 { total += n.to_f64(); sum += n.to_f64() * std.f64.log2(n.to_f64()) } }
+    if total == 0.0 { 0.0 } else { total * std.f64.log2(total) - sum }
+}
+
+/// The filter whose differences take the fewest bits, going by some of the rows.
+priv fn best_filter(alpha: [u8], w: u64, h: u64) -> u32 needs { std.tasks.Tasks } {
+    let bits = std.tasks.par_map<u32, f64>([f for f in 0..FILTERS]) { f =>
+        let (bins, row) = (Vec.filled<u32>(256, 0), Vec.filled<u8>(w, 0))
+        for i in 0..(h + EVERY - 1) / EVERY {
+            filter_row(alpha, w, i * EVERY, f, mut row)
+            for v in row { bins[v.to_u64()] += 1 }
+        }
+        entropy(bins)
+    }
+    let best: u64 = 0
+    for f in 1..bits.len() { if bits[f] < bits[best] { best = f } }
+    best.to_u32()
+}
+
+priv fn as_green(row: [u8], mut to: [u8]) {
+    for x in 0..row.len() { std.bytes.store_u32_le_slice(mut to, 4 * x, row[x].to_u32() << 8) }
+}
+
+/// Payload of the chunk for `w * h` alpha values.
+priv fn alpha_chunk(alpha: [u8], w: u64, h: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let filter = best_filter(alpha, w, h)
+    let green = Vec.filled<u8>(4 * w * h, 0)
+    std.tasks.par_for_chunks_mut<u8>(mut green, 4 * w * 16) { i, mut to =>
+        let row = Vec.filled<u8>(w, 0)
+        for k in 0..to.len() / (4 * w) {
+            filter_row(alpha, w, 16 * i + k, filter, mut row)
+            as_green(row, mut to[4 * w * k..4 * w * (k + 1)])
+        }
+    }
+    let b = Bits.new(w * h / 4 + 64)
+    b.put(1 | (filter << 2), 8)
+    // No transforms.
+    b.put(0, 1)
+    write_entropy_image(mut b, green, w, true)
+    let out = b.finish()
+    if out.len() <= w * h { return out }
+    let raw = Vec.with_capacity<u8>(w * h + 1)
+    raw.push(0)
+    raw.push_bytes(alpha)
+    raw
+}

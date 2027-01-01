@@ -1,0 +1,196 @@
+/// Reads one stream at several places at once.
+///
+/// A block holds 64 numbers, most of them small, in a code that ends the block early when only zeros are left. Nothing
+/// marks where a block starts, but a reader that starts anywhere falls into step with the true blocks, on average after
+/// some 1000 codes. `join` finds the place. So the stream can be shared out, and one thread gains by it too: the lookups
+/// of one place have to wait for each other, those of different places do not.
+namespace pix.raw.crw
+
+/// Numbers of a block.
+priv const BLOCK: u64 = 64
+/// Bits that a code and its number take at most.
+priv const LONGEST: u64 = 27
+/// Bytes of zeros behind the stream, so that every load stays inside: two blocks take less.
+priv const SLACK: u64 = 512
+
+/// Blocks that follow each other.
+priv struct Piece {
+    /// The first bit, and the next one.
+    start: u64,
+    pos: u64,
+    /// The piece goes on until a block ends at this bit or later.
+    end: u64,
+    /// No room for more blocks.
+    full: bool = false,
+    /// All numbers of the blocks, zeros included. Behind `at`, the place of the next number, there are only zeros.
+    found: Vec<u16>,
+    at: u64 = 0,
+    /// Where each of the blocks ends.
+    ends: Vec<u32>,
+    /// Blocks at the start that belong to the piece before, or to nothing.
+    skip: u64 = 0,
+    /// The first numbers of the blocks added up, modulo 65536, and what to add to these sums. `found` has zeros there.
+    sums: Vec<u16> = [],
+    before: u16 = 0,
+}
+
+priv fn blocks_of(p: view Piece) -> u64 { p.at / BLOCK }
+
+/// Makes room for `more` numbers. False if that is more than `left` allows.
+priv fn grow(mut p: Piece, more: u64, mut left: u64) -> bool {
+    let has = p.found.len()
+    if p.at + more <= has { return true }
+    if left < has + more { return false }
+    left -= has + more
+    let longer = Vec.filled<u16>(has * 2 + more, 0)
+    let _ = std.slice.copy_from(mut longer.slice_mut(0, p.at), p.found.view_of()[..p.at])
+    p.found = move longer
+    let ends = Vec.filled<u32>(p.found.len() / BLOCK, 0)
+    let _ = std.slice.copy_from(mut ends.slice_mut(0, p.ends.len()), p.ends)
+    p.ends = move ends
+    true
+}
+
+@inline(always) @overflow(wrap)
+priv fn load(data: [u8], pos: u64) -> u64 { std.bytes.load_u64_be(data, pos >> 3) << (pos & 7) }
+
+/// Codes that a lane reads per load at most. If their numbers fit into the index, the bits of one load are enough.
+priv const TURN: u64 = 4
+
+/// Up to `TURN` codes of one block, whose numbers go to `block`. A turn ends early with the block, and with a code whose
+/// number does not fit into the index.
+@inline(always) @overflow(wrap)
+priv fn turn(c: Codes, data: [u8], mut pos: u64, mut at: u64, mut block: [u16], mut ends: [u32]) requires block.len == BLOCK {
+    let t = c.at.view()
+    let bits = load(data, pos)
+    let i = at & 63
+    let used: u32 = 0
+    let e = t[(if i == 0 { ENTRIES } else { 0 }) | bits >> (64 - INDEX_BITS)]
+    for k in 0..TURN {
+        let to = i + (e >> 8 & 255).to_u64()
+        if to >= BLOCK - 1 {
+            pos += (used & 255).to_u64()
+            end_turn(c.rare, e, load(data, pos), mut pos, i, mut at, mut block, mut ends)
+            return
+        }
+        block[to] = (e >> 16).to_u16()
+        used += e
+        bits <<= (e & 63).to_u64()
+        i = to + 1
+        if k + 1 < TURN { e = t[bits >> (64 - INDEX_BITS)] }
+    }
+    pos += (used & 255).to_u64()
+    at = (at & ~63) + i
+}
+
+/// Takes the last code of a turn, for place `i` in the block.
+@inline(never) @overflow(wrap)
+priv fn end_turn(rare: [u32], e: u32, bits: u64, mut pos: u64, i: u64, mut at: u64, mut block: [u16], mut ends: [u32]) requires block.len == BLOCK {
+    let whole = if e & LONG != 0 { whole_entry(rare, e, bits) } else { e }
+    pos += (whole & 63).to_u64()
+    let to = std.num.min(i + (whole >> 8 & 127).to_u64(), BLOCK - 1)
+    block[to] = (whole >> 16).to_u16()
+    ends[at / BLOCK] = pos.to_u32()
+    at = (at & ~63) + to + 1
+}
+
+/// Pieces that take turns.
+priv struct Lanes { a: Piece, b: Piece, c: Piece, d: Piece, e: Piece, f: Piece }
+priv const LANES: u64 = 6
+
+/// Turns that every lane can make without reaching its last bit or the end of its output.
+@inline(always) @overflow(wrap)
+priv fn safe_turns(pos: [u64; 6], at: [u64; 6], ends: [u64; 6], rooms: [u64; 6]) -> u64 {
+    let least = std.u64.MAX
+    for i in 0..LANES {
+        least = std.num.min(least, std.num.min(ends[i].saturating_sub(pos[i]) / (TURN * LONGEST), rooms[i].saturating_sub(at[i]) / BLOCK))
+    }
+    least
+}
+
+/// Moves all lanes on until one of them is close to its last bit or to the end of its output.
+///
+/// Kernel: table lookups of independent streams, interleaved.
+/// Reference: `plain_numbers` in the tests.
+/// Test: "blocks give back their numbers wherever the pieces begin".
+@inline(never) @overflow(wrap)
+priv fn run_lanes(c: Codes, data: [u8], mut l: Lanes) {
+    let ends = [l.a.end, l.b.end, l.c.end, l.d.end, l.e.end, l.f.end]
+    let rooms = [l.a.found.len(), l.b.found.len(), l.c.found.len(), l.d.found.len(), l.e.found.len(), l.f.found.len()]
+    let o0 = l.a.found.view_of_mut()
+    let o1 = l.b.found.view_of_mut()
+    let o2 = l.c.found.view_of_mut()
+    let o3 = l.d.found.view_of_mut()
+    let o4 = l.e.found.view_of_mut()
+    let o5 = l.f.found.view_of_mut()
+    let e0 = l.a.ends.view_of_mut()
+    let e1 = l.b.ends.view_of_mut()
+    let e2 = l.c.ends.view_of_mut()
+    let e3 = l.d.ends.view_of_mut()
+    let e4 = l.e.ends.view_of_mut()
+    let e5 = l.f.ends.view_of_mut()
+    let (b0, b1, b2, b3, b4, b5) = (l.a.pos, l.b.pos, l.c.pos, l.d.pos, l.e.pos, l.f.pos)
+    let (a0, a1, a2, a3, a4, a5) = (l.a.at, l.b.at, l.c.at, l.d.at, l.e.at, l.f.at)
+    loop {
+        let turns = safe_turns([b0, b1, b2, b3, b4, b5], [a0, a1, a2, a3, a4, a5], ends, rooms)
+        if turns == 0 { break }
+        for _ in 0..turns {
+            turn(c, data, mut b0, mut a0, mut o0[a0 & ~63..(a0 & ~63) + BLOCK], mut e0)
+            turn(c, data, mut b1, mut a1, mut o1[a1 & ~63..(a1 & ~63) + BLOCK], mut e1)
+            turn(c, data, mut b2, mut a2, mut o2[a2 & ~63..(a2 & ~63) + BLOCK], mut e2)
+            turn(c, data, mut b3, mut a3, mut o3[a3 & ~63..(a3 & ~63) + BLOCK], mut e3)
+            turn(c, data, mut b4, mut a4, mut o4[a4 & ~63..(a4 & ~63) + BLOCK], mut e4)
+            turn(c, data, mut b5, mut a5, mut o5[a5 & ~63..(a5 & ~63) + BLOCK], mut e5)
+        }
+    }
+    l.a.pos = b0
+    l.a.at = a0
+    l.b.pos = b1
+    l.b.at = a1
+    l.c.pos = b2
+    l.c.at = a2
+    l.d.pos = b3
+    l.d.at = a3
+    l.e.pos = b4
+    l.e.at = a4
+    l.f.pos = b5
+    l.f.at = a5
+}
+
+/// Reads on to the end of a block.
+@inline(never)
+priv fn read_block(c: Codes, data: [u8], mut p: Piece, mut left: u64) {
+    if p.at & 63 == 0 && !grow(mut p, BLOCK, mut left) {
+        p.full = true
+        return
+    }
+    loop {
+        let (pos, at) = (p.pos, p.at)
+        turn(c, data, mut pos, mut at, mut p.found.slice_mut(at & ~63, (at & ~63) + BLOCK), mut p.ends)
+        p.pos = pos
+        p.at = at
+        if at & 63 == 0 { return }
+    }
+}
+
+/// Reads on to the end of the piece.
+priv fn finish(c: Codes, data: [u8], mut p: Piece, mut left: u64) { while !p.full && (p.pos < p.end || p.at & 63 != 0) { read_block(c, data, mut p, mut left) } }
+
+/// Reads on until a block ends where one of those of `next` begins, and leaves out those before it. False if this does not
+/// happen before bit `limit`.
+priv fn join(c: Codes, data: [u8], mut p: Piece, mut next: Piece, limit: u64, mut left: u64) -> bool {
+    let start = next.start
+    while p.pos != start {
+        if start < p.pos {
+            if next.skip == blocks_of(next) { read_block(c, data, mut next, mut left) }
+            if next.full { return false }
+            start = next.ends[next.skip].to_u64()
+            next.skip += 1
+        } else {
+            if p.pos >= limit { return false }
+            read_block(c, data, mut p, mut left)
+            if p.full { return false }
+        }
+    }
+    true
+}

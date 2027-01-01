@@ -1,0 +1,251 @@
+/// Writes CRW files for the tests, and reads their codes the simple way.
+namespace pix.raw.crw
+
+/// Repeatable random numbers.
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn roll(mut d: Dice, below: u64) -> u64 {
+    d.state ^= d.state << 13
+    d.state ^= d.state >> 7
+    d.state ^= d.state << 17
+    (d.state >> 20) % below
+}
+
+/// Bits of a stream, with a 00 behind every FF.
+priv struct BitWriter { out: Vec<u8> = [], held: u64 = 0, count: u64 = 0 }
+
+priv fn BitWriter.put(mut w: BitWriter, v: u64, n: u64) {
+    for i in 0..n {
+        w.held = w.held << 1 | (v >> (n - 1 - i) & 1)
+        w.count += 1
+        if w.count == 8 {
+            w.out.push(w.held.to_u8())
+            if w.held == 255 { w.out.push(0) }
+            w.held = 0
+            w.count = 0
+        }
+    }
+}
+
+/// The code of a meaning and its length.
+priv fn code_of(table: [u8], meaning: u8) -> (u64, u64) {
+    let (code, next) = (0u64, 16u64)
+    for len in 1..=16u64 {
+        for _ in 0..table[len - 1] {
+            if table[next] == meaning { return (code, len) }
+            code += 1
+            next += 1
+        }
+        code <<= 1
+    }
+    (0, 0)
+}
+
+priv fn size_of(v: i64) -> u64 {
+    let n: u64 = 0
+    while (if v < 0 { -v } else { v }) >> n.to_i64() != 0 { n += 1 }
+    n
+}
+
+priv fn BitWriter.number(mut w: BitWriter, table: [u8], zeros: u64, v: i64) {
+    let size = size_of(v)
+    let (code, len) = code_of(table, (zeros << 4 | size).to_u8())
+    w.put(code, len)
+    w.put((if v < 0 { v + (1 << size.to_i64()) - 1 } else { v }).to_u64(), size)
+}
+
+/// The numbers of the blocks, 64 for each, as codes. What stands behind the end of the stream is up to the caller.
+priv fn coded(numbers: [i64], kind: u64) -> Vec<u8> {
+    let w = BitWriter {}
+    for b in 0..numbers.len() / 64 {
+        w.number(FIRST[kind], 0, numbers[b * 64])
+        let zeros: u64 = 0
+        for i in 1..64u64 {
+            let v = numbers[b * 64 + i]
+            if v == 0 {
+                zeros += 1
+                continue
+            }
+            while zeros > 15 {
+                let (code, len) = code_of(OTHERS[kind], 0xf0)
+                w.put(code, len)
+                zeros -= 16
+            }
+            w.number(OTHERS[kind], zeros, v)
+            zeros = 0
+        }
+        if zeros > 0 {
+            let (code, len) = code_of(OTHERS[kind], 0)
+            w.put(code, len)
+        }
+    }
+    w.put(127, 7)
+    w.out
+}
+
+/// The numbers of the blocks for samples of ten bits.
+priv fn numbers_of(samples: [u16], w: u64) -> Vec<i64> {
+    let sum: i64 = 0
+    let out: Vec<i64> = []
+    for i in 0..samples.len() {
+        let before: i64 = if i % w < 2 { 512 } else { samples[i - 2].to_i64() }
+        let v = samples[i].to_i64() - before
+        if i % 64 == 0 {
+            out.push(v - sum)
+            sum = v
+        } else {
+            out.push(v)
+        }
+    }
+    out
+}
+
+/// The numbers of a stream, read one bit after the other; the first of each block as it is. Missing bits are zeros.
+priv fn plain_numbers(data: [u8], kind: u64, blocks: u64) -> Vec<u16> {
+    let r = BitReader { data, at: 0 }
+    let out = Vec.filled<u16>(blocks * 64, 0)
+    for b in 0..blocks {
+        let i: u64 = 0
+        while i < 64 {
+            let meaning = if i == 0 { r.meaning(FIRST[kind]) } else { r.meaning(OTHERS[kind]) }
+            if meaning == 0 && i > 0 { break }
+            if meaning != 255 {
+                i += (meaning >> 4).to_u64()
+                let size = (meaning & 15).to_u64()
+                let v = r.bits(size).to_i64()
+                if size > 0 && v >> (size.to_i64() - 1) == 0 { v -= (1 << size.to_i64()) - 1 }
+                if i < 64 { out[b * 64 + i] = (v & 0xffff).to_u16() }
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+/// Reads clean bytes.
+@derive(Copy)
+priv struct BitReader { data: [u8], at: u64 }
+
+priv fn BitReader.bits(mut r: BitReader, n: u64) -> u64 {
+    let v: u64 = 0
+    for _ in 0..n {
+        let b: u8 = if r.at / 8 < r.data.len() { r.data[r.at / 8] } else { 0 }
+        v = v << 1 | (b >> (7 - r.at % 8).to_u8() & 1).to_u64()
+        r.at += 1
+    }
+    v
+}
+
+/// What the next code stands for; 0 for bits that are no code.
+priv fn BitReader.meaning(mut r: BitReader, table: [u8]) -> u8 {
+    let (code, first, next) = (0u64, 0u64, 16u64)
+    for len in 1..=16u64 {
+        code = code << 1 | r.bits(1)
+        let count = table[len - 1].to_u64()
+        if code < first + count { return table[next + code - first] }
+        next += count
+        first = (first + count) << 1
+    }
+    0
+}
+
+/// A record of a heap.
+priv struct Item { kind: u16, data: Vec<u8> }
+
+priv fn item(kind: u16, data: Vec<u8>) -> Item { Item { kind, data: data.clone() } }
+
+/// A record of 16-bit numbers, of which only the ones given are not zero.
+priv fn shorts(kind: u16, count: u64, of: [(u64, u64)]) -> Item {
+    let data = Vec.filled<u8>(count * 2, 0)
+    for (i, v) in of {
+        data[i * 2] = (v & 255).to_u8()
+        data[i * 2 + 1] = (v >> 8).to_u8()
+    }
+    Item { kind, data }
+}
+
+priv fn put_little(mut out: Vec<u8>, v: u64, n: u64) { for i in 0..n { out.push((v >> i * 8 & 255).to_u8()) } }
+
+/// The records, their directory and its place. Those of eight bytes stand in the directory if `inside` is set.
+priv fn heap_of(items: [Item], inside: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let places: Vec<u64> = []
+    for i in items {
+        places.push(out.len())
+        out.push_bytes(i.data)
+    }
+    let at = out.len()
+    put_little(mut out, items.len(), 2)
+    for i in 0..items.len() {
+        let kind = items[i].kind.to_u64()
+        if inside && items[i].data.len() == 8 {
+            put_little(mut out, kind | 0x4000, 2)
+            out.push_bytes(items[i].data)
+        } else {
+            put_little(mut out, kind, 2)
+            put_little(mut out, items[i].data.len(), 4)
+            put_little(mut out, places[i], 4)
+        }
+    }
+    put_little(mut out, at, 4)
+    out
+}
+
+priv fn file_of(items: [Item]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(HEADER)
+    for _ in 0..12 { out.push(0) }
+    out.push_bytes(heap_of(items, true))
+    out
+}
+
+/// The record of samples: of twelve bits with the lowest two apart, or of ten bits.
+priv fn samples_item(samples: [u16], w: u64, kind: u64, deep: bool) -> Item {
+    let data: Vec<u8> = []
+    let upper: Vec<u16> = []
+    for i in 0..samples.len() { upper.push(if deep { samples[i] >> 2 } else { samples[i] }) }
+    if deep {
+        for i in 0..samples.len() / 4 {
+            let four: u8 = 0
+            for k in 0..4u64 { four |= ((samples[i * 4 + k] & 3) << (k * 2).to_u16()).to_u8() }
+            data.push(four)
+        }
+    }
+    for _ in 0..LEAD { data.push(0) }
+    data.push_bytes(coded(numbers_of(upper, w), kind))
+    data.push_bytes([0xff, 0xd9])
+    Item { kind: SAMPLES, data }
+}
+
+/// A whole file: samples and what the reader has to know, in a heap inside a heap as cameras do it, and more records.
+priv fn crw(samples: [u16], w: u64, kind: u64, deep: bool, model: str, more: [Item]) -> Vec<u8> {
+    let h = samples.len() / w
+    let names: Vec<u8> = []
+    for b in std.bytes.of_str("Canon\0$model\0") { names.push(b) }
+    let inner: Vec<Item> = [
+        item(NAMES, names),
+        shorts(SENSOR, 17, [(1, w), (2, h), (5, 4), (6, 2), (7, w - 5), (8, h - 3)]),
+        shorts(CODING, 4, [(0, kind)]),
+        shorts(PICTURE, 14, [(6, 90)]),
+    ]
+    for i in more { inner.push(item(i.kind, i.data)) }
+    file_of([samples_item(samples, w, kind, deep), Item { kind: 0x300a, data: heap_of(inner, true) }])
+}
+
+/// Noise around a slope, such that numbers of all sizes and long runs of zeros occur.
+priv fn picture(w: u64, h: u64, most: u16, seed: u64) -> Vec<u16> {
+    let d = Dice { state: seed }
+    let out: Vec<u16> = []
+    let (level, spread) = (0u64, 1u64)
+    for i in 0..w * h {
+        if i % 97 == 0 {
+            level = roll(mut d, most.to_u64())
+            spread = 1 << roll(mut d, 9)
+        }
+        let v = if roll(mut d, 3) == 0 { level + roll(mut d, spread) } else { level }
+        out.push(std.num.min(v, most.to_u64()).to_u16())
+    }
+    out
+}

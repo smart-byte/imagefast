@@ -1,0 +1,256 @@
+/// Inverse transforms (H.265 section 8.6.4): from coefficients to residuals, in place in a 32x32 work block.
+namespace pix.hevc
+
+/// Cosine row weights: `COSINES[row * 16 + column]` for the 32-point transform. The right half mirrors the left one.
+/// Smaller transforms use every second, fourth or eighth row.
+priv const COSINES: [i8; 512] = cosines()
+
+priv fn cosines() -> [i8; 512] {
+    let first: [i32; 33] = [
+        64, 90, 90, 90, 89, 88, 87, 85, 83, 82, 80, 78, 75, 73, 70, 67, 64, 61, 57, 54, 50, 46, 43, 38, 36, 31, 25, 22, 18, 13, 9,
+        4, 0,
+    ]
+    let t: [i8; 512] = [0; 512]
+    for row in 0..32u64 {
+        for x in 0..16u64 {
+            // Angles count in steps of 1/64 of a half turn.
+            let angle = row * (2 * x + 1) % 128
+            if angle > 64 { angle = 128 - angle }
+            t[row * 16 + x] = if angle > 32 { (-first[64 - angle]).to_i8() } else { first[angle].to_i8() }
+        }
+    }
+    t
+}
+
+/// Turns the coefficients of a square block into residuals. Only the first `cols` columns and `rows` rows hold
+/// coefficients, and `flat` says that only the first one is there. `sine` selects the 4x4 transform of intra luma blocks.
+/// `work` is only scratch space.
+@overflow(wrap)
+priv fn inverse_transform(mut coef: [i16; 1024], mut work: [i16; 1024], log2: u64, cols: u64, rows: u64, flat: bool, sine: bool, depth: u64) {
+    let last = (20 - depth).to_i32()
+    let n = 1u64 << log2
+    if flat && !sine {
+        let c = (coef[0].to_i32() * 64 + 64) >> 7
+        let v = (c * 64 + (1 << (last - 1))) >> last
+        std.slice.fill(mut coef[0..n * n], v.to_i16())
+        return
+    }
+    if log2 == 2 {
+        let m: [i32; 16] = [0; 16]
+        for i in 0..16u64 { m[i] = coef[i].to_i32() }
+        let q = inverse4(m, last, sine)
+        for i in 0..16u64 { coef[i] = q.rows[i >> 2].to_array()[i & 3].to_i16() }
+        return
+    }
+    pass(coef, mut work, n, cols, rows, 7)
+    transpose(work, mut coef, n)
+    pass(coef, mut work, n, n, cols, last)
+    transpose(work, mut coef, n)
+}
+
+/// Transforms the first `cols` columns of `src`, of which only `rows` rows are not zero.
+@overflow(wrap)
+priv fn pass(src: [i16; 1024], mut dst: [i16; 1024], n: u64, cols: u64, rows: u64, shift: i32) {
+    let x: u64 = 0
+    while x < cols {
+        match n {
+            8 => columns8(src, mut dst, x, rows, shift),
+            16 => columns16(src, mut dst, x, rows, shift),
+            _ => columns32(src, mut dst, x, rows, shift),
+        }
+        x += 8
+    }
+}
+
+/// Sum over the rows `first`, `first + step`, .. below `rows` of the samples times the weights for output `k`.
+@inline(always) @overflow(wrap)
+priv fn dot(src: [i16; 1024], x: u64, n: u64, first: u64, step: u64, rows: u64, scale: u64, k: u64) -> simd<i32, 8> {
+    if std.os.target() is .Wasm { return dot_by_pairs(src, x, n, first, step, rows, scale, k) }
+    let sum = std.simd.i32x8.splat(0)
+    let row = first
+    while row < rows {
+        let v = std.simd.i16x8.load_slice(src, (row * n + x) & 1016)
+        sum = sum + std.simd.i32x8.widen_i16(v) * std.simd.i32x8.splat(weight_of(row * scale, k).to_i32())
+        row += step
+    }
+    sum
+}
+
+/// The same for WebAssembly, which multiplies 16-bit lanes two by two.
+@inline(always) @overflow(wrap)
+priv fn dot_by_pairs(src: [i16; 1024], x: u64, n: u64, first: u64, step: u64, rows: u64, scale: u64, k: u64) -> simd<i32, 8> {
+    let sum = std.simd.i32x8.splat(0)
+    let row = first
+    while row < rows {
+        let below = row + step
+        let a = std.simd.i16x8.load_slice(src, (row * n + x) & 1016)
+        // From `rows` on lies what other blocks have left behind.
+        let b = if below < rows { std.simd.i16x8.load_slice(src, (below * n + x) & 1016) } else { std.simd.i16x8.splat(0) }
+        let weights = pix.simd.pairs(std.simd.i16x8.splat(weight_of(row * scale, k)), std.simd.i16x8.splat(weight_of(below * scale, k)))
+        sum = sum + std.simd.i16x16.madd(pix.simd.pairs(a, b), weights)
+        row = below + step
+    }
+    sum
+}
+
+@inline(always) @overflow(wrap)
+priv fn weight_of(row: u64, k: u64) -> i16 { COSINES[(row * 16 + k) & 511].to_i16() }
+
+@inline(always) @overflow(wrap)
+priv fn put_row(mut dst: [i16; 1024], at: u64, v: simd<i32, 8>, half: simd<i32, 8>, shift: simd<i32, 8>) {
+    std.simd.i16x8.store_slice(pix.simd.saturate_i16((v + half) >> shift), mut dst, at & 1016)
+}
+
+/// The even half of an 8-point transform whose rows lie `n / 8` apart: four sums, then mirrored.
+@inline(always) @overflow(wrap)
+priv fn even4(src: [i16; 1024], x: u64, n: u64, rows: u64) -> [simd<i32, 8>; 4] {
+    let step = n / 4
+    let scale = 32 / n
+    let e0 = dot(src, x, n, 0, n / 2, rows, scale, 0)
+    let e1 = dot(src, x, n, 0, n / 2, rows, scale, 1)
+    let o0 = dot(src, x, n, step, n / 2, rows, scale, 0)
+    let o1 = dot(src, x, n, step, n / 2, rows, scale, 1)
+    [e0 + o0, e1 + o1, e1 - o1, e0 - o0]
+}
+
+@inline(always) @overflow(wrap)
+priv fn even8(src: [i16; 1024], x: u64, n: u64, rows: u64) -> [simd<i32, 8>; 8] {
+    let e = even4(src, x, n, rows)
+    let out = [std.simd.i32x8.splat(0); 8]
+    for k in 0..4u64 {
+        let o = dot(src, x, n, n / 8, n / 4, rows, 32 / n, k)
+        out[k] = e[k] + o
+        out[7 - k] = e[k] - o
+    }
+    out
+}
+
+@inline(always) @overflow(wrap)
+priv fn even16(src: [i16; 1024], x: u64, n: u64, rows: u64) -> [simd<i32, 8>; 16] {
+    let e = even8(src, x, n, rows)
+    let out = [std.simd.i32x8.splat(0); 16]
+    for k in 0..8u64 {
+        let o = dot(src, x, n, n / 16, n / 8, rows, 32 / n, k)
+        out[k] = e[k] + o
+        out[15 - k] = e[k] - o
+    }
+    out
+}
+
+@inline(never) @overflow(wrap)
+priv fn columns8(src: [i16; 1024], mut dst: [i16; 1024], x: u64, rows: u64, shift: i32) {
+    let half = std.simd.i32x8.splat(1 << (shift - 1))
+    let by = std.simd.i32x8.splat(shift)
+    let v = even8(src, x, 8, rows)
+    for k in 0..8u64 { put_row(mut dst, k * 8 + x, v[k], half, by) }
+}
+
+@inline(never) @overflow(wrap)
+priv fn columns16(src: [i16; 1024], mut dst: [i16; 1024], x: u64, rows: u64, shift: i32) {
+    let half = std.simd.i32x8.splat(1 << (shift - 1))
+    let by = std.simd.i32x8.splat(shift)
+    let v = even16(src, x, 16, rows)
+    for k in 0..16u64 { put_row(mut dst, k * 16 + x, v[k], half, by) }
+}
+
+@inline(never) @overflow(wrap)
+priv fn columns32(src: [i16; 1024], mut dst: [i16; 1024], x: u64, rows: u64, shift: i32) {
+    let half = std.simd.i32x8.splat(1 << (shift - 1))
+    let by = std.simd.i32x8.splat(shift)
+    let e = even16(src, x, 32, rows)
+    for k in 0..16u64 {
+        let o = dot(src, x, 32, 1, 2, rows, 1, k)
+        put_row(mut dst, k * 32 + x, e[k] + o, half, by)
+        put_row(mut dst, (31 - k) * 32 + x, e[k] - o, half, by)
+    }
+}
+
+/// Swaps rows and columns of an `n` by `n` block, 8 by 8 values at a time.
+@overflow(wrap)
+priv fn transpose(src: [i16; 1024], mut dst: [i16; 1024], n: u64) {
+    let y: u64 = 0
+    while y < n {
+        let x: u64 = 0
+        while x < n {
+            let rows = [std.simd.i16x8.splat(0); 8]
+            for i in 0..8u64 { rows[i] = std.simd.i16x8.load_slice(src, ((y + i) * n + x) & 1016) }
+            let t = pix.simd.transpose8(rows)
+            for i in 0..8u64 { std.simd.i16x8.store_slice(t[i], mut dst, ((x + i) * n + y) & 1016) }
+            x += 8
+        }
+        y += 8
+    }
+}
+
+/// Scales the coefficients of a block without transform to residuals.
+@overflow(wrap)
+priv fn scale_skipped(mut coef: [i16; 1024], log2: u64, depth: u64) {
+    let up = (5 + log2).to_i32()
+    let shift = (20 - depth).to_i32()
+    let half = 1i32 << (shift - 1)
+    for i in 0..1u64 << (2 * log2) {
+        coef[i & 1023] = std.num.clamp(((coef[i & 1023].to_i32() << up) + half) >> shift, -32768, 32767).to_i16()
+    }
+}
+
+/// Turns a 4x4 block by half a turn.
+@overflow(wrap)
+priv fn turn4(mut coef: [i16; 1024]) {
+    for i in 0..8u64 {
+        let v = coef[i]
+        coef[i] = coef[15 - i]
+        coef[15 - i] = v
+    }
+}
+
+/// Replaces every residual by the sum of those up to it, along the rows or down the columns.
+@overflow(wrap)
+priv fn sum_run(mut coef: [i16; 1024], log2: u64, run: Run) {
+    let n = 1u64 << log2
+    let (along, across) = if run == Run.Down { (n, 1u64) } else { (1u64, n) }
+    for line in 0..n {
+        let sum: i32 = 0
+        for k in 0..n {
+            let at = (line * across + k * along) & 1023
+            sum += coef[at].to_i32()
+            coef[at] = std.num.clamp(sum, -32768, 32767).to_i16()
+        }
+    }
+}
+
+/// Adds `scale` eighths of the luma residuals to those of a chroma block.
+@overflow(wrap)
+priv fn add_luma_residual(mut coef: [i16; 1024], luma: [i16; 1024], log2: u64, scale: i32, depth_y: u32, depth_c: u32) {
+    for i in 0..1u64 << (2 * log2) {
+        let l = (luma[i & 1023].to_i32() << depth_c.to_i32()) >> depth_y.to_i32()
+        coef[i & 1023] = std.num.clamp(coef[i & 1023].to_i32() + ((scale * l) >> 3), -32768, 32767).to_i16()
+    }
+}
+
+/// Adds the residuals of an `n` by `n` block to the samples at `at` and clears the block.
+@overflow(wrap)
+priv fn add_residual(mut plane: [i16], at: u64, stride: u64, mut coef: [i16; 1024], log2: u64, depth: u64) {
+    let n = 1u64 << log2
+    let top = ((1u64 << depth) - 1).to_i16()
+    let zero = std.simd.i16x8.splat(0)
+    let most = std.simd.i16x8.splat(top)
+    for y in 0..n {
+        let from = y * n
+        let to = at + y * stride
+        if n == 4 {
+            for x in 0..4u64 {
+                let v = plane[to + x].to_i32() + coef[(from + x) & 1023].to_i32()
+                plane[to + x] = std.num.clamp(v, 0, top.to_i32()).to_i16()
+            }
+            continue
+        }
+        let x: u64 = 0
+        while x < n {
+            let r = std.simd.i16x8.load_slice(coef, (from + x) & 1016)
+            let v = std.simd.i16x8.sat_add(std.simd.i16x8.load_slice(plane, to + x), r)
+            std.simd.i16x8.store_slice(std.simd.i16x8.min(std.simd.i16x8.max(v, zero), most), mut plane, to + x)
+            x += 8
+        }
+    }
+    std.slice.fill(mut coef[0..n * n], 0)
+}

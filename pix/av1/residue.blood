@@ -1,0 +1,286 @@
+/// From the coefficients of one transform to its residue, added to the prediction (AV1 section 7.13.3).
+namespace pix.av1
+
+/// What a transform does along one axis.
+@derive(Copy, Eq)
+priv enum Wave { Cosine, Sine, FlippedSine, Identity }
+
+/// Vertical and horizontal wave of each transform type.
+priv fn waves(kind: u8) -> (Wave, Wave) {
+    match kind {
+        0 => (.Cosine, .Cosine),
+        1 => (.Sine, .Cosine),
+        2 => (.Cosine, .Sine),
+        3 => (.Sine, .Sine),
+        4 => (.FlippedSine, .Cosine),
+        5 => (.Cosine, .FlippedSine),
+        6 => (.FlippedSine, .FlippedSine),
+        7 => (.Sine, .FlippedSine),
+        8 => (.FlippedSine, .Sine),
+        9 => (.Identity, .Identity),
+        10 => (.Cosine, .Identity),
+        11 => (.Identity, .Cosine),
+        12 => (.Sine, .Identity),
+        13 => (.Identity, .Sine),
+        14 => (.FlippedSine, .Identity),
+        _ => (.Identity, .FlippedSine),
+    }
+}
+
+/// Bits that the first pass drops: [transform size].
+priv const FIRST_SHIFT: [u8; 32] = [
+    0, 1, 2, 2, 2, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+/// Work space. `coefs` is all zero between transforms. `*_rows` hold eight rows while they are transformed, `*_blocks` the
+/// columns in groups of eight. It lives on the heap, because the threads of a host program may have little stack.
+pub struct Residue {
+    coefs: [i32; 1024],
+    short_rows: [Short; 64],
+    long_rows: [Long; 64],
+    short_blocks: [[Short; 64]; 8],
+    long_blocks: [[Long; 64]; 8],
+}
+
+pub fn Residue.new() -> Box<Residue> {
+    let (short, long) = (Short.zero(), Long.zero())
+    Box.new(Residue { coefs: [0; 1024], short_rows: [short; 64], long_rows: [long; 64], short_blocks: [[short; 64]; 8], long_blocks: [[long; 64]; 8] })
+}
+
+/// Size of a transform as powers of two, and what the coefficients in use take of it.
+@derive(Copy)
+priv struct Reach { log2_w: u64, log2_h: u64, cols: u64, rows: u64 }
+
+/// Adds the transform `t` with the coefficients `list` to the pixels whose first one is `out[0]`.
+@overflow(wrap)
+pub fn Residue.add(mut r: Residue, t: Transform, list: [i32], mut out: [i16], stride: u64, depth: u64) {
+    let d = t.size().to_u64() * 8 & 255
+    let (log2_w, log2_h) = (TX_DIM[d + 2].to_u64() + 2, TX_DIM[d + 3].to_u64() + 2)
+    let max = ((1u64 << depth) - 1).to_i16()
+    let shift = FIRST_SHIFT[d >> 3 & 31].to_i32()
+    if t.kind() == 0 && t.eob() == 0 {
+        let dc = list[0] >> 10
+        if log2_w + 1 == log2_h || log2_h + 1 == log2_w { dc = (dc * 181 + 128) >> 8 }
+        dc = (((dc * 181 + 128) >> 8) + ((1i32 << shift) >> 1)) >> shift
+        add_flat(mut out, stride, 1 << log2_w, 1 << log2_h, (dc * 181 + 128 + 2048) >> 12, max)
+        return
+    }
+    // Coefficients lie column by column, and columns are at most 32 high.
+    let coded_log2 = std.num.min(log2_h, 5)
+    let (cols, rows) = (0u64, 0u64)
+    for c in list {
+        let at = (c & 1023).to_u64()
+        r.coefs[at] = c >> 10
+        cols = std.num.max(cols, at >> coded_log2)
+        rows = std.num.max(rows, at & ((1 << coded_log2) - 1))
+    }
+    if t.kind() == WHT_WHT {
+        r.lossless(mut out, stride, max)
+    } else {
+        let e = Reach { log2_w, log2_h, cols: cols + 1, rows: rows + 1 }
+        let (first, second) = (Limits.new(if depth == 8 { 16 } else { depth + 8 }), Limits.new(if depth == 8 { 16 } else { depth + 6 }))
+        if depth == 8 {
+            both_passes(r.coefs, mut r.short_rows, mut r.short_blocks, e, t.kind(), shift, first, second, mut out, stride, max)
+        } else if depth == 10 {
+            both_passes(r.coefs, mut r.long_rows, mut r.short_blocks, e, t.kind(), shift, first, second, mut out, stride, max)
+        } else {
+            both_passes(r.coefs, mut r.long_rows, mut r.long_blocks, e, t.kind(), shift, first, second, mut out, stride, max)
+        }
+    }
+    std.slice.fill(mut r.coefs[0..(cols + 1) << coded_log2], 0)
+}
+
+/// The two sizes that make up most transforms are compiled on their own.
+@inline(never)
+priv fn both_passes<V: Lanes + std.Copy, W: Lanes + std.Copy>(
+    coefs: [i32; 1024], mut lanes: [V; 64], mut blocks: [[W; 64]; 8], e: Reach, kind: u8, shift: i32, first: Limits, second: Limits,
+    mut out: [i16], stride: u64, max: i16,
+) {
+    if e.log2_w == 2 && e.log2_h == 2 {
+        passes(coefs, mut lanes, mut blocks, Reach { log2_w: 2, log2_h: 2, cols: 4, rows: 4 }, kind, 0, first, second, mut out, stride, max)
+    } else if e.log2_w == 3 && e.log2_h == 3 {
+        passes(coefs, mut lanes, mut blocks, Reach { log2_w: 3, log2_h: 3, cols: 8, rows: 8 }, kind, 1, first, second, mut out, stride, max)
+    } else {
+        passes(coefs, mut lanes, mut blocks, e, kind, shift, first, second, mut out, stride, max)
+    }
+}
+
+/// Rows first, whose results go to the lanes of the columns; then columns, whose results are added to the pixels.
+@inline(always) @overflow(wrap)
+priv fn passes<V: Lanes + std.Copy, W: Lanes + std.Copy>(
+    coefs: [i32; 1024], mut lanes: [V; 64], mut blocks: [[W; 64]; 8], e: Reach, kind: u8, shift: i32, first: Limits, second: Limits,
+    mut out: [i16], stride: u64, max: i16,
+) {
+    let (vertical, horizontal) = waves(kind)
+    let (w, h) = (1u64 << (e.log2_w & 7), 1u64 << (e.log2_h & 7))
+    let coded_log2 = std.num.min(e.log2_h, 5)
+    let thin = e.log2_w + 1 == e.log2_h || e.log2_h + 1 == e.log2_w
+    let y: u64 = 0
+    while y < e.rows {
+        // Transforms that are four rows high fill the other lanes with the next column, and drop what becomes of it.
+        for x in 0..e.cols {
+            let v = Lanes.from_long<V>(std.simd.i32x8.load_slice(coefs, (x << coded_log2) + y & 1020))
+            lanes[x & 31] = if thin { v.scaled(181, 8) } else { v }
+        }
+        for x in e.cols..std.num.max(w, 8) { lanes[x & 63] = Lanes.zero<V>() }
+        transform(mut lanes, horizontal, e.log2_w, e.cols, shift, first, second)
+        let x: u64 = 0
+        while x < w {
+            let g = x & 56
+            let q = Lanes.turned<W>([
+                lanes[g].long(), lanes[g + 1].long(), lanes[g + 2].long(), lanes[g + 3].long(),
+                lanes[g + 4].long(), lanes[g + 5].long(), lanes[g + 6].long(), lanes[g + 7].long(),
+            ])
+            for i in 0..8 { blocks[g >> 3][(y & 56) + i] = q[i] }
+            x += 8
+        }
+        y += 8
+    }
+    for g in 0..(w + 7) / 8 {
+        for k in y..h { blocks[g & 7][k & 63] = Lanes.zero<W>() }
+        transform(mut blocks[g & 7], vertical, e.log2_h, e.rows, 4, second, second)
+        for k in 0..h { add8(mut out, k * stride + g * 8, blocks[g & 7][k & 63].short(), max) }
+    }
+}
+
+/// Transforms eight columns of `1 << log2` values in place and drops `shift` bits. All from number `used` on are zero.
+@inline(always)
+priv fn transform<V: Lanes + std.Copy>(mut v: [V; 64], wave: Wave, log2: u64, used: u64, shift: i32, l: Limits, after: Limits) {
+    match wave {
+        .Cosine => match log2 {
+            2 => cosine4(mut v, l),
+            3 => cosine8(mut v, l),
+            4 => if used <= 8 { cosine16_of_8(mut v, l) } else { cosine16(mut v, l) },
+            5 => if used <= 8 { cosine32_of_8(mut v, l) } else if used <= 16 { cosine32_of_16(mut v, l) } else { cosine32(mut v, l) },
+            _ => if used <= 8 { cosine64_of_8(mut v, l) } else if used <= 16 { cosine64_of_16(mut v, l) } else { cosine64(mut v, l) },
+        },
+        .Identity => return identity(mut v, log2, shift, after),
+        _ => {
+            match log2 {
+                2 => sine4(mut v),
+                3 => sine8(mut v, l),
+                _ => sine16(mut v, l),
+            }
+            if wave == .FlippedSine {
+                let last = (1u64 << log2) - 1
+                for i in 0..(last + 1) / 2 {
+                    let first = v[i & 63]
+                    v[i & 63] = v[last - i & 63]
+                    v[last - i & 63] = first
+                }
+            }
+        }
+    }
+    for i in 0..1u64 << log2 { v[i & 63] = v[i & 63].finished(shift, after) }
+}
+
+// Inputs with zeros after the first 8 or 16. They are written out, because the optimiser does not see the zeros that a loop
+// leaves when it builds for WebAssembly.
+@inline(always)
+priv fn eight<V: Lanes + std.Copy>(v: [V; 64]) -> [V; 16] {
+    let o = Lanes.zero<V>()
+    [v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], o, o, o, o, o, o, o, o]
+}
+
+@inline(always)
+priv fn sixteen<V: Lanes + std.Copy>(v: [V; 64]) -> [V; 16] {
+    [v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]]
+}
+
+@inline(always)
+priv fn then_zeros<V: Lanes + std.Copy>(v: [V; 16]) -> [V; 32] {
+    let o = Lanes.zero<V>()
+    [
+        v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15],
+        o, o, o, o, o, o, o, o, o, o, o, o, o, o, o, o,
+    ]
+}
+
+@inline(always)
+priv fn all<V: Lanes + std.Copy>(v: [V; 64]) -> [V; 32] {
+    [
+        v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15],
+        v[16], v[17], v[18], v[19], v[20], v[21], v[22], v[23], v[24], v[25], v[26], v[27], v[28], v[29], v[30], v[31],
+    ]
+}
+
+@inline(always)
+priv fn put<V: Lanes + std.Copy>(mut v: [V; 64], from: [V]) { for i in 0..from.len() { v[i & 63] = from[i] } }
+
+@inline(always)
+priv fn cosine4<V: Lanes + std.Copy>(mut v: [V; 64], l: Limits) { put(mut v, dct4(v[0], v[1], v[2], v[3], l)) }
+@inline(never)
+priv fn cosine8<V: Lanes + std.Copy>(mut v: [V; 64], l: Limits) { put(mut v, dct8([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]], l)) }
+@inline(never)
+priv fn cosine16<V: Lanes + std.Copy>(mut v: [V; 64], l: Limits) { put(mut v, dct16(sixteen(v), l)) }
+@inline(never)
+priv fn cosine16_of_8<V: Lanes + std.Copy>(mut v: [V; 64], l: Limits) { put(mut v, dct16(eight(v), l)) }
+@inline(never)
+priv fn cosine32<V: Lanes + std.Copy>(mut v: [V; 64], l: Limits) { put(mut v, dct32(all(v), l)) }
+@inline(never)
+priv fn cosine32_of_16<V: Lanes + std.Copy>(mut v: [V; 64], l: Limits) { put(mut v, dct32(then_zeros(sixteen(v)), l)) }
+@inline(never)
+priv fn cosine32_of_8<V: Lanes + std.Copy>(mut v: [V; 64], l: Limits) { put(mut v, dct32(then_zeros(eight(v)), l)) }
+@inline(never)
+priv fn cosine64<V: Lanes + std.Copy>(mut v: [V; 64], l: Limits) { put(mut v, dct64(all(v), l)) }
+@inline(never)
+priv fn cosine64_of_16<V: Lanes + std.Copy>(mut v: [V; 64], l: Limits) { put(mut v, dct64(then_zeros(sixteen(v)), l)) }
+@inline(never)
+priv fn cosine64_of_8<V: Lanes + std.Copy>(mut v: [V; 64], l: Limits) { put(mut v, dct64(then_zeros(eight(v)), l)) }
+@inline(always)
+priv fn sine4<V: Lanes + std.Copy>(mut v: [V; 64]) { put(mut v, Lanes.sine4<V>([v[0], v[1], v[2], v[3]])) }
+@inline(never)
+priv fn sine8<V: Lanes + std.Copy>(mut v: [V; 64], l: Limits) { put(mut v, adst8([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]], l)) }
+@inline(never)
+priv fn sine16<V: Lanes + std.Copy>(mut v: [V; 64], l: Limits) { put(mut v, adst16(sixteen(v), l)) }
+
+@inline(always)
+priv fn identity<V: Lanes + std.Copy>(mut v: [V; 64], log2: u64, shift: i32, l: Limits) {
+    let factors: (i32, i32, i32) = match log2 { 2 => (1, 1697, 12), 3 => (2, 0, 1), 4 => (2, 1697, 11), _ => (4, 0, 1) }
+    let (whole, part, bits) = factors
+    for i in 0..1u64 << log2 { v[i & 63] = v[i & 63].stretched(whole, part, bits, shift, l) }
+}
+
+@overflow(wrap)
+priv fn Residue.lossless(r: Residue, mut out: [i16], stride: u64, max: i16) {
+    let rows: [[i32; 4]; 4] = [[0; 4]; 4]
+    let quarter = std.simd.i32x4.splat(2)
+    // Coefficients come as columns, whose lanes are the rows.
+    let across = wht4([
+        std.simd.i32x4.load_slice(r.coefs, 0) >> quarter, std.simd.i32x4.load_slice(r.coefs, 4) >> quarter,
+        std.simd.i32x4.load_slice(r.coefs, 8) >> quarter, std.simd.i32x4.load_slice(r.coefs, 12) >> quarter,
+    ])
+    for x in 0..4 {
+        let column = across[x].to_array()
+        for y in 0..4 { rows[y][x] = column[y] }
+    }
+    let along = wht4([
+        std.simd.i32x4.from_array(rows[0]), std.simd.i32x4.from_array(rows[1]), std.simd.i32x4.from_array(rows[2]), std.simd.i32x4.from_array(rows[3]),
+    ])
+    for y in 0..4u64 {
+        let v = along[y].to_array()
+        add8(mut out, y * stride, std.simd.i16x8.from_array([v[0].to_i16(), v[1].to_i16(), v[2].to_i16(), v[3].to_i16(), 0, 0, 0, 0]), max)
+    }
+}
+
+/// Adds to eight pixels and clips them.
+@inline(always) @overflow(wrap)
+priv fn add8(mut out: [i16], at: u64, v: simd<i16, 8>, max: i16) {
+    let sum = std.simd.i16x8.load_slice(out, at) + v
+    let positive = std.simd.i16x8.max(sum, std.simd.i16x8.splat(0))
+    std.simd.i16x8.store_slice(std.simd.i16x8.min(positive, std.simd.i16x8.splat(max)), mut out, at)
+}
+
+@overflow(wrap)
+priv fn add_flat(mut out: [i16], stride: u64, w: u64, h: u64, dc: i32, max: i16) {
+    let c = dc.to_i16()
+    let v = if w == 4 { std.simd.i16x8.from_array([c, c, c, c, 0, 0, 0, 0]) } else { std.simd.i16x8.splat(c) }
+    for y in 0..h {
+        let x: u64 = 0
+        while x < w {
+            add8(mut out, y * stride + x, v, max)
+            x += 8
+        }
+    }
+}

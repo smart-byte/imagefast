@@ -1,0 +1,15 @@
+/// VP8L's prefix code for lengths and distances: a symbol, then `nbits` raw bits holding `extra`.
+namespace pix.webp.encode
+
+@derive(Copy)
+priv struct Prefix { pub sym: u64, pub nbits: u32, pub extra: u32 }
+
+/// Splits `value` (the length minus one, or the distance code minus one) into prefix symbol and extra bits.
+priv fn prefix_of(value: u32) -> Prefix {
+    if value < 4 { return Prefix { sym: value.to_u64(), nbits: 0, extra: 0 } }
+    let h = 31 - value.leading_zeros()
+    let second = (value >> (h - 1)) & 1
+    let nbits = h - 1
+    let mask = (1u32 << nbits) - 1
+    Prefix { sym: (2 * h + second).to_u64(), nbits, extra: value & mask }
+}

@@ -1,0 +1,143 @@
+namespace pix.jpeg
+
+test "the transform for 12 bits is within one level of the exact one" {
+    let quant: [i16; 64] = [0; 64]
+    for i in 0..64u64 { quant[i] = (1 + i / 9).to_i16() }
+    let seed: u64 = 7
+    for round in 0..100u64 {
+        let block: [i16; 64] = [0; 64]
+        let reach = [20u64, 300, 900][round % 3]
+        for i in 0..64u64 { if i == 0 || dice(mut seed, 4) == 0 { block[i] = (dice(mut seed, reach * 2 + 1).to_i64() - reach.to_i64()).to_i16() } }
+        let out = Vec.filled<u8>(20 * 8, 77)
+        idct12(block, quant, mut out, 20)
+        let want = exact(block, quant, 8, 4095.0)
+        for i in 0..64u64 {
+            let at = i / 8 * 20 + i % 8 * 2
+            assert ((out[at].to_u32() | out[at + 1].to_u32() << 8).to_f64() - want[i]).abs() < 1.1
+        }
+        for y in 0..8u64 { assert out[y * 20 + 16..y * 20 + 20] == [77u8, 77, 77, 77] }
+    }
+}
+
+/// A picture of `sample` with other steps, and with 12 bits the one with the same values: those of 8 bits times sixteen.
+fn twins(w: u32, height: u32, h: u32, v: u32, colour: bool) -> (Vec<u8>, Vec<u8>) {
+    let plain = sample(w, height, h, v, colour, 7, 3)
+    let deep = plain.clone()
+    // The quantisation table begins behind six bytes, and the frame behind the table.
+    for i in 0..64u64 {
+        plain[7 + i] = (1 + i / 22).to_u8()
+        deep[7 + i] = plain[7 + i] * 16
+    }
+    assert deep[72] == 0xc0
+    deep[72] = 0xc1
+    deep[75] = 12
+    (plain, deep)
+}
+
+test "a picture with 12 bits looks like the one with 8" {
+    provide { std.tasks.PoolTasks } {
+        for (w, height, h, v, colour) in [
+            (1u32, 1u32, 2u32, 2u32, true), (5, 3, 2, 2, true), (4, 9, 1, 2, true), (61, 35, 1, 1, true), (133, 70, 2, 1, true),
+            (90, 141, 1, 2, true), (201, 99, 2, 2, true), (77, 50, 4, 1, true), (150, 83, 1, 1, false),
+        ] {
+            let (plain, deep) = twins(w, height, h, v, colour)
+            assert probe(deep)?.w == w && probe(deep)?.h == height
+            for side in [4u64, 2, 1] {
+                let (a, b) = (planes_of(plain, side, true)?, planes_of(deep, side, true)?)
+                for i in 0..a.len() { assert a[i].data == b[i].data }
+            }
+            let a = pix.color.into_rgba(move decode(plain, pix.Options {})?.pixels)
+            let b = pix.color.into_rgba(move decode(deep, pix.Options {})?.pixels)
+            assert a.w == b.w && a.h == b.h && b.w == w && b.h == height
+            // Eight bits round the samples first, which costs a level of chroma, or almost two of blue.
+            for i in 0..a.data.len() { assert (a.data[i].to_i32() - b.data[i].to_i32()).abs() <= 3 }
+        }
+    }
+}
+
+/// Codes of 8 bits for all runs and for sizes up to 14.
+fn wide_codes() -> Codebook {
+    let book = Codebook { present: true }
+    book.counts[8] = 241
+    for i in 0..240u64 { book.symbols[i] = (i / 15 << 4 | i % 15).to_u8() }
+    book.symbols[240] = 0xf0
+    book
+}
+
+/// One plane with 12 bits and values of up to 14, sequential or in three progressive scans.
+@overflow(wrap)
+fn wide_sample(progressive: bool) -> Vec<u8> {
+    let out = file_start(if progressive { 0xc2 } else { 0xc1 }, 200, 120, [0x11], wide_codes(), wide_codes())
+    out[75] = 12
+    let table = codes(wide_codes())
+    let bands: Vec<(u8, u8)> = if progressive { [(0, 0), (1, 20), (21, 63)] } else { [(0, 63)] }
+    for (from, to) in bands {
+        scan_start(mut out, 1, 1, [from, to, 0])
+        let pen = Pen { out: move out }
+        let seed: u64 = 5
+        let last: i64 = 0
+        for _ in 0..25 * 15u64 {
+            let run: u64 = 0
+            for k in 0..64u64 {
+                let size = dice(mut seed, 15)
+                let (some, value) = (dice(mut seed, 6) == 0, dice(mut seed, 1 << size).to_i64() - ((1u64 << size) / 2).to_i64())
+                if k < from.to_u64() || k > to.to_u64() { continue }
+                if k == 0 {
+                    pen.value(table, 0, value - last)
+                    last = value
+                } else if !some || value == 0 {
+                    run += 1
+                } else {
+                    while run > 15 {
+                        pen.put(table[0xf0], 8)
+                        run -= 16
+                    }
+                    pen.value(table, run, value)
+                    run = 0
+                }
+            }
+            if run > 0 { pen.put(table[0], 8) }
+        }
+        pen.finish()
+        out = move pen.out
+    }
+    out.push_bytes([0xff, 0xd9])
+    out
+}
+
+test "samples are the same from sequential and progressive files, whatever the size of the values" {
+    provide { std.tasks.PoolTasks } {
+        let (a, b) = (samples(wide_sample(false), 24_000)?, samples(wide_sample(true), 24_000)?)
+        assert a.w == 200 && a.h == 120 && a.data.len() == 24_000
+        assert a.data == b.data
+        assert a.data.view_of().any { v => v == 4095 } && a.data.view_of().any { v => v > 255 && v < 4095 }
+    }
+}
+
+test "only pictures with 12 bits and one component have samples" {
+    provide { std.tasks.PoolTasks } {
+        assert (try samples(sample(20, 20, 1, 1, false, 0, 3), 1000)) is .Err(.Unsupported)
+        let (_, colour) = twins(20, 20, 1, 1, true)
+        assert (try samples(colour, 1000)) is .Err(.Unsupported)
+        assert (try samples(wide_sample(false), 23_999)) is .Err(.TooLarge)
+        assert (try samples([0xff, 0xd8, 0xff, 0xd9], 1000)) is .Err(.Malformed)
+    }
+}
+
+test "damaged files with 12 bits fail or give a picture" {
+    provide { std.tasks.PoolTasks } {
+        let (_, small) = twins(20, 10, 2, 2, true)
+        for n in 0..small.len() { let _ = try decode(small[0..n], pix.Options {}) }
+        let (_, colour) = twins(130, 90, 2, 1, true)
+        let seed: u64 = 11
+        let good: u64 = 0
+        for n in 0..240u64 {
+            let copy = if n % 3 == 0 { wide_sample(false) } else if n % 3 == 1 { wide_sample(true) } else { colour.clone() }
+            for _ in 0..n % 5 + 1 { copy[dice(mut seed, if n % 2 == 0 { 400 } else { copy.len() })] = dice(mut seed, 256).to_u8() }
+            for want in [0u32, 60] {
+                if (try decode(copy, pix.Options { long_edge: want, max_pixels: 1_000_000 })) is .Ok(_) { good += 1 }
+            }
+        }
+        assert good > 200 && good < 480
+    }
+}

@@ -1,0 +1,272 @@
+namespace pix.raw.fuji
+
+priv fn put16(mut out: Vec<u8>, v: u64, big: bool) {
+    let (a, b) = ((v >> 8 & 255).to_u8(), (v & 255).to_u8())
+    out.push(if big { a } else { b })
+    out.push(if big { b } else { a })
+}
+
+priv fn put32(mut out: Vec<u8>, v: u64, big: bool) {
+    put16(mut out, if big { v >> 16 } else { v & 65535 }, big)
+    put16(mut out, if big { v & 65535 } else { v >> 16 }, big)
+}
+
+priv fn append(mut out: Vec<u8>, bytes: [u8]) { for b in bytes { out.push(b) } }
+
+/// The start of a picture whose EXIF block has the given byte order and orientation.
+priv fn jpeg(big: bool, turn: u64) -> Vec<u8> {
+    let out: Vec<u8> = [0xff, 0xd8, 0xff, 0xe1, 0, 34, 'E', 'x', 'i', 'f', 0, 0]
+    append(mut out, if big { b"MM\0*" } else { b"II*\0" })
+    put32(mut out, 8, big)
+    put16(mut out, 1, big)
+    put16(mut out, 0x112, big)
+    put16(mut out, 3, big)
+    put32(mut out, 1, big)
+    put16(mut out, turn, big)
+    put16(mut out, 0, big)
+    put32(mut out, 0, big)
+    out
+}
+
+priv struct Tags { count: u64, bytes: Vec<u8> }
+
+priv fn Tags.words(mut t: Tags, id: u64, values: [u64]) {
+    t.count += 1
+    put16(mut t.bytes, id, true)
+    put16(mut t.bytes, values.len() * 2, true)
+    for v in values { put16(mut t.bytes, v, true) }
+}
+
+/// A file of these sections; `table` holds what follows them in the table at the start.
+priv fn file(model: str, jpeg: [u8], tags: Tags, raw: [u8], table: [u64; 3]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    append(mut out, std.bytes.of_str(MAGIC))
+    while out.len() < 0x1c { out.push(0) }
+    append(mut out, std.bytes.of_str(model))
+    while out.len() < 0x54 { out.push(0) }
+    let at: u64 = 0x94
+    for len in [jpeg.len(), tags.bytes.len() + 4, raw.len()] {
+        put32(mut out, at, true)
+        put32(mut out, len, true)
+        at += len
+    }
+    for v in table { put32(mut out, v, true) }
+    while out.len() < 0x94 { out.push(0) }
+    append(mut out, jpeg)
+    put32(mut out, tags.count, true)
+    append(mut out, tags.bytes)
+    append(mut out, raw)
+    out
+}
+
+/// A raw block with a directory: numbers of one long each, then the samples at 256.
+priv fn block(entries: [(u64, u64)], samples: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    append(mut out, b"II*\0")
+    put32(mut out, 8, false)
+    put16(mut out, 1, false)
+    put16(mut out, 0xf000, false)
+    put16(mut out, 4, false)
+    put32(mut out, 1, false)
+    put32(mut out, 26, false)
+    put32(mut out, 0, false)
+    put16(mut out, entries.len() + 1, false)
+    for (id, v) in entries {
+        put16(mut out, id, false)
+        put16(mut out, 4, false)
+        put32(mut out, 1, false)
+        put32(mut out, v, false)
+    }
+    put16(mut out, 0xf007, false)
+    put16(mut out, 4, false)
+    put32(mut out, 1, false)
+    put32(mut out, 256, false)
+    put32(mut out, 0, false)
+    while out.len() < 256 { out.push(0) }
+    append(mut out, samples)
+    out
+}
+
+/// The samples in the order of the file.
+priv fn stored(bytes: [u8]) -> Vec<u16> needs { std.tasks.Tasks } fails { pix.Error } { samples_of(bytes, header(bytes)?)? }
+
+test "the RAF magic is sniffed and nothing else" {
+    assert sniff(std.bytes.of_str("FUJIFILMCCD-RAW 0201"))
+    assert !sniff(std.bytes.of_str("FUJIFILMCCD-RAW"))
+    assert !sniff(b"II*\0")
+}
+
+test "every packing of samples is read" {
+    provide { std.tasks.PoolTasks } {
+        for (packing, bits, w) in [(pix.raw.packed.Packing.Low(12), 12u64, 56u64), (.HighWords(12), 12, 56), (.HighWords(14), 14, 80), (.Little(0), 14, 50)] {
+            let rows: u64 = 37
+            let words = packing == .Little(0)
+            let row = if words { w * 2 } else { w * bits / 8 }
+            let state: u64 = 99
+            let data: Vec<u8> = []
+            for _ in 0..row * rows { data.push((random(mut state) >> 20 & 255).to_u8()) }
+            let high: u64 = if packing == .Low(12) { 0 } else { 1 }
+            let raw = block([
+                (0xf001, w), (0xf002, rows), (0xf003, bits), (0xf004, if words { 0 } else { 4 }), (0xf005, row / 4), (0xf006, high), (0xf009, 3),
+            ], data)
+            let tags = Tags { count: 0, bytes: [] }
+            tags.words(0x110, [3, 4])
+            tags.words(0x111, [30, 40])
+            tags.words(0x2ff0, [300, 600, 300, 450])
+            let bytes = file("X-Test", jpeg(false, 8), tags, raw, [0, 0, 0])
+            assert header(bytes)?.packing == .Some(packing)
+            let s = read(bytes)?
+            assert s.w == w.to_u32() && s.h == rows.to_u32()
+            assert s.crop == pix.raw.sensor.Area { x: 4, y: 3, w: 40, h: 30 }
+            assert s.mosaic == .Bayer([2, 1, 1, 0])
+            assert s.white.to_u64() == (1u64 << bits) - 1
+            assert s.gains == [2.0, 1.0, 1.5]
+            assert s.orientation == .Rotate270
+            assert probe(bytes)? == pix.raw.sensor.Frame { w, h: rows, crop: s.crop, orientation: .Rotate270 }
+            assert s.samples == pix.raw.packed.unpack(data, pix.raw.packed.Rows { packing }, w, rows)?
+        }
+    }
+}
+
+/// An old file: bare words of `value(row, column)`, stored as `strips` upright strips.
+priv fn bare(model: str, w: u64, h: u64, big: bool, layout: u64, crop: [u64; 4], strips: u64, value: (u64, u64) -> u64) -> Vec<u8> {
+    let tags = Tags { count: 0, bytes: [] }
+    tags.words(0x100, [h, w])
+    tags.words(0x110, [crop[0], crop[1]])
+    tags.words(0x111, [crop[2], crop[3]])
+    tags.words(0x130, [layout, 0])
+    tags.words(0x2ff0, [100, 200, 100, 100])
+    tags.words(0x4000, [12, 10, 12, 15])
+    let raw: Vec<u8> = []
+    for s in 0..strips { for y in 0..h { for x in 0..w / strips { put16(mut raw, value(y, s * (w / strips) + x), big) } } }
+    let run = w / strips * 2
+    file(model, jpeg(big, 1), tags, raw, if strips == 1 { [0, 0, 0] } else { [0, run, run * h] })
+}
+
+test "strips stored one after another make a frame" {
+    provide { std.tasks.PoolTasks } {
+        let bytes = bare("S", 48, 20, true, 0x000c, [2, 2, 16, 40], 8) { y, x => y * 100 + x }
+        let s = stored(bytes) catch { _ => { assert false; return } }
+        for y in 0..20 { for x in 0..48 { assert s[y * 48 + x].to_u64() == y * 100 + x } }
+        // The same file with its strips one row apart, so that they overlap.
+        for i in 0..4 { bytes[0x74 + i] = 0 }
+        bytes[0x77] = 12
+        assert (try stored(bytes)) is .Err(.Malformed)
+    }
+}
+
+/// Position on the upright grid of a stored sample.
+priv fn grid_point(staggered: bool, row: u64, column: u64) -> (u64, u64) {
+    if staggered { (column * 2 + row % 2, row) } else { (column, row * 2 + column % 2) }
+}
+
+test "Super CCD samples stand at their places and a flat picture stays flat" {
+    provide { std.tasks.PoolTasks } {
+        for staggered in [false, true] {
+            let (w, h): (u64, u64) = if staggered { (30, 64) } else { (64, 30) }
+            for flat in [true, false] {
+                // Red, green and blue less their black levels, or something different at every site.
+                let bytes = bare("Super", w, h, false, if staggered { 0x8400 } else { 0x0400 }, [4, 7, 20, 44], 1) { row, column =>
+                    let (x, y) = grid_point(staggered, row, column)
+                    let c = site_color(x, y)
+                    [10u64, 12, 15][c] + (if flat { [100u64, 200, 200][c] } else { (x * 37 + y * 101) % 1000 })
+                }
+                let s = read(bytes) catch { _ => { assert false; return } }
+                assert s.w == 44 && s.h == 40 && s.crop == pix.raw.sensor.Area { x: 0, y: 0, w: 44, h: 40 }
+                assert s.mosaic is .Full
+                assert probe(bytes)? == pix.raw.sensor.Frame { w: 44, h: 40, crop: s.crop, orientation: s.orientation }
+                assert s.black == [10, 10, 10, 10]
+                assert s.gains == [2.0, 1.0, 1.0]
+                for y in 0u64..40 {
+                    for x in 0u64..44 {
+                        let (gx, gy) = (x + 7, y + 8)
+                        for c in 0u64..3 {
+                            let v = s.samples[(y * 44 + x) * 3 + c].to_u64()
+                            if flat {
+                                assert v == 10 + [100u64, 200, 200][c]
+                            } else if (gx + gy) % 2 == 0 && site_color(gx, gy) == c {
+                                assert v == 10 + (gx * 37 + gy * 101) % 1000
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a sensor read out on its side gives a turned picture" {
+    let turned = bare("Super", 64, 50, true, 0x0400, [2, 3, 24, 80], 1) { _, _ => 500 }
+    let t = header(turned) catch { _ => { assert false; return } }
+    assert t.crop == pix.raw.sensor.Area { x: 4, y: 3, w: 48, h: 80 }
+    assert t.orientation == .Rotate90
+}
+
+test "an EXIF block too short to say its byte order is left alone" {
+    provide { std.tasks.PoolTasks } {
+        let bytes = bare("S", 48, 20, false, 0x000c, [2, 2, 16, 40], 1) { _, _ => 500 }
+        for len in 0u64..20 {
+            // The low byte of the APP1 length of the picture, which starts the first section.
+            bytes[0x94 + 5] = len.to_u8()
+            assert (try read(bytes)).is_ok()
+        }
+    }
+}
+
+test "a size stated as a 64-bit number overflows nothing" {
+    provide { std.tasks.PoolTasks } {
+        // Each of the tags of the block in turn becomes a LONG8 whose eight bytes are all ones.
+        for packed in [0u64, 4] {
+            for entry in 0u64..5 {
+                let raw = block([(0xf001, 48), (0xf002, 20), (0xf003, 12), (0xf004, packed), (0xf005, 18)], Vec.filled(2000, 0xffu8))
+                // Entries of 12 bytes follow the count at 26; the type is two bytes in, the value eight.
+                let at = 28 + entry * 12
+                raw[at + 2] = 16
+                raw[at + 8] = 200
+                raw[at + 9] = 0
+                for i in 0..8 { raw[200 + i] = 0xff }
+                let bytes = file("X", jpeg(false, 1), Tags { count: 0, bytes: [] }, raw, [0, 0, 0])
+                // A size that large is refused; the other tags only matter as zero or not, and words need
+                // no row length.
+                assert (try read(bytes)).is_err() == (entry < 3 || (entry == 4 && packed != 0))
+            }
+        }
+    }
+}
+
+test "headers that lie are refused" {
+    provide { std.tasks.PoolTasks } {
+        let tags = Tags { count: 0, bytes: [] }
+        let short = file("X", jpeg(false, 1), tags, block([(0xf001, 60000), (0xf002, 60000), (0xf003, 14)], [1, 2, 3, 4]), [0, 0, 0])
+        assert (try header(short)).is_ok()
+        assert (try read(short)) is .Err(.TooLarge)
+        let small = file("X", jpeg(false, 1), tags, block([(0xf001, 6000), (0xf002, 4000), (0xf003, 14)], [1, 2, 3, 4]), [0, 0, 0])
+        assert (try read(small)) is .Err(.Malformed)
+        let compressed = file("X", jpeg(false, 1), tags, block([(0xf001, 6000), (0xf002, 4000), (0xf003, 14)], [1, 2, 3, 4]), [2, 0, 0])
+        assert (try read(compressed)) is .Err(.Malformed)
+        // An empty frame, which a reader of the headers alone must notice.
+        let empty = file("X", jpeg(false, 1), tags, block([(0xf001, 0), (0xf002, 0), (0xf003, 14)], [1, 2, 3, 4]), [0, 0, 0])
+        assert (try probe(empty)) is .Err(.Malformed)
+    }
+}
+
+test "probe refuses what read does not know" {
+    let tags = Tags { count: 0, bytes: [] }
+    // Packed samples in strips, and a scheme of compression without a name.
+    let packed = [(0xf001u64, 56u64), (0xf002, 4), (0xf003, 12), (0xf004, 4), (0xf005, 7)]
+    let strips = file("X", jpeg(false, 1), tags, block(packed, Vec.filled(1000, 0u8)), [0, 0, 0])
+    assert (try probe(strips)).err() == .Some(.Unsupported)
+    let scheme: Vec<u8> = [0x49, 0x53, 2]
+    while scheme.len() < 1000 { scheme.push(0) }
+    let compressed = file("X", jpeg(false, 1), tags, block([(0xf001, 768), (0xf002, 6), (0xf003, 14)], scheme), [2, 0, 0])
+    assert (try probe(compressed)).err() == .Some(.Unsupported)
+}
+
+test "a file whose samples were cut off still tells its size" {
+    provide { std.tasks.PoolTasks } {
+        let whole = file("X", jpeg(false, 1), Tags { count: 0, bytes: [] }, block([(0xf001, 48), (0xf002, 20), (0xf003, 14)], Vec.filled(1920, 1u8)), [0, 0, 0])
+        let short = whole[..whole.len() - 1]
+        assert (try read(whole)).is_ok() && probe(short)? == probe(whole)? && main_directory(short).is_some()
+        assert (try read(short)) is .Err(.Malformed)
+    }
+}

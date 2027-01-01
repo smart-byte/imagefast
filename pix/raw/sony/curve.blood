@@ -1,0 +1,38 @@
+/// The tone curve of lossy files: a line whose slope doubles at four values that the file gives.
+namespace pix.raw.sony
+
+/// The curve for the 11-bit values of the blocks, in 14 bits.
+priv struct Curve {
+    /// Doubled values from which on the slope is twice what it was.
+    bends: [u16; 4],
+    /// The same as a table. It also covers bends that do not rise, which the sum of lines does not.
+    at: [u16; 2048],
+    /// Whether the sum of lines gives the table.
+    lines: bool,
+}
+
+/// Bends from tag 0x7010, which gives them in 14 bits.
+priv fn curve_of(d: pix.ifd.Directory) -> Curve {
+    let given = four_of(d, 0x7010) ?? [8000, 10400, 12900, 14100]
+    let bends: [u16; 4] = [0; 4]
+    for i in 0..4u64 { bends[i] = given[i] >> 2 & 0xfff }
+    curve_new(bends)
+}
+
+@overflow(wrap)
+priv fn curve_new(bends: [u16; 4]) -> Curve {
+    let stops: [u64; 6] = [0, bends[0].to_u64(), bends[1].to_u64(), bends[2].to_u64(), bends[3].to_u64(), 4095]
+    let fine: [u16; 4096] = [0; 4096]
+    for i in 0..4096u64 { fine[i] = i.to_u16() }
+    for i in 0..5u64 {
+        for j in stops[i] + 1..stops[i + 1] + 1 { fine[j] = fine[j - 1] + (1u16 << i.to_u16()) }
+    }
+    let c = Curve { bends, at: [0; 2048], lines: true }
+    for v in 0..2048u64 {
+        c.at[v] = fine[v * 2]
+        let sum = v * 2
+        for i in 0..4u64 { sum += (v * 2).saturating_sub(bends[i].to_u64()) << i }
+        if sum != c.at[v].to_u64() { c.lines = false }
+    }
+    c
+}

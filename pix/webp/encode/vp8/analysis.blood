@@ -1,0 +1,141 @@
+/// Finds out how well each macroblock hides errors and groups them into up to four segments by it.
+namespace pix.webp.encode
+
+/// What the picture's macroblocks are like, from a sample of its rows.
+priv struct Groups {
+    /// Segment for each ease, 0 to 3. Values that did not occur have one too.
+    pub of: [u8; 256],
+    pub traits: Vec<Trait>,
+    pub uv_ease: i32,
+}
+
+/// A row of macroblocks, converted, with the lines above it, the ease of each macroblock, and the sum and number of those whose chroma was looked at.
+priv struct Sample { pub y: u64, pub edge: Vec<u8>, pub band: Vec<u8>, pub ease: Vec<u8>, pub uv_ease: i64, pub seen: i64 }
+
+/// Macroblock `x` of a band.
+@inline(always)
+priv fn load_macroblock(band: [u8], across: u64, x: u64) -> ([[simd<i16, 8>; 16]; 2], [simd<i16, 8>; 16]) {
+    let (luma, chroma) = (across * 16, across * 8)
+    let cb = across * 256 + x * 8
+    (
+        [load_luma(band, x * 16, luma), load_luma(band, x * 16 + 8 * luma, luma)],
+        load_chroma(band, cb, cb + 8 * chroma, chroma),
+    )
+}
+
+/// Sizes of transform coefficients in steps of 8, as far as they matter: the largest, and how many are in the first
+/// and in the last of 32 classes, one of which is the most frequent one unless the picture is very odd.
+@inline(always) @overflow(wrap)
+priv fn tally(c: [simd<i16, 8>; 16], mut peak: simd<i16, 8>, mut small: simd<i16, 8>, mut large: simd<i16, 8>) {
+    for i in 0..16 {
+        let size = std.simd.i16x8.max(c[i], splat16(0) - c[i])
+        peak = std.simd.i16x8.max(peak, size)
+        small = small + std.simd.i16x8.select(size < splat16(8), splat16(1), splat16(0))
+        large = large + std.simd.i16x8.select(size > splat16(247), splat16(1), splat16(0))
+    }
+}
+
+/// How far the sizes spread against how often the most frequent one occurs.
+@inline(always) @overflow(wrap)
+priv fn spread(peak: simd<i16, 8>, small: simd<i16, 8>, large: simd<i16, 8>) -> i32 {
+    let (sizes, highest): ([i16; 8], i32) = (peak.to_array(), 0)
+    for k in 0..8 { highest = std.num.max(highest, sizes[k].to_i32()) }
+    let most = std.num.max(std.num.max(small.reduce_add(), large.reduce_add()).to_i32(), 1)
+    if most > 1 { 510 * std.num.clamp(highest >> 3, 1, 31) / most } else { 0 }
+}
+
+/// Spread of some blocks predicted by their mean or by continuing slopes, whichever fits worse.
+@inline(always) @overflow(wrap)
+priv fn hardest(source: [[simd<i16, 8>; 16]; 2], near: [Neighbours; 2], parts: u64) -> i32 {
+    let best: i32 = 0
+    for mode in 0..2 {
+        let (peak, small, large) = (splat16(0), splat16(0), splat16(0))
+        for h in 0..parts { tally(forward_dct(subtract(source[h & 1], predict_blocks(near[h & 1], mode))), mut peak, mut small, mut large) }
+        best = std.num.max(best, spread(peak, small, large))
+    }
+    best
+}
+
+/// Mixed ease of one macroblock in 0..=255, and the spread of its chroma.
+@inline(never) @overflow(wrap)
+priv fn ease_of(edge: [u8], band: [u8], across: u64, x: u64, has_top: bool) -> (u8, i32) {
+    let (luma, chroma) = load_macroblock(band, across, x)
+    let b = source_borders(edge, band, across, x, has_top)
+    let best = hardest(luma, [luma_neighbours(b, 0), luma_neighbours(b, 1)], 2)
+    let best_c = hardest([chroma, chroma], [chroma_neighbours(b), chroma_neighbours(b)], 1)
+    (std.num.clamp(255 - ((3 * best + best_c + 2) >> 2), 0, 255).to_u8(), best_c)
+}
+
+/// Looks at every `step`-th macroblock of row `y` and gives the ones between the ease of the one before. `edge` holds the
+/// lines above. Returns the sum over the chroma of those it looked at, and their number.
+priv fn ease_row(edge: [u8], band: [u8], y: u64, step: u64, mut ease: [u8]) -> (i64, i64) {
+    let across = ease.len()
+    let first = std.num.min(y % step, across - 1)
+    let (sum, seen): (i64, i64) = (0, 0)
+    let x = first
+    while x < across {
+        let (e, c) = ease_of(edge, band, across, x, y > 0)
+        sum += c.to_i64()
+        seen += 1
+        for i in x..std.num.min(x + step, across) { ease[i] = e }
+        x += step
+    }
+    for i in 0..first { ease[i] = ease[first] }
+    (sum, seen)
+}
+
+/// Four groups of similar ease (k-means on its histogram).
+priv fn group(samples: [Sample]) -> Groups {
+    let bins: [i64; 256] = [0; 256]
+    let (uv, seen): (i64, i64) = (0, 0)
+    for s in samples {
+        for e in s.ease { bins[e.to_u64()] += 1 }
+        uv += s.uv_ease
+        seen += s.seen
+    }
+    let (least, most): (i64, i64) = (255, 0)
+    for v in 0..256 { if bins[v] > 0 { least = std.num.min(least, v.to_i64()); most = v.to_i64() } }
+    let centers: [i64; 4] = [0; 4]
+    for k in 0..4 { centers[k] = least + (2 * k.to_i64() + 1) * (most - least) / 8 }
+    let mean: i64 = 0
+    for _ in 0..6 {
+        let sum: [i64; 4] = [0; 4]
+        let count: [i64; 4] = [0; 4]
+        let n: u64 = 0
+        for v in least..most + 1 {
+            let weight = bins[v.to_u64()]
+            if weight == 0 { continue }
+            while n < 3 && (v - centers[n + 1]).abs() < (v - centers[n]).abs() { n += 1 }
+            sum[n] += v * weight
+            count[n] += weight
+        }
+        let (moved, total, weights): (i64, i64, i64) = (0, 0, 0)
+        for k in 0..4 {
+            if count[k] == 0 { continue }
+            let center = (sum[k] + count[k] / 2) / count[k]
+            moved += (center - centers[k]).abs()
+            centers[k] = center
+            total += center * count[k]
+            weights += count[k]
+        }
+        mean = (total + weights / 2) / weights
+        if moved < 5 { break }
+    }
+    let map: [u8; 256] = [0; 256]
+    let nearest: u64 = 0
+    for v in 0..256 {
+        while nearest < 3 && (v.to_i64() - centers[nearest + 1]).abs() < (v.to_i64() - centers[nearest]).abs() { nearest += 1 }
+        map[v] = nearest.to_u8()
+    }
+    let (low, high) = (centers[0], centers[0])
+    for c in centers { low = std.num.min(low, c); high = std.num.max(high, c) }
+    if high == low { high = low + 1 }
+    let traits: Vec<Trait> = []
+    for c in centers {
+        traits.push(Trait {
+            ease: std.num.clamp(255 * (c - mean) / (high - low), -127, 127).to_i32(),
+            flatness: std.num.clamp(255 * (c - low) / (high - low), 0, 255).to_i32(),
+        })
+    }
+    Groups { of: map, traits: move traits, uv_ease: (uv / std.num.max(seen, 1)).to_i32() }
+}

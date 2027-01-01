@@ -1,0 +1,324 @@
+// Kernel: one row of each stage of the Bayer demosaic, eight chroma and eight green photosites at a time.
+// Reference: pix/raw/develop/mosaic_tests.blood#Field.bayer
+// Test: pix/raw/develop/mosaic_tests.blood#the Bayer kernels agree with the plain formulas
+namespace pix.raw.develop
+
+@inline(always)
+priv fn load8(xs: [i16], at: u64) -> simd<i16, 8> { std.simd.i16x8.load_slice(xs, at) }
+
+@inline(always)
+priv fn save8(v: simd<i16, 8>, mut xs: [i16], at: u64) { std.simd.i16x8.store_slice(v, mut xs, at) }
+
+/// Mean of two values whose sum fits 16 bits.
+@inline(always) @overflow(wrap)
+priv fn mean8(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 8> { (a + b) >> std.simd.i16x8.splat(1) }
+
+/// `|a - b| / 4`, the division leaving room for sums.
+@inline(always) @overflow(wrap)
+priv fn change8(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 8> {
+    (std.simd.i16x8.max(a, b) - std.simd.i16x8.min(a, b)) >> std.simd.i16x8.splat(2)
+}
+
+/// The second-order corrected estimate of the difference between the photosites `x` and the other colour
+/// `y0`, `y1` beside them; `x0` and `x1` are the next of the same colour.
+@inline(always) @overflow(wrap)
+priv fn differ8(x: simd<i16, 8>, x0: simd<i16, 8>, x1: simd<i16, 8>, y0: simd<i16, 8>, y1: simd<i16, 8>) -> simd<i16, 8> {
+    (mean8(x0, x1) + x - (y0 + y1)) >> std.simd.i16x8.splat(1)
+}
+
+/// Square roots of light, 8192 for a full green photosite. Two bits are left for estimates beyond it and for
+/// sums of two values.
+priv const ROOT_ONE: f32 = 8192.0
+priv const ROOT_MAX: i16 = 16383
+
+/// The balanced root of a sample. It stops at the light that fills a green photosite, as `Job.ceiling` explains.
+@inline(always) @overflow(wrap)
+priv fn root_of(sample: u16, black: u16, scale: f32) -> i16 {
+    let light = std.num.max(sample.to_i32(), black.to_i32()) - black.to_i32()
+    std.num.min((light.to_f32() * scale).sqrt().to_i32(), ROOT_ONE.to_i32()).to_i16()
+}
+
+/// Splits a mosaic row into roots of its even and its odd columns.
+@inline(never) @overflow(wrap)
+priv fn split_row(raw: [u16], black: [u16; 2], scale: [f32; 2], mut even: [i16], mut odd: [i16]) requires even.len * 2 >= raw.len + 16 && odd.len == even.len {
+    let (b0, b1) = (black[0], black[1])
+    let (k0, k1) = (scale[0] * ROOT_ONE * ROOT_ONE, scale[1] * ROOT_ONE * ROOT_ONE)
+    for i in 0..raw.len() / 2 {
+        even[i] = root_of(raw[2 * i], b0, k0)
+        odd[i] = root_of(raw[2 * i + 1], b1, k1)
+    }
+    if raw.len() % 2 == 1 { even[raw.len() / 2] = root_of(raw[raw.len() - 1], b0, k0) }
+}
+
+/// Green minus chroma along row `y`, at its chroma and at its green photosites. All rows of this
+/// and the following kernels begin `lead` places before the first photosite.
+@inline(never) @overflow(wrap)
+priv fn along_row(c: Ring, g: Ring, y: u64, p: u64, lead: u64, mut hc: [i16], mut hg: [i16]) requires hg.len == hc.len {
+    let n = hc.len
+    let at = PAD - lead
+    let (c0, cl, cr) = (c.row(y, at, n), c.row(y, at - 1, n), c.row(y, at + 1, n))
+    let (g0, gl, gr) = (g.row(y, at, n), g.row(y, at - 1, n), g.row(y, at + 1, n))
+    let (gp, gq) = (g.row(y, at + p - 1, n), g.row(y, at + p, n))
+    let (cp, cq) = (c.row(y, at - p, n), c.row(y, at + 1 - p, n))
+    let i: u64 = 0
+    while i + 8 <= n {
+        save8(-differ8(load8(c0, i), load8(cl, i), load8(cr, i), load8(gp, i), load8(gq, i)), mut hc, i)
+        save8(differ8(load8(g0, i), load8(gl, i), load8(gr, i), load8(cp, i), load8(cq, i)), mut hg, i)
+        i += 8
+    }
+}
+
+/// The same along the columns.
+@inline(never) @overflow(wrap)
+priv fn along_column(c: Ring, g: Ring, y: u64, lead: u64, mut vc: [i16], mut vg: [i16]) requires vg.len == vc.len {
+    let n = vc.len
+    let at = PAD - lead
+    let (c0, c1, c2, c3, c4) = (c.row(y - 2, at, n), c.row(y - 1, at, n), c.row(y, at, n), c.row(y + 1, at, n), c.row(y + 2, at, n))
+    let (g0, g1, g2, g3, g4) = (g.row(y - 2, at, n), g.row(y - 1, at, n), g.row(y, at, n), g.row(y + 1, at, n), g.row(y + 2, at, n))
+    let i: u64 = 0
+    while i + 8 <= n {
+        save8(-differ8(load8(c2, i), load8(c0, i), load8(c4, i), load8(g1, i), load8(g3, i)), mut vc, i)
+        save8(differ8(load8(g2, i), load8(g0, i), load8(g4, i), load8(c1, i), load8(c3, i)), mut vg, i)
+        i += 8
+    }
+}
+
+/// How much the row's differences change from column to column.
+@inline(never) @overflow(wrap)
+priv fn change_in_row(hc: Ring, hg: Ring, y: u64, p: u64, lead: u64, mut tc: [i16], mut tg: [i16]) requires tg.len == tc.len {
+    let n = tc.len
+    let at = PAD - lead
+    let (g0, g1) = (hg.row(y, at + p - 1, n), hg.row(y, at + p, n))
+    let (c0, c1) = (hc.row(y, at - p, n), hc.row(y, at + 1 - p, n))
+    let i: u64 = 0
+    while i + 8 <= n {
+        save8(change8(load8(g0, i), load8(g1, i)), mut tc, i)
+        save8(change8(load8(c0, i), load8(c1, i)), mut tg, i)
+        i += 8
+    }
+}
+
+/// Sums of five neighbours in a row of changes; `tc` and `tg` begin one place before the results.
+@inline(never) @overflow(wrap)
+priv fn sum_in_row(tc: [i16], tg: [i16], p: u64, mut ec: [i16], mut eg: [i16]) requires eg.len == ec.len && tc.len >= ec.len + 2 && tg.len == tc.len {
+    let n = ec.len
+    let (cl, c0, cr) = (tc[0..n], tc[1..1 + n], tc[2..2 + n])
+    let (gl, g0, gr) = (tg[0..n], tg[1..1 + n], tg[2..2 + n])
+    let (gp, gq) = (tg[p..p + n], tg[1 + p..1 + p + n])
+    let (cp, cq) = (tc[1 - p..1 - p + n], tc[2 - p..2 - p + n])
+    let i: u64 = 0
+    while i + 8 <= n {
+        save8(add5(load8(cl, i), load8(c0, i), load8(cr, i), load8(gp, i), load8(gq, i)), mut ec, i)
+        save8(add5(load8(gl, i), load8(g0, i), load8(gr, i), load8(cp, i), load8(cq, i)), mut eg, i)
+        i += 8
+    }
+}
+
+@inline(always)
+priv fn sat(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 8> { std.simd.i16x8.sat_add(a, b) }
+
+@inline(always)
+priv fn add5(a: simd<i16, 8>, b: simd<i16, 8>, c: simd<i16, 8>, d: simd<i16, 8>, e: simd<i16, 8>) -> simd<i16, 8> { sat(sat(a, b), sat(sat(c, d), e)) }
+
+/// How much the columns' differences change around row `y`.
+@inline(never) @overflow(wrap)
+priv fn change_in_column(vc: Ring, vg: Ring, y: u64, lead: u64, mut fc: [i16], mut fg: [i16]) requires fg.len == fc.len {
+    let n = fc.len
+    let at = PAD - lead
+    let (g0, g1) = (vg.row(y - 1, at, n), vg.row(y + 1, at, n))
+    let (c0, c1) = (vc.row(y - 1, at, n), vc.row(y + 1, at, n))
+    let i: u64 = 0
+    while i + 8 <= n {
+        save8(change8(load8(g0, i), load8(g1, i)), mut fc, i)
+        save8(change8(load8(c0, i), load8(c1, i)), mut fg, i)
+        i += 8
+    }
+}
+
+/// Sums of five neighbours in the columns of changes, for the columns of chroma and of green photosites.
+@inline(never) @overflow(wrap)
+priv fn sum_in_column(fc: Ring, fg: Ring, y: u64, lead: u64, mut tc: [i16], mut tg: [i16]) requires tg.len == tc.len {
+    let n = tc.len
+    let at = PAD - lead
+    let (c0, c1, c2, c3, c4) = (fc.row(y - 2, at, n), fc.row(y - 1, at, n), fc.row(y, at, n), fc.row(y + 1, at, n), fc.row(y + 2, at, n))
+    let (g0, g1, g2, g3, g4) = (fg.row(y - 2, at, n), fg.row(y - 1, at, n), fg.row(y, at, n), fg.row(y + 1, at, n), fg.row(y + 2, at, n))
+    let i: u64 = 0
+    while i + 8 <= n {
+        save8(add5(load8(c0, i), load8(c2, i), load8(c4, i), load8(g1, i), load8(g3, i)), mut tc, i)
+        save8(add5(load8(g0, i), load8(g2, i), load8(g4, i), load8(c1, i), load8(c3, i)), mut tg, i)
+        i += 8
+    }
+}
+
+/// Added to the squared changes, so that even areas take the mean of both directions: a hundredth of
+/// the full range, in the unit of `change8`.
+priv const CALM: f32 = 420.0
+
+@inline(always)
+priv fn float8(v: simd<i16, 8>) -> simd<f32, 8> { std.simd.i32x8.to_f32(pix.simd.widen_i16(v)) }
+
+/// Green minus chroma at the chroma photosites of row `y`: the smoothed estimates of both directions,
+/// each weighted with the square of the other's change. `tc` and `tg` are the column sums; `tg` begins
+/// one place before `tc`.
+@inline(never) @overflow(wrap)
+priv fn mix_row(r: BayerRings, y: u64, p: u64, lead: u64, tc: [i16], tg: [i16], mut d: [i16]) requires tc.len == d.len && tg.len >= d.len + 2 {
+    let n = d.len
+    let at = PAD - lead
+    let (h0, hl, hr) = (r.hc.row(y, at, n), r.hg.row(y, at + p - 1, n), r.hg.row(y, at + p, n))
+    let (v0, vu, vd) = (r.vc.row(y, at, n), r.vg.row(y - 1, at, n), r.vg.row(y + 1, at, n))
+    let (e0, eu, ed) = (r.ec.row(y, at, n), r.eg.row(y - 1, at, n), r.eg.row(y + 1, at, n))
+    let (tl, tr) = (tg[p..p + n], tg[1 + p..1 + p + n])
+    let i: u64 = 0
+    while i + 8 <= n {
+        let along = mean8(mean8(load8(hl, i), load8(hr, i)), load8(h0, i))
+        let down = mean8(mean8(load8(vu, i), load8(vd, i)), load8(v0, i))
+        let eh = float8(sat(load8(e0, i), sat(load8(eu, i), load8(ed, i))))
+        let ev = float8(sat(load8(tc, i), sat(load8(tl, i), load8(tr, i))))
+        let wh = pix.simd.mla(ev, ev, all8(CALM))
+        let share = wh / (pix.simd.mla(eh, eh, all8(CALM)) + wh)
+        let step = std.simd.f32x8.to_i32(float8(along - down) * share)
+        save8(down + pix.simd.saturate_i16(step), mut d, i)
+        i += 8
+    }
+}
+
+/// Undoes the root.
+@inline(always) @overflow(wrap)
+priv fn light8(v: simd<i16, 8>) -> simd<f32, 8> {
+    let f = float8(std.simd.i16x8.max(v, std.simd.i16x8.splat(0)))
+    f * f
+}
+
+/// Photosite pairs that the slow loop takes at a time.
+priv const HOT_RUN: u64 = 64
+
+/// Row `y` and the differences around it, `n` places of each: at the chroma photosites of the row and to their left and
+/// right, and the same for the rows above and below. `p` is the column of the row's first chroma photosite.
+priv struct Near { c: [i16], g: [i16], here: [[i16]; 3], above: [[i16]; 3], below: [[i16]; 3] }
+
+@inline(always)
+priv fn near_row(r: BayerRings, y: u64, p: u64, n: u64) -> Near {
+    Near {
+        c: r.c.row(y, PAD, n), g: r.g.row(y, PAD, n),
+        here: [r.d.row(y, PAD - p, n), r.d.row(y, PAD, n), r.d.row(y, PAD + 1 - p, n)],
+        above: [r.d.row(y - 1, PAD + p - 1, n), r.d.row(y - 1, PAD, n), r.d.row(y - 1, PAD + p, n)],
+        below: [r.d.row(y + 1, PAD + p - 1, n), r.d.row(y + 1, PAD, n), r.d.row(y + 1, PAD + p, n)],
+    }
+}
+
+/// Roots of the row's own chroma, of green and of the other chroma, at eight chroma photosites from `i` on and at the green
+/// ones beside them.
+@inline(always) @overflow(wrap)
+priv fn colors8(m: Near, i: u64) -> ((simd<i16, 8>, simd<i16, 8>, simd<i16, 8>), (simd<i16, 8>, simd<i16, 8>, simd<i16, 8>)) {
+    let own = load8(m.c, i)
+    let green = std.simd.i16x8.min(std.simd.i16x8.max(own + load8(m.here[1], i), std.simd.i16x8.splat(0)), std.simd.i16x8.splat(ROOT_MAX))
+    let other = green - mean8(mean8(load8(m.above[0], i), load8(m.above[2], i)), mean8(load8(m.below[0], i), load8(m.below[2], i)))
+    let green1 = load8(m.g, i)
+    let own1 = green1 - mean8(load8(m.here[0], i), load8(m.here[2], i))
+    let other1 = green1 - mean8(load8(m.above[1], i), load8(m.below[1], i))
+    ((own, green, other), (own1, green1, other1))
+}
+
+/// Finishes row `y` from chroma photosite `from` on, sixteen pixels at a time from eight photosites
+/// of either kind, and returns where it stopped: the fast loop before the first nearly full sample,
+/// the `hot` one after `HOT_RUN` places. `swap` is true in rows whose chroma is blue.
+@inline(always) @overflow(wrap)
+priv fn finish_pairs(
+    r: BayerRings, y: u64, p: u64, swap: bool, f: Finish, encoding: Encoding, hot: bool, from: u64, w: u64, mut out: [u8],
+) -> u64 requires out.len == w * 3 {
+    let n = (w + 15) / 16 * 8
+    let around = near_row(r, y, p, n)
+    let near: [i16; 3] = [0; 3]
+    for k in 0..3u64 { near[k] = (f.full[k] * NEARLY_FULL).sqrt().to_i16() }
+    let (own_near, other_near) = if swap { (near[2], near[0]) } else { (near[0], near[2]) }
+    let weave: view Weave = f.paired[p & 1]
+    let i = from
+    while i + 8 <= n {
+        if hot && i >= from + HOT_RUN { return i }
+        let ((own, green, other), (own1, green1, other1)) = colors8(around, i)
+        if !hot {
+            let g = std.simd.i16x8.max(green, green1) - std.simd.i16x8.splat(near[1])
+            let c = std.simd.i16x8.max(own, own1) - std.simd.i16x8.splat(own_near)
+            let o = std.simd.i16x8.max(other, other1) - std.simd.i16x8.splat(other_near)
+            if (std.simd.i16x8.max(std.simd.i16x8.max(g, c), o) > std.simd.i16x8.splat(0)).any() { return i }
+        }
+        let (red, blue) = if swap { (other, own) } else { (own, other) }
+        let (red1, blue1) = if swap { (other1, own1) } else { (own1, other1) }
+        let a = f.pixels(encoding, hot, light8(red), light8(green), light8(blue))
+        let b = f.pixels(encoding, hot, light8(red1), light8(green1), light8(blue1))
+        let r8 = pack(a[0], b[0])
+        let g8 = pack(a[1], b[1])
+        let b8 = pack(a[2], b[2])
+        if (i + 8) * 2 <= w {
+            weave.store(r8, g8, b8, mut out[i * 6..i * 6 + 48])
+        } else {
+            let last: [u8; 48] = [0; 48]
+            weave.store(r8, g8, b8, mut last)
+            for j in 0..out.len - i * 6 { out[i * 6 + j] = last[j] }
+        }
+        i += 8
+    }
+    i
+}
+
+@inline(never)
+priv fn finish_cool(r: BayerRings, y: u64, p: u64, swap: bool, f: Finish, from: u64, w: u64, mut out: [u8]) -> u64 requires out.len == w * 3 {
+    if f.encoding == .Srgb { return finish_pairs(r, y, p, swap, f, .Srgb, false, from, w, mut out) }
+    if swap { finish_pairs(r, y, p, true, f, .Camera, false, from, w, mut out) } else { finish_pairs(r, y, p, false, f, .Camera, false, from, w, mut out) }
+}
+
+@inline(never)
+priv fn finish_hot(r: BayerRings, y: u64, p: u64, swap: bool, f: Finish, from: u64, w: u64, mut out: [u8]) -> u64 requires out.len == w * 3 {
+    finish_pairs(r, y, p, swap, f, f.encoding, true, from, w, mut out)
+}
+
+/// Finishes row `y`.
+priv fn finish_row(r: BayerRings, y: u64, p: u64, swap: bool, f: Finish, w: u64, mut out: [u8]) requires out.len == w * 3 {
+    let i: u64 = 0
+    while i * 2 < w {
+        i = finish_cool(r, y, p, swap, f, i, w, mut out)
+        if i * 2 < w { i = finish_hot(r, y, p, swap, f, i, w, mut out) }
+    }
+}
+
+/// Writes row `y` as light, the pixels in their order.
+@inline(never) @overflow(wrap)
+priv fn light_pairs(r: BayerRings, y: u64, p: u64, swap: bool, mut l: Light) {
+    let n = l.g.len()
+    let around = near_row(r, y, p, n / 2)
+    for i in 0..n / 16 {
+        let (at_chroma, at_green) = colors8(around, i * 8)
+        let (even, odd) = if p == 0 { (at_chroma, at_green) } else { (at_green, at_chroma) }
+        save_pairs(even.1, odd.1, mut l.g, i * 16)
+        if swap {
+            save_pairs(even.0, odd.0, mut l.b, i * 16)
+            save_pairs(even.2, odd.2, mut l.r, i * 16)
+        } else {
+            save_pairs(even.0, odd.0, mut l.r, i * 16)
+            save_pairs(even.2, odd.2, mut l.b, i * 16)
+        }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn save_pairs(even: simd<i16, 8>, odd: simd<i16, 8>, mut out: [f32], at: u64) {
+    let (a, b) = pix.simd.split(pix.simd.pairs(even, odd))
+    savef(light8(a), mut out, at)
+    savef(light8(b), mut out, at + 8)
+}
+
+/// Writes row `y` as roots, the three colours one after the other.
+@inline(never) @overflow(wrap)
+priv fn root_pairs(r: BayerRings, y: u64, p: u64, swap: bool, w: u64, mut out: [i16]) requires out.len == 3 * PLANE && w <= PLANE - 2 * LEAD {
+    let around = near_row(r, y, p, (w + 15) / 16 * 8)
+    let (first, third) = if swap { (2 * PLANE + LEAD, LEAD) } else { (LEAD, 2 * PLANE + LEAD) }
+    let i: u64 = 0
+    while i * 2 < w {
+        let (at_chroma, at_green) = colors8(around, i)
+        let (even, odd) = if p == 0 { (at_chroma, at_green) } else { (at_green, at_chroma) }
+        std.simd.i16x16.store_slice(pix.simd.pairs(even.0, odd.0), mut out, first + i * 2)
+        std.simd.i16x16.store_slice(pix.simd.pairs(even.1, odd.1), mut out, PLANE + LEAD + i * 2)
+        std.simd.i16x16.store_slice(pix.simd.pairs(even.2, odd.2), mut out, third + i * 2)
+        i += 8
+    }
+}

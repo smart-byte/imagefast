@@ -1,0 +1,274 @@
+/// The settings of the camera: names with texts, lists of pairs and tables of numbers, in a compressed section.
+namespace pix.raw.sigma
+
+/// What a name stands for: where its data lies in `Settings.data`.
+priv struct Entry {
+    name: str,
+    kind: u8,
+    at: u64,
+    /// Where the entry begins and ends. Tables count from its begin.
+    from: u64,
+    to: u64,
+}
+
+pub struct Settings {
+    data: Vec<u8>,
+    entries: Vec<Entry>,
+}
+
+/// A table of up to three dimensions; those that it does not have are 1.
+priv struct Table {
+    pub sizes: [u64; 3],
+    pub values: Vec<f64>,
+}
+
+/// The most dimensions that a table has, and more bytes, pairs and letters than any camera writes.
+priv const MOST_DIMS: u64 = 3
+priv const MOST_BYTES: u64 = 1 << 24
+priv const MOST_PAIRS: u64 = 1024
+priv const MOST_LETTERS: u64 = 256
+
+pub fn File.settings(f: File) -> Settings fails { pix.Error } {
+    let part = f.bytes[f.settings.0..f.settings.1]
+    if part.len() < 28 || part.len() > MOST_BYTES { fail .Malformed }
+    let data = match u32_at(part, 8) {
+        2 => plain(part),
+        4 => predicted(part)?,
+        5 => summed(part)?,
+        _ => fail .Unsupported,
+    }
+    let entries = entries_of(data)
+    Settings { data: move data, entries: move entries }
+}
+
+/// Bytes that hide behind a sequence of random ones.
+@overflow(wrap)
+priv fn plain(part: [u8]) -> Vec<u8> {
+    let out = part[28..].to_vec()
+    let key = u32_at(part, 24)
+    for b in mut out {
+        key = (key * 1597 + 51749) % 244944
+        let t = (key.to_u64() * 301593171 >> 24).to_u32()
+        b = b ^ ((((key << 8) - t) >> 1) + t >> 17).to_u8()
+    }
+    out
+}
+
+/// Prefix codes of up to 8 bits, each followed by the bits of a difference.
+priv struct Codes {
+    /// For each byte the bits of difference in the upper half and the length of the code.
+    long: [u8; 256],
+    /// For `LOOK` bits that hold a code and all of its difference: the difference, and in the lowest byte how many bits
+    /// both take. 0 where they do not fit.
+    short: Box<[i32; 4096]>,
+    bits: [u8],
+}
+
+@overflow(wrap)
+priv fn codes_of(part: [u8]) -> Codes fails { pix.Error } {
+    let words = words_of(part[28..])?
+    if part.len() < 60 { fail .Malformed }
+    let long: [u8; 256] = [0; 256]
+    for w in words {
+        let from = (w.code << (8 - w.len)).to_u64()
+        for k in from..from + (1u64 << (8 - w.len).to_u64()) { long[k & 255] = (w.size << 4 | w.len).to_u8() }
+    }
+    let table = Box.new([0i32; 4096])
+    let short = table.view_of_mut()
+    for i in 0..LOOKS {
+        let bits = i << (64 - LOOK)
+        let (difference, used) = one(long, bits)
+        if used <= LOOK { short[0][i] = difference << 8 | used.to_i32() }
+    }
+    Codes { long, short: table, bits: part[60..] }
+}
+
+/// The difference at the top of `bits` and how many of them it takes. Bits that start no code read as no difference.
+@overflow(wrap)
+priv fn one(long: view [u8; 256], bits: u64) -> (i32, u64) {
+    let e = long[bits >> 56].to_u64()
+    let (len, size) = (e & 15, e >> 4)
+    if size == 0 { return (0, std.num.max(len, 1)) }
+    let v = (bits << len >> (64 - size)).to_i32()
+    (if bits << len >> 63 == 0 { v - (1i32 << size.to_i32()) + 1 } else { v }, len + size)
+}
+
+/// The next two differences, and the position behind them.
+@inline(always) @overflow(wrap)
+priv fn Codes.pair(c: Codes, mut pos: u64) -> [i32; 2] {
+    let bits = pix.raw.stream.bits_at(c.bits, pos)
+    let short = c.short.view_of()
+    let a = short[0][bits >> (64 - LOOK)]
+    let b = short[0][bits << (a & 63).to_u64() >> (64 - LOOK)]
+    if a != 0 && b != 0 {
+        pos += ((a & 255) + (b & 255)).to_u64()
+        return [a >> 8, b >> 8]
+    }
+    // A code and its difference have at most 23 bits.
+    let (first, used) = one(c.long, bits)
+    let (second, more) = one(c.long, bits << used)
+    pos += used + more
+    [first, second]
+}
+
+/// A list of codes: length and the code itself, which begins at the top of its byte. A length of 0 ends it. The place in
+/// the list is the number of bits that follow the code.
+priv fn words_of(b: [u8]) -> Vec<pix.raw.stream.Word> fails { pix.Error } {
+    let words: Vec<pix.raw.stream.Word> = []
+    for i in 0..17u64 {
+        if b.len() < i * 2 + 2 { fail .Malformed }
+        let len = b[i * 2].to_u32()
+        if len == 0 { return words }
+        if len > 8 || i == 16 { fail .Malformed }
+        words.push(pix.raw.stream.Word { code: b[i * 2 + 1].to_u32() >> (8 - len), len, size: i.to_u32() })
+    }
+    fail .Malformed
+}
+
+/// How many bytes the section unpacks to. A symbol gives at most two bytes and takes at least one bit.
+priv fn unpacked_len(part: [u8]) -> u64 fails { pix.Error } {
+    let len = u32_at(part, 12).to_u64()
+    if len > part.len() * 16 || len > MOST_BYTES { fail .Malformed }
+    len
+}
+
+/// Rows of numbers of 12 bits, each told by its difference from the second last one, as the samples of these cameras are.
+@overflow(wrap)
+priv fn predicted(part: [u8]) -> Vec<u8> fails { pix.Error } {
+    let c = codes_of(part)?
+    let len = unpacked_len(part)?
+    let (seed, w) = (u32_at(part, 16).to_i32(), u32_at(part, 20).to_u64())
+    // The two that take turns stay with even and odd columns if rows have an even length, and they do.
+    if w < 2 || w & 1 != 0 { fail .Unsupported }
+    let out = Vec.filled<u8>((len + 2) / 3 * 3, 0)
+    let above = [[seed; 2]; 2]
+    let last: [i32; 2] = [0; 2]
+    let pos: u64 = 0
+    let pairs = w / 2
+    for i in 0..out.len() / 3 {
+        let d = c.pair(mut pos)
+        if i % pairs == 0 {
+            last = above[i / pairs & 1]
+            above[i / pairs & 1] = [last[0] + d[0], last[1] + d[1]]
+        }
+        last = [last[0] + d[0], last[1] + d[1]]
+        out[i * 3] = (last[0] >> 4).to_u8()
+        out[i * 3 + 1] = (last[0] << 4 | (last[1] >> 8 & 15)).to_u8()
+        out[i * 3 + 2] = last[1].to_u8()
+    }
+    out.truncate(len)
+    out
+}
+
+/// Bytes, each told by its difference from the last one.
+@overflow(wrap)
+priv fn summed(part: [u8]) -> Vec<u8> fails { pix.Error } {
+    let c = codes_of(part)?
+    let len = unpacked_len(part)?
+    let out = Vec.filled<u8>((len + 1) / 2 * 2, 0)
+    let (value, pos): (i32, u64) = (u32_at(part, 16).to_i32(), 0)
+    for i in 0..out.len() / 2 {
+        let d = c.pair(mut pos)
+        out[i * 2] = (value + d[0]).to_u8()
+        value += d[0] + d[1]
+        out[i * 2 + 1] = value.to_u8()
+    }
+    out.truncate(len)
+    out
+}
+
+priv fn entries_of(data: [u8]) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let at: u64 = 0
+    while at + 20 <= data.len() && data[at..].starts_with(b"CMb") {
+        let len = u32_at(data, at + 8).to_u64()
+        if len < 20 { break }
+        let to = std.num.min(at + len, data.len())
+        let name = text_at(data[..to], at + u32_at(data, at + 12).to_u64())
+        out.push(Entry { name, kind: data[at + 3], at: at + u32_at(data, at + 16).to_u64(), from: at, to })
+        at += len
+    }
+    out
+}
+
+/// The text that starts at `at` and ends with a zero.
+priv fn text_at(data: [u8], at: u64) -> str {
+    let end = at
+    while end < data.len() && data[end] != 0 && end - at < MOST_LETTERS { end += 1 }
+    if end == at { "" } else { std.text.from_utf8_lossy(data[at..end]) }
+}
+
+priv fn Settings.find(s: Settings, name: str, kind: u8) -> Option<Entry> {
+    for e in s.entries { if e.kind == kind && e.name == name { return .Some(e.clone()) } }
+    .None
+}
+
+/// The pairs of a list, empty if there is no such list.
+pub fn Settings.list(s: Settings, name: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let e = s.find(name, 'P') ?? { return out }
+    let data = s.data[..e.to]
+    let texts = e.from + u32_at(data, e.at + 4).to_u64()
+    for i in 0..std.num.min(u32_at(data, e.at).to_u64(), MOST_PAIRS) {
+        let pair = e.at + 8 + i * 8
+        out.push((text_at(data, texts + u32_at(data, pair).to_u64()), text_at(data, texts + u32_at(data, pair + 4).to_u64())))
+    }
+    out
+}
+
+/// What a list says to a key.
+pub fn Settings.entry(s: Settings, name: str, key: str) -> Option<str> {
+    for (k, v) in s.list(name) { if k == key { return .Some(v.clone()) } }
+    .None
+}
+
+/// A fraction in the range that whole numbers have here, so that sums and products of places cannot overflow.
+priv fn limited(v: f64) -> f64 {
+    let most = std.u32.MAX.to_f64()
+    if v.is_nan() { 0.0 } else { std.num.clamp(v, -most, most) }
+}
+
+pub fn Settings.table(s: Settings, name: str) -> Option<Table> {
+    let e = s.find(name, 'M')?
+    let data = s.data[..e.to]
+    let (kind, dims) = (u32_at(data, e.at), u32_at(data, e.at + 4).to_u64())
+    let width: u64 = match kind {
+        0 | 6 => 2,
+        1 | 2 | 3 => 4,
+        5 => 1,
+        _ => return .None,
+    }
+    if dims == 0 || dims > MOST_DIMS { return .None }
+    let from = e.from + u32_at(data, e.at + 8).to_u64()
+    if from > data.len() { return .None }
+    let room = (data.len() - from) / width
+    let sizes: [u64; 3] = [1; 3]
+    let count: u64 = 1
+    for i in 0..dims {
+        sizes[i] = u32_at(data, e.at + 12 + i * 12).to_u64()
+        count *= sizes[i]
+        if count == 0 || count > room { return .None }
+    }
+    let values: Vec<f64> = []
+    for i in 0..count {
+        let at = from + i * width
+        values.push(match kind {
+            0 => std.bytes.load_u16_le(data, at).to_i16().to_f64(),
+            6 => std.bytes.load_u16_le(data, at).to_f64(),
+            3 => limited(std.f32.from_bits(std.bytes.load_u32_le(data, at)).to_f64()),
+            5 => data[at].to_f64(),
+            _ => std.bytes.load_u32_le(data, at).to_f64(),
+        })
+    }
+    .Some(Table { sizes, values: move values })
+}
+
+/// The first number of a table.
+pub fn Settings.number(s: Settings, name: str) -> Option<f64> { .Some(s.table(name)?.values[0]) }
+
+/// Three numbers, one for each layer.
+pub fn Settings.triple(s: Settings, name: str) -> Option<[f64; 3]> {
+    let t = s.table(name)?
+    if t.values.len() != 3 { return .None }
+    .Some([t.values[0], t.values[1], t.values[2]])
+}

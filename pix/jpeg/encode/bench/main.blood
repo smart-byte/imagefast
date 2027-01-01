@@ -1,0 +1,80 @@
+/// Times the encoder on a raw RGBA file. With `planes` it gets the planes of that picture instead of its pixels; with
+/// `yuv` the file holds the planes themselves, one after the other without padding.
+///     encode jpeg IN.rgba W H [420|422|444|gray] [opt] [prog] [planes|yuv] [restart=N] [--quality Q]
+namespace pix.jpeg.encode.bench
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, pix.harness.Error, pix.Error, std.Overflow, std.Malformed } {
+    provide { std.tasks.PoolTasks } {
+        let job = pix.harness.Job.parse(std.os.args())?
+        if job.args[1] != "jpeg" { fail .Usage }
+        let options = options_from(job)?
+        let (w, h) = (job.number(3)?, job.number(4)?)
+        let pixels = if has_word(job, "yuv") {
+            pix.Pixels.Planar(read_planes(job, w, h, options.sampling)?)
+        } else if has_word(job, "planes") {
+            pix.Pixels.Planar(planes_of(pix.harness.read_rgba(job, 2)?, options.sampling))
+        } else {
+            pix.Pixels.Packed(pix.harness.read_rgba(job, 2)?)
+        }
+        pix.jpeg.encode.encode(pixels, options)?
+        pix.harness.run(job, "pix.jpeg.encode") {
+            let bytes = pix.jpeg.encode.encode(pixels, options) ?? Vec.with_capacity<u8>(0)
+            pix.harness.Output { w, h, bytes }
+        }?
+        0
+    }
+}
+
+priv fn has_word(job: pix.harness.Job, word: str) -> bool {
+    for i in 5..job.args.len() { if job.args[i] == word { return true } }
+    false
+}
+
+priv fn read_planes(job: pix.harness.Job, w: u32, h: u32, sampling: pix.jpeg.encode.Sampling) -> pix.Yuv
+    needs { std.sys.Fs } fails { std.sys.IoError, pix.harness.Error }
+{
+    let data = std.sys.Fs.read(job.args[2])?
+    let (cw, ch) = match sampling {
+        .Y444 => (w, h),
+        .Y422 => ((w + 1) / 2, h),
+        .Y420 => ((w + 1) / 2, (h + 1) / 2),
+        .Gray => (0u32, 0u32),
+    }
+    let (luma, chroma) = (w.to_u64() * h.to_u64(), cw.to_u64() * ch.to_u64())
+    if data.len() != luma + 2 * chroma { fail .Usage }
+    pix.Yuv {
+        w,
+        h,
+        y: pix.Plane { w, h, stride: w.to_u64(), data: data[..luma].to_vec() },
+        cb: pix.Plane { w: cw, h: ch, stride: cw.to_u64(), data: data[luma..luma + chroma].to_vec() },
+        cr: pix.Plane { w: cw, h: ch, stride: cw.to_u64(), data: data[luma + chroma..].to_vec() },
+    }
+}
+
+priv fn planes_of(raster: pix.Raster, sampling: pix.jpeg.encode.Sampling) -> pix.Yuv {
+    let subsampling = match sampling {
+        .Y444 => pix.color.Subsampling.S444,
+        .Y422 => pix.color.Subsampling.S422,
+        .Y420 | .Gray => pix.color.Subsampling.S420,
+    }
+    let planes = pix.color.rgba_to_yuv(raster, subsampling, .Bt601, true)
+    planes.alpha = .None
+    planes
+}
+
+priv fn options_from(job: pix.harness.Job) -> pix.jpeg.encode.Options fails { pix.harness.Error, std.Overflow, std.Malformed } {
+    let options = pix.jpeg.encode.Options { quality: job.quality }
+    for i in 5..job.args.len() {
+        let word = job.args[i]
+        if word == "420" { options.sampling = .Y420 }
+        else if word == "422" { options.sampling = .Y422 }
+        else if word == "444" { options.sampling = .Y444 }
+        else if word == "gray" { options.sampling = .Gray }
+        else if word == "opt" { options.optimize_huffman = true }
+        else if word == "prog" { options.progressive = true }
+        else if word == "planes" || word == "yuv" { continue }
+        else if word.starts_with("restart=") { options.restart_interval = std.num.parse_u64(word[8..])?.to_u32() }
+        else { fail .Usage }
+    }
+    options
+}

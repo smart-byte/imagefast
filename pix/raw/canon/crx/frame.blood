@@ -1,0 +1,210 @@
+/// CR3: decodes a CRX picture. The bands of all planes and tiles are streams of their own, which the cores
+/// share; then every core puts together its own rows of the picture.
+namespace pix.raw.canon
+
+/// Rows of the picture a worker makes at a time.
+priv const CRX_ROWS: u64 = 128
+
+/// A stream: a band of a tile, or its steps.
+@derive(Copy)
+priv struct Stream { tile: u64, band: u64, size: u64 }
+
+priv const STEPS: u64 = 1 << 32
+
+priv enum Decoded { Samples(Vec<u16>), Coarse(Vec<i32>), Fine(Vec<i16>), Steps(Steps) }
+
+priv fn decode_stream(data: [u8], f: CrxFormat, tile: CrxTile, band: u64) -> Decoded fails { pix.Error } {
+    if band == STEPS { return .Steps(steps_of(data, tile)?) }
+    let b = tile.bands[band]
+    if f.levels == 0 { return .Samples(lossless_plane(data, b, f.bits)?) }
+    if b.predicted { .Coarse(coarse_band(data, b)?) } else { .Fine(scarce_band(data, b)?) }
+}
+
+/// A tile's streams in the forms the rows are made of.
+priv struct Contents { planes: [Vec<u16>; 4], pieces: Pieces }
+
+/// The picture's photosites row by row.
+priv fn crx_samples(data: [u8], f: CrxFormat) -> Vec<u16> needs { std.tasks.Tasks } fails { pix.Error } {
+    if data.len() < 8 { fail .Malformed }
+    let tiles = crx_tiles(data, f)?
+    let streams: Vec<Stream> = []
+    for i in 0..tiles.len() {
+        let t = tiles[i]
+        // Bands with changing steps need those.
+        if t.steps_to == t.steps_from { for b in t.bands { if b.factor != 0 { fail .Malformed } } }
+        // Lossless planes are not quantised, so their steps are never read, on any number of cores.
+        if f.levels > 0 && t.steps_to > t.steps_from { streams.push(Stream { tile: i, band: STEPS, size: t.steps_to - t.steps_from }) }
+        for k in 0..t.bands.len() { streams.push(Stream { tile: i, band: k, size: t.bands[k].to - t.bands[k].from }) }
+    }
+    // The longest ones first, so that none is left over at the end.
+    streams.sort_by { a, b => b.size.cmp(a.size) }
+    if f.levels == 0 && std.tasks.Tasks.width() <= 2 { return plain_samples(data, f, tiles)? }
+    let decoded = std.tasks.par_map_dynamic(streams.view_of(), 1) { s => try decode_stream(data, f, tiles[s.tile], s.band) }
+    let contents: Vec<Contents> = Vec.from_fn(tiles.len()) { _ => Contents {
+        planes: [[], [], [], []],
+        pieces: Pieces { coarse: [[], [], [], []], fine: [], steps: no_steps() },
+    } }
+    for i in 0..tiles.len() { for _ in 0..tiles[i].bands.len() { contents[i].pieces.fine.push([]) } }
+    let i: u64 = 0
+    for d in move decoded {
+        let s = streams[i]
+        let plane = s.band / (1 + 3 * f.levels)
+        match move d? {
+            .Samples(v) => contents[s.tile].planes[plane & 3] = v,
+            .Coarse(v) => contents[s.tile].pieces.coarse[plane & 3] = v,
+            .Fine(v) => contents[s.tile].pieces.fine[s.band] = v,
+            .Steps(v) => contents[s.tile].pieces.steps = v,
+        }
+        i += 1
+    }
+    let out: Vec<u16> = Vec.filled<u16>(f.w * f.h, 0)
+    std.tasks.par_for_chunks_mut<u16>(mut out.view_of_mut(), f.w * CRX_ROWS) { band, mut rows =>
+        let from = band * CRX_ROWS
+        let to = from + rows.len() / f.w
+        for i in 0..tiles.len() {
+            let t = tiles[i]
+            let first = std.num.max(from, t.y)
+            let last = std.num.min(to, t.y + t.h)
+            if first < last {
+                let begin = (first - from) * f.w
+                let end = (last - from) * f.w
+                if f.levels == 0 {
+                    plain_rows(f, t, contents[i].planes, first - t.y, mut rows[begin..end])
+                } else {
+                    wavelet_rows(f, t, contents[i].pieces, first - t.y, mut rows[begin..end])
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A lossless picture on few cores, each of which decodes two planes at a time.
+priv fn plain_samples(data: [u8], f: CrxFormat, tiles: Vec<CrxTile>) -> Vec<u16> needs { std.tasks.Tasks } fails { pix.Error } {
+    let pairs = std.tasks.par_map_dynamic(Vec.from_fn(tiles.len() * 2) { i => i }.view_of(), 1) { i =>
+        let b = tiles[i / 2].bands.view_of()
+        try lossless_pair(data, b[i % 2 * 2], b[i % 2 * 2 + 1], f.bits)
+    }
+    let out: Vec<u16> = Vec.filled<u16>(f.w * f.h, 0)
+    let planes: [Vec<u16>; 4] = [[], [], [], []]
+    let i: u64 = 0
+    for p in move pairs {
+        let (a, b) = move p?
+        planes[i % 2 * 2] = a
+        planes[i % 2 * 2 + 1] = b
+        let t = tiles[i / 2]
+        let rows = out.view_of_mut()
+        if i % 2 == 1 { plain_rows(f, t, planes, 0, mut rows[t.y * f.w..(t.y + t.h) * f.w]) }
+        i += 1
+    }
+    out
+}
+
+/// Writes rows from `start` of a lossless tile into `rows`, which are as wide as the picture.
+priv fn plain_rows(f: CrxFormat, t: CrxTile, planes: [Vec<u16>; 4], start: u64, mut rows: [u16]) {
+    let half = t.w / 2
+    for r in 0..rows.len() / f.w {
+        let y = start + r
+        let at = y / 2 * half
+        let first = ((y & 1) * 2) ^ f.colors.to_u64()
+        let a = planes[first & 3].view_of()[at..at + half]
+        let b = planes[(first ^ 1) & 3].view_of()[at..at + half]
+        alternate(a, b, mut rows[r * f.w + t.x..r * f.w + t.x + t.w])
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn alternate(a: [u16], b: [u16], mut out: [u16]) requires a.len == b.len && out.len == 2 * a.len {
+    for i in 0..a.len() {
+        out[2 * i] = a[i]
+        out[2 * i + 1] = b[i]
+    }
+}
+
+/// Writes rows from `start`, an even one, of a wavelet tile into `rows`.
+priv fn wavelet_rows(f: CrxFormat, t: CrxTile, pieces: Pieces, start: u64, mut rows: [u16]) {
+    let planes = Vec.from_fn(4) { i => plane_rows(t, i, f.levels) }
+    for p in mut planes { seek_row(mut p, pieces, start / 2) }
+    for r in 0..rows.len() / f.w / 2 {
+        let y = start / 2 + r
+        let top = 2 * r * f.w + t.x
+        for p in mut planes { advance(mut p, pieces, 0, y / 2) }
+        for lower in 0..2u64 {
+            let at = top + lower * f.w
+            let first = (lower * 2) ^ f.colors.to_u64()
+            if f.mixed {
+                let (luma, blue, greens, red) = (plane_row(planes[0], y), plane_row(planes[1], y), plane_row(planes[2], y), plane_row(planes[3], y))
+                mixed_row(f.mixed_bits, luma, blue, greens, red, first, mut rows[at..at + t.w])
+            } else {
+                simple_row(f.bits, plane_row(planes[first & 3], y), plane_row(planes[(first ^ 1) & 3], y), mut rows[at..at + t.w])
+            }
+        }
+    }
+}
+
+/// Alternates the samples of two planes that stand for themselves.
+@overflow(wrap)
+priv fn simple_row(bits: u32, a: [i32], b: [i32], mut out: [u16]) {
+    let largest = (1i32 << bits.to_i32()) - 1
+    let middle = (largest + 1) >> 1
+    for i in 0..out.len() / 2 {
+        out[2 * i] = std.num.clamp(a[i] + middle, 0, largest).to_u16()
+        out[2 * i + 1] = std.num.clamp(b[i] + middle, 0, largest).to_u16()
+    }
+}
+
+/// A row of photosites from brightness, two colour differences and the difference of the greens. `first` is
+/// the plane that the first one would come from in files that do not mix them. The factors, in 1024ths, are
+/// those of BT.2020.
+@inline(never)
+@overflow(wrap)
+priv fn mixed_row(bits: u32, luma: [i32], blue: [i32], greens: [i32], red: [i32], first: u64, mut out: [u16]) {
+    let largest = (1i32 << bits.to_i32()) - 1
+    let whole = out.len() & ~15
+    for k in 0..whole / 16 {
+        let i = k * 16
+        mixed_pairs(largest, luma, blue, greens, red, first, i / 2, mut out[i..i + 16])
+    }
+    if whole < out.len() {
+        let part: [u16; 16] = [0; 16]
+        mixed_pairs(largest, luma, blue, greens, red, first, whole / 2, mut part)
+        for i in whole..out.len() { out[i] = part[i & 15] }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mixed_pairs(largest: i32, luma: [i32], blue: [i32], greens: [i32], red: [i32], first: u64, at: u64, mut out: [u16]) requires out.len == 16 {
+    let ten = std.simd.i32x8.splat(10)
+    let one = std.simd.i32x8.splat(1)
+    let half = std.simd.i32x8.splat(512)
+    let zero = std.simd.i32x8.splat(0)
+    let y = (std.simd.i32x8.load_slice(luma, at) << ten) + std.simd.i32x8.splat(((largest + 1) >> 1) << 10)
+    let b = std.simd.i32x8.load_slice(blue, at)
+    let r = std.simd.i32x8.load_slice(red, at)
+    let d = std.simd.i32x8.load_slice(greens, at)
+    // Chroma has the weights of BT.2020 times 1024, with 168.5 cut to 168.
+    let g = y - b * std.simd.i32x8.splat(168) - r * std.simd.i32x8.splat(585)
+    // Twice the mean green, rounded away from 0.
+    let size = ((std.simd.i32x8.max(g, zero - g) + half) >> std.simd.i32x8.splat(9)) & std.simd.i32x8.splat(~1)
+    let sum = std.simd.i32x8.select(g < zero, zero - size, size)
+    let green = zero
+    let other = zero
+    if first & 2 == 0 {
+        other = (y + r * std.simd.i32x8.splat(1510) + half) >> ten
+        green = (sum + d + one) >> one
+    } else {
+        green = (sum - d + one) >> one
+        other = (y + b * std.simd.i32x8.splat(1927) + half) >> ten
+    }
+    green = std.simd.i32x8.clamp(green, 0, largest)
+    other = std.simd.i32x8.clamp(other, 0, largest)
+    // A pair of 16-bit samples is one number of 32 bits.
+    let t: [u8; 32] = [0; 32]
+    let wide = std.simd.i32x8.splat(16)
+    // Red is the first of its pair, blue the second, unless the colours stand the other way round.
+    let green_first = (first ^ (first >> 1)) & 1 == 1
+    std.simd.i32x8.store(if green_first { green | (other << wide) } else { other | (green << wide) }, mut t, 0)
+    std.simd.u16x16.store_slice(std.simd.u16x16.load(t, 0), mut out, 0)
+}

@@ -1,0 +1,22 @@
+/// Times the plane-to-RGBA conversion on its own: `color LIB convert 420|422|444 W H`.
+namespace pix.color.bench
+
+priv fn plane(w: u32, h: u32, seed: u64) -> pix.Plane {
+    pix.Plane { w, h, stride: w.to_u64(), data: [((i * seed) >> 7).to_u8() for i in 0..w.to_u64() * h.to_u64()] }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, pix.harness.Error } {
+    provide { std.tasks.PoolTasks } {
+        let job = pix.harness.Job.parse(std.os.args())?
+        let w = job.number(2)?
+        let h = job.number(3)?
+        let cw = if job.args[1] == "444" { w } else { (w + 1) / 2 }
+        let ch = if job.args[1] == "420" { (h + 1) / 2 } else { h }
+        let yuv = pix.Yuv { w, h, y: plane(w, h, 77), cb: plane(cw, ch, 91), cr: plane(cw, ch, 53) }
+        pix.harness.run(job, "pix.color") {
+            let r = pix.color.yuv_to_rgba(yuv)
+            pix.harness.Output { w, h, bytes: move r.data }
+        }?
+        0
+    }
+}

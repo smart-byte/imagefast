@@ -1,0 +1,124 @@
+namespace pix.jxl.encode
+
+/// Something smooth with an edge in it, in colours that brightness does not tell apart, and noise in the alpha channel.
+priv fn picture(w: u32, h: u32, layout: pix.Layout) -> pix.Raster {
+    let r = pix.Raster { w, h, layout, data: [] }
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            let inside = (x % 80 - x % 80 % 2) + y % 60 > 70
+            let color: [u64; 3] = if inside { [200, 40 + x % 80, 90] } else { [60 + y % 60, 130, 40 + (x + y) % 100] }
+            let n = layout.channels()
+            for c in 0..if n < 3 { 1u64 } else { 3 } { r.data.push(color[c].to_u8()) }
+            if n % 2 == 0 { r.data.push((x * y * 7 + 13 * x).to_u8()) }
+        }
+    }
+    r
+}
+
+/// The mean square error of the colours of a file, for each channel. Fails unless size and alpha are those of `raster`.
+priv fn errors_of(bytes: [u8], raster: pix.Raster) -> [f64; 3] needs { std.tasks.Tasks } fails { pix.Error } {
+    let image = pix.jxl.decode(bytes, pix.Options {})?
+    let (there, original) = (pix.color.into_rgba(move image.pixels), pix.color.into_rgba(.Packed(raster.clone())))
+    if there.w != raster.w || there.h != raster.h { fail .Malformed }
+    let sums: [f64; 3] = [0.0; 3]
+    for i in 0..there.data.len() {
+        let d = there.data[i].to_f64() - original.data[i].to_f64()
+        if i % 4 == 3 && d != 0.0 { fail .Malformed }
+        if i % 4 < 3 { sums[i % 4] += d * d * 4.0 / there.data.len().to_f64() }
+    }
+    sums
+}
+
+test "colours come back nearly, and closer at higher quality" {
+    provide { std.tasks.PoolTasks } {
+        for layout in [pix.Layout.Gray, .GrayAlpha, .Rgb, .Rgba] {
+            for (w, h) in [(300u32, 270u32), (90, 65)] {
+                let r = picture(w, h, layout)
+                let (fine, coarse) = (encode(.Packed(r.clone()), Options { quality: 95 })?, encode(.Packed(r.clone()), Options { quality: 40 })?)
+                assert fine.len() > coarse.len()
+                let (least, most) = (errors_of(fine, r)?, errors_of(coarse, r)?)
+                for c in 0..3 { assert least[c] < [10.0f64, 3.0, 45.0][c] && most[c] < 120.0 && least[c] < most[c] }
+            }
+        }
+    }
+}
+
+test "any size and content gives a file, at the ends of the scale, too" {
+    provide { std.tasks.PoolTasks } {
+        for (w, h) in [(1u32, 1u32), (1, 90), (90, 1), (17, 9), (256, 8), (257, 3)] {
+            for layout in [pix.Layout.GrayAlpha, .Rgb] {
+                for (kind, quality) in [(0u64, 100u32), (1, 0), (2, 100), (3, 0), (4, 100)] {
+                    let r = pix.Raster { w, h, layout, data: [] }
+                    r.data = fill(r.stride() * h.to_u64(), r.stride(), kind)
+                    let _ = errors_of(encode(.Packed(r.clone()), Options { quality })?, r)?
+                }
+            }
+        }
+    }
+}
+
+test "lossy planes are coded as the pixels they stand for" {
+    provide { std.tasks.PoolTasks } {
+        for (w, h) in [(1u32, 1u32), (33, 21), (270, 261)] {
+            // Chroma at full size, at half the width, at half the height, at half of both, and at a quarter of the width.
+            for (cw, ch, with_alpha) in [(w, h, true), ((w + 1) / 2, h, false), (w, (h + 1) / 2, false), ((w + 1) / 2, (h + 1) / 2, true), ((w + 3) / 4, h, false)] {
+                let alpha: Option<pix.Plane> = if with_alpha { .Some(plane(w, h, w.to_u64() + 17, 0)) } else { .None }
+                let yuv = pix.Yuv {
+                    w, h, y: plane(w, h, w.to_u64() + 7, 4), cb: plane(cw, ch, cw.to_u64() + 4, 4), cr: plane(cw, ch, cw.to_u64(), 3), alpha: move alpha,
+                }
+                let raster = pix.color.yuv_to_rgba(yuv)
+                assert encode(.Planar(move yuv), Options {})? == encode(.Packed(move raster), Options {})?
+            }
+        }
+    }
+}
+
+test "neither the number of threads nor an opaque alpha channel changes a lossy file" {
+    let r = picture(600, 530, .Rgb)
+    let with_alpha = pix.Raster { w: 600, h: 530, layout: .Rgba, data: [] }
+    for i in 0..r.data.len() {
+        with_alpha.data.push(r.data[i])
+        if i % 3 == 2 { with_alpha.data.push(255) }
+    }
+    let one = provide { std.tasks.Tasks.Deterministic } { encode(.Packed(r.clone()), Options {})? }
+    let all = provide { std.tasks.PoolTasks } { encode(.Packed(move with_alpha), Options {})? }
+    assert one == all
+}
+
+test "a strip with more streams than the tree can name in one symbol" {
+    provide { std.tasks.PoolTasks } {
+        // Wider than 170 squares of 2048 pixels, with alpha, so that both splits of the streams count.
+        let r = pix.Raster { w: 350000, h: 1, layout: .GrayAlpha, data: Vec.from_fn(700000) { i => (i % 251).to_u8() } }
+        let _ = errors_of(encode(.Packed(r.clone()), Options {})?, r)?
+    }
+}
+
+test "a profile with senseless numbers still gives a file" {
+    provide { std.tasks.PoolTasks } {
+        let icc = pix.icc.Primaries.from_code(1).profile(pix.icc.Tone.from_code(8))
+        // Red that is 30000 times as bright as white, and no light from green and blue.
+        for i in 0..std.bytes.load_u32_be(icc, 128).to_u64() {
+            let entry = 132 + 12 * i
+            let (tag, at) = (std.bytes.load_u32_be(icc, entry), std.bytes.load_u32_be(icc, entry + 4).to_u64())
+            // The colorants of red, green and blue.
+            if tag == 0x7258595A || tag == 0x6758595A || tag == 0x6258595A {
+                for k in 8..20 { icc[at + k] = 0 }
+                if tag == 0x7258595A { for (k, byte) in [(12u64, 0x75u8), (13, 0x30)] { icc[at + k] = byte } }
+            }
+        }
+        let r = pix.Raster { w: 64, h: 64, layout: .Rgb, data: Vec.from_fn(64 * 64 * 3) { i => if i % 3 == 0 && (i / 24 + i / 1536) % 2 == 0 { 255 } else { 0 } } }
+        let _ = pix.jxl.decode(encode(.Packed(r), Options { quality: 100, icc })?, pix.Options {})?
+    }
+}
+
+test "a profile tells what the samples stand for" {
+    provide { std.tasks.PoolTasks } {
+        // Samples of a linear profile are a lot brighter than those of sRGB.
+        let icc = pix.icc.Primaries.from_code(1).profile(pix.icc.Tone.from_code(8))
+        let r = pix.Raster { w: 16, h: 16, layout: .Rgb, data: Vec.filled(768, 55) }
+        let image = pix.jxl.decode(encode(.Packed(r), Options { icc, orientation: .Rotate90 })?, pix.Options {})?
+        assert image.orientation == .Rotate90
+        let there = pix.color.into_rgba(move image.pixels).data
+        for i in 0..there.len() { if i % 4 < 3 { assert there[i] >= 126 && there[i] <= 129 } }
+    }
+}

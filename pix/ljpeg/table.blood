@@ -1,0 +1,205 @@
+/// Lossless JPEG: Huffman tables of the sample categories, resolved to one lookup per sample.
+namespace pix.ljpeg
+
+/// Bits that index a table of `Tables.entries`, and one of `Tables.short`.
+priv const FAST_BITS: u64 = 11
+priv const SHORT_BITS: u64 = 10
+/// Places in `Tables.short` that a lane's tables take.
+priv const SET: u64 = 4
+/// An entry that `rare` has to look up. Its length is more than a window holds.
+priv const ENTRY_RARE: u32 = 128
+
+/// One table of a DHT segment in canonical form.
+@derive(Eq)
+priv struct Table {
+    /// Codes per length 1 to 16.
+    count: [u32; 17],
+    /// First code of each length.
+    first: [u32; 17],
+    /// Index in `symbols` of the first code of each length.
+    index: [u32; 17],
+    symbols: [u8; 256],
+}
+
+/// Tables ready for decoding. The large ones are on the heap, because the threads of a host program may have little stack.
+///
+/// Bits 0 to 7 of an entry hold the length of the code and its extra bits together, bits 16 to 31 what has
+/// to be added to all those bits, read as one number, to get the difference. That works because the lookup
+/// covers the code and the first extra bit, which tells the sign.
+priv struct Tables {
+    entries: Box<[[u32; 2048]; 8]>,
+    /// Instead of `entries` when the samples of an MCU use several tables. The lookup is shorter, so that the
+    /// tables of all lanes stay in the first-level cache.
+    short: Box<[[u32; 1024]; 32]>,
+    /// The tables of all scans, and which of them stand in `entries`.
+    plain: Vec<Table>,
+    placed: [u64; 32],
+    several: bool,
+    /// Category 16 carries 16 extra bits, as DNG files before version 1.1 have it.
+    wide: bool,
+}
+
+/// The loops that decode: one table for all samples, many or few bits a sample; two tables in turn, three in
+/// turn; any order.
+@derive(Copy)
+priv enum Kind { Single, Dense, Pair, Three, Mixed }
+
+/// Which table each sample of an MCU uses.
+@derive(Copy)
+priv struct Pattern {
+    kind: Kind,
+    /// Samples after which the tables repeat: 1 when all components share one table.
+    unit: u64,
+    /// Samples that the loop decodes at least: whole windows and whole MCUs.
+    step: u64,
+    /// The table of each sample, counted from the scan's first one. After `PATTERN` samples, a multiple of every `unit`,
+    /// it starts again.
+    select: [u8; 16],
+}
+
+priv const PATTERN: u64 = 12
+
+priv fn tables_empty() -> Tables {
+    Tables { entries: Box.new([[0; 2048]; 8]), short: Box.new([[0; 1024]; 32]), plain: [], placed: [NONE; 32], several: false, wide: false }
+}
+
+priv fn table_empty() -> Table { Table { count: [0; 17], first: [0; 17], index: [0; 17], symbols: [0; 256] } }
+
+/// Reads the tables of a DHT segment into `tables`, by table number.
+priv fn parse_tables(bytes: [u8], seg: Segment, mut tables: [Option<Table>; 4]) fails { pix.Error } {
+    let p = seg.start
+    while p < seg.end {
+        if p + 17 > seg.end { fail .Malformed }
+        let id = (bytes[p] & 0x0F).to_u64()
+        let dc = bytes[p] < 16
+        if id > 3 || bytes[p] >= 32 { fail .Malformed }
+        let t = table_empty()
+        let code: u32 = 0
+        let total: u32 = 0
+        for l in 1..17u64 {
+            let n = bytes[p + l].to_u32()
+            if code + n > (1u32 << l.to_u32()) { fail .Malformed }
+            t.count[l] = n
+            t.first[l] = code
+            t.index[l] = total
+            code = (code + n) << 1
+            total += n
+        }
+        p += 17
+        if total > 256 || p + total.to_u64() > seg.end { fail .Malformed }
+        for i in 0..total.to_u64() {
+            t.symbols[i] = bytes[p + i]
+            if dc && t.symbols[i] > 16 { fail .Malformed }
+        }
+        // Lossless frames use DC tables only.
+        if dc { tables[id] = .Some(t) }
+        p += total.to_u64()
+    }
+}
+
+/// Where `run` stands among the tables of `t`, one after another, put there if need be.
+priv fn table_run(mut t: Tables, run: [Table]) -> u64 {
+    let n = run.len()
+    let at: u64 = 0
+    while at + n <= t.plain.len() {
+        let i: u64 = 0
+        while i < n && t.plain[at + i] == run[i] { i += 1 }
+        if i == n { return at }
+        at += 1
+    }
+    let first = t.plain.len()
+    for table in run { t.plain.push(table.clone()) }
+    first
+}
+
+/// Makes `n` tables from `base` on ready at the places from `place` on.
+priv fn place_tables(mut t: Tables, base: u64, n: u64, place: u64) {
+    for i in 0..n {
+        if t.placed[(place + i) & 31] == base + i { continue }
+        t.placed[(place + i) & 31] = base + i
+        fill_entries(mut t, base + i, place + i)
+    }
+}
+
+/// The pattern of an MCU whose samples use the tables `order`, counted from the first table of the scan.
+/// `bits` is about what a sample takes.
+priv fn pattern_of(order: [u64], bits: u64) -> Pattern requires order.len > 0 {
+    let n = order.len()
+    let same = true
+    let rising = true
+    for i in 0..n {
+        if order[i] != order[0] { same = false }
+        if order[i] != i { rising = false }
+    }
+    let p = Pattern { kind: .Mixed, unit: if same { 1 } else { n }, step: PATTERN, select: [0; 16] }
+    if same {
+        p.kind = if bits < 8 { .Dense } else { .Single }
+        p.step = if bits < 8 { 5 } else { 3 }
+    }
+    if !same && rising && n == 2 { p.kind = .Pair }
+    if !same && rising && n == 3 { p.kind = .Three }
+    for i in 0..16u64 { p.select[i] = order[i % n].to_u8() }
+    p
+}
+
+/// The entry of a code: `first` is its first extra bit.
+@overflow(wrap)
+priv fn entry_of(code: u32, length: u64, category: u64, first: u32, wide: bool) -> u32 {
+    if category == 16 && !wide { return length.to_u32() | ((32768 - code) << 16) }
+    let total = length + category
+    let below: u32 = if first == 0 { (1u32 << category.to_u32()) - 1 } else { 0 }
+    let bits = if category == 16 { 0u32 } else { code << category.to_u32() }
+    total.to_u32() | ((0 - below - bits) << 16)
+}
+
+priv fn fill_entries(mut t: Tables, at: u64, place: u64) {
+    if t.several {
+        let short = t.short.view_of_mut()
+        short[0][place & 31] = [ENTRY_RARE; 1024]
+        fill_lookup(t.plain[at], t.wide, SHORT_BITS, mut short[0][place & 31])
+    } else {
+        let entries = t.entries.view_of_mut()
+        entries[0][place & 7] = [ENTRY_RARE; 2048]
+        fill_lookup(t.plain[at], t.wide, FAST_BITS, mut entries[0][place & 7])
+    }
+}
+
+priv fn fill_lookup(table: Table, wide: bool, fast: u64, mut entries: [u32]) {
+    for l in 1..fast + 1 {
+        for i in 0..table.count[l] {
+            let category = table.symbols[(table.index[l] + i).to_u64() & 255].to_u64()
+            let signed = category > 0 && (category < 16 || wide)
+            if signed && l == fast { continue }
+            let code = table.first[l] + i
+            let from = code.to_u64() << (fast - l)
+            let half = 1u64 << (fast - l - (if signed { 1 } else { 0 }))
+            let low = entry_of(code, l, category, 0, wide)
+            for j in 0..half { entries[from + j] = low }
+            if signed {
+                let high = entry_of(code, l, category, 1, wide)
+                for j in half..2 * half { entries[from + j] = high }
+            }
+        }
+    }
+}
+
+/// The entry for the bits at the top of `w` in the table at `place`, 0 when they start no code.
+@inline(always)
+priv fn entry_at(t: Tables, place: u64, w: u64) -> u32 {
+    let entry = if t.several { t.short.view()[place & 31][w >> (64 - SHORT_BITS)] } else { t.entries.view()[place & 7][w >> (64 - FAST_BITS)] }
+    if entry == ENTRY_RARE { rare(t, t.placed[place & 31], w) } else { entry }
+}
+
+/// `entry_at` for codes that the lookup does not hold.
+@inline(never)
+priv fn rare(t: Tables, at: u64, w: u64) -> u32 {
+    for l in 1..17u64 {
+        let code = (w >> (64 - l)).to_u32()
+        let first = t.plain[at].first[l]
+        if code >= first && code - first < t.plain[at].count[l] {
+            let category = t.plain[at].symbols[(t.plain[at].index[l] + code - first).to_u64() & 255].to_u64()
+            return entry_of(code, l, category, (w >> (63 - l)).to_u32() & 1, t.wide)
+        }
+    }
+    0
+}

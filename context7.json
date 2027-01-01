@@ -1,17 +1,19 @@
 {
   "$schema": "https://context7.com/schema/context7.json",
   "projectTitle": "imagefast",
-  "description": "Image dimensions, thumbnails and RAW previews in the browser on a worker pool, with opt-in decoders for camera RAW, HEIC, TIFF and PSD.",
-  "excludeFolders": ["src", "bench", "site", "wasm", "dist"],
-  "excludeFiles": ["CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md", "THIRD_PARTY_NOTICES.md"],
+  "description": "Thumbnails, conversions and dimensions for images, camera RAW included. The npm package works in browsers on a worker pool; the library written in Blood serves C, Swift, Python, the shell and WebAssembly.",
+  "excludeFolders": ["pix", "imagefast", "bench", "js/src", "js/bench", "js/site", "js/wasm"],
+  "excludeFiles": ["AGENTS.md", "CHANGELOG.md", "CONTRIBUTING.md", "DESIGN.md", "PATENTS.md", "SECURITY.md", "THIRD_PARTY_NOTICES.md"],
   "rules": [
-    "Create one createImageFast() instance per app and reuse it. Create it in browser-only code, after mount when rendering on the server.",
-    "Use dimensions(file) to read width and height: it parses the file header without decoding. Do not decode an image just to measure it.",
-    "RAW, HEIC, TIFF and PSD need their plugin: import { raw } from 'imagefast/raw' (or /heic, /tiff, /psd) and pass createImageFast({ plugins: [raw] }).",
-    "Calls reject with an ImageFastError. Branch on error.code ('no-decoder', 'decode-failed', 'aborted', 'terminated', 'worker-crashed'), not on the message.",
-    "Pass { signal } to cancel a call. AbortSignal.timeout(ms) makes a timeout.",
-    "Close the ImageBitmap returned by bitmap() after drawing it, and revoke object URLs created from thumbnail blobs.",
-    "RAW files are detected by file name or MIME type: pass a File, or a Blob with a type.",
-    "imagefast is ESM only and runs in browsers only (Chrome and Edge 94+, Firefox 114+, Safari 17+). On a server, use sharp."
+    "Two products with different APIs: the npm package for browsers (js/README.md) and the library for native programs, C, the shell and WebAssembly (README.md). Do not mix them.",
+    "npm package: Create one createImageFast() instance per app and reuse it. Create it in browser-only code, after mount when rendering on the server.",
+    "npm package: Use dimensions(file) to read width and height: it parses the file header without decoding. Do not decode an image just to measure it.",
+    "npm package: RAW, HEIC, TIFF and PSD need their plugin: import { raw } from 'imagefast/raw' (or /heic, /tiff, /psd) and pass createImageFast({ plugins: [raw] }).",
+    "npm package: Calls reject with an ImageFastError. Branch on error.code ('no-decoder', 'decode-failed', 'aborted', 'terminated', 'worker-crashed'), not on the message.",
+    "npm package: Pass { signal } to cancel a call. AbortSignal.timeout(ms) makes a timeout.",
+    "npm package: Close the ImageBitmap returned by bitmap() after drawing it, and revoke object URLs created from thumbnail blobs.",
+    "npm package: RAW files are detected by file name or MIME type: pass a File, or a Blob with a type.",
+    "npm package: imagefast is ESM only and runs in browsers only (Chrome and Edge 94+, Firefox 114+, Safari 17+). On a server, use sharp.",
+    "Library: the files of a release and default builds only recognise HEIC files. To decode them build imagefast.heic.cabi or imagefast.heic.cli.main, and read PATENTS.md first."
   ]
 }

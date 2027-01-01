@@ -1,0 +1,181 @@
+/// Turns the channels of one row into gray or RGB, with or without alpha.
+namespace pix.psd
+
+pub struct Paint {
+    pub layout: pix.Layout,
+    /// The channels that matter: colours, then alpha.
+    pub channels: Vec<u64>,
+    depth: pix.tiff.Depth,
+    /// Colours of gray and RGB pictures are stored on white wherever they are transparent.
+    on_white: bool,
+    lab: Option<pix.icc.LabToSrgb>,
+    inks: Option<pix.icc.Transform>,
+}
+
+/// Room for one row. Every core has its own.
+pub struct Lines {
+    /// As stored, for each channel.
+    raw: Vec<Vec<u8>> = [],
+    /// 8 bits per sample, for each channel.
+    samples: Vec<Vec<u8>> = [],
+    inks: pix.Raster = pix.Raster { w: 0, h: 1, layout: .Rgba, data: [] },
+}
+
+pub fn Paint.new(h: Header) -> Paint needs { std.tasks.Tasks } fails { pix.Error } {
+    let channels = [i for i in 0..h.colours()]
+    if h.alpha is .Some(a) { channels.push(a) }
+    let is_gray = h.colours() == 1 && h.mode != MODE_INDEXED
+    Paint {
+        layout: if is_gray { if h.has_alpha() { .GrayAlpha } else { .Gray } } else if h.has_alpha() { .Rgba } else { .Rgb },
+        channels,
+        depth: pix.tiff.Depth.new(h.depth, if h.depth == 32 { .Real } else { .Unsigned }, true, 0.0, 1.0),
+        on_white: h.alpha.is_some() && (h.mode == MODE_GRAY || h.mode == MODE_RGB),
+        lab: if h.mode == MODE_LAB { .Some(pix.icc.LabToSrgb.new()?) } else { .None },
+        inks: if h.mode == MODE_CMYK && !h.icc.is_empty() { (try pix.icc.Transform.new(h.icc)).ok() } else { .None },
+    }
+}
+
+pub fn Lines.new(h: Header, paint: view Paint, line: u64) -> Lines {
+    let n = paint.channels.len()
+    Lines { raw: [Vec.filled<u8>(line, 0) for _ in 0..n], samples: [Vec.filled<u8>(h.w, 0) for _ in 0..n] }
+}
+
+/// Row `y` as pixels in `out`; false if its data is damaged.
+pub fn Paint.row(paint: view Paint, h: Header, rows: view Rows, data: [u8], y: u64, mut lines: Lines, mut out: [u8]) -> bool
+    needs { std.tasks.Tasks }
+{
+    let n = paint.channels.len()
+    let ch = paint.layout.channels()
+    if h.depth == 8 && !rows.is_packed && h.mode != MODE_LAB && h.mode != MODE_CMYK && h.mode != MODE_INDEXED {
+        let first = rows.stored(data, paint.channels[0], y)
+        match n {
+            1 => { let _ = std.slice.copy_bytes(mut out, first) },
+            2 => join2(first, rows.stored(data, paint.channels[1], y), mut out),
+            3 => join3(first, rows.stored(data, 1, y), rows.stored(data, 2, y), mut out),
+            _ => join4(first, rows.stored(data, 1, y), rows.stored(data, 2, y), rows.stored(data, paint.channels[3], y), mut out),
+        }
+        if paint.on_white { take_white(mut out, ch) }
+        return true
+    }
+    for i in 0..n {
+        if h.depth == 8 && rows.is_packed {
+            if !rows.unpack(data, paint.channels[i], y, mut lines.samples[i]) { return false }
+            continue
+        }
+        if rows.is_packed {
+            if !rows.unpack(data, paint.channels[i], y, mut lines.raw[i]) { return false }
+        } else {
+            std.slice.copy_bytes(mut lines.raw[i], rows.stored(data, paint.channels[i], y))
+        }
+        paint.depth.to_bytes(lines.raw[i], h.w, mut lines.samples[i])
+    }
+    match h.mode {
+        MODE_INDEXED => paint.mapped(h, lines.samples[0], if n > 1 { lines.samples[1].view_of() } else { lines.samples[0].view_of()[0..0] }, mut out),
+        MODE_LAB => paint.lab_row(h, lines, mut out),
+        MODE_CMYK => paint.inks_row(h, mut lines, mut out),
+        _ => {
+            match n {
+                1 => { let _ = std.slice.copy_bytes(mut out, lines.samples[0]) },
+                2 => join2(lines.samples[0], lines.samples[1], mut out),
+                3 => join3(lines.samples[0], lines.samples[1], lines.samples[2], mut out),
+                _ => join4(lines.samples[0], lines.samples[1], lines.samples[2], lines.samples[3], mut out),
+            }
+            // A set bit is black.
+            if h.mode == MODE_BITMAP { for v in mut out { v ^= 255 } }
+            if paint.on_white {
+                if h.depth == 8 { take_white(mut out, ch) } else { take_white_finely(h.depth, lines.raw, mut out) }
+            }
+        },
+    }
+    true
+}
+
+/// Colours by index. `alpha` is the transparency channel, if the file has one.
+priv fn Paint.mapped(paint: view Paint, h: Header, codes: [u8], alpha: [u8], mut out: [u8]) {
+    let ch = paint.layout.channels()
+    for x in 0..h.w {
+        let code = codes[x].to_u64()
+        for c in 0..3u64 { out[x * ch + c] = h.palette[c * 256 + code] }
+        if ch == 4 {
+            out[x * 4 + 3] = if h.clear_index == .Some(code) { 0 } else if alpha.is_empty() { 255 } else { alpha[x] }
+        }
+    }
+}
+
+/// Inks are stored inverted: 255 is none.
+priv fn Paint.inks_row(paint: view Paint, h: Header, mut lines: Lines, mut out: [u8]) needs { std.tasks.Tasks } {
+    let ch = paint.layout.channels()
+    let size = h.w * 4
+    if paint.inks is .Some(t) {
+        if lines.inks.data.is_empty() {
+            lines.inks.w = h.w.to_u32()
+            lines.inks.data = Vec.filled<u8>(size, 0)
+        }
+        join4(lines.samples[0], lines.samples[1], lines.samples[2], lines.samples[3], mut lines.inks.data)
+        if (try t.apply_cmyk(mut lines.inks, true)) is .Ok(_) {
+            for x in 0..h.w { for c in 0..3u64 { out[x * ch + c] = lines.inks.data[x * 4 + c] } }
+            if ch == 4 { for x in 0..h.w { out[x * 4 + 3] = lines.samples[4][x] } }
+            return
+        }
+    }
+    for c in 0..3u64 { darken(lines.samples[c], lines.samples[3], mut lines.raw[c]) }
+    if ch == 3 {
+        join3(lines.raw[0], lines.raw[1], lines.raw[2], mut out)
+    } else {
+        join4(lines.raw[0], lines.raw[1], lines.raw[2], lines.samples[4], mut out)
+    }
+}
+
+/// `round(ink * key / 255)`
+@overflow(wrap)
+priv fn darken(ink: [u8], key: [u8], mut out: [u8]) {
+    for x in 0..std.num.min(std.num.min(ink.len(), key.len()), out.len()) {
+        let v = ink[x].to_u16() * key[x].to_u16() + 128
+        out[x] = ((v + (v >> 8)) >> 8).to_u8()
+    }
+}
+
+/// L*a*b* with all of its bits: `a` and `b` have their 0 in the middle.
+priv fn Paint.lab_row(paint: view Paint, h: Header, lines: Lines, mut out: [u8]) {
+    let ch = paint.layout.channels()
+    let .Some(t) = paint.lab else { return }
+    for x in 0..h.w {
+        let v: [f64; 3] = [0.0; 3]
+        for c in 0..3u64 {
+            v[c] = if h.depth == 16 { number(lines.raw[c], x * 2, 2).to_f64() / 256.0 } else { lines.samples[c][x].to_f64() }
+        }
+        let rgb = t.convert(v[0] * (if h.depth == 16 { 25600.0 / 65535.0 } else { 100.0 / 255.0 }), v[1] - 128.0, v[2] - 128.0)
+        for c in 0..3u64 { out[x * ch + c] = rgb[c] }
+        if ch == 4 { out[x * 4 + 3] = lines.samples[3][x] }
+    }
+}
+
+/// Undoes the blending with white: `(c + a - 1) / a`. Alpha is the last of `ch` channels.
+priv fn take_white(mut row: [u8], ch: u64) {
+    for i in 0..row.len() / ch {
+        let a = row[i * ch + ch - 1].to_u32()
+        if a == 255 || a == 0 { continue }
+        for c in 0..ch - 1 {
+            let dark = (255 - row[i * ch + c].to_u32()) * 255
+            row[i * ch + c] = (255 - std.num.min((dark * 2 + a - 1) / (a * 2), 255)).to_u8()
+        }
+    }
+}
+
+/// The same with the bits that 8-bit samples have lost.
+priv fn take_white_finely(depth: u64, raw: [Vec<u8>], mut row: [u8]) {
+    let ch = raw.len()
+    for x in 0..row.len() / ch {
+        let a = fine(raw[ch - 1], x, depth)
+        if a <= 0.0 || a >= 1.0 { continue }
+        for c in 0..ch - 1 {
+            let v = (fine(raw[c], x, depth) + a - 1.0) / a
+            row[x * ch + c] = if v >= 1.0 { 255 } else if v > 0.0 { (v * 255.0 + 0.5).to_u8() } else { 0 }
+        }
+    }
+}
+
+@inline
+priv fn fine(raw: [u8], x: u64, depth: u64) -> f64 {
+    if depth == 16 { std.bytes.load_u16_be(raw, x * 2).to_f64() / 65535.0 } else { std.f32.from_bits(std.bytes.load_u32_be(raw, x * 4)).to_f64() }
+}

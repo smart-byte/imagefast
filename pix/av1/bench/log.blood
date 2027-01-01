@@ -1,0 +1,212 @@
+/// Prints parsed tiles line by line, in the order in which a single-threaded decoder meets the blocks.
+namespace pix.av1.bench
+
+priv fn mix(h: u32, v: u32) -> u32 { (h ^ v).wrapping_mul(16777619) }
+
+priv fn number(on: bool) -> u8 { if on { 1 } else { 0 } }
+
+priv fn log(data: [u8]) -> str fails { pix.Error } {
+    let out = ""
+    let r = pix.av1.Reader {}
+    let h = pix.av1.History {}
+    for step in r.read(data)? {
+        match step {
+            .Decode { frame } => log_frame(mut out, frame, h.parse(frame, data)?),
+            .Show { slot, is_key } => h.show(slot, is_key)?,
+        }
+    }
+    out
+}
+
+priv fn log_frame(mut out: str, c: pix.av1.CodedFrame, all: [pix.av1.TileData]) {
+    let h = c.frame.header
+    let d = h.quant.delta
+    let sb128 = number(c.frame.seq.use_128x128_superblock)
+    let kind: u64 = match h.frame_type { .Key => 0, .Inter => 1, .IntraOnly => 2, .Switch => 3 }
+    let planes: u64 = 0
+    for p in 0..3u64 { if h.lr.kind[p] != .Off { planes += 1 << p } }
+    out.push("F type=$kind ${h.width}x${h.height} up=${h.upscaled_width} bpc=${c.frame.seq.color.bit_depth}")
+    out.push(" layout=${c.frame.layout} sb128=$sb128 tiles=${h.tiles.cols}x${h.tiles.rows}")
+    out.push(" q=${h.quant.base},${d[0]},${d[1]},${d[2]},${d[3]},${d[4]} ibc=${number(h.allow_intrabc)} sct=${number(h.allow_screen_content_tools)}")
+    out.push(" seg=${number(h.seg.enabled)} dq=${number(h.delta.q)} dlf=${number(h.delta.lf)}")
+    out.push(" txsw=${number(h.tx_mode_select)} redtx=${number(h.reduced_tx_set)} lr=$planes\n")
+    log_filters(mut out, h)
+    let step: u64 = if sb128 == 1 { 32 } else { 16 }
+    for row in 0..h.tiles.rows {
+        let tiles = all[row * h.tiles.cols..(row + 1) * h.tiles.cols]
+        for sb_row in 0..h.tiles.row_starts[row + 1] - h.tiles.row_starts[row] {
+            for t in tiles {
+                let cols = (t.x1 - t.x0 + step - 1) / step
+                log_blocks(mut out, c.frame, t, sb_row * cols, (sb_row + 1) * cols)
+            }
+        }
+        for col in 0..tiles.len() {
+            let t = tiles[col]
+            for i in 0..t.cdef.len() {
+                let v = t.cdef[i]
+                if v >= 0 { out.push("D ${t.x0 / 16 + i % t.cdef_cols} ${t.y0 / 16 + i / t.cdef_cols} $v\n") }
+            }
+            for u in t.units {
+                let (a, b) = (u.wiener, u.weights)
+                out.push("R ${u.plane} ")
+                if u.kind == .Wiener {
+                    out.push("wiener v=${a[0]},${a[1]},${a[2]} h=${a[3]},${a[4]},${a[5]}\n")
+                } else {
+                    out.push("sgr=${u.set} w=${b[0]},${b[1]}\n")
+                }
+            }
+            out.push("T $col $row ok\n")
+        }
+    }
+}
+
+/// Prints the header fields that only matter after the tiles.
+priv fn log_filters(mut out: str, h: pix.av1.FrameHeader) {
+    let l = h.lf.level
+    out.push("G lf=${l[0]},${l[1]},${l[2]},${l[3]},${if l[0] + l[1] > 0 { h.lf.sharpness } else { 0 }} d=")
+    for d in h.lf.ref_delta { out.push("$d,") }
+    out.push("${h.lf.mode_delta[0]},${h.lf.mode_delta[1]} cdef=")
+    let any: u64 = 0
+    for i in 0..(1u64 << h.cdef.bits) {
+        any = any | h.cdef.y[i] | h.cdef.uv[i]
+        out.push("${h.cdef.y[i]}/${h.cdef.uv[i]},")
+    }
+    out.push("${if any > 0 { h.cdef.damping } else { 0 }}")
+    if h.inter is .Some(inter) {
+        for i in 0..7 {
+            if inter.global[i].kind == .Identity { continue }
+            out.push(" gm$i=")
+            for v in inter.global[i].m { out.push("$v,") }
+        }
+    }
+    if h.grain is .Some(g) {
+        out.push(" grain=${g.seed},${g.y_points.len()},${g.u_points.len()},${g.v_points.len()},${g.scaling_shift},${g.ar_lag},${g.ar_shift},${g.grain_scale_shift}")
+        for v in g.ar_y { out.push(",$v") }
+    }
+    out.push("\n")
+}
+
+/// Prints the blocks of superblocks `from..to`.
+priv fn log_blocks(mut out: str, f: pix.av1.Frame, t: pix.av1.TileData, from: u64, to: u64) {
+    let s = t.superblocks[from]
+    let (tx, coef, color, index) = (s.transform.to_u64(), s.coef.to_u64(), s.palette.to_u64(), s.index.to_u64())
+    let next = s.prediction.to_u64()
+    let end = if to < t.superblocks.len() { t.superblocks[to].block.to_u64() } else { t.blocks.len() }
+    let values: [i32; 1024] = [0; 1024]
+    for i in s.block.to_u64()..end {
+        let b = t.blocks[i]
+        for plane in 0..3u64 {
+            let n = (if plane == 0 { b.palette_y } else { b.palette_uv }).to_u64()
+            if n == 0 { continue }
+            out.push("P $plane")
+            for k in color..color + n { out.push(" ${t.palettes[k]}") }
+            out.push("\n")
+            color += n
+        }
+        for plane in 0..2u64 {
+            if (if plane == 0 { b.palette_y } else { b.palette_uv }) == 0 { continue }
+            let (w, h) = pix.av1.block_pixels(b.size)
+            let (in_w, in_h) = (std.num.min(w, f.cols * 4 - b.x.to_u64() * 4), std.num.min(h, f.rows * 4 - b.y.to_u64() * 4))
+            if plane == 1 {
+                w = std.num.max(w >> f.ss_x, 4)
+                h = std.num.max(h >> f.ss_y, 4)
+                in_w = std.num.max(in_w >> f.ss_x, 4)
+                in_h = std.num.max(in_h >> f.ss_y, 4)
+            }
+            let hash: u32 = 2166136261
+            for y in 0..in_h { for x in 0..in_w { hash = mix(hash, t.indices[index + y * w + x].to_u32()) } }
+            out.push("X $plane $hash\n")
+            index += w * h
+        }
+        let common = "${b.x} ${b.y} bs=${b.size} skip=${number(b.skip)} seg=${b.segment}"
+        if b.intrabc {
+            out.push("I $common mv=${b.mv_y},${b.mv_x} tx=${b.tx} split=${b.split0},${b.split1} uvtx=${if b.has_chroma { b.uv_tx } else { 0 }}\n")
+        } else if b.inter {
+            let p = t.predictions[next]
+            next += 1
+            let (a, c, w) = (p.mv[0], p.mv[1], p.warp)
+            out.push("M $common refs=${p.refs[0]},${p.refs[1]} mode=${p.mode} mv=${a[0]},${a[1]},${c[0]},${c[1]} join=${p.join} wedge=${p.wedge},${number(p.inverted)}")
+            out.push(" ii=${p.intra_mode},${number(p.has_wedge)} mm=${p.motion} f=${p.filter[0]},${p.filter[1]}")
+            out.push(" tx=${b.tx} split=${b.split0},${b.split1} uvtx=${if b.has_chroma { b.uv_tx } else { 0 }}")
+            if p.motion == 2 { out.push(if w[2] == 0 { " warp=none" } else { " warp=${w[0]},${w[1]},${w[2]},${w[3]},${w[4]},${w[5]}" }) }
+            out.push("\n")
+        } else {
+            let l = b.delta_lf
+            out.push("B $common lf=${l[0]},${l[1]},${l[2]},${l[3]} y=${b.y_mode},${b.y_angle} tx=${b.tx}")
+            if b.has_chroma { out.push(" uv=${b.uv_mode},${b.uv_angle} cfl=${b.cfl_u},${b.cfl_v} uvtx=${b.uv_tx}") }
+            out.push(" pal=${b.palette_y},${b.palette_uv} edge=${b.edges}\n")
+        }
+        if b.skip { continue }
+        for plane in transform_planes(f, b, t.transforms, tx) {
+            let record = t.transforms[tx]
+            tx += 1
+            if record.count() == 0 {
+                out.push("C $plane tx=${record.size()} none\n")
+                continue
+            }
+            for v in t.coefs[coef..coef + record.count()] { values[(v & 1023).to_u64()] = v >> 10 }
+            coef += record.count()
+            let hash: u32 = 2166136261
+            let n: u64 = 0
+            for p in 0..1024u64 {
+                if values[p] == 0 { continue }
+                n += 1
+                hash = mix(mix(hash, p.to_u32()), values[p].to_u32())
+                values[p] = 0
+            }
+            out.push("C $plane tx=${record.size()} txtp=${record.kind()} eob=${record.eob()} n=$n h=$hash\n")
+        }
+    }
+}
+
+/// The plane of each transform record that belongs to `b`, whose first one is number `tx`.
+priv fn transform_planes(f: pix.av1.Frame, b: pix.av1.Block, records: [pix.av1.Transform], tx: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let (w, h) = pix.av1.block_pixels(b.size)
+    let (x, y) = (b.x.to_u64() * 4, b.y.to_u64() * 4)
+    let (in_w, in_h) = (std.num.min(w, f.cols * 4 - x), std.num.min(h, f.rows * 4 - y))
+    let luma = pix.av1.transform_pixels(b.tx)
+    let chroma = pix.av1.transform_pixels(b.uv_tx)
+    for part_y in 0..(in_h + 63) / 64 {
+        for part_x in 0..(in_w + 63) / 64 {
+            let v = part_y * 64
+            while v < std.num.min(in_h, part_y * 64 + 64) {
+                let u = part_x * 64
+                while u < std.num.min(in_w, part_x * 64 + 64) {
+                    push_tree(mut out, records, tx, luma, (in_w - u, in_h - v))
+                    u += luma.0
+                }
+                v += luma.1
+            }
+            if !b.has_chroma { continue }
+            for plane in 1..3u64 {
+                let v = part_y * 64 >> f.ss_y
+                while v < std.num.min((in_h / 4 + f.ss_y) / (1 + f.ss_y) * 4, (part_y * 64 + 64) >> f.ss_y) {
+                    let u = part_x * 64 >> f.ss_x
+                    while u < std.num.min((in_w / 4 + f.ss_x) / (1 + f.ss_x) * 4, (part_x * 64 + 64) >> f.ss_x) {
+                        out.push(plane)
+                        u += chroma.0
+                    }
+                    v += chroma.1
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Adds the luma transforms that share the area `size`, of which `inside` is left in the picture.
+priv fn push_tree(mut out: Vec<u64>, records: [pix.av1.Transform], tx: u64, size: (u64, u64), inside: (u64, u64)) {
+    if pix.av1.transform_pixels(records[tx + out.len()].size()) == size {
+        out.push(0)
+        return
+    }
+    let (w, h) = size
+    let half = (if w >= h { w / 2 } else { w }, if h >= w { h / 2 } else { h })
+    for j in 0..h / half.1 {
+        for i in 0..w / half.0 {
+            if i * half.0 >= inside.0 || j * half.1 >= inside.1 { continue }
+            push_tree(mut out, records, tx, half, (inside.0 - i * half.0, inside.1 - j * half.1))
+        }
+    }
+}

@@ -1,0 +1,49 @@
+namespace pix.av1.encode
+
+@overflow(wrap)
+priv fn random(mut state: u64, n: u64) -> u64 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    (state >> 33) % n
+}
+
+/// A random value below `n`, mostly 0.
+priv fn value(mut state: u64, n: u64) -> u64 { if random(mut state, 4) == 0 { random(mut state, n) } else { 0 } }
+
+test "the decoder reads back every kind of symbol" {
+    for seed in 1..20u64 {
+        let count = if seed < 10 { seed - 1 } else { seed * 500 }
+        let made = pix.av1.Cdfs.new(seed * 13)
+        let cdf = made.view_of_mut()
+        let c = Coder {}
+        let out: Vec<u8> = []
+        let state = seed
+        for _ in 0..count {
+            let at = random(mut state, 5)
+            match random(mut state, 5) {
+                0 => c.symbol(mut out, mut cdf[0], pix.av1.AT_Y_MODE + at * 16, 12, value(mut state, 13)),
+                1 => c.symbol4(mut out, mut cdf[0], pix.av1.AT_COEF_BASE_TOK_2D + at * 4, value(mut state, 4)),
+                2 => c.flag(mut out, mut cdf[0], pix.av1.AT_COEF_SKIP + at * 2, value(mut state, 2) == 1),
+                3 => c.bits(mut out, value(mut state, 1024), 10),
+                _ => c.golomb(mut out, value(mut state, 100000)),
+            }
+        }
+        c.finish(mut out)
+
+        let again = pix.av1.Cdfs.new(seed * 13)
+        let read = again.view_of_mut()
+        let m = pix.av1.Msac.new(out, true)
+        state = seed
+        for _ in 0..count {
+            let at = random(mut state, 5)
+            match random(mut state, 5) {
+                0 => assert m.symbol(out, mut read[0], pix.av1.AT_Y_MODE + at * 16, 12) == value(mut state, 13),
+                1 => assert m.symbol4(out, mut read[0], pix.av1.AT_COEF_BASE_TOK_2D + at * 4) == value(mut state, 4),
+                2 => assert m.flag(out, mut read[0], pix.av1.AT_COEF_SKIP + at * 2) == (value(mut state, 2) == 1),
+                3 => assert m.bits(out, 10) == value(mut state, 1024),
+                _ => assert m.golomb(out) == value(mut state, 100000),
+            }
+        }
+        assert m.ends_cleanly(out)
+        assert read[0].to_bytes() == cdf[0].to_bytes()
+    }
+}

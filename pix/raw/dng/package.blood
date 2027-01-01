@@ -1,0 +1,16 @@
+/// Adobe DNG: the RAW format many makers write, and the TIFF-based container of many others.
+Package {
+    name: "pix.raw.dng"
+    caps: [.Scheduler]
+    deps: [
+        Dep { name: "pix" }
+        Dep { name: "pix.flate", caps: [.Scheduler] }
+        Dep { name: "pix.icc", caps: [.Scheduler] }
+        Dep { name: "pix.jpeg", caps: [.Scheduler] }
+        Dep { name: "pix.jxl", caps: [.Scheduler] }
+        Dep { name: "pix.ljpeg", caps: [.Scheduler] }
+        Dep { name: "pix.raw.matrix" }
+        Dep { name: "pix.raw.packed", caps: [.Scheduler] }
+        Dep { name: "pix.raw.sensor" }
+    ]
+}

@@ -1,0 +1,138 @@
+/// Blocks in JPEG XL. The codestreams were made with libjxl 0.13 from formulas.
+namespace pix.raw.dng
+
+/// A mosaic whose four colours lie 150 apart.
+priv fn field_at(x: u64, y: u64) -> u16 { (100 + (x % 2 + 2 * (y % 2)) * 150 + x * 5 + y * 4).to_u16() }
+
+/// 40x26 in tiles that hold each colour in a quarter of its own.
+priv fn fields_file(move more: Vec<Tag>) -> Vec<u8> {
+    let tags = mosaic_tags(10, 52546)
+    tags.push(long_tag(50975, [2]))
+    tags.push(long_tag(52547, [2]))
+    tags.append_move(move more)
+    dng_file(40, 26, .Some((24, 16)), move tags, [FIELDS_0.to_vec(), FIELDS_1.to_vec(), FIELDS_2.to_vec(), FIELDS_3.to_vec()])
+}
+
+priv fn floats_file(spp: i64, w: u64, h: u64) -> Vec<u8> {
+    let tags: Vec<Tag> = [
+        short_tag(258, Vec.filled(spp.to_u64(), 16)), short_tag(259, [52546]), short_tag(262, [34892]), short_tag(277, [spp]),
+        short_tag(339, Vec.filled(spp.to_u64(), 3)), short_tag(50717, [2048]),
+    ]
+    dng_file(w, h, .None, move tags, [FLOATS.to_vec()])
+}
+
+test "a mosaic in fields is put together on any number of cores" {
+    let expected: Vec<u16> = Vec.from_fn(40 * 26) { i => field_at(i % 40, i / 40) }
+    provide { std.tasks.PoolTasks } { assert read(fields_file([]))?.samples == expected }
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { assert read(fields_file([]))?.samples == expected }
+}
+
+test "fields work for samples that are not compressed, too" {
+    provide { std.tasks.PoolTasks } {
+        // Rows 0, 2, 4, 1, 3 of a strip.
+        let tags = mosaic_tags(16, 1)
+        tags.push(short_tag(50975, [2]))
+        let src = scene(50)
+        let stored: Vec<u16> = []
+        for y in [0u64, 2, 4, 1, 3] { for x in 0..10 { stored.push(src[y * 10 + x]) } }
+        assert read(dng_file(10, 5, .None, move tags, [le16(stored)]))?.samples == src
+    }
+}
+
+test "values past the end of the table take its last entry" {
+    provide { std.tasks.PoolTasks } {
+        let s = read(fields_file([short_tag(50712, Vec.from_fn(500) { i => 3 * i.to_i64() }), short_tag(50717, [1497])]))?
+        for i in 0..s.samples.len() { assert s.samples[i] == 3 * std.num.min(field_at(i % 40, i / 40), 499) }
+        assert s.white == 1497
+    }
+}
+
+test "floats of linear RGB keep their scale" {
+    provide { std.tasks.PoolTasks } {
+        let s = read(floats_file(3, 24, 10))?
+        for i in 0..s.samples.len() { assert s.samples[i].to_u64() == i / 3 % 24 * 64 + i / 72 * 8 + i % 3 }
+        assert s.white == 2048 && s.mosaic == .Full
+        // Neither the channels nor the size may be others than those of the block.
+        assert (try read(floats_file(1, 24, 10))).err() == .Some(pix.Error.Malformed)
+        assert (try read(floats_file(3, 25, 10))).err() == .Some(pix.Error.Malformed)
+        assert (try read(floats_file(3, 24, 9))).err() == .Some(pix.Error.Malformed)
+    }
+}
+
+test "tiles share what a small picture may take" {
+    for (n, fits) in [(4u64, true), (40, false)] {
+        let tags: Vec<Tag> = [short_tag(258, [8, 8, 8]), short_tag(259, [52546]), short_tag(262, [34892]), short_tag(277, [3])]
+        let file = dng_file(64, 64 * n, .Some((64, 64)), move tags, Vec.from_fn(n) { _i => HIDDEN_LOSSY.to_vec() })
+        provide { std.tasks.PoolTasks } {
+            let made = try read(file)
+            assert if fits { made is .Ok(_) } else { made is .Err(pix.Error.Unsupported) }
+        }
+    }
+}
+
+test "cut and damaged files with JPEG XL end in samples or an error" {
+    provide { std.tasks.PoolTasks } {
+        let state: u64 = 3
+        for file in [fields_file([]), floats_file(3, 24, 10)] {
+            for n in 0..file.len() {
+                assert (try read(file[0..n])) is .Err(_)
+                let broken = file.clone()
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+                broken[n] = broken[n] ^ (1 + (state >> 33) % 255).to_u8()
+                if (try read(broken)) is .Ok(s) { assert s.samples.len() >= s.w.to_u64() * s.h.to_u64() }
+            }
+        }
+    }
+}
+
+/// Tile 0 of the mosaic in fields: 24x16, gray of 10 bits.
+const FIELDS_0: [u8; 114] = [
+    0, 0, 0, 12, 74, 88, 76, 32, 13, 10, 135, 10, 0, 0, 0, 20, 102, 116, 121, 112, 106, 120, 108, 32, 0, 0, 0, 0, 106,
+    120, 108, 32, 0, 0, 0, 9, 106, 120, 108, 108, 10, 0, 0, 0, 73, 106, 120, 108, 99, 255, 10, 3, 81, 80, 180, 8, 8, 0,
+    1, 0, 208, 0, 75, 40, 37, 214, 225, 24, 40, 40, 72, 4, 72, 120, 103, 183, 169, 66, 82, 93, 207, 25, 110, 149, 74, 7,
+    0, 152, 154, 155, 41, 164, 200, 51, 53, 145, 167, 96, 33, 49, 124, 175, 1, 46, 67, 195, 239, 235, 155, 47, 65, 131,
+    115, 1,
+]
+
+/// Tile 1 of the mosaic in fields: 24x16, gray of 10 bits.
+const FIELDS_1: [u8; 108] = [
+    0, 0, 0, 12, 74, 88, 76, 32, 13, 10, 135, 10, 0, 0, 0, 20, 102, 116, 121, 112, 106, 120, 108, 32, 0, 0, 0, 0, 106,
+    120, 108, 32, 0, 0, 0, 9, 106, 120, 108, 108, 10, 0, 0, 0, 67, 106, 120, 108, 99, 255, 10, 3, 81, 80, 180, 8, 8, 0,
+    1, 0, 184, 0, 75, 40, 53, 198, 30, 63, 27, 5, 5, 133, 0, 9, 15, 237, 54, 166, 67, 208, 117, 94, 84, 195, 84, 58, 0,
+    192, 212, 220, 76, 112, 69, 155, 24, 90, 245, 240, 64, 112, 176, 29, 15, 2, 95, 94, 110, 0,
+]
+
+/// Tile 2 of the mosaic in fields: 24x16, gray of 10 bits.
+const FIELDS_2: [u8; 131] = [
+    0, 0, 0, 12, 74, 88, 76, 32, 13, 10, 135, 10, 0, 0, 0, 20, 102, 116, 121, 112, 106, 120, 108, 32, 0, 0, 0, 0, 106,
+    120, 108, 32, 0, 0, 0, 9, 106, 120, 108, 108, 10, 0, 0, 0, 90, 106, 120, 108, 99, 255, 10, 3, 81, 80, 180, 8, 8, 0,
+    1, 0, 20, 1, 75, 40, 50, 221, 132, 245, 6, 223, 6, 103, 5, 133, 8, 9, 133, 0, 9, 239, 236, 230, 132, 26, 75, 187,
+    158, 83, 180, 66, 136, 128, 113, 69, 51, 47, 137, 36, 242, 60, 154, 200, 83, 48, 71, 84, 118, 130, 208, 9, 193, 36,
+    182, 168, 48, 138, 119, 184, 24, 180, 121, 65, 252, 44, 111, 4, 125, 252, 38, 111, 0,
+]
+
+/// Tile 3 of the mosaic in fields: 24x16, gray of 10 bits.
+const FIELDS_3: [u8; 114] = [
+    0, 0, 0, 12, 74, 88, 76, 32, 13, 10, 135, 10, 0, 0, 0, 20, 102, 116, 121, 112, 106, 120, 108, 32, 0, 0, 0, 0, 106,
+    120, 108, 32, 0, 0, 0, 9, 106, 120, 108, 108, 10, 0, 0, 0, 73, 106, 120, 108, 99, 255, 10, 3, 81, 80, 180, 8, 8, 0,
+    1, 0, 208, 0, 75, 40, 49, 221, 164, 189, 205, 248, 115, 7, 5, 5, 5, 133, 0, 9, 15, 237, 54, 150, 67, 48, 215, 89,
+    81, 65, 165, 210, 1, 0, 166, 230, 102, 140, 131, 212, 17, 5, 169, 22, 26, 16, 6, 156, 164, 193, 33, 48, 136, 231,
+    229, 13,
+]
+
+/// 24x10 RGB of 16-bit floats, lossless: 64 for each column, 8 for each row, 1 for each channel.
+const FLOATS: [u8; 185] = [
+    0, 0, 0, 12, 74, 88, 76, 32, 13, 10, 135, 10, 0, 0, 0, 20, 102, 116, 121, 112, 106, 120, 108, 32, 0, 0, 0, 0, 106,
+    120, 108, 32, 0, 0, 0, 9, 106, 120, 108, 108, 10, 0, 0, 0, 144, 106, 120, 108, 99, 255, 10, 72, 0, 46, 48, 2, 40,
+    90, 4, 8, 0, 1, 0, 224, 1, 75, 56, 65, 245, 66, 119, 124, 122, 128, 56, 87, 80, 136, 89, 97, 161, 160, 16, 32, 225,
+    161, 117, 170, 218, 180, 100, 107, 92, 199, 137, 138, 72, 26, 66, 4, 140, 43, 154, 121, 3, 56, 216, 0, 168, 1, 128,
+    14, 64, 7, 160, 1, 48, 86, 0, 135, 5, 240, 229, 6, 128, 88, 1, 100, 192, 152, 128, 67, 5, 135, 3, 0, 65, 232, 0, 28,
+    134, 6, 224, 114, 8, 146, 10, 19, 0, 207, 255, 139, 16, 154, 252, 165, 220, 0, 128, 245, 251, 235, 227, 189, 225,
+    217, 129, 116, 176, 254, 123, 196, 176, 252, 113, 22, 243, 143, 187, 49, 253, 128, 106, 19, 73,
+]
+
+/// 64x64 RGB, a lossy frame that builds on a hidden one.
+const HIDDEN_LOSSY: [u8; 47] = [
+    255, 10, 248, 1, 126, 128, 72, 0, 128, 0, 0, 56, 0, 249, 63, 151, 207, 135, 24, 242, 223, 66, 129, 250, 254, 169,
+    124, 0, 64, 0, 0, 56, 0, 249, 63, 151, 207, 135, 24, 242, 223, 66, 129, 250, 254, 169, 124,
+]

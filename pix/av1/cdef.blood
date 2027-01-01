@@ -1,0 +1,252 @@
+/// The constrained directional enhancement filter, which smooths along the direction it finds in each area of 8x8 pixels
+/// (AV1 section 7.15). It reads deblocked samples only, never its own results.
+namespace pix.av1
+
+/// Stands for samples outside the frame: too far from any sample to have weight, and above any of them.
+priv const OUTSIDE: i16 = 16384
+
+/// Rows and columns of the two samples along each direction; those on the other side of the centre mirror them.
+priv const DIRECTIONS: [[i64; 4]; 8] = [
+    [-1, 1, -2, 2], [0, 1, -1, 2], [0, 1, 0, 2], [0, 1, 1, 2], [1, 1, 2, 2], [1, 0, 2, 1], [1, 0, 2, 0], [1, 0, 2, -1],
+]
+
+/// Directions of chroma samples that are half as dense across as down.
+priv const DIRECTIONS_422: [u64; 8] = [7, 0, 2, 4, 5, 6, 6, 6]
+
+/// Strengths of a 64x64 block in one plane.
+@derive(Copy)
+priv struct Strength { primary: i32, secondary: i32 }
+
+priv fn Strength.new(code: u64, depth: u64) -> Strength {
+    let scale = (depth - 8).to_i32()
+    let s = (code & 3).to_i32()
+    Strength { primary: (code >> 2).to_i32() << scale, secondary: (if s == 3 { 4 } else { s }) << scale }
+}
+
+/// Whether the filter would change anything.
+pub fn FrameHeader.uses_cdef(h: FrameHeader) -> bool {
+    for i in 0..1u64 << h.cdef.bits { if h.cdef.y[i] != 0 || h.cdef.uv[i] != 0 { return h.cdef.enabled } }
+    false
+}
+
+/// Filters rows `from..to` of 8x8 areas into `out`, which holds the unfiltered samples already.
+pub fn Band.direct(p: Band, f: Frame, mut out: [Plane], from: u64, to: u64) {
+    for y in from..to {
+        let strengths = p.strength_row(f, y / 8)
+        let coded = p.coded_row(f, y)
+        for x in 0..f.cols / 2 {
+            let i = p.strengths[strengths + x / 8]
+            if i < 0 || p.coded[coded + x] == 0 { continue }
+            p.direct_area(f, mut out, x, y, f.header.cdef.y[i.to_u64() & 7], f.header.cdef.uv[i.to_u64() & 7])
+        }
+    }
+}
+
+/// Filters the area of 8x8 pixels at `x`, `y`.
+priv fn Band.direct_area(p: Band, f: Frame, mut out: [Plane], x: u64, y: u64, y_code: u64, uv_code: u64) {
+    let luma = Strength.new(y_code, p.depth)
+    let chroma = if f.layout == 0 { Strength { primary: 0, secondary: 0 } } else { Strength.new(uv_code, p.depth) }
+    let (direction, variance) = (0u64, 0u64)
+    if luma.primary != 0 || chroma.primary != 0 {
+        let found = find_direction(p.planes[0], x * 8, y * 8, p.depth)
+        direction = found.0
+        variance = found.1
+    }
+    let scale = (p.depth - 8).to_i32()
+    let damping = f.header.cdef.damping.to_i32() + scale
+    let sides = Sides { left: x > 0, right: (x + 1) * 2 < f.cols, top: y > 0, bottom: (y + 1) * 2 < f.rows }
+    let along = if luma.primary != 0 { direction } else { 0 }
+    // Smooth areas get a weaker filter.
+    if luma.primary != 0 { luma.primary = if variance == 0 { 0 } else { (luma.primary * (4 + log2(variance >> 6)) + 8) >> 4 } }
+    smooth(p.planes[0], mut out[0], x * 8, y * 8, 8, 8, luma, along, damping, scale, sides)
+    if chroma.primary == 0 && chroma.secondary == 0 { return }
+    along = if chroma.primary == 0 { 0 } else if f.layout == 2 { DIRECTIONS_422[direction & 7] } else { direction }
+    let (w, h) = (8 >> f.ss_x, 8 >> f.ss_y)
+    for plane in 1..3u64 { smooth(p.planes[plane], mut out[plane], x * w, y * h, w, h, chroma, along, damping - 1, scale, sides) }
+}
+
+/// Position of the highest bit, at most 12; 0 for 0.
+priv fn log2(v: u64) -> i32 { std.num.min(63 - (v | 1).leading_zeros().to_i32(), 12) }
+
+/// Which neighbours of an area lie in the frame.
+@derive(Copy)
+priv struct Sides { left: bool, right: bool, top: bool, bottom: bool }
+
+/// The direction with the least change along it, and how much better it is than the one across.
+@overflow(wrap)
+priv fn find_direction(p: Plane, x: u64, y: u64, depth: u64) -> (u64, u64) {
+    // Each row with zeros around it, so that a load at a lower offset shifts it up; then the same for sums of two samples.
+    let rows: [i16; 216] = [0; 216]
+    let turned: [i16; 216] = [0; 216]
+    let pairs: [i16; 216] = [0; 216]
+    let turned_pairs: [i16; 216] = [0; 216]
+    let level: [i16; 16] = [0; 16]
+    let upright = std.simd.i16x8.splat(0)
+    let shift = std.simd.i16x8.splat((depth - 8).to_i16())
+    for i in 0..8 {
+        let v = (std.simd.i16x8.load_slice(p.data, p.at(x, y + i)) >> shift) - std.simd.i16x8.splat(128)
+        upright = upright + v
+        level[i] = v.reduce_add()
+        std.simd.i16x8.store_slice(v, mut rows, i * 24 + 16)
+        let a = v.to_array()
+        let back = std.simd.i16x8.from_array([a[7], a[6], a[5], a[4], a[3], a[2], a[1], a[0]])
+        std.simd.i16x8.store_slice(back, mut turned, i * 24 + 16)
+        let zero: i16 = 0
+        let two = std.simd.i16x8.from_array([a[0] + a[1], a[2] + a[3], a[4] + a[5], a[6] + a[7], zero, zero, zero, zero])
+        std.simd.i16x8.store_slice(two, mut pairs, i * 24 + 16)
+        let two = std.simd.i16x8.from_array([a[6] + a[7], a[4] + a[5], a[2] + a[3], a[0] + a[1], zero, zero, zero, zero])
+        std.simd.i16x8.store_slice(two, mut turned_pairs, i * 24 + 16)
+    }
+    let sums = [std.simd.i16x16.splat(0); 8]
+    for i in 0..8 {
+        sums[0] = sums[0] + std.simd.i16x16.load_slice(rows, i * 24 + 16 - i)
+        sums[4] = sums[4] + std.simd.i16x16.load_slice(turned, i * 24 + 16 - i)
+        sums[1] = sums[1] + std.simd.i16x16.load_slice(pairs, i * 24 + 16 - i)
+        sums[3] = sums[3] + std.simd.i16x16.load_slice(turned_pairs, i * 24 + 16 - i)
+        sums[5] = sums[5] + std.simd.i16x16.load_slice(rows, i * 24 + 16 - 3 + i / 2)
+        sums[7] = sums[7] + std.simd.i16x16.load_slice(rows, i * 24 + 16 - i / 2)
+    }
+    std.simd.i16x8.store_slice(upright, mut level, 8)
+    let l = std.simd.i16x16.load_slice(level, 0)
+    let straight = std.simd.i32x8.splat(105)
+    let diagonal = std.simd.i32x8.from_array([840, 420, 280, 210, 168, 140, 120, 105])
+    let diagonal_end = std.simd.i32x8.from_array([120, 140, 168, 210, 280, 420, 840, 0])
+    let steep = std.simd.i32x8.from_array([420, 210, 140, 105, 105, 105, 105, 105])
+    let steep_end = std.simd.i32x8.from_array([140, 210, 420, 0, 0, 0, 0, 0])
+    let zero = std.simd.i32x8.splat(0)
+    let cost = [
+        energy(sums[0], diagonal, diagonal_end), energy(sums[1], steep, steep_end), energy(l, straight, zero),
+        energy(sums[3], steep, steep_end), energy(sums[4], diagonal, diagonal_end), energy(sums[5], steep, steep_end),
+        energy(l, zero, straight), energy(sums[7], steep, steep_end),
+    ]
+    let best: u64 = 0
+    for i in 1..8u64 { if cost[i] > cost[best & 7] { best = i } }
+    (best, ((cost[best & 7] - cost[best ^ 4 & 7]) >> 10).to_u64())
+}
+
+/// Weighted sum of squares.
+@inline(always) @overflow(wrap)
+priv fn energy(v: simd<i16, 16>, low: simd<i32, 8>, high: simd<i32, 8>) -> i32 {
+    let (a, b) = pix.simd.split(v)
+    let (a, b) = (std.simd.i32x8.widen_i16(a), std.simd.i32x8.widen_i16(b))
+    (a * a * low + b * b * high).reduce_add()
+}
+
+/// Filters an area of one plane.
+@overflow(wrap)
+priv fn smooth(p: Plane, mut out: Plane, x: u64, y: u64, w: u64, h: u64, s: Strength, direction: u64, damping: i32, scale: i32, sides: Sides) {
+    if s.primary == 0 && s.secondary == 0 { return }
+    let to = out.at(x, y)
+    if sides.left && sides.right && sides.top && sides.bottom {
+        return filter(p.data, p.at(x, y), p.stride, mut out.data, to, out.stride, w, h, s, direction, damping, scale)
+    }
+    let area: [i16; 200] = [OUTSIDE; 200]
+    let first_x = if sides.left { 0u64 } else { 2 }
+    let last_x = if sides.right { w + 4 } else { w + 2 }
+    for row in (if sides.top { 0u64 } else { 2 })..(if sides.bottom { h + 4 } else { h + 2 }) {
+        let from = p.at(x, y + row) - 2 * p.stride - 2
+        for i in first_x..last_x { area[row * 16 + i] = p.data[from + i] }
+    }
+    filter(area, 34, 16, mut out.data, to, out.stride, w, h, s, direction, damping, scale)
+}
+
+@inline(never) @overflow(wrap)
+priv fn filter(from: [i16], at: u64, stride: u64, mut out: [i16], to: u64, out_stride: u64, w: u64, h: u64, s: Strength, direction: u64, damping: i32, scale: i32) {
+    let k = Kernel.new(stride, s, direction, damping, scale)
+    let y: u64 = 0
+    while y < h {
+        let v = k.row(from, at + y * stride)
+        if w == 8 {
+            std.simd.i16x8.store_slice(v, mut out, to + y * out_stride)
+        } else {
+            let lanes = v.to_array()
+            for i in 0..4 { out[to + y * out_stride + i] = lanes[i] }
+        }
+        y += 1
+    }
+}
+
+/// The filter for one area.
+@derive(Copy)
+priv struct Kernel {
+    /// Distances to the samples along the direction and along the two that are 45 degrees off.
+    primary_at: [i64; 2],
+    secondary_at: [i64; 4],
+    primary: i16,
+    secondary: i16,
+    primary_shift: i16,
+    secondary_shift: i16,
+    primary_taps: [i16; 2],
+}
+
+priv fn Kernel.new(stride: u64, s: Strength, direction: u64, damping: i32, scale: i32) -> Kernel {
+    let along = DIRECTIONS[direction & 7]
+    let left = DIRECTIONS[direction + 2 & 7]
+    let right = DIRECTIONS[direction + 6 & 7]
+    let n = stride.to_i64()
+    Kernel {
+        primary_at: [along[0] * n + along[1], along[2] * n + along[3]],
+        secondary_at: [left[0] * n + left[1], left[2] * n + left[3], right[0] * n + right[1], right[2] * n + right[3]],
+        primary: s.primary.to_i16(),
+        secondary: s.secondary.to_i16(),
+        primary_shift: std.num.max(damping - log2(s.primary.to_u64()), 0).to_i16(),
+        secondary_shift: (damping - log2(s.secondary.to_u64())).to_i16(),
+        // Odd strengths spread their weight evenly.
+        primary_taps: if (s.primary >> scale) & 1 == 0 { [4, 2] } else { [3, 3] },
+    }
+}
+
+/// How much a difference counts: all of it while small, less when it exceeds the strength, nothing when far off.
+@inline(always) @overflow(wrap)
+priv fn constrain(v: simd<i16, 8>, centre: simd<i16, 8>, strength: simd<i16, 8>, shift: simd<i16, 8>) -> simd<i16, 8> {
+    let zero = std.simd.i16x8.splat(0)
+    let d = v - centre
+    let size = std.simd.i16x8.max(d, zero - d)
+    let rest = std.simd.i16x8.max(strength - (size >> shift), zero)
+    let limited = std.simd.i16x8.min(size, rest)
+    let sign = d >> std.simd.i16x8.splat(15)
+    (limited ^ sign) - sign
+}
+
+/// Eight filtered samples.
+@inline(always) @overflow(wrap)
+priv fn Kernel.row(k: Kernel, from: [i16], at: u64) -> simd<i16, 8> {
+    let centre = std.simd.i16x8.load_slice(from, at)
+    let sum = std.simd.i16x8.splat(8)
+    let (low, high) = (centre, centre)
+    let i = at.to_i64()
+    if k.primary != 0 {
+        let strength = std.simd.i16x8.splat(k.primary)
+        let shift = std.simd.i16x8.splat(k.primary_shift)
+        for n in 0..2 {
+            let a = std.simd.i16x8.load_slice(from, (i + k.primary_at[n]).to_u64())
+            let b = std.simd.i16x8.load_slice(from, (i - k.primary_at[n]).to_u64())
+            let both = constrain(a, centre, strength, shift) + constrain(b, centre, strength, shift)
+            sum = sum + both * std.simd.i16x8.splat(k.primary_taps[n])
+            low = std.simd.i16x8.min(low, std.simd.i16x8.min(a, b))
+            high = std.simd.i16x8.max(high, std.simd.i16x8.max(inside(a, centre), inside(b, centre)))
+        }
+    }
+    if k.secondary != 0 {
+        let strength = std.simd.i16x8.splat(k.secondary)
+        let shift = std.simd.i16x8.splat(k.secondary_shift)
+        for n in 0..4 {
+            let a = std.simd.i16x8.load_slice(from, (i + k.secondary_at[n]).to_u64())
+            let b = std.simd.i16x8.load_slice(from, (i - k.secondary_at[n]).to_u64())
+            let both = constrain(a, centre, strength, shift) + constrain(b, centre, strength, shift)
+            sum = sum + (if n & 1 == 0 { both + both } else { both })
+            low = std.simd.i16x8.min(low, std.simd.i16x8.min(a, b))
+            high = std.simd.i16x8.max(high, std.simd.i16x8.max(inside(a, centre), inside(b, centre)))
+        }
+    }
+    // Rounds halves away from zero.
+    let sign = (sum - std.simd.i16x8.splat(8)) >> std.simd.i16x8.splat(15)
+    let v = centre + ((sum + sign) >> std.simd.i16x8.splat(4))
+    std.simd.i16x8.min(std.simd.i16x8.max(v, low), high)
+}
+
+/// Samples outside the frame count as the centre.
+@inline(always)
+priv fn inside(v: simd<i16, 8>, centre: simd<i16, 8>) -> simd<i16, 8> {
+    std.simd.i16x8.select(v == std.simd.i16x8.splat(OUTSIDE), centre, v)
+}

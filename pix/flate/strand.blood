@@ -1,0 +1,114 @@
+/// The output of a stream that was decoded in pieces, before it is put together. Whoever needs a range of it fills in
+/// that part, so that the bytes come into the cache of the core that works on them.
+namespace pix.flate
+
+pub struct Strand {
+    pieces: Vec<Piece>,
+    /// What the symbols of each piece stand for, see `resolve_marks`.
+    tables: Vec<Vec<u8>>,
+    /// Where each piece starts in the output, and where the last one ends.
+    offsets: Vec<u64>,
+    /// Bytes that `fill` can give.
+    pub len: u64,
+    /// Bits of the stream behind which decoding has to go on, unless `last` says that this is its end.
+    used: u64,
+    last: bool,
+}
+
+/// Inflates up to `want` bytes of a zlib stream on all cores. Returns nothing if the stream is too short for that or
+/// cannot be cut. What the stream holds beyond `want`, and its checksum, are not looked at. The caller makes sure that
+/// `want` is a sensible size, because memory for it is taken.
+pub fn unzlib_strand(input: [u8], want: u64) -> Option<Strand> needs { std.tasks.Tasks } fails { pix.Error } {
+    let body = zlib_body(input)?
+    let starts = cut_points(body)
+    if starts.len() < 2 { return .None }
+    let s = assemble(decode_pieces(body, starts, want), want, true)
+    if s.len < want && !s.last { go_on(mut s, body, want)? }
+    .Some(s)
+}
+
+/// Lines the pieces up as far as each starts where the one before it ends. A piece that goes beyond `most` bytes is cut
+/// there with `clip`, and left out without.
+priv fn assemble(move pieces: Vec<Piece>, most: u64, clip: bool) -> Strand {
+    let tables = Vec.with_capacity<Vec<u8>>(pieces.len() + 1)
+    let offsets = Vec.with_capacity<u64>(pieces.len() + 2)
+    offsets.push(0)
+    let used: u64 = 0
+    let total: u64 = 0
+    let last = false
+    for i in 0..pieces.len() {
+        let p = pieces[i]
+        let len = p.marks + p.plain
+        // A window that begins before the stream has marks for bytes that do not exist.
+        if p.start != used || last || (len > most - total && !clip) || (i > 0 && total < WINDOW) { break }
+        tables.push(if i == 0 { Vec.new() } else { table_after(pieces[i - 1], tables[i - 1]) })
+        used = p.end
+        last = p.last
+        total = std.num.min(most, total + len)
+        offsets.push(total)
+        if len == 0 || (clip && total == most) { break }
+    }
+    pieces.truncate(tables.len())
+    Strand { pieces: move pieces, tables: move tables, offsets: move offsets, len: total, used, last }
+}
+
+/// Decodes from where the pieces end up to `want` bytes, or to the end of the stream.
+priv fn go_on(mut s: Strand, body: [u8], want: u64) fails { pix.Error } {
+    let history = std.num.min(s.len, WINDOW)
+    let bytes = Vec.zeroed_u8(history + want - s.len + ROOM)
+    s.fill(s.len - history, mut bytes[0..history])
+    let z = Unzlib { s: state_at(body, s.used, 0), t: new_tables(), part: .Between, last: false }
+    let end = std.num.min(z.run(body, mut bytes.view_of_mut(), history, history + want - s.len)?, history + want - s.len)
+    s.last = z.is_done()
+    s.used = bits_used(z.s)
+    s.len += end - history
+    s.pieces.push(Piece { start: 0, end: s.used, last: s.last, symbols: [], marks: 0, bytes: move bytes, history, plain: end - history })
+    s.tables.push(Vec.new())
+    s.offsets.push(s.len)
+}
+
+/// Fills `out` with the bytes from `from` on; they have to lie within `len`.
+pub fn Strand.fill(s: Strand, from: u64, mut out: [u8]) {
+    let to = from + out.len()
+    // The last piece that starts at or before `from`.
+    let (i, end) = (0u64, s.pieces.len())
+    while i + 1 < end {
+        let middle = (i + end) / 2
+        if s.offsets[middle] <= from { i = middle } else { end = middle }
+    }
+    while i < s.pieces.len() && s.offsets[i] < to {
+        copy_piece(s.pieces[i], s.tables[i], s.offsets[i], from, mut out)
+        i += 1
+    }
+}
+
+/// The part of a piece that lies in `chunk`, which starts at `from` of the output where the piece starts at `at`.
+priv fn copy_piece(p: Piece, table: [u8], at: u64, from: u64, mut chunk: [u8]) {
+    let to = from + chunk.len()
+    let middle = at + p.marks
+    let end = middle + p.plain
+    let a = std.num.max(at, from)
+    let b = std.num.min(middle, to)
+    if a < b {
+        resolve_marks(p.symbols[WINDOW + a - at..WINDOW + b - at], table[0..65536], mut chunk[a - from..b - from])
+    }
+    let a = std.num.max(middle, from)
+    let b = std.num.min(end, to)
+    if a < b {
+        let _n = std.slice.copy_bytes(mut chunk[a - from..b - from], p.bytes[p.history + a - middle..p.history + b - middle])
+    }
+}
+
+/// The bytes that the symbols of the next piece stand for, see `resolve_marks`: at the end the last 32 KiB of the
+/// output up to the end of `p`, which has at least that much before it.
+priv fn table_after(p: Piece, before: [u8]) -> Vec<u8> {
+    let t = Vec.zeroed_u8(65536)
+    for i in 0..256u64 { t[i] = i.to_u8() }
+    if p.plain > 0 || p.start == 0 {
+        let end = p.history + p.plain
+        std.slice.copy_bytes(mut t[WINDOW..65536], p.bytes[end - WINDOW..end])
+    } else {
+        resolve_marks(p.symbols[p.marks..p.marks + WINDOW], before[0..65536], mut t[WINDOW..65536])
+    }
+    t
+}

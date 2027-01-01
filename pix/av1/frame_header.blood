@@ -1,0 +1,334 @@
+/// The uncompressed frame header (AV1 section 5.9). What inter frames add is in `InterHeader`.
+namespace pix.av1
+
+@derive(Eq, Show, Copy)
+pub enum FrameType { Key, Inter, IntraOnly, Switch }
+
+@derive(Eq, Show)
+pub struct FrameHeader {
+    pub frame_type: FrameType,
+    pub show_frame: bool,
+    pub showable_frame: bool,
+    /// Bit `i`: the frame goes to reference slot `i`.
+    pub refresh_frame_flags: u64,
+    pub order_hint: u64,
+    pub inter: Option<InterHeader>,
+    pub disable_cdf_update: bool,
+    /// Later frames start with the probabilities at the end of tile `tiles.context_tile`.
+    pub keep_cdfs: bool,
+    pub allow_screen_content_tools: bool,
+    pub allow_intrabc: bool,
+    /// Size of the coded picture; `upscaled_width` is its width after super-resolution.
+    pub width: u64,
+    pub height: u64,
+    pub upscaled_width: u64,
+    /// Eighths by which super-resolution shrank the width; 8 without it.
+    pub superres_denom: u64,
+    pub render_width: u64,
+    pub render_height: u64,
+    pub tiles: Tiles,
+    pub quant: Quant,
+    pub seg: Segmentation,
+    pub delta: Deltas,
+    /// Every segment is lossless.
+    pub all_lossless: bool,
+    pub lf: LoopFilter,
+    pub cdef: Cdef,
+    pub lr: Restoration,
+    /// Blocks choose their transform size; otherwise each takes the largest one.
+    pub tx_mode_select: bool,
+    pub reduced_tx_set: bool,
+    pub grain: Option<FilmGrain>,
+}
+
+/// Size of the coded picture in units of four pixels, rounded up to whole blocks of eight.
+pub fn FrameHeader.cols(h: FrameHeader) -> u64 { (h.width + 7) / 8 * 2 }
+
+pub fn FrameHeader.rows(h: FrameHeader) -> u64 { (h.height + 7) / 8 * 2 }
+
+@derive(Eq, Show, Copy)
+priv struct Size {
+    width: u64,
+    height: u64,
+    upscaled_width: u64,
+    superres_denom: u64,
+    render_width: u64,
+    render_height: u64,
+}
+
+/// The reference slot that a header asks to show again; `None` for the header of a new frame.
+pub fn FrameHeader.shown_slot(from: Bits, seq: Sequence) -> Option<u64> fails { pix.Error } {
+    let b = from
+    if seq.reduced_still_picture_header || !b.flag()? { return .None }
+    .Some(b.f(3)?)
+}
+
+/// Parses the header at the start of `obu`'s payload and leaves `b` just after its last bit. `slots` are the headers of the
+/// reference frames.
+pub fn FrameHeader.parse(mut b: Bits, seq: Sequence, obu: Obu, slots: Slots<FrameHeader>) -> FrameHeader fails { pix.Error } {
+    let reduced = seq.reduced_still_picture_header
+    let frame_type = FrameType.Key
+    let show_frame = true
+    let showable_frame = false
+    let error_resilient = true
+    if !reduced {
+        // show_existing_frame
+        if b.flag()? { fail .Malformed }
+        frame_type = match b.f(2)? {
+            0 => .Key,
+            1 => .Inter,
+            2 => .IntraOnly,
+            _ => .Switch,
+        }
+        show_frame = b.flag()?
+        if show_frame {
+            if seq.decoder_model_info_present && !seq.equal_picture_interval { b.f(seq.frame_presentation_time_length)? }
+            showable_frame = frame_type != .Key
+        } else {
+            showable_frame = b.flag()?
+        }
+        if frame_type != .Switch && (frame_type != .Key || !show_frame) { error_resilient = b.flag()? }
+    }
+    let disable_cdf_update = b.flag()?
+    let screen = if seq.seq_force_screen_content_tools == 2 { b.flag()? } else { seq.seq_force_screen_content_tools == 1 }
+    let integer_mv = screen && (if seq.seq_force_integer_mv == 2 { b.flag()? } else { seq.seq_force_integer_mv == 1 })
+    if seq.frame_id_numbers { b.f(seq.additional_frame_id_length + seq.delta_frame_id_length)? }
+    let predicted = frame_type == .Inter || frame_type == .Switch
+    let size_override = frame_type == .Switch || !reduced && b.flag()?
+    let order_hint = b.f(seq.order_hint_bits)?
+    let primary: u64 = if predicted && !error_resilient { b.f(3)? } else { 7 }
+    if seq.decoder_model_info_present && b.flag()? {
+        for idc in seq.removal_time_idcs {
+            let in_layer = (idc >> obu.temporal_id) & 1 == 1 && (idc >> (obu.spatial_id + 8)) & 1 == 1
+            if idc == 0 || in_layer { b.f(seq.buffer_removal_time_length)? }
+        }
+    }
+    let refresh: u64 = if frame_type == .Key && show_frame || frame_type == .Switch { 0xff } else { b.f(8)? }
+    if frame_type == .IntraOnly && refresh == 0xff { fail .Malformed }
+    if error_resilient && (predicted || refresh != 0xff) { for _ in 0..8 { b.f(seq.order_hint_bits)? } }
+
+    let inter: Option<InterHeader> = .None
+    let size = Size { width: 0, height: 0, upscaled_width: 0, superres_denom: 8, render_width: 0, render_height: 0 }
+    let before: Option<FrameHeader> = .None
+    if predicted {
+        let h = InterHeader.parse_slots(mut b, seq, order_hint, slots)?
+        if primary < 7 {
+            h.primary = h.slots[primary]
+            before = .Some(slots.held[slots.find(h.primary)?].clone())
+        }
+        size = if size_override && !error_resilient { size_from_slots(mut b, seq, h, slots)? } else { frame_size(mut b, seq, size_override)? }
+        h.compare_sizes(size.width, size.height, slots)?
+        h.integer_mv = integer_mv
+        h.high_precision = !integer_mv && b.flag()?
+        h.filter = if b.flag()? { 4 } else { b.f(2)? }
+        h.switchable_motion = b.flag()?
+        h.use_ref_mvs = !error_resilient && seq.enable_ref_frame_mvs && b.flag()?
+        inter = .Some(h)
+    } else {
+        size = frame_size(mut b, seq, size_override)?
+    }
+    let allow_intrabc = !predicted && screen && size.width == size.upscaled_width && b.flag()?
+    let keep_cdfs = !reduced && !disable_cdf_update && !b.flag()?
+    let tiles = Tiles.parse(mut b, seq, size.width, size.height)?
+    let quant = Quant.parse(mut b, seq)?
+    let seg = Segmentation.parse(mut b, quant, if before is .Some(h) { .Some(h.seg.clone()) } else { .None })?
+    let delta = Deltas.parse(mut b, quant, allow_intrabc)?
+    let all_lossless = seg.lossless.all(|on| on)
+    let lf = LoopFilter.parse(mut b, seq, all_lossless || allow_intrabc, if before is .Some(h) { .Some(h.lf.clone()) } else { .None })?
+    let cdef = Cdef.parse(mut b, seq, all_lossless || allow_intrabc)?
+    let no_lr = all_lossless && size.width == size.upscaled_width || allow_intrabc
+    let lr = Restoration.parse(mut b, seq, no_lr)?
+    let tx_mode_select = !all_lossless && b.flag()?
+    let reduced_tx_set = false
+    let grain: Option<FilmGrain> = .None
+    let has_grain = seq.film_grain_params_present && (show_frame || showable_frame)
+    let references: Option<InterHeader> = .None
+    if inter is .Some(found) {
+        let h = found.clone()
+        h.compound = b.flag()?
+        h.parse_skip_mode(mut b, seq, order_hint)?
+        h.warped_motion = !error_resilient && seq.enable_warped_motion && b.flag()?
+        reduced_tx_set = b.flag()?
+        h.parse_global(mut b, slots)?
+        if has_grain && b.flag()? { grain = inter_grain(mut b, seq, h, frame_type == .Inter, slots)? }
+        references = .Some(h)
+    } else {
+        reduced_tx_set = b.flag()?
+        if has_grain && b.flag()? { grain = .Some(FilmGrain.parse(mut b, seq.color)?) }
+    }
+    FrameHeader {
+        frame_type,
+        show_frame,
+        showable_frame,
+        refresh_frame_flags: refresh,
+        order_hint,
+        inter: references,
+        disable_cdf_update,
+        keep_cdfs,
+        allow_screen_content_tools: screen,
+        allow_intrabc,
+        width: size.width,
+        height: size.height,
+        upscaled_width: size.upscaled_width,
+        superres_denom: size.superres_denom,
+        render_width: size.render_width,
+        render_height: size.render_height,
+        tiles,
+        quant,
+        seg,
+        delta,
+        all_lossless,
+        lf,
+        cdef,
+        lr,
+        tx_mode_select,
+        reduced_tx_set,
+        grain,
+    }
+}
+
+/// film_grain_params() of an inter frame, which may repeat those of a reference with another seed. A reference without
+/// grain hands on none.
+priv fn inter_grain(mut b: Bits, seq: Sequence, h: InterHeader, may_repeat: bool, slots: Slots<FrameHeader>) -> Option<FilmGrain> fails { pix.Error } {
+    let seed = b.f(16)?
+    if !may_repeat || b.flag()? { return .Some(FilmGrain.parse_rest(mut b, seq.color, seed)?) }
+    let from = b.f(3)?
+    if !h.slots.any(|s| s == from) { fail .Malformed }
+    let .Some(found) = slots.held[slots.find(from)?].grain else { return .None }
+    let grain = found.clone()
+    grain.seed = seed
+    .Some(grain)
+}
+
+/// frame_size_with_refs()
+priv fn size_from_slots(mut b: Bits, seq: Sequence, h: InterHeader, slots: Slots<FrameHeader>) -> Size fails { pix.Error } {
+    for i in 0..7 {
+        if !b.flag()? { continue }
+        let r = slots.held[slots.find(h.slots[i])?]
+        if r.upscaled_width > seq.max_width || r.height > seq.max_height { fail .Malformed }
+        let (width, superres_denom) = superres(mut b, seq, r.upscaled_width)?
+        return Size {
+            width,
+            height: r.height,
+            upscaled_width: r.upscaled_width,
+            superres_denom,
+            render_width: r.render_width,
+            render_height: r.render_height,
+        }
+    }
+    frame_size(mut b, seq, true)?
+}
+
+/// superres_params(): the coded width, and the denominator.
+priv fn superres(mut b: Bits, seq: Sequence, upscaled_width: u64) -> (u64, u64) fails { pix.Error } {
+    let denom: u64 = if seq.enable_superres && b.flag()? { b.f(3)? + 9 } else { 8 }
+    let width = (upscaled_width * 8 + denom / 2) / denom
+    (std.num.max(width, std.num.min(16, upscaled_width)), denom)
+}
+
+/// frame_size() and render_size().
+priv fn frame_size(mut b: Bits, seq: Sequence, size_override: bool) -> Size fails { pix.Error } {
+    let upscaled_width = seq.max_width
+    let height = seq.max_height
+    if size_override {
+        upscaled_width = b.f(seq.frame_width_bits)? + 1
+        height = b.f(seq.frame_height_bits)? + 1
+        if upscaled_width > seq.max_width || height > seq.max_height { fail .Malformed }
+    }
+    let (width, superres_denom) = superres(mut b, seq, upscaled_width)?
+    let render_width = upscaled_width
+    let render_height = height
+    if b.flag()? {
+        render_width = b.f(16)? + 1
+        render_height = b.f(16)? + 1
+    }
+    Size { width, height, upscaled_width, superres_denom, render_width, render_height }
+}
+
+/// tile_info(): the grid of tiles, in superblocks.
+@derive(Eq, Show)
+pub struct Tiles {
+    pub cols: u64,
+    pub rows: u64,
+    pub cols_log2: u64,
+    pub rows_log2: u64,
+    /// Start of each column and row, and the end of the last one.
+    pub col_starts: Vec<u64>,
+    pub row_starts: Vec<u64>,
+    /// Bytes of the size field in front of every tile but the last of a tile group.
+    pub size_bytes: u64,
+    /// Number of the tile that hands on its probabilities.
+    pub context_tile: u64,
+}
+
+priv fn tile_log2(size: u64, target: u64) -> u64 {
+    let k: u64 = 0
+    while (size << k) < target { k += 1 }
+    k
+}
+
+pub fn Tiles.parse(mut b: Bits, seq: Sequence, width: u64, height: u64) -> Tiles fails { pix.Error } {
+    let log2: u64 = if seq.use_128x128_superblock { 7 } else { 6 }
+    let sb = 1u64 << log2
+    let sb_cols = (width + sb - 1) >> log2
+    let sb_rows = (height + sb - 1) >> log2
+    let max_width: u64 = 4096 >> log2
+    let max_area: u64 = (4096 * 2304) >> (2 * log2)
+    let min_cols_log2 = tile_log2(max_width, sb_cols)
+    let min_log2 = std.num.max(min_cols_log2, tile_log2(max_area, sb_cols * sb_rows))
+    let col_starts: Vec<u64> = []
+    let row_starts: Vec<u64> = []
+    let cols_log2 = min_cols_log2
+    let rows_log2: u64 = 0
+    if b.flag()? {
+        cols_log2 = uniform_starts(mut b, sb_cols, min_cols_log2, mut col_starts)?
+        rows_log2 = uniform_starts(mut b, sb_rows, std.u64.saturating_sub(min_log2, cols_log2), mut row_starts)?
+    } else {
+        let widest = explicit_starts(mut b, sb_cols, max_width, mut col_starts)?
+        cols_log2 = tile_log2(1, col_starts.len() - 1)
+        let area = sb_cols * sb_rows
+        if min_log2 > 0 { area = area >> (min_log2 + 1) }
+        explicit_starts(mut b, sb_rows, std.num.max(area / widest, 1), mut row_starts)?
+        rows_log2 = tile_log2(1, row_starts.len() - 1)
+    }
+    let cols = col_starts.len() - 1
+    let rows = row_starts.len() - 1
+    if cols > 64 || rows > 64 { fail .Malformed }
+    let size_bytes: u64 = 0
+    let context_tile: u64 = 0
+    if cols_log2 + rows_log2 > 0 {
+        context_tile = b.f(cols_log2 + rows_log2)?
+        if context_tile >= cols * rows { fail .Malformed }
+        size_bytes = b.f(2)? + 1
+    }
+    Tiles { cols, rows, cols_log2, rows_log2, col_starts, row_starts, size_bytes, context_tile }
+}
+
+/// Reads how often to halve `count` superblocks and pushes the starts of the pieces. Returns the logarithm.
+priv fn uniform_starts(mut b: Bits, count: u64, least_log2: u64, mut starts: Vec<u64>) -> u64 fails { pix.Error } {
+    let most_log2 = tile_log2(1, std.num.min(count, 64))
+    let log2 = least_log2
+    while log2 < most_log2 && b.flag()? { log2 += 1 }
+    let step = ((count - 1) >> log2) + 1
+    let at: u64 = 0
+    while at < count {
+        starts.push(at)
+        at += step
+    }
+    starts.push(count)
+    log2
+}
+
+/// Reads the sizes of pieces of at most `limit` superblocks and pushes their starts. Returns the largest size.
+priv fn explicit_starts(mut b: Bits, count: u64, limit: u64, mut starts: Vec<u64>) -> u64 fails { pix.Error } {
+    let widest: u64 = 0
+    let at: u64 = 0
+    while at < count {
+        let size = b.ns(std.num.min(count - at, limit))? + 1
+        starts.push(at)
+        at += size
+        widest = std.num.max(widest, size)
+    }
+    starts.push(count)
+    widest
+}
