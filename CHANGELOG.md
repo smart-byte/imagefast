@@ -3,7 +3,7 @@
 What changed in the library. The npm package has [a changelog of its own](js/CHANGELOG.md). The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
-## [0.1.0] - unreleased
+## [0.1.0] - 2027-01-01
 
 The first release, an alpha: it is tested, but new, and names can still change.
 
